@@ -1,10 +1,10 @@
 # Pi Door
 
-Расширения для [pi](https://github.com/earendil-works/pi) и интерфейс для VS Code. Pi Door добавляет ленивую загрузку инструментов и скиллов, ограничения на объём выводов, фоновые команды, субагентов и настройки для отдельных каталогов.
+Extensions for [pi](https://github.com/earendil-works/pi) and a VS Code frontend. Pi Door adds on-demand loading for tools and skills, tool output limits, background commands, subagents, and directory-specific configuration.
 
-## 1. Установить pi
+## 1. Install pi
 
-Понадобятся Node.js 22.19 или новее и Git. Для интерфейса установи VS Code 1.95 или новее.
+You need Node.js 22.19 or later and Git. To use the editor frontend, install VS Code 1.95 or later.
 
 ```sh
 npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
@@ -12,54 +12,54 @@ pi --version
 pi
 ```
 
-В pi выполни `/login`, подключи провайдера и выбери модель через `/model`. Отправь короткое сообщение для проверки и закрой pi.
+Inside pi, run `/login` to connect a provider and `/model` to select a model. Send a short message to check that it works, then exit pi.
 
-## 2. Установить Pi Door
+## 2. Install Pi Door
 
 ```sh
 pi install git:github.com/egorlepa/pi-door@v0.1.0
 pi list
 ```
 
-`pi install` добавит пакет в `~/.pi/agent/settings.json`.
+`pi install` adds the package to `~/.pi/agent/settings.json`.
 
-## 3. Настроить Pi Door
+## 3. Configure Pi Door
 
-Открой `~/.pi/agent/settings.json` и добавь поля из [примера настроек](examples/settings.json). Сохрани запись `packages`, которую добавил `pi install`. Если `defaultTools` или `extensions` уже есть, дополни существующие списки. Для `defaultTools` со списком инструментов без `+` добавь `tool_search` и `skill` тоже без `+`.
+Open `~/.pi/agent/settings.json` and merge in the fields from the [settings example](examples/settings.json). Keep the `packages` entry added by `pi install`. If `defaultTools` or `extensions` already exists, append the relevant entries to the existing lists. If your `defaultTools` entries are plain tool names, add `tool_search` and `skill` without the `+` prefix.
 
-- **Dir scope**. Скопируй [пример `scopes.json`](examples/scopes.json) в `~/.pi/agent/scopes.json` и замени `root` на свою папку проектов. Скоуп применяется к этой папке и её потомкам. Оставь `skills`, `agents` и `mcpFiles` только для тех путей, которые используешь. Относительные пути отсчитываются от `~/.pi/agent/`, `~/` указывает на домашний каталог.
-- **Скиллы и шаблоны субагентов**. Положи скиллы в каталоги вида `~/.pi/agent/work/skills/<имя>/SKILL.md`, а шаблоны в файлы вида `~/.pi/agent/work/agents/<имя>.md`. Для всех проектов подходят `~/.pi/agent/skills/` и `~/.pi/agent/agents/`.
-- **MCP**. Для серверов скоупа добавь свои записи в `mcpServers` в файле из `mcpFiles`, например `~/.pi/agent/work/mcp.json`. Для общих серверов используй `~/.pi/agent/mcp.json`. [Пустой пример](examples/mcp.json) и [формат MCP в pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md).
-- **Системный промпт**. Чтобы использовать промпт Pi Door, скопируй [SYSTEM.md](config/SYSTEM.md) в `~/.pi/agent/SYSTEM.md`. При наличии своего `SYSTEM.md` объедини настройки вручную. Без этого файла pi использует свой стандартный промпт.
-- **Автозаголовки**. Скопируй [пример `auto-title.json`](examples/auto-title.json) и [auto-title.md](config/auto-title.md) в `~/.pi/agent/`. Укажи провайдера и модель для отдельного запроса на заголовок. Без `auto-title.json` функция выключена.
+- **Directory scopes.** Copy the [example `scopes.json`](examples/scopes.json) to `~/.pi/agent/scopes.json` and set `root` to your project directory. The scope applies to that directory and its descendants. Include `skills`, `agents`, and `mcpFiles` for the paths you use. Relative paths resolve from `~/.pi/agent/`, and `~/` refers to your home directory.
+- **Skills and subagent templates.** Put scoped skills in paths such as `~/.pi/agent/work/skills/<name>/SKILL.md` and scoped subagent templates in `~/.pi/agent/work/agents/<name>.md`. Use `~/.pi/agent/skills/` and `~/.pi/agent/agents/` for resources you want in every project.
+- **MCP.** For scoped servers, add your entries under `mcpServers` in the file listed in `mcpFiles`, such as `~/.pi/agent/work/mcp.json`. For global servers, use `~/.pi/agent/mcp.json`. See the [example](examples/mcp.json) and the [pi MCP configuration reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md).
+- **System prompt.** To use the Pi Door prompt, copy [SYSTEM.md](config/SYSTEM.md) to `~/.pi/agent/SYSTEM.md`. If you already have a `SYSTEM.md`, merge the instructions manually. Pi uses its default system prompt when the file is absent.
+- **Automatic titles.** Copy the [example `auto-title.json`](examples/auto-title.json) and [auto-title.md](config/auto-title.md) to `~/.pi/agent/`. Choose the provider and model for the separate title request. The feature requires an `auto-title.json` file.
 
-Для первого запуска достаточно `settings.json`. После правок перезапусти pi. Если сеанс уже открыт в VS Code, открой новую сессию после перезагрузки окна.
+For your first run, the changes to `settings.json` are enough. Restart pi after editing the configuration. If you already have a session open in VS Code, reload the window and start a new session.
 
-Дополнительно можно подключить веб-поиск и компакцию из исходников того же релиза. Добавь абсолютный путь к нужному `.ts` в `extensions` в личном `settings.json`.
+Web search and in-session compaction are available as optional extensions. Download the source for the same release and add the absolute path of the extension to `extensions` in your personal `settings.json`.
 
-- [`web-search.ts`](extensions/web-search.ts) использует Gemini. Задай `GEMINI_API_KEY` в окружении процесса pi. Опциональные настройки читаются из `~/.pi/agent/web-search.json`, текст подсказки - из [web-search.md](config/web-search.md).
-- [`in-session-compaction.ts`](extensions/in-session-compaction.ts) подключает компакцию в текущей сессии. По умолчанию использует встроенный шаблон расширения. Для переопределения скопируй [compaction.md](config/compaction.md) в `~/.pi/agent/`.
+- [`web-search.ts`](extensions/web-search.ts) uses Gemini. Set `GEMINI_API_KEY` in pi's environment. Optional settings go in `~/.pi/agent/web-search.json`. To customize the search instructions, copy [web-search.md](config/web-search.md) to `~/.pi/agent/` and edit it there.
+- [`in-session-compaction.ts`](extensions/in-session-compaction.ts) customizes compaction within the current session. It uses a built-in template by default. To override the template, copy [compaction.md](config/compaction.md) to `~/.pi/agent/`.
 
-## 4. Установить расширение VS Code
+## 4. Install the VS Code extension
 
-Скачай `pi-door-vscode-0.1.0.vsix` со страницы [Releases](https://github.com/egorlepa/pi-door/releases) и выполни из каталога загрузки:
+Download `pi-door-vscode-0.1.0.vsix` from [Releases](https://github.com/egorlepa/pi-door/releases) and run this command from the download directory.
 
 ```sh
 code --install-extension ./pi-door-vscode-0.1.0.vsix
 ```
 
-Через интерфейс VS Code это команда `Extensions: Install from VSIX...`. Если VS Code не находит pi, укажи абсолютный путь к исполняемому файлу в настройке `piDoor.piPath`.
+You can also use **Extensions: Install from VSIX...** in the VS Code Command Palette. If VS Code cannot find pi, set `piDoor.piPath` to the absolute path of the pi executable.
 
-## 5. Открыть проект и начать работу
+## 5. Start a session
 
-Открой папку проекта в VS Code. Выбери **Pi Door** на боковой панели и нажми **+** для новой сессии. Сессия стартует из открытой папки и использует провайдера и настройки из профиля pi. Для режима в терминале запусти `pi` из той же папки.
+Open a project folder in VS Code, select **Pi Door** in the sidebar, and click **+**. The session starts in that folder and uses the provider and settings from your pi profile. To use Pi Door in a terminal, run `pi` from the same folder.
 
-## Обновление и откат
+## Update or roll back
 
-1. Открой [Releases](https://github.com/egorlepa/pi-door/releases) и проверь совместимость с установленной версией pi. Сохрани текущий тег, чтобы можно было откатиться. Если релиз требует правок в личных файлах, внеси их вручную по инструкции к нему.
-2. Закрой pi и окно VS Code с сессиями Pi Door. В `~/.pi/agent/settings.json` поменяй только тег в записи пакета Pi Door из `packages`. Для записи-объекта поменяй тег в `source`, сохранив фильтры. Выполни `pi update` с полным новым источником и проверь `pi list`. Например, при переходе на `v0.2.0` выполни `pi update git:github.com/egorlepa/pi-door@v0.2.0`.
-3. Установи `.vsix` с тем же номером версии через `code --install-extension ./pi-door-vscode-<версия>.vsix --force`. Открой проект и запусти сессию.
+1. Check [Releases](https://github.com/egorlepa/pi-door/releases) for compatibility with your version of pi. Keep the current tag handy for rollback. Apply any changes to personal settings listed in the release notes.
+2. Close pi and the VS Code window running Pi Door. In `~/.pi/agent/settings.json`, change the tag in the Pi Door entry under `packages`. If the entry is an object, change its `source` and keep its resource filters. Run `pi update` with the full new source, then check `pi list`. For example, to switch to `v0.2.0`, run `pi update git:github.com/egorlepa/pi-door@v0.2.0`.
+3. Install the matching `.vsix` with `code --install-extension ./pi-door-vscode-<version>.vsix --force`. Reopen your project and start a session.
 
-Для отката верни старый тег, выполни `pi update` с прежним источником и установи `.vsix` старой версии с `--force`. Если менял локальные настройки под новый релиз, верни соответствующие поля. Файлы, которые ты скопировал в `~/.pi/agent/`, обновляются вручную.
+To roll back, restore the previous tag, run `pi update` with the previous source, and reinstall the matching older `.vsix` with `--force`. Revert any settings you changed for the newer release. Update files copied into `~/.pi/agent/` manually.
 
-[Как собрать и выпустить новую версию](RELEASING.md).
+[Build and publish a release](RELEASING.md).

@@ -1,7 +1,7 @@
-# Выпуск Pi Door
+# Release Pi Door
 
-1. Укажи одинаковую версию в `package.json` и `vscode/package.json`. Обнови версию в командах установки в [README](README.md) и укажи версию pi, на которой прошла проверка.
-2. Собери `.vsix`. Для сборки нужны Bun и Node.js.
+1. Set the same version in `package.json` and `vscode/package.json`. Update the installation commands in the [README](README.md) and document the version of pi used for verification.
+2. Build the `.vsix` with Bun and Node.js.
 
    ```sh
    cd vscode
@@ -11,5 +11,5 @@
    bun run package
    ```
 
-3. Из коммита релиза создай тег `v<версия>`. Проверь установку пакета по этому тегу, обновление с предыдущей версии и откат в отдельном профиле pi. Проверь `.vsix` в VS Code с этим же пакетом.
-4. В GitHub Release для тега приложи `pi-door-vscode-<версия>.vsix`. В описании укажи совместимую версию pi, изменения и все ручные правки пользовательских настроек. Сохраняй прошлые теги и `.vsix` для отката.
+3. Tag the release commit as `v<version>`. Use a clean pi profile to test installation from the tag, upgrading from the previous version, and rolling back. Test the `.vsix` in VS Code with the package at the matching tag.
+4. Attach `pi-door-vscode-<version>.vsix` to the GitHub Release for the tag. List the compatible pi version, the changes in the release, and any manual changes to user settings. Keep previous tags and `.vsix` assets available for rollback.

@@ -1,3 +1,3 @@
-# Pi Door для VS Code
+# Pi Door for VS Code
 
-Открой папку проекта и нажми **+** на панели **Pi Door**, чтобы создать сессию pi. Расширение запускает установленный pi в режиме RPC. Если pi отсутствует в `PATH` VS Code, задай полный путь к нему в настройке `piDoor.piPath`.
+Open a project folder and click **+** in the **Pi Door** sidebar to start a pi session. The extension runs your installed pi executable in RPC mode. If VS Code cannot find pi on its `PATH`, set `piDoor.piPath` to the absolute path of the executable.
