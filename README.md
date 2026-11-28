@@ -17,7 +17,7 @@ Inside pi, run `/login` to connect a provider and `/model` to select a model. Se
 ## 2. Install Pi Door
 
 ```sh
-pi install git:github.com/egorlepa/pi-door@v0.1.0
+pi install git:github.com/egorlepa/pi-door@v0.1.1
 pi list
 ```
 
@@ -42,10 +42,10 @@ Web search and in-session compaction are available as optional extensions. Downl
 
 ## 4. Install the VS Code extension
 
-Download `pi-door-vscode-0.1.0.vsix` from [Releases](https://github.com/egorlepa/pi-door/releases) and run this command from the download directory.
+Download `pi-door-vscode-0.1.1.vsix` from [Releases](https://github.com/egorlepa/pi-door/releases) and run this command from the download directory.
 
 ```sh
-code --install-extension ./pi-door-vscode-0.1.0.vsix
+code --install-extension ./pi-door-vscode-0.1.1.vsix
 ```
 
 You can also use **Extensions: Install from VSIX...** in the VS Code Command Palette. If VS Code cannot find pi, set `piDoor.piPath` to the absolute path of the pi executable.
