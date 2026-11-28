@@ -1,6 +1,6 @@
 {
   "name": "pi-door",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Extensions and a VS Code frontend for Pi",
   "license": "MIT",
