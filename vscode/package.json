@@ -115,6 +115,7 @@
     "dist/webview.css",
     "dist/notification-vendor",
     "media/pi-icon.svg",
+    "media/pi-icon.png",
     "LICENSE"
   ]
 }

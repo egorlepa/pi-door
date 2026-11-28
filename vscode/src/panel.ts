@@ -259,7 +259,9 @@ export class SessionPanel {
     const title = this.title;
     const status = failed ? "Сессия завершилась с ошибкой" : "Ответ готов";
     try {
-      await sendDesktopNotification(title, status, this.extensionUri.fsPath, vscode.env.remoteName);
+      await sendDesktopNotification(title, status, this.extensionUri.fsPath, vscode.env.remoteName, (asset, error) => {
+        this.output.appendLine(`[Pi Door] Notification ${asset} failed: ${messageForError(error)}`);
+      });
     } catch (error) {
       this.output.appendLine(`[Pi Door] Desktop notification failed: ${messageForError(error)}`);
       const fallback = `${title} - ${status}`;
