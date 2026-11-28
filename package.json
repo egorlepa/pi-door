@@ -3,7 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "description": "Extensions and a VS Code frontend for Pi",
-  "keywords": ["pi-package"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/egorlepa/pi-door.git"
+  },
+  "keywords": [
+    "pi-package"
+  ],
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-ai": "*",

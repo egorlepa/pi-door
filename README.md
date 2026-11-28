@@ -17,11 +17,11 @@ pi
 ## 2. Установить Pi Door
 
 ```sh
-pi install git:github.com/OWNER/pi-door@v0.1.0
+pi install git:github.com/egorlepa/pi-door@v0.1.0
 pi list
 ```
 
-`OWNER` - владелец репозитория на GitHub. `pi install` добавит пакет в `~/.pi/agent/settings.json`.
+`pi install` добавит пакет в `~/.pi/agent/settings.json`.
 
 ## 3. Настроить Pi Door
 
@@ -42,7 +42,7 @@ pi list
 
 ## 4. Установить расширение VS Code
 
-Скачай `pi-door-vscode-0.1.0.vsix` со страницы [Releases](../../releases) и выполни из каталога загрузки:
+Скачай `pi-door-vscode-0.1.0.vsix` со страницы [Releases](https://github.com/egorlepa/pi-door/releases) и выполни из каталога загрузки:
 
 ```sh
 code --install-extension ./pi-door-vscode-0.1.0.vsix
@@ -56,8 +56,8 @@ code --install-extension ./pi-door-vscode-0.1.0.vsix
 
 ## Обновление и откат
 
-1. Открой [Releases](../../releases) и проверь совместимость с установленной версией pi. Сохрани текущий тег, чтобы можно было откатиться. Если релиз требует правок в личных файлах, внеси их вручную по инструкции к нему.
-2. Закрой pi и окно VS Code с сессиями Pi Door. В `~/.pi/agent/settings.json` поменяй только тег в записи пакета Pi Door из `packages`. Для записи-объекта поменяй тег в `source`, сохранив фильтры. Выполни `pi update` с полным новым источником и проверь `pi list`. Например, при переходе на `v0.2.0` выполни `pi update git:github.com/OWNER/pi-door@v0.2.0`.
+1. Открой [Releases](https://github.com/egorlepa/pi-door/releases) и проверь совместимость с установленной версией pi. Сохрани текущий тег, чтобы можно было откатиться. Если релиз требует правок в личных файлах, внеси их вручную по инструкции к нему.
+2. Закрой pi и окно VS Code с сессиями Pi Door. В `~/.pi/agent/settings.json` поменяй только тег в записи пакета Pi Door из `packages`. Для записи-объекта поменяй тег в `source`, сохранив фильтры. Выполни `pi update` с полным новым источником и проверь `pi list`. Например, при переходе на `v0.2.0` выполни `pi update git:github.com/egorlepa/pi-door@v0.2.0`.
 3. Установи `.vsix` с тем же номером версии через `code --install-extension ./pi-door-vscode-<версия>.vsix --force`. Открой проект и запусти сессию.
 
 Для отката верни старый тег, выполни `pi update` с прежним источником и установи `.vsix` старой версии с `--force`. Если менял локальные настройки под новый релиз, верни соответствующие поля. Файлы, которые ты скопировал в `~/.pi/agent/`, обновляются вручную.
