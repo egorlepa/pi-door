@@ -1,0 +1,88 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const root = import.meta.dir;
+const distDir = path.join(root, "dist");
+const isWatch = process.argv.includes("--watch");
+
+async function buildAll(): Promise<boolean> {
+  try {
+    fs.mkdirSync(distDir, { recursive: true });
+
+    const [extRes, webRes] = await Promise.allSettled([
+      Bun.build({
+        entrypoints: [path.join(root, "src/extension.ts")],
+        outdir: distDir,
+        naming: "extension.js",
+        target: "node",
+        format: "cjs",
+        external: ["vscode"],
+        sourcemap: "external",
+        minify: false,
+      }),
+      Bun.build({
+        entrypoints: [path.join(root, "src/webview/index.tsx")],
+        outdir: distDir,
+        naming: "webview.js",
+        target: "browser",
+        format: "iife",
+        sourcemap: "inline",
+        minify: false,
+      }),
+    ]);
+
+    let ok = true;
+    for (const result of [extRes, webRes]) {
+      if (result.status === "rejected") {
+        ok = false;
+        console.error(result.reason);
+        continue;
+      }
+      const res = result.value;
+      if (!res.success) {
+        ok = false;
+        for (const log of res.logs) {
+          console.error(log);
+        }
+      }
+    }
+
+    if (ok) {
+      fs.copyFileSync(
+        path.join(root, "src/webview/styles.css"),
+        path.join(distDir, "webview.css"),
+      );
+      console.log(`[pi-door-vscode] built at ${new Date().toLocaleTimeString()}`);
+    }
+    return ok;
+  } catch (error) {
+    console.error(error);
+    return false;
+  }
+}
+
+if (isWatch) {
+  let building = false;
+  let pending = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const rebuild = async () => {
+    if (building) {
+      pending = true;
+      return;
+    }
+    building = true;
+    do {
+      pending = false;
+      await buildAll();
+    } while (pending);
+    building = false;
+  };
+  fs.watch(path.join(root, "src"), { recursive: true }, () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { void rebuild(); }, 100);
+  });
+  console.log("[pi-door-vscode] watching src/...");
+  await rebuild();
+} else if (!await buildAll()) {
+  process.exitCode = 1;
+}

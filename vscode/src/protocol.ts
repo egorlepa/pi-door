@@ -1,0 +1,273 @@
+export interface TextContent {
+  type: "text";
+  text: string;
+}
+
+export interface ImageContent {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
+export interface ThinkingContent {
+  type: "thinking";
+  thinking: string;
+  redacted?: boolean;
+  startedAt?: number;
+  durationMs?: number;
+  streaming?: boolean;
+}
+
+export interface ToolCallBlock {
+  type: "toolCall";
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  partialJson?: string;
+}
+
+export type AssistantBlock = TextContent | ThinkingContent | ToolCallBlock;
+
+export interface PiModel {
+  provider: string;
+  id: string;
+  name?: string;
+  reasoning?: boolean;
+  contextWindow?: number;
+  maxTokens?: number;
+}
+
+export interface RpcSessionState {
+  model?: PiModel;
+  thinkingLevel: string;
+  isStreaming: boolean;
+  isCompacting: boolean;
+  sessionFile?: string;
+  sessionId: string;
+  sessionName?: string;
+  messageCount: number;
+  pendingMessageCount: number;
+}
+
+export interface UserAgentMessage {
+  role: "user";
+  content: string | (TextContent | ImageContent)[];
+  timestamp: number;
+}
+
+export interface AssistantAgentMessage {
+  role: "assistant";
+  content: AssistantBlock[];
+  model?: string;
+  provider?: string;
+  stopReason?: string;
+  errorMessage?: string;
+  timestamp: number;
+}
+
+export interface ToolResultAgentMessage {
+  role: "toolResult";
+  toolCallId: string;
+  toolName: string;
+  content: (TextContent | ImageContent)[];
+  details?: Record<string, unknown> & { outputMimeType?: string };
+  isError: boolean;
+  durationMs?: number;
+  timestamp: number;
+}
+
+export interface BashExecutionAgentMessage {
+  role: "bashExecution";
+  command: string;
+  output: string;
+  exitCode?: number;
+  cancelled?: boolean;
+  truncated?: boolean;
+  timestamp: number;
+}
+
+export interface CompactionSummaryAgentMessage {
+  role: "compactionSummary";
+  summary: string;
+  tokensBefore: number;
+  timestamp: number;
+}
+
+export interface BranchSummaryAgentMessage {
+  role: "branchSummary";
+  summary: string;
+  timestamp: number;
+}
+
+export interface CustomAgentMessage {
+  role: "custom";
+  customType: string;
+  content: string | (TextContent | ImageContent)[];
+  details?: Record<string, unknown>;
+  display?: boolean;
+  timestamp: number;
+}
+
+export interface SystemAgentMessage {
+  role: "system";
+  content: string | TextContent[];
+  timestamp: number;
+}
+
+export type AgentMessage =
+  | SystemAgentMessage
+  | UserAgentMessage
+  | AssistantAgentMessage
+  | ToolResultAgentMessage
+  | BashExecutionAgentMessage
+  | CompactionSummaryAgentMessage
+  | BranchSummaryAgentMessage
+  | CustomAgentMessage;
+
+export interface AgentListPeer {
+  ref: string;
+  status: string;
+  title?: string;
+  cwd: string;
+}
+
+export interface AgentListResult {
+  peers: AgentListPeer[];
+  olderDormant?: number;
+}
+
+export interface AgentSendResult {
+  to: string;
+  delivered: "triggered" | "queued";
+  mode: "steer" | "followUp";
+  revived?: boolean;
+}
+
+export interface ToolExecutionState {
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  status: "running" | "done" | "error" | "stopped";
+  output: string;
+  outputMimeType?: string;
+  agentList?: AgentListResult;
+  agentSend?: AgentSendResult;
+  spawnedSubagentRef?: string;
+  backgroundTaskId?: string;
+  images?: ImageContent[];
+  durationMs?: number;
+}
+
+export interface ExtensionUiWidget {
+  key: string;
+  lines: string[];
+  placement?: "aboveEditor" | "belowEditor";
+}
+
+export interface ExtensionUiStatus {
+  key: string;
+  text: string;
+}
+
+export interface ContextUsage {
+  tokens: number | null;
+  contextWindow: number;
+  percent: number | null;
+}
+
+export interface SessionStats {
+  sessionFile?: string;
+  userMessages: number;
+  assistantMessages: number;
+  toolCalls: number;
+  toolResults: number;
+  totalMessages: number;
+  tokens: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    total: number;
+  };
+  cost: number;
+  contextUsage?: ContextUsage;
+}
+
+export interface SubagentItem {
+  ref: string;
+  name: string;
+  type?: string;
+  model?: string;
+  thinking?: string;
+  status: "starting" | "running" | "idle" | "stopped";
+  currentTool?: string;
+  turns: number;
+  tokens: number;
+  startedAt: number;
+  activeMs: number;
+  runStartedAt?: number;
+}
+
+export interface SkillItem {
+  name: string;
+  command: string;
+  description?: string;
+}
+
+export interface McpServerItem {
+  name: string;
+  state: "connected" | "needs-auth" | "failed" | "disabled" | "disconnected" | "starting";
+  exposure: "codemode" | "deferred" | "direct" | "hidden";
+  toolCount?: number;
+  error?: string;
+}
+
+export type McpAction = "login" | "reconnect";
+
+export type QueuedPromptItem = { id: string; text: string; images?: ImageContent[] };
+
+export type HostToWebviewMessage =
+  | {
+      type: "init";
+      state: RpcSessionState;
+      messages: AgentMessage[];
+      models: PiModel[];
+      thinkingLevels: string[];
+      statuses: ExtensionUiStatus[];
+      widgets: ExtensionUiWidget[];
+      subagents: SubagentItem[];
+      skills: SkillItem[];
+      stats?: SessionStats;
+    }
+  | { type: "queue_state"; items: QueuedPromptItem[] }
+  | { type: "send_result"; clientId: string; ok: boolean; error?: string }
+  | { type: "copy_result"; requestId: string; ok: boolean }
+  | { type: "rpc_event"; event: Record<string, unknown> }
+  | { type: "state_update"; state: RpcSessionState; thinkingLevels?: string[] }
+  | { type: "statuses"; statuses: ExtensionUiStatus[] }
+  | { type: "widgets"; widgets: ExtensionUiWidget[] }
+  | { type: "subagents"; agents: SubagentItem[] }
+  | { type: "mcp_servers"; servers: McpServerItem[] }
+  | { type: "mcp_action_result"; serverName: string }
+  | { type: "file_search_results"; requestId: string; files: string[] }
+  | { type: "stats_update"; stats: SessionStats }
+  | { type: "set_editor_text"; text: string }
+  | { type: "restore_draft"; text: string; images?: ImageContent[] }
+  | { type: "persist_meta"; sessionFile?: string; cwd: string; title: string }
+  | { type: "error"; message: string }
+  | { type: "process_exit"; code: number | null; signal: string | null };
+
+export type WebviewToHostMessage =
+  | { type: "ready" }
+  | { type: "refresh_mcp" }
+  | { type: "mcp_action"; action: McpAction; serverName: string }
+  | { type: "search_files"; query: string; requestId: string }
+  | { type: "send"; message: string; images?: ImageContent[]; clientId?: string }
+  | { type: "abort" }
+  | { type: "set_model"; provider: string; modelId: string }
+  | { type: "set_thinking_level"; level: string }
+  | { type: "cancel_steer"; id?: string; index?: number }
+  | { type: "compact" }
+  | { type: "copy_text"; text: string; requestId?: string }
+  | { type: "save_markdown"; text: string }
+  | { type: "open_file"; href: string };

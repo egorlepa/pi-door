@@ -1,0 +1,123 @@
+import { render } from "preact";
+import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
+import { useSessionState } from "./session-state";
+import { Transcript } from "./transcript";
+
+function App() {
+  const { state, setDraftText, addImageFiles, removeImage, submit, runMcpAction } = useSessionState();
+  const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
+  const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
+  const closePreview = useCallback(() => setPreviewImage(null), []);
+
+  const listRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true);
+  const lastScroll = useRef({ top: 0, height: 0, viewportHeight: 0 });
+  const [showJump, setShowJump] = useState(false);
+
+  const pinToBottom = () => {
+    const list = listRef.current;
+    if (!list) return;
+    list.scrollTop = list.scrollHeight;
+    lastScroll.current = { top: list.scrollTop, height: list.scrollHeight, viewportHeight: list.clientHeight };
+  };
+
+  const handleWheel = (ev: WheelEvent) => {
+    if (ev.deltaY >= 0 || !listRef.current?.scrollTop) return;
+    let target = ev.target instanceof Element ? ev.target : null;
+    while (target && target !== ev.currentTarget) {
+      const { overflowX, overflowY } = window.getComputedStyle(target);
+      if ((target.scrollTop > 0 && (overflowY === "auto" || overflowY === "scroll")) ||
+          (target.scrollWidth > target.clientWidth && (overflowX === "auto" || overflowX === "scroll"))) return;
+      target = target.parentElement;
+    }
+    stickToBottom.current = false;
+  };
+
+  const handleScroll = () => {
+    const list = listRef.current;
+    if (!list) return;
+    const previous = lastScroll.current;
+    const { scrollHeight, scrollTop, clientHeight } = list;
+    const distFromBottom = scrollHeight - scrollTop - clientHeight;
+    const layoutChanged = scrollHeight !== previous.height || clientHeight !== previous.viewportHeight;
+    if (distFromBottom <= 2) {
+      stickToBottom.current = true;
+    } else if (!layoutChanged && scrollTop < previous.top - 2) {
+      stickToBottom.current = false;
+    }
+    setShowJump(!stickToBottom.current && distFromBottom > 2);
+    lastScroll.current = { top: scrollTop, height: scrollHeight, viewportHeight: clientHeight };
+  };
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const inner = innerRef.current;
+    if (!list || !inner) return;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottom.current) pinToBottom();
+      else handleScroll();
+    });
+    observer.observe(inner);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, []);
+
+  const jumpToBottom = () => {
+    stickToBottom.current = true;
+    pinToBottom();
+    setShowJump(false);
+  };
+
+  const handleSubmit = () => {
+    if (submit()) jumpToBottom();
+  };
+
+  return (
+    <div class="shell">
+      <div class="transcript-pane">
+        <div class="messages" ref={listRef} onScroll={handleScroll} onWheel={handleWheel}
+          role="region" aria-label="Conversation" tabIndex={0}>
+          <Transcript state={state} innerRef={innerRef} onPreviewImage={openPreview} />
+        </div>
+        {showJump && (
+          <button
+            type="button"
+            class="jump-to-bottom"
+            title="Jump to bottom"
+            aria-label="Jump to bottom"
+            onClick={() => {
+              jumpToBottom();
+              listRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path
+                d="M4.5 5.5 10 10l5.5-4.5m-11 5L10 15l5.5-4.5"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        )}
+      </div>
+      <Composer
+        state={state}
+        setDraftText={setDraftText}
+        addImageFiles={addImageFiles}
+        removeImage={removeImage}
+        onSubmit={handleSubmit}
+        onMcpAction={runMcpAction}
+        previewImage={previewImage}
+        onPreviewImage={openPreview}
+        onClosePreview={closePreview}
+      />
+    </div>
+  );
+}
+
+const root = document.getElementById("app");
+if (root) render(<App />, root);

@@ -1,0 +1,30 @@
+{
+  "name": "pi-door",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Extensions and a VS Code frontend for Pi",
+  "keywords": ["pi-package"],
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "extensions/agent-bus.ts",
+      "extensions/auto-title.ts",
+      "extensions/background.ts",
+      "extensions/dir-scope.ts",
+      "extensions/environment.ts",
+      "extensions/output-guard.ts",
+      "extensions/skill.ts",
+      "extensions/subagent.ts",
+      "extensions/tool-search.ts"
+    ],
+    "skills": [],
+    "prompts": [],
+    "themes": []
+  }
+}

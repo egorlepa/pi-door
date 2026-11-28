@@ -1,0 +1,118 @@
+import { expect, test } from "bun:test";
+import type { AgentMessage } from "../src/protocol";
+import { buildToolRunsFromMessages, initialSessionState, reduceHostState } from "../src/webview/session-state";
+
+test("restore_draft prepends restored text and images to the current draft and focuses the editor", () => {
+  const existingImg = { id: "img-cur", type: "image" as const, data: "cur", mimeType: "image/png", name: "cur.png" };
+  const restoredImg = { type: "image" as const, data: "old", mimeType: "image/jpeg" };
+  const state = {
+    ...initialSessionState,
+    draft: { ...initialSessionState.draft, text: "typed later", images: [existingImg] },
+  };
+
+  const next = reduceHostState(state, {
+    type: "restore_draft",
+    text: "queued steer",
+    images: [restoredImg],
+  });
+
+  expect(next.draft.text).toBe("queued steer\n\ntyped later");
+  expect(next.draft.images).toHaveLength(2);
+  expect(next.draft.images[0].data).toBe("old");
+  expect(next.draft.images[1].id).toBe("img-cur");
+  expect(next.editorFocusRequest).toBe(state.editorFocusRequest + 1);
+});
+
+test("buildToolRunsFromMessages marks unexecuted aborted tool calls as stopped while preserving results", () => {
+  const messages: AgentMessage[] = [
+    {
+      role: "assistant",
+      stopReason: "aborted",
+      errorMessage: "OpenAI Responses stream ended before a terminal response event",
+      timestamp: 1,
+      content: [
+        { type: "toolCall", id: "tc-ran", name: "bash", arguments: { command: "echo hi" } },
+        { type: "toolCall", id: "tc-unrun", name: "read", arguments: { path: "a.ts" } },
+      ],
+    },
+    {
+      role: "toolResult",
+      toolCallId: "tc-ran",
+      toolName: "bash",
+      content: [{ type: "text", text: "hi" }],
+      isError: false,
+      timestamp: 2,
+    },
+    {
+      role: "assistant",
+      stopReason: "toolUse",
+      timestamp: 3,
+      content: [
+        { type: "toolCall", id: "tc-normal", name: "read", arguments: { path: "b.ts" } },
+      ],
+    },
+  ];
+
+  const runs = buildToolRunsFromMessages(messages);
+  expect(runs.get("tc-ran")?.status).toBe("done");
+  expect(runs.get("tc-unrun")?.status).toBe("stopped");
+  expect(runs.get("tc-normal")?.status).toBe("done");
+});
+
+test("live aborted assistant message and agent_settled mark unfinished tool calls as stopped, not error", () => {
+  let state = reduceHostState(initialSessionState, {
+    type: "rpc_event",
+    event: { type: "agent_start" },
+  });
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "aborted",
+        errorMessage: "OpenAI Responses stream ended before a terminal response event",
+        timestamp: 10,
+        content: [
+          { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "sleep 10" } },
+        ],
+      },
+    },
+  });
+  expect(state.toolRuns.get("tc-1")?.status).toBe("stopped");
+
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: { type: "tool_execution_start", toolCallId: "tc-2", toolName: "bash", args: { command: "sleep 5" } },
+  });
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: { type: "agent_settled", aborted: true },
+  });
+  expect(state.toolRuns.get("tc-2")?.status).toBe("stopped");
+  expect(state.isStreaming).toBe(false);
+});
+
+test("process_exit still marks running tool calls as error", () => {
+  let state = reduceHostState(initialSessionState, {
+    type: "rpc_event",
+    event: { type: "tool_execution_start", toolCallId: "tc-crash", toolName: "bash", args: {} },
+  });
+  state = reduceHostState(state, { type: "process_exit", code: 1, signal: null });
+  expect(state.toolRuns.get("tc-crash")?.status).toBe("error");
+});
+
+test("queue_state preserves attached images on queued prompts", () => {
+  const img = { type: "image" as const, data: "abc", mimeType: "image/png" };
+  const next = reduceHostState(initialSessionState, {
+    type: "queue_state",
+    items: [
+      { id: "q-1", text: "check this", images: [img] },
+      { id: "q-2", text: "", images: [img] },
+    ],
+  });
+  expect(next.queuedPrompts).toEqual([
+    { id: "q-1", text: "check this", images: [img] },
+    { id: "q-2", text: "", images: [img] },
+  ]);
+});

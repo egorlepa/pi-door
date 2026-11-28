@@ -1,0 +1,1043 @@
+import type { ComponentChildren, RefObject } from "preact";
+import { memo } from "preact/compat";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { Marked, Renderer } from "marked";
+import hljs from "highlight.js/lib/common";
+import type {
+  AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, ImageContent, ToolCallBlock, ToolExecutionState,
+} from "../protocol";
+import { TranscriptConnectors } from "./transcript-connectors";
+import { CloseIcon, PreviewableImage, type OpenImagePreview } from "./composer";
+import {
+  extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel, getHostBridge,
+  summarizeCustomEvent, summarizeToolArgs, type ToolRuns, type WebviewSessionState,
+} from "./session-state";
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const COPY_SVG =
+  "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\">" +
+  "<rect x=\"5.5\" y=\"5.5\" width=\"8\" height=\"8\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.4\"/>" +
+  "<path d=\"M10.5 5.5V3.5C10.5 2.95 10.05 2.5 9.5 2.5H3.5C2.95 2.5 2.5 2.95 2.5 3.5V9.5C2.5 10.05 2.95 10.5 3.5 10.5H5.5\" stroke=\"currentColor\" stroke-width=\"1.4\"/>" +
+  "</svg>";
+
+const CHECK_SVG =
+  "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\">" +
+  "<path d=\"M3.5 8.5L6.5 11.5L12.5 4.5\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>" +
+  "</svg>";
+
+const marked = new Marked({
+  gfm: true,
+  breaks: false,
+  walkTokens(token) {
+    // Marked treats text in raw HTML as pre-escaped. These tokens still contain source text.
+    if (token.type === "text" && "escaped" in token) token.escaped = false;
+  },
+});
+const LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
+type ClassifiedLink =
+  | { kind: "external"; href: string }
+  | { kind: "file"; href: string };
+
+export function classifyMarkdownLink(rawHref: string): ClassifiedLink | undefined {
+  const href = rawHref.trim();
+  if (!href || href.startsWith("#") || href.startsWith("//") || /[\x00-\x1f\x7f]/.test(href)) {
+    return undefined;
+  }
+
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(href);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme === "http" || scheme === "https" || scheme === "mailto") {
+      try {
+        const url = new URL(href);
+        return LINK_PROTOCOLS.has(url.protocol) ? { kind: "external", href: url.href } : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    if (scheme === "file") {
+      try {
+        const url = new URL(href);
+        return url.protocol === "file:" ? { kind: "file", href } : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    if (!/^[^:/?#]+:\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/.test(href)) {
+      return undefined;
+    }
+  }
+
+  return { kind: "file", href };
+}
+
+export function renderMarkdown(md: string): {
+  html: string;
+  codeBlocks: Map<string, string>;
+  fileLinks: Map<string, string>;
+} {
+  const codeBlocks = new Map<string, string>();
+  const fileLinks = new Map<string, string>();
+  let nonce: string | undefined;
+  const renderer = new Renderer();
+  renderer.html = ({ text }) => escapeHtml(text);
+  renderer.image = ({ text, tokens }) => {
+    const alt = tokens ? renderer.parser.parseInline(tokens, renderer.parser.textRenderer) : text;
+    return `[image: ${escapeHtml(alt)}]`;
+  };
+  renderer.link = ({ href, title, tokens }) => {
+    const link = classifyMarkdownLink(href);
+    if (!link) return escapeHtml(renderer.parser.parseInline(tokens, renderer.parser.textRenderer));
+    if (link.kind === "file") {
+      nonce ??= crypto.randomUUID();
+      const fileId = `${nonce}-f${fileLinks.size}`;
+      fileLinks.set(fileId, link.href);
+      const titleAttr = ` title="${escapeHtml(title || link.href)}"`;
+      return `<a href="#" class="file-link" data-pi-file-id="${fileId}"${titleAttr}>${renderer.parser.parseInline(tokens)}</a>`;
+    }
+    const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+    return `<a href="${escapeHtml(link.href)}"${titleAttr} rel="noopener noreferrer">${renderer.parser.parseInline(tokens)}</a>`;
+  };
+  renderer.code = ({ text, lang, codeBlockStyle }) => {
+    const cleanLang = (lang ?? "").trim().split(/\s+/)[0].toLowerCase();
+    let highlighted = escapeHtml(text);
+    let codeClass = "";
+    if (cleanLang && hljs.getLanguage(cleanLang)) {
+      try {
+        highlighted = hljs.highlight(text, { language: cleanLang, ignoreIllegals: true }).value;
+        codeClass = ` class="hljs language-${escapeHtml(cleanLang)}"`;
+      } catch {
+        // The escaped text remains available if the highlighter fails.
+      }
+    }
+
+    let copyButton = "";
+    if (codeBlockStyle !== "indented") {
+      nonce ??= crypto.randomUUID();
+      const copyId = `${nonce}-${codeBlocks.size}`;
+      codeBlocks.set(copyId, text);
+      copyButton = `<button type="button" class="code-copy-btn" data-pi-copy-id="${copyId}" title="Copy code" aria-label="Copy code">${COPY_SVG}</button>`;
+    }
+    return `<div class="code-block">${copyButton}<pre><code${codeClass}>${highlighted}</code></pre></div>`;
+  };
+
+  try {
+    return { html: marked.parse(md, { async: false, renderer }), codeBlocks, fileLinks };
+  } catch {
+    return { html: `<pre>${escapeHtml(md)}</pre>`, codeBlocks: new Map(), fileLinks: new Map() };
+  }
+}
+
+function MarkdownBlock({ text }: { text: string }) {
+  const rendered = useMemo(() => renderMarkdown(text), [text]);
+  const pendingCopies = useRef(new Map<string, { requestId: string; button: HTMLButtonElement }>());
+  const feedbackTimers = useRef(new Map<HTMLButtonElement, number>());
+  const unsubscribeCopyResults = useRef<(() => void) | null>(null);
+
+  useLayoutEffect(() => () => {
+    unsubscribeCopyResults.current?.();
+    unsubscribeCopyResults.current = null;
+    pendingCopies.current.clear();
+    for (const timer of feedbackTimers.current.values()) window.clearTimeout(timer);
+    feedbackTimers.current.clear();
+  }, [rendered]);
+
+  const resetCopyButton = (button: HTMLButtonElement) => {
+    const timer = feedbackTimers.current.get(button);
+    if (timer !== undefined) window.clearTimeout(timer);
+    feedbackTimers.current.delete(button);
+    button.classList.remove("copied");
+    button.innerHTML = COPY_SVG;
+    button.title = "Copy code";
+    button.setAttribute("aria-label", "Copy code");
+  };
+
+  const handleClick = (ev: MouseEvent) => {
+    const fileLink = ev.target instanceof Element
+      ? ev.target.closest<HTMLAnchorElement>("a.file-link[data-pi-file-id]")
+      : null;
+    if (fileLink) {
+      const fileId = fileLink.dataset.piFileId;
+      const href = fileId ? rendered.fileLinks.get(fileId) : undefined;
+      if (href !== undefined) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        getHostBridge().send({ type: "open_file", href });
+      }
+      return;
+    }
+
+    const button = ev.target instanceof Element
+      ? ev.target.closest<HTMLButtonElement>("button.code-copy-btn[data-pi-copy-id]")
+      : null;
+    const copyId = button?.dataset.piCopyId;
+    const code = copyId ? rendered.codeBlocks.get(copyId) : undefined;
+    if (!button || !copyId || code === undefined) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    if (feedbackTimers.current.has(button)) resetCopyButton(button);
+    const requestId = crypto.randomUUID();
+    const bridge = getHostBridge();
+    pendingCopies.current.set(copyId, { requestId, button });
+    unsubscribeCopyResults.current ??= bridge.onMessage((msg) => {
+      if (msg.type !== "copy_result") return;
+      for (const [id, pending] of pendingCopies.current) {
+        if (pending.requestId !== msg.requestId) continue;
+        pendingCopies.current.delete(id);
+        if (msg.ok && pending.button.isConnected) {
+          pending.button.classList.add("copied");
+          pending.button.innerHTML = CHECK_SVG;
+          pending.button.title = "Copied";
+          pending.button.setAttribute("aria-label", "Copied");
+          feedbackTimers.current.set(pending.button, window.setTimeout(() => resetCopyButton(pending.button), 1500));
+        }
+        break;
+      }
+      if (pendingCopies.current.size === 0) {
+        unsubscribeCopyResults.current?.();
+        unsubscribeCopyResults.current = null;
+      }
+    });
+    bridge.send({ type: "copy_text", text: code, requestId });
+  };
+
+  return <div class="markdown-body" onClick={handleClick} dangerouslySetInnerHTML={{ __html: rendered.html }} />;
+}
+
+function useLiveElapsed(active: boolean, startedAt: number | undefined): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!active || startedAt === undefined) return;
+    setNow(Date.now());
+    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, [active, startedAt]);
+  return startedAt === undefined ? 0 : Math.max(0, now - startedAt);
+}
+
+function ActivityRow({ label, startedAt }: { label: string; startedAt: number }) {
+  const elapsedMs = useLiveElapsed(true, startedAt);
+  return (
+    <div class="activity-row">
+      <span class="tool-dot dot-running" aria-hidden="true" />
+      <span class="activity-text">{label}</span>
+      <span class="activity-time">{formatElapsed(elapsedMs)}</span>
+    </div>
+  );
+}
+
+function MessageImages({ images, alt, onPreviewImage }: {
+  images: ImageContent[];
+  alt: string;
+  onPreviewImage: OpenImagePreview;
+}) {
+  if (images.length === 0) return null;
+  return (
+    <div class="msg-images">
+      {images.map((img, i) => (
+        <PreviewableImage
+          key={i}
+          src={`data:${img.mimeType};base64,${img.data}`}
+          class="chat-image"
+          alt={alt}
+          onPreview={onPreviewImage}
+        />
+      ))}
+    </div>
+  );
+}
+
+function ChevronIcon({ open }: { open: boolean }) {
+  return (
+    <svg
+      class={`card-chevron ${open ? "card-chevron-open" : ""}`}
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M6 4L10 8L6 12"
+        stroke="currentColor"
+        stroke-width="1.6"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </svg>
+  );
+}
+
+function CollapsibleCard({
+  className,
+  headerClassName,
+  header,
+  meta,
+  children,
+}: {
+  className: string;
+  headerClassName: string;
+  header: ComponentChildren;
+  meta?: ComponentChildren;
+  children: ComponentChildren;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div class={`${className} ${open ? "card-open" : ""}`}>
+      <button
+        type="button"
+        class={`card-toggle ${headerClassName}`}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {header}
+        <span class="card-right">
+          {meta && <span class="tool-meta">{meta}</span>}
+          <ChevronIcon open={open} />
+        </span>
+      </button>
+      {open && children}
+    </div>
+  );
+}
+
+function ThinkingCard({
+  block,
+}: {
+  block: { thinking: string; redacted?: boolean; startedAt?: number; durationMs?: number; streaming?: boolean };
+}) {
+  const isLive = block.streaming === true && block.startedAt !== undefined;
+  const elapsedMs = useLiveElapsed(isLive, block.startedAt);
+
+  const text = (block.redacted ? "[redacted thinking]" : block.thinking).trim();
+  const durationLabel = isLive
+    ? formatElapsed(elapsedMs)
+    : block.durationMs !== undefined
+      ? formatDuration(block.durationMs)
+      : "";
+
+  return (
+    <CollapsibleCard
+      className="thinking-block"
+      headerClassName="thinking-summary"
+      header={
+        <>
+          {isLive ? (
+            <span class="tool-dot dot-running" aria-hidden="true" />
+          ) : (
+            <span class="tool-dot dot-neutral" />
+          )}
+          <span class="thinking-title">{isLive ? "Thinking..." : "Thinking"}</span>
+        </>
+      }
+      meta={durationLabel || undefined}
+    >
+      <div class="thinking-body">
+        <pre class="thinking-pre">{text || "..."}</pre>
+      </div>
+    </CollapsibleCard>
+  );
+}
+
+const AUTO_OPEN_ARGUMENT_DEPTH = 2;
+const AUTO_OPEN_ARGUMENT_SIZE = 24;
+const MAX_INLINE_ARGUMENT_LENGTH = 160;
+
+function formatToolScalar(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : JSON.stringify(value);
+}
+
+function ToolArgumentBranch({ label, children }: { label: string; children: ComponentChildren }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details class="tool-argument-branch" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>{label}</summary>
+      {open && children}
+    </details>
+  );
+}
+
+function ToolArgumentValue({ value, depth }: { value: unknown; depth: number }) {
+  if (typeof value === "string" && value.length > MAX_INLINE_ARGUMENT_LENGTH) {
+    return <LongToolArgument text={value} />;
+  }
+  if (value === null || typeof value !== "object") return formatToolScalar(value);
+
+  const isArray = Array.isArray(value);
+  const entries = Object.entries(value);
+  if (entries.length === 0) return isArray ? "[]" : "{}";
+
+  const compact = isArray && value.every((item) => item === null || typeof item !== "object");
+  const fields = <ToolArgumentFields entries={entries} depth={depth + 1} compact={compact} />;
+  if (depth < AUTO_OPEN_ARGUMENT_DEPTH && entries.length <= AUTO_OPEN_ARGUMENT_SIZE) return fields;
+
+  const label = `${isArray ? "Array" : "Object"} (${entries.length})`;
+  return <ToolArgumentBranch label={label}>{fields}</ToolArgumentBranch>;
+}
+
+function LongToolArgument({ text }: { text: string }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = useState(false);
+  const preview = text.slice(0, MAX_INLINE_ARGUMENT_LENGTH).replace(/\s+/g, " ").trim();
+
+  return (
+    <>
+      <button
+        type="button"
+        class="tool-value-open"
+        title="Open full value"
+        aria-label="Open full value"
+        aria-haspopup="dialog"
+        onClick={() => {
+          dialogRef.current?.showModal();
+          setOpen(true);
+        }}
+      >
+        <span class="tool-value-preview">{preview ? `${preview}…` : "Open full value"}</span>
+        <span class="tool-value-expand" aria-hidden="true">↗</span>
+      </button>
+      <dialog
+        class="tool-value-dialog"
+        aria-label="Argument value"
+        ref={dialogRef}
+        onClose={() => setOpen(false)}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) event.currentTarget.close();
+        }}
+      >
+        <div class="tool-value-window">
+          <div class="tool-value-header">
+            <h2>Argument value</h2>
+            <button type="button" class="icon-btn" aria-label="Close value" onClick={() => dialogRef.current?.close()}>
+              <CloseIcon size={14} />
+            </button>
+          </div>
+          <div class="tool-value-body" tabIndex={0}>
+            {open && <pre>{text}</pre>}
+          </div>
+        </div>
+      </dialog>
+    </>
+  );
+}
+
+function ToolArgumentFields({ entries, depth = 0, compact = false }: {
+  entries: [string, unknown][];
+  depth?: number;
+  compact?: boolean;
+}) {
+  if (compact) {
+    return (
+      <ul class="tool-argument-list">
+        {entries.map(([key, value]) => (
+          <li key={key}><ToolArgumentValue value={value} depth={depth} /></li>
+        ))}
+      </ul>
+    );
+  }
+
+  return (
+    <dl class={`tool-fields ${depth === 0 ? "tool-fields-root" : "tool-fields-nested"}`}>
+      {entries.map(([key, value]) => (
+        <div key={key}>
+          <dt>{key}</dt>
+          <dd><ToolArgumentValue value={value} depth={depth} /></dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function ToolArguments({ args, partialJson }: {
+  args?: Record<string, unknown>;
+  partialJson?: string;
+}) {
+  const entries = Object.entries(args ?? {});
+  if (entries.length === 0 && !partialJson) return null;
+
+  return (
+    <div class="tool-io-row">
+      <div class="tool-io-label">IN</div>
+      <div class="tool-io-content">
+        {entries.length > 0 ? (
+          <ToolArgumentFields entries={entries} />
+        ) : <pre class="tool-pre">{partialJson}</pre>}
+      </div>
+    </div>
+  );
+}
+
+function AgentListOutput({ peers, olderDormant }: AgentListResult) {
+  return (
+    <div class="tool-agent-list">
+      <table aria-label="Other sessions">
+        {olderDormant !== undefined && <caption>{olderDormant} older resumable sessions omitted</caption>}
+        <thead>
+          <tr>
+            <th scope="col">Ref</th>
+            <th scope="col">Status</th>
+            <th scope="col">Title</th>
+            <th scope="col">Working directory</th>
+          </tr>
+        </thead>
+        <tbody>
+          {peers.map((peer) => (
+            <tr key={peer.ref}>
+              <td class="agent-list-ref">{peer.ref}</td>
+              <td>{peer.status}</td>
+              <td>{peer.title}</td>
+              <td class="agent-list-cwd">{peer.cwd}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function AgentSendOutput({ to, delivered, mode, revived }: AgentSendResult) {
+  const entries: [string, string][] = [
+    ["To", to],
+    ["Delivery", delivered === "queued" ? "Queued" : "Triggered"],
+    ["Mode", mode === "followUp" ? "Follow-up" : "Steer"],
+  ];
+  if (revived) entries.push(["Session", "Revived"]);
+  return <ToolArgumentFields entries={entries} />;
+}
+
+function ToolOutput({ run, onPreviewImage }: {
+  run: ToolExecutionState;
+  onPreviewImage: OpenImagePreview;
+}) {
+  const { output, images, status, outputMimeType } = run;
+  const structuredOutput = status !== "done" ? null :
+    run.agentList ? <AgentListOutput {...run.agentList} /> :
+    run.agentSend ? <AgentSendOutput {...run.agentSend} /> : null;
+  if (!output && !images?.length && !structuredOutput) return null;
+  const showMarkdown = status === "done" && outputMimeType === "text/markdown";
+
+  return (
+    <div class="tool-io-row tool-io-out">
+      <div class="tool-io-label">OUT</div>
+      <div class="tool-io-content">
+        {structuredOutput ?? (output && (showMarkdown ? (
+          <div class="tool-output-markdown"><MarkdownBlock text={output} /></div>
+        ) : <pre class="tool-pre">{output}</pre>))}
+        {images && images.length > 0 && (
+          <div class="msg-images">
+            {images.map((img, i) => (
+              <PreviewableImage
+                key={i}
+                src={`data:${img.mimeType};base64,${img.data}`}
+                class="chat-image"
+                alt="tool output image"
+                onPreview={onPreviewImage}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ToolCallCard({
+  block,
+  run,
+  onPreviewImage,
+  aborted = false,
+}: {
+  block: ToolCallBlock;
+  run?: ToolExecutionState;
+  onPreviewImage: OpenImagePreview;
+  aborted?: boolean;
+}) {
+  const args = run?.args && Object.keys(run.args).length > 0 ? run.args : block.arguments;
+  const summary = summarizeToolArgs(block.name, args);
+  const status = run?.status ?? (aborted ? "stopped" : block.partialJson !== undefined ? "running" : "done");
+  const completed = status === "done" ? run : undefined;
+  const connectorStart = completed?.backgroundTaskId ? `task:${completed.backgroundTaskId}` :
+    completed?.spawnedSubagentRef ? `subagent:${completed.spawnedSubagentRef}` : undefined;
+  const connectorEvent = completed?.agentSend ? `subagent:${completed.agentSend.to}` : undefined;
+  const duration = formatDuration(run?.durationMs);
+  const metaText =
+    status === "running"
+      ? "running"
+      : status === "error"
+        ? "error"
+        : status === "stopped"
+          ? "stopped"
+          : duration || undefined;
+
+  return (
+    <CollapsibleCard
+      className={`tool-card tool-${status}`}
+      headerClassName="tool-summary"
+      header={
+        <>
+          <span class={`tool-dot dot-${status}`} data-connector-start={connectorStart} data-connector-event={connectorEvent} />
+          <span class="tool-name">{block.name}</span>
+          {summary.text && (
+            <span class={`tool-arg ${summary.mono ? "tool-arg-mono" : ""}`}>{summary.text}</span>
+          )}
+        </>
+      }
+      meta={metaText}
+    >
+      <div class="tool-panel">
+        <ToolArguments args={args} partialJson={block.partialJson} />
+        {run && <ToolOutput run={run} onPreviewImage={onPreviewImage} />}
+      </div>
+    </CollapsibleCard>
+  );
+}
+
+function AssistantMessageActions({ text }: { text: string }) {
+  const [copyLabel, setCopyLabel] = useState("Copy response");
+  const cleanupCopy = useRef<() => void>();
+
+  useLayoutEffect(() => () => cleanupCopy.current?.(), []);
+
+  const copy = () => {
+    cleanupCopy.current?.();
+    const requestId = crypto.randomUUID();
+    const bridge = getHostBridge();
+    const unsubscribe = bridge.onMessage((msg) => {
+      if (msg.type !== "copy_result" || msg.requestId !== requestId) return;
+      unsubscribe();
+      setCopyLabel(msg.ok ? "Copied" : "Copy failed");
+      const timer = window.setTimeout(() => setCopyLabel("Copy response"), 1500);
+      cleanupCopy.current = () => window.clearTimeout(timer);
+    });
+    cleanupCopy.current = unsubscribe;
+    bridge.send({ type: "copy_text", text, requestId });
+  };
+
+  return (
+    <div class="assistant-message-actions">
+      <button type="button" onClick={copy} title={copyLabel} aria-label={copyLabel}>
+        {copyLabel === "Copy failed"
+          ? <CloseIcon size={13} />
+          : <span dangerouslySetInnerHTML={{ __html: copyLabel === "Copied" ? CHECK_SVG : COPY_SVG }} />}
+      </button>
+      <button
+        type="button"
+        title="Save to Markdown"
+        aria-label="Save to Markdown"
+        onClick={() => getHostBridge().send({ type: "save_markdown", text })}
+      >
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path
+            d="M8 2.5v7m-3-3 3 3 3-3M2.5 10v3a.5.5 0 0 0 .5.5h10a.5.5 0 0 0 .5-.5v-3"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
+    </div>
+  );
+}
+
+function AssistantMessageView({
+  msg,
+  toolRuns,
+  onPreviewImage,
+  streaming = false,
+}: {
+  msg: AssistantAgentMessage;
+  toolRuns: ToolRuns;
+  onPreviewImage: OpenImagePreview;
+  streaming?: boolean;
+}) {
+  const isAborted = msg.stopReason === "aborted";
+  const rendered = msg.content
+    .map((block, idx) => {
+      if (!block) return null;
+      if (block.type === "thinking") {
+        const text = block.redacted ? "[redacted thinking]" : block.thinking;
+        if (!text && !block.streaming) return null;
+        return <ThinkingCard key={`t-${idx}`} block={block} />;
+      }
+      if (block.type === "text") {
+        if (!block.text) return null;
+        return (
+          <div key={`txt-${idx}`} class="assistant-text-row">
+            <span class="tool-dot dot-neutral text-dot" />
+            <MarkdownBlock text={block.text} />
+          </div>
+        );
+      }
+      if (block.type === "toolCall") {
+        return (
+          <ToolCallCard
+            key={block.id || `tc-${idx}`}
+            block={block}
+            run={toolRuns.get(block.id)}
+            onPreviewImage={onPreviewImage}
+            aborted={isAborted}
+          />
+        );
+      }
+      return null;
+    })
+    .filter(Boolean);
+  if (rendered.length === 0 && !isAborted && !msg.errorMessage) {
+    return null;
+  }
+
+  const usesTools = msg.stopReason === "toolUse" || msg.content.some((block) => block?.type === "toolCall");
+  const text = streaming || usesTools ? "" : msg.content
+    .flatMap((block) => block?.type === "text" && block.text ? [block.text] : [])
+    .join("\n\n");
+  return (
+    <div class="msg msg-assistant">
+      {rendered}
+      {isAborted ? (
+        <div class="msg-aborted">Stopped</div>
+      ) : (
+        msg.errorMessage && <div class="msg-error">{msg.errorMessage}</div>
+      )}
+      {text.trim() && <AssistantMessageActions text={text} />}
+    </div>
+  );
+}
+
+function BackgroundTaskEventCard({ details }: { details: Record<string, unknown> }) {
+  const description = typeof details.description === "string" ? details.description.trim() : "";
+  const command = typeof details.command === "string" ? details.command : "";
+  const id = typeof details.id === "string" ? details.id : "";
+  const isOutput = details.event === "stdout";
+  const status = typeof details.status === "string" ? details.status.replaceAll("_", " ") : "ended";
+  const elapsed = typeof details.elapsedSeconds === "number" && Number.isFinite(details.elapsedSeconds)
+    ? formatElapsed(details.elapsedSeconds * 1000)
+    : undefined;
+  const exit = !isOutput && typeof details.exitCode === "number" && details.exitCode !== 0
+    ? `exit ${details.exitCode}`
+    : undefined;
+  const meta = [isOutput ? "output" : status, exit, elapsed].filter(Boolean).join(" · ");
+  const tone = status === "failed" || status === "error" ? "error" : "event";
+  const preview = typeof details.preview === "string" && details.preview ? details.preview :
+    typeof details.summary === "string" ? details.summary : "";
+  const logNote = typeof details.logError === "string" && details.logError
+    ? `Partial log: ${details.logError}`
+    : details.logCapped === true ? "Log size limit reached." : "";
+  const label = description || command || id;
+
+  return (
+    <CollapsibleCard
+      className="tool-card custom-card"
+      headerClassName="tool-summary"
+      header={
+        <>
+          <span class={`tool-dot dot-${tone}`} data-connector-event={id ? `task:${id}` : undefined} />
+          <span class="tool-name">{details.kind === "bash" ? "background bash" : "monitor"}</span>
+          {label && <span class="tool-arg" title={label}>{label}</span>}
+        </>
+      }
+      meta={meta}
+    >
+      {(preview || logNote) && (
+        <div class="tool-panel">
+          <div class="background-task-output tool-io-content tool-io-full">
+            {preview && <pre class="tool-pre">{preview}</pre>}
+            {logNote && <div class="background-task-log-note">{logNote}</div>}
+          </div>
+        </div>
+      )}
+    </CollapsibleCard>
+  );
+}
+
+function AgentEventBody({ entries, children }: { entries: [string, unknown][]; children: ComponentChildren }) {
+  return (
+    <div class="tool-panel">
+      {entries.length > 0 && (
+        <div class="tool-io-row">
+          <div class="tool-io-label">META</div>
+          <div class="tool-io-content"><ToolArgumentFields entries={entries} /></div>
+        </div>
+      )}
+      <div class="tool-io-row">
+        <div class="tool-io-label">TEXT</div>
+        <div class="tool-io-content">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function formatAgentRef(ref: string, name: string): string {
+  return name && name !== ref ? `${name} (${ref})` : ref;
+}
+
+function SubagentResultCard({ details, text }: { details: Record<string, unknown>; text: string }) {
+  const name = typeof details.name === "string" ? details.name.trim() : "";
+  const ref = typeof details.ref === "string" ? details.ref : "";
+  const label = name || ref;
+  const status = typeof details.status === "string" ? details.status : "";
+  const tokens = typeof details.tokens === "number" && Number.isFinite(details.tokens) && details.tokens >= 0
+    ? `${formatTokens(details.tokens)} tokens`
+    : "";
+  const meta = [status, tokens].filter(Boolean).join(" · ");
+  const entries: [string, unknown][] = [];
+  if (ref) entries.push(["Ref", formatAgentRef(ref, name)]);
+  if (typeof details.type === "string" && details.type) entries.push(["Type", details.type]);
+  if (typeof details.model === "string" && details.model) entries.push(["Model", details.model]);
+  if (typeof details.turns === "number" && Number.isSafeInteger(details.turns) && details.turns >= 0) {
+    entries.push(["Turns", details.turns]);
+  }
+
+  return (
+    <CollapsibleCard
+      className="tool-card custom-card"
+      headerClassName="tool-summary"
+      header={
+        <>
+          <span class={`tool-dot ${status === "error" ? "dot-error" : "dot-event"}`} data-connector-event={ref ? `subagent:${ref}` : undefined} />
+          <span class="tool-name">subagent</span>
+          {label && <span class="tool-arg" title={label}>{label}</span>}
+        </>
+      }
+      meta={meta || undefined}
+    >
+      <AgentEventBody entries={entries}>
+        <div class="tool-output-markdown"><MarkdownBlock text={text} /></div>
+      </AgentEventBody>
+    </CollapsibleCard>
+  );
+}
+
+function AgentMessageCard({ details, from, text }: { details: Record<string, unknown>; from: string; text: string }) {
+  const fromName = typeof details.fromName === "string" ? details.fromName.trim() : "";
+  const sender = formatAgentRef(from, fromName);
+  const entries: [string, string][] = [["From", sender]];
+  if (details.mode === "steer" || details.mode === "followUp") {
+    entries.push(["Mode", details.mode === "followUp" ? "Follow-up" : "Steer"]);
+  }
+  if (typeof details.fromRole === "string" && details.fromRole) entries.push(["Role", details.fromRole]);
+  if (typeof details.fromCwd === "string" && details.fromCwd) entries.push(["Working directory", details.fromCwd]);
+
+  return (
+    <CollapsibleCard
+      className="tool-card custom-card"
+      headerClassName="tool-summary"
+      header={
+        <>
+          <span class="tool-dot dot-event" />
+          <span class="tool-name">agent message</span>
+          <span class="tool-arg" title={sender}>{sender}</span>
+        </>
+      }
+    >
+      <AgentEventBody entries={entries}>
+        <pre class="tool-pre">{text}</pre>
+      </AgentEventBody>
+    </CollapsibleCard>
+  );
+}
+
+function MessageItemView({
+  msg,
+  toolRuns,
+  onPreviewImage,
+}: {
+  msg: AgentMessage;
+  toolRuns: ToolRuns;
+  onPreviewImage: OpenImagePreview;
+}) {
+  if (msg.role === "system" || msg.role === "toolResult") {
+    return null;
+  }
+
+  if (msg.role === "user") {
+    const text = extractTextOnly(msg.content);
+    const images = extractImages(msg.content);
+    return (
+      <div class="msg msg-user">
+        <div class="user-bubble">
+          <MessageImages images={images} alt="attached image" onPreviewImage={onPreviewImage} />
+          {text && <div class="user-text">{text}</div>}
+        </div>
+      </div>
+    );
+  }
+
+  if (msg.role === "assistant") {
+    return <AssistantMessageView msg={msg} toolRuns={toolRuns} onPreviewImage={onPreviewImage} />;
+  }
+
+  if (msg.role === "compactionSummary") {
+    return (
+      <CollapsibleCard
+        className="compaction-divider"
+        headerClassName="compaction-summary"
+        header={`Compacted (${Math.round((msg.tokensBefore ?? 0) / 1000)}k tokens)`}
+      >
+        <div class="compaction-body">
+          <MarkdownBlock text={msg.summary} />
+        </div>
+      </CollapsibleCard>
+    );
+  }
+
+  if (msg.role === "branchSummary") {
+    return (
+      <CollapsibleCard
+        className="compaction-divider"
+        headerClassName="compaction-summary"
+        header="Branch summary"
+      >
+        <div class="compaction-body">
+          <MarkdownBlock text={msg.summary} />
+        </div>
+      </CollapsibleCard>
+    );
+  }
+
+  if (msg.role === "bashExecution") {
+    return (
+      <CollapsibleCard
+        className="tool-card tool-done"
+        headerClassName="tool-summary"
+        header={
+          <>
+            <span class={`tool-dot ${msg.exitCode === 0 ? "dot-done" : "dot-error"}`} />
+            <span class="tool-name">!</span>
+            <span class="tool-arg tool-arg-mono">{msg.command}</span>
+          </>
+        }
+        meta={`exit ${msg.exitCode ?? "?"}`}
+      >
+        {msg.output && (
+          <div class="tool-panel">
+            <div class="tool-io-row tool-io-out">
+              <div class="tool-io-label">OUT</div>
+              <div class="tool-io-content">
+                <pre class="tool-pre">{msg.output}</pre>
+              </div>
+            </div>
+          </div>
+        )}
+      </CollapsibleCard>
+    );
+  }
+
+  if (msg.role === "custom") {
+    if (msg.display === false) return null;
+    const details = msg.details;
+    if (msg.customType === "background-task-event" && (
+      (details?.kind === "bash" && details.event === "exit") ||
+      (details?.kind === "monitor" && (details.event === "stdout" || details.event === "ended"))
+    )) {
+      return <BackgroundTaskEventCard details={details} />;
+    }
+    if (msg.customType === "subagent-result" && typeof details?.text === "string" && details.text.trim()) {
+      return <SubagentResultCard details={details} text={details.text} />;
+    }
+    if (msg.customType === "agent-message" && typeof details?.from === "string" && details.from &&
+      typeof details.text === "string") {
+      return <AgentMessageCard details={details} from={details.from} text={details.text} />;
+    }
+    const text = extractTextOnly(msg.content);
+    if (!text) return null;
+    const info = summarizeCustomEvent(msg.customType, text);
+    return (
+      <CollapsibleCard
+        className="tool-card custom-card"
+        headerClassName="tool-summary"
+        header={
+          <>
+            <span class={`tool-dot ${info.tone === "error" ? "dot-error" : "dot-event"}`} />
+            <span class="tool-name">{info.title}</span>
+            {info.summary && <span class="tool-arg">{info.summary}</span>}
+          </>
+        }
+        meta={info.meta || undefined}
+      >
+        <div class="tool-panel">
+          <div class="tool-io-row">
+            <div class="tool-io-content tool-io-full">
+              <pre class="tool-pre">{text}</pre>
+            </div>
+          </div>
+        </div>
+      </CollapsibleCard>
+    );
+  }
+
+  return null;
+}
+
+const MessageItem = memo(MessageItemView, (prev, next) => {
+  if (prev.msg !== next.msg || prev.onPreviewImage !== next.onPreviewImage) return false;
+  return prev.toolRuns === next.toolRuns || prev.msg.role !== "assistant" || prev.msg.content.every(
+    (block) => block?.type !== "toolCall" || prev.toolRuns.get(block.id) === next.toolRuns.get(block.id),
+  );
+});
+
+const MessageHistory = memo(function MessageHistory({ messages, toolRuns, onPreviewImage }: {
+  messages: AgentMessage[];
+  toolRuns: ToolRuns;
+  onPreviewImage: OpenImagePreview;
+}) {
+  return <>{messages.map((msg, i) => (
+    <MessageItem key={`${msg.timestamp}-${i}`} msg={msg} toolRuns={toolRuns} onPreviewImage={onPreviewImage} />
+  ))}</>;
+});
+
+export function Transcript({ state, innerRef, onPreviewImage }: {
+  state: WebviewSessionState;
+  innerRef: RefObject<HTMLDivElement>;
+  onPreviewImage: OpenImagePreview;
+}) {
+  const { loaded, messages, streamingMsg, toolRuns, runStartedAt, queuedPrompts, errorMsg, exited } = state;
+  const activityLabel = getActivityLabel(state);
+  return (
+    <div class="messages-inner" ref={innerRef}>
+      <TranscriptConnectors innerRef={innerRef} />
+      {!loaded && <div class="empty-hint">Starting pi...</div>}
+      {loaded && messages.length === 0 && !streamingMsg && (
+        <div class="empty-hint">Type a prompt below to start.</div>
+      )}
+      <MessageHistory messages={messages} toolRuns={toolRuns} onPreviewImage={onPreviewImage} />
+      {streamingMsg && (
+        <AssistantMessageView msg={streamingMsg} toolRuns={toolRuns} onPreviewImage={onPreviewImage} streaming />
+      )}
+      <div class="activity-slot">
+        {activityLabel && runStartedAt !== null && <ActivityRow label={activityLabel} startedAt={runStartedAt} />}
+      </div>
+      {queuedPrompts.map((item) => (
+        <div class="msg msg-user" key={item.id}>
+          <div class="user-bubble user-bubble-queued">
+            <div class="queued-body">
+              {item.images && <MessageImages images={item.images} alt="attached image" onPreviewImage={onPreviewImage} />}
+              {item.text && <div class="queued-text">{item.text}</div>}
+            </div>
+            <button
+              type="button"
+              class="queued-cancel"
+              title="Cancel queued message"
+              aria-label="Cancel queued message"
+              onClick={() => getHostBridge().send({ type: "cancel_steer", id: item.id })}
+            >
+              <CloseIcon size={11} />
+            </button>
+          </div>
+        </div>
+      ))}
+      {errorMsg && <div class="error-banner">{errorMsg}</div>}
+      {exited && <div class="error-banner">{exited}</div>}
+    </div>
+  );
+}

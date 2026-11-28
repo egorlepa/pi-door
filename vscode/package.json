@@ -1,0 +1,105 @@
+{
+  "name": "pi-door-vscode",
+  "displayName": "Pi Door",
+  "description": "Minimal VS Code editor-tab shell for pi (--mode rpc)",
+  "version": "0.1.0",
+  "publisher": "pi-door",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:piDoor.sessions",
+    "onCommand:piDoor.newSession",
+    "onWebviewPanel:piDoor.session"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "pi-door",
+          "title": "Pi Door",
+          "icon": "media/pi-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "pi-door": [
+        {
+          "id": "piDoor.sessions",
+          "name": "Sessions",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "piDoor.newSession",
+        "title": "New Session",
+        "category": "Pi Door",
+        "icon": "$(add)"
+      },
+      {
+        "command": "piDoor.refreshSessions",
+        "title": "Refresh Sessions",
+        "category": "Pi Door",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "piDoor.openSession",
+        "title": "Open Session",
+        "category": "Pi Door"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "piDoor.newSession",
+          "when": "view == piDoor.sessions",
+          "group": "navigation@1"
+        },
+        {
+          "command": "piDoor.refreshSessions",
+          "when": "view == piDoor.sessions",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Pi Door",
+      "properties": {
+        "piDoor.piPath": {
+          "scope": "machine",
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the pi executable. Leave empty to auto-detect."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "bun run build.ts",
+    "watch": "bun run build.ts --watch",
+    "typecheck": "tsc --noEmit",
+    "package": "bun run build && npm exec --yes --package @vscode/vsce@4.0.0 -- vsce package --no-dependencies --allow-missing-repository --skip-license"
+  },
+  "dependencies": {
+    "highlight.js": "^11.12.0",
+    "marked": "^15.0.0",
+    "preact": "^10.26.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.95.0",
+    "typescript": "^5.8.0"
+  },
+  "files": [
+    "dist/extension.js",
+    "dist/webview.js",
+    "dist/webview.css",
+    "media/pi-icon.svg"
+  ]
+}

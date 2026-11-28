@@ -1,0 +1,11 @@
+{
+  "scopes": [
+    {
+      "root": "~/projects/work",
+      "skills": ["work/skills"],
+      "agents": ["work/agents"],
+      "mcpFiles": ["work/mcp.json"],
+      "defaultMcpExposure": "deferred"
+    }
+  ]
+}
