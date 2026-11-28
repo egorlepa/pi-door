@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { Marked, Renderer } from "marked";
 import hljs from "highlight.js/lib/common";
 import type {
-  AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, ImageContent, ToolCallBlock, ToolExecutionState,
+  AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock, ImageContent, ToolCallBlock, ToolExecutionState,
 } from "../protocol";
 import { TranscriptConnectors } from "./transcript-connectors";
 import { CloseIcon, PreviewableImage, type OpenImagePreview } from "./composer";
@@ -650,6 +650,65 @@ function AssistantMessageActions({ text }: { text: string }) {
   );
 }
 
+export interface RenderAssistantBlock {
+  index: number;
+  block: AssistantBlock;
+}
+
+export function groupAssistantBlocks(content: readonly (AssistantBlock | undefined)[]): RenderAssistantBlock[] {
+  const result: RenderAssistantBlock[] = [];
+  let pendingIndex = -1;
+  let thinkingParts: string[] = [];
+  let startedAt: number | undefined;
+  let durationMs: number | undefined;
+  let streaming = false;
+
+  const flushThinking = () => {
+    if (pendingIndex < 0) return;
+    const thinking = thinkingParts.join("\n\n");
+    if (thinking || streaming) {
+      result.push({
+        index: pendingIndex,
+        block: {
+          type: "thinking",
+          thinking,
+          startedAt,
+          durationMs,
+          streaming,
+        },
+      });
+    }
+    pendingIndex = -1;
+    thinkingParts = [];
+    startedAt = undefined;
+    durationMs = undefined;
+    streaming = false;
+  };
+
+  for (let idx = 0; idx < content.length; idx++) {
+    const block = content[idx];
+    if (!block) continue;
+    if (block.type === "thinking") {
+      if (pendingIndex < 0) pendingIndex = idx;
+      const text = (block.redacted ? "[redacted thinking]" : block.thinking).trim();
+      if (text) thinkingParts.push(text);
+      if (block.startedAt !== undefined) {
+        startedAt = startedAt === undefined ? block.startedAt : Math.min(startedAt, block.startedAt);
+      }
+      if (block.durationMs !== undefined) {
+        durationMs = (durationMs ?? 0) + block.durationMs;
+      }
+      if (block.streaming === true) streaming = true;
+      continue;
+    }
+    if (block.type === "text" && !block.text) continue;
+    flushThinking();
+    result.push({ index: idx, block });
+  }
+  flushThinking();
+  return result;
+}
+
 function AssistantMessageView({
   msg,
   toolRuns,
@@ -662,16 +721,12 @@ function AssistantMessageView({
   streaming?: boolean;
 }) {
   const isAborted = msg.stopReason === "aborted";
-  const rendered = msg.content
-    .map((block, idx) => {
-      if (!block) return null;
+  const rendered = groupAssistantBlocks(msg.content)
+    .map(({ index: idx, block }) => {
       if (block.type === "thinking") {
-        const text = block.redacted ? "[redacted thinking]" : block.thinking;
-        if (!text && !block.streaming) return null;
         return <ThinkingCard key={`t-${idx}`} block={block} />;
       }
       if (block.type === "text") {
-        if (!block.text) return null;
         return (
           <div key={`txt-${idx}`} class="assistant-text-row">
             <span class="tool-dot dot-neutral text-dot" />
