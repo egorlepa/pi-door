@@ -5,6 +5,21 @@ const root = import.meta.dir;
 const distDir = path.join(root, "dist");
 const isWatch = process.argv.includes("--watch");
 
+function copyNotificationHelpers(): void {
+  const notifierDir = path.join(root, "node_modules", "node-notifier");
+  const target = path.join(distDir, "notification-vendor");
+  fs.mkdirSync(target, { recursive: true });
+  for (const asset of ["mac.noindex", "snoreToast", "terminal-notifier-LICENSE"]) {
+    fs.cpSync(path.join(notifierDir, "vendor", asset), path.join(target, asset), { recursive: true });
+  }
+  fs.copyFileSync(path.join(notifierDir, "LICENSE"), path.join(target, "LICENSE"));
+
+  // WSL needs execute permission on the Windows helpers.
+  for (const arch of ["x86", "x64"]) {
+    fs.chmodSync(path.join(target, "snoreToast", `snoretoast-${arch}.exe`), 0o755);
+  }
+}
+
 async function buildAll(): Promise<boolean> {
   try {
     fs.mkdirSync(distDir, { recursive: true });
@@ -52,6 +67,7 @@ async function buildAll(): Promise<boolean> {
         path.join(root, "src/webview/styles.css"),
         path.join(distDir, "webview.css"),
       );
+      copyNotificationHelpers();
       console.log(`[pi-door-vscode] built at ${new Date().toLocaleTimeString()}`);
     }
     return ok;

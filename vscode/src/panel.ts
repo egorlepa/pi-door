@@ -4,6 +4,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { resolveFileLink } from "./file-links";
 import { parseMcpStatusMessage } from "./mcp-status";
+import { sendDesktopNotification } from "./notifications";
 import { collectRestoredDraft, planClearedQueue, toQueuedPromptItem, type QueueKind, type QueuedPrompt, type RpcQueue } from "./queue";
 import { PiRpcClient } from "./rpc-client";
 import { filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
@@ -108,6 +109,7 @@ export class SessionPanel {
   private webviewReady = false;
   private disposed = false;
   private isStreaming = false;
+  private completionFailed = false;
   private isCompacting = false;
   private queuedPrompts: QueuedPrompt[] = [];
   private legacyQueueIds: string[] = [];
@@ -249,6 +251,21 @@ export class SessionPanel {
 
   private reportError(err: unknown): void {
     this.post({ type: "error", message: messageForError(err) });
+  }
+
+  private async notifyCompletion(failed: boolean): Promise<void> {
+    if (!vscode.workspace.getConfiguration("piDoor").get("completionNotifications", true)) return;
+
+    const title = this.title;
+    const status = failed ? "Сессия завершилась с ошибкой" : "Ответ готов";
+    try {
+      await sendDesktopNotification(title, status, this.extensionUri.fsPath, vscode.env.remoteName);
+    } catch (error) {
+      this.output.appendLine(`[Pi Door] Desktop notification failed: ${messageForError(error)}`);
+      const fallback = `${title} - ${status}`;
+      if (failed) void vscode.window.showWarningMessage(fallback);
+      else void vscode.window.showInformationMessage(fallback);
+    }
   }
 
   private postQueue(): void {
@@ -522,6 +539,9 @@ export class SessionPanel {
         this.streamingVersion++;
         this.onChanged();
         if (eventType === "agent_settled") {
+          const failed = this.completionFailed;
+          this.completionFailed = false;
+          if (event.aborted !== true) void this.notifyCompletion(failed);
           this.postQueue();
           void this.refreshStats();
         }
@@ -543,7 +563,10 @@ export class SessionPanel {
         void this.refreshStats();
         if (event.aborted || event.errorMessage) {
           this.discardCompactionQueue();
-          if (typeof event.errorMessage === "string" && event.errorMessage) this.reportError(event.errorMessage);
+          if (typeof event.errorMessage === "string" && event.errorMessage) {
+            if (this.isStreaming) this.completionFailed = true;
+            this.reportError(event.errorMessage);
+          }
         } else {
           // Pi keeps isStreaming set during in-run retries. If a retry has yet to start, wait for its lifecycle event.
           this.waitingForCompactionRetry = event.willRetry === true && !this.isStreaming;
@@ -557,7 +580,9 @@ export class SessionPanel {
         void this.refreshStats();
       } else if (eventType === "message_end") {
         const msg = event.message as Record<string, unknown> | undefined;
-        if (msg?.role === "user" && this.title === "New Session") {
+        if (msg?.role === "assistant") {
+          this.completionFailed = msg.stopReason === "error" || msg.stopReason === "aborted";
+        } else if (msg?.role === "user" && this.title === "New Session") {
           const text = typeof msg.content === "string"
             ? msg.content
             : Array.isArray(msg.content)

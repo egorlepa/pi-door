@@ -82,6 +82,12 @@
           "type": "string",
           "default": "",
           "description": "Optional explicit path to the pi executable. Leave empty to auto-detect."
+        },
+        "piDoor.completionNotifications": {
+          "scope": "application",
+          "type": "boolean",
+          "default": true,
+          "description": "Show a desktop notification when a Pi Door session finishes responding."
         }
       }
     }
@@ -95,6 +101,7 @@
   "dependencies": {
     "highlight.js": "^11.12.0",
     "marked": "^15.0.0",
+    "node-notifier": "12.1.0",
     "preact": "^10.26.0"
   },
   "devDependencies": {
@@ -106,6 +113,7 @@
     "dist/extension.js",
     "dist/webview.js",
     "dist/webview.css",
+    "dist/notification-vendor",
     "media/pi-icon.svg",
     "LICENSE"
   ]
