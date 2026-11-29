@@ -224,8 +224,9 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
     const steer = { type: "send", message: "Steer fixture", clientId: "steer" };
     if (reopenedBrowser) {
       await reopenedBrowser.evaluate(`(() => { const editor = document.querySelector("textarea"); editor.focus(); editor.value = ${JSON.stringify(steer.message)}; editor.dispatchEvent(new Event("input", { bubbles: true })); })()`);
-      await waitFor(async () => await reopenedBrowser.evaluate<boolean>(`Boolean(document.querySelector('button[aria-label="Send steering message"]:not(:disabled)'))`) || undefined, "steering button");
+      await waitFor(async () => await reopenedBrowser.evaluate<boolean>(`Boolean(document.querySelector('button[aria-label="Send steering message"]:not(:disabled)')) && !document.querySelector('.action-stop')`) || undefined, "steering button replacing stop");
       await reopenedBrowser.evaluate(`document.querySelector('button[aria-label="Send steering message"]').click()`);
+      await waitFor(async () => await reopenedBrowser.evaluate<boolean>(`Boolean(document.querySelector('.action-stop'))`) || undefined, "stop button restored");
       await reconnected.until((message) => message.type === "queue_state" && message.items.some((item) => item.text === steer.message));
     } else {
       const retries = await Promise.all([post(url, action, steer), post(url, action, steer)]);

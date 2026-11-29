@@ -319,10 +319,6 @@ a { color: var(--vscode-textLink-foreground); }
   #conversation .composer-toolbar:has(.agents-anchor) .action-btn { width: 36px; }
 }
 
-@media (max-width: 420px) {
-  #conversation .composer-toolbar:has(.action-stop) :is(.pill-sep, .pill-sub) { display: none; }
-  #conversation .composer-toolbar:has(.action-stop) .action-btn { width: 36px; }
-}
 
 @media (max-width: 600px) and (hover: none) {
   #conversation .code-copy-btn { opacity: 1; pointer-events: auto; }

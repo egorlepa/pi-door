@@ -984,7 +984,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
                 </span>
               ))}
 
-              {(isStreaming || isCompacting) && (
+              {(isStreaming || isCompacting) && !canSubmit(state) ? (
                 <button
                   type="button"
                   class="action-btn action-stop"
@@ -994,24 +994,24 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
                 >
                   <StopIcon />
                 </button>
+              ) : (
+                <button
+                  type="button"
+                  class="action-btn action-send"
+                  title={
+                    isStreaming
+                      ? (touch ? "Steer" : "Steer (Enter)")
+                      : isCompacting
+                        ? (touch ? "Queue" : "Queue (Enter)")
+                        : (touch ? "Send" : "Send (Enter)")
+                  }
+                  aria-label={isStreaming || isCompacting ? "Send steering message" : "Send"}
+                  disabled={!canSubmit(state)}
+                  onClick={onSubmit}
+                >
+                  <SendIcon />
+                </button>
               )}
-
-              <button
-                type="button"
-                class="action-btn action-send"
-                title={
-                  isStreaming
-                    ? (touch ? "Steer" : "Steer (Enter)")
-                    : isCompacting
-                      ? (touch ? "Queue" : "Queue (Enter)")
-                      : (touch ? "Send" : "Send (Enter)")
-                }
-                aria-label={isStreaming || isCompacting ? "Send steering message" : "Send"}
-                disabled={!canSubmit(state)}
-                onClick={onSubmit}
-              >
-                <SendIcon />
-              </button>
             </div>
           </div>
 
