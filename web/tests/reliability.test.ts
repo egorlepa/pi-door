@@ -301,3 +301,32 @@ test("service lifecycle: slow worker does not block catalogue, resume reaps cras
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
+
+test("allowedHosts accepts explicit LAN NAT alias Host/Origin while rejecting others", async () => {
+  await expect(startWeb({ port: 0, allowedHosts: ["bad host!"] })).rejects.toThrow("PI_DOOR_WEB_ALLOWED_HOSTS");
+  const lanHost = process.env.PI_DOOR_WEB_TEST_LAN_HOST;
+  if (!lanHost) return;
+  const app = await startWeb({ port: 0, lanHost, allowedHosts: ["10.7.1.33"] });
+  try {
+    expect(app.lanUrl).toBeDefined();
+    const aliasPort = app.lanUrl!.port;
+    const ok = await fetch(new URL("api/sessions", app.lanUrl!), {
+      headers: { Host: `10.7.1.33:${aliasPort}`, Origin: `http://10.7.1.33:${aliasPort}` },
+    });
+    expect(ok.status).toBe(200);
+    const badOrigin = await fetch(new URL("api/sessions", app.lanUrl!), {
+      headers: { Host: `10.7.1.33:${aliasPort}`, Origin: `http://${lanHost}:${aliasPort}` },
+    });
+    expect(badOrigin.status).toBe(403);
+    const badHost = await fetch(new URL("api/sessions", app.lanUrl!), {
+      headers: { Host: `10.7.1.99:${aliasPort}` },
+    });
+    expect(badHost.status).toBe(403);
+    const loopReject = await fetch(new URL("api/sessions", app.url), {
+      headers: { Host: `10.7.1.33:${app.url.port}` },
+    });
+    expect(loopReject.status).toBe(403);
+  } finally {
+    await app.close();
+  }
+});

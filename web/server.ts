@@ -14,6 +14,7 @@ interface Options {
   port?: number;
   piPath?: string;
   lanHost?: string;
+  allowedHosts?: string[];
 }
 
 interface StartingWorker {
@@ -139,6 +140,12 @@ export async function startWeb(options: Options) {
   if (lanHost && (!isIPv4(lanHost) || lanHost === "0.0.0.0" || lanHost.startsWith("127."))) {
     throw new Error("PI_DOOR_WEB_LAN_HOST must be a specific non-loopback IPv4 address.");
   }
+  const allowedHosts = (options.allowedHosts ?? []).map((entry) => entry.trim().toLowerCase()).filter(Boolean);
+  for (const entry of allowedHosts) {
+    if (!isIPv4(entry) && !/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(entry)) {
+      throw new Error("PI_DOOR_WEB_ALLOWED_HOSTS entries must be IPv4 addresses or hostnames.");
+    }
+  }
   const prototypeDirectory = options.stateDir ? resolve(options.stateDir) : undefined;
   const sessions = new Map<string, WebSession>();
   const starting = new Map<string, StartingWorker>();
@@ -249,13 +256,16 @@ export async function startWeb(options: Options) {
   }
 
   const fetch = async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
-    const host = request.headers.get("host");
-    const address = server.hostname === "127.0.0.1" && (host === "localhost" || host === `localhost:${server.port}`)
-      ? new URL(`http://localhost:${server.port}`)
-      : server.url;
-    if (host !== address.host && host !== `${address.hostname}:${server.port}`) {
+    const host = request.headers.get("host")?.toLowerCase() ?? "";
+    const accepted = server.hostname === "127.0.0.1" ? ["127.0.0.1", "localhost"] : [server.hostname, ...allowedHosts];
+    const matched = accepted.find((name) => {
+      const candidate = new URL(`http://${name}:${server.port}`);
+      return host === candidate.host || host === `${candidate.hostname}:${server.port}`;
+    });
+    if (!matched) {
       return Response.json({ error: "This service only accepts its configured addresses." }, { status: 403, headers: HEADERS });
     }
+    const address = new URL(`http://${matched}:${server.port}`);
     const url = new URL(request.url);
     const origin = request.headers.get("origin");
     const site = request.headers.get("sec-fetch-site");
@@ -364,8 +374,9 @@ if (import.meta.main) {
     port = Number(rawPort);
     if (port < 1 || port > 65535) throw new Error("Invalid PI_DOOR_WEB_PORT.");
   }
+  const allowedHosts = process.env.PI_DOOR_WEB_ALLOWED_HOSTS?.split(",").map((entry) => entry.trim()).filter(Boolean);
   const service = await startWeb({
-    stateDir, port, piPath: process.env.PI_DOOR_WEB_PI, lanHost: process.env.PI_DOOR_WEB_LAN_HOST,
+    stateDir, port, piPath: process.env.PI_DOOR_WEB_PI, lanHost: process.env.PI_DOOR_WEB_LAN_HOST, allowedHosts,
   });
   console.log(`Pi Door Web is listening at ${service.url}`);
   if (service.lanUrl) console.log(`Pi Door Web is also listening at ${service.lanUrl}`);

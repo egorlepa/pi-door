@@ -44,6 +44,7 @@ Pi writes new histories in its native session directory. The catalogue also open
 | `PI_DOOR_WEB_ROOT` | Repository root used by `pi-door-web.service` to run `web/server.ts`. |
 | `PI_DOOR_WEB_PORT` | HTTP port (`1`-`65535`). Defaults to `3737`. Set `piDoor.webServicePort` to match in VS Code. |
 | `PI_DOOR_WEB_LAN_HOST` | Optional additional listener on a specific LAN IPv4 address. |
+| `PI_DOOR_WEB_ALLOWED_HOSTS` | Optional comma-separated Host/Origin aliases accepted on the LAN listener (for example, a VPN NAT alias). |
 | `PI_DOOR_WEB_PI` | Optional explicit path to the Pi executable. |
 | `PI_DOOR_WEB_STATE_DIR` | Previous web prototype directory for reading existing histories. Defaults to `$XDG_STATE_HOME/pi-door-web` or `~/.local/state/pi-door-web`. |
 
