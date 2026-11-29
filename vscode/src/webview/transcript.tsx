@@ -1063,7 +1063,7 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
   return (
     <div class="messages-inner" ref={innerRef}>
       <TranscriptConnectors innerRef={innerRef} />
-      {!loaded && <div class="empty-hint">Starting pi...</div>}
+      {!loaded && <div class="empty-hint">Loading session...</div>}
       {loaded && messages.length === 0 && !streamingMsg && (
         <div class="empty-hint">Type a prompt below to start.</div>
       )}
