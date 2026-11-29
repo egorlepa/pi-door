@@ -654,6 +654,7 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
         messages: msg.messages,
         streamingMsg: null,
         errorMsg: null,
+        exited: null,
         toolRuns: buildToolRunsFromMessages(msg.messages),
         models: msg.models,
         statuses: msg.statuses,

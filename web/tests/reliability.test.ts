@@ -443,3 +443,112 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
+
+test("/reload restarts an idle session worker in place, preserves history and SSE, picks up new skills, and rejects while busy", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-rel-reload-"));
+  const workspace = join(temp, "fast");
+  const pidFile = join(temp, "pi.pid");
+  const model = mockModelServer();
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let stream: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    await mkdir(workspace, { recursive: true });
+    const agentDir = await setupAgentDir(temp, model.server.url);
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    app = await startWeb({ port: 0, idleTimeoutMs: 0 });
+    const created = await (await post(app.url, "api/sessions", { cwd: workspace })).json();
+    const action = `api/sessions/${created.id}/action`;
+
+    stream = await connect(app.url, created.id);
+    const initial = await stream.until((m) => m.type === "init");
+    expect(initial.type === "init" && initial.skills.some((s) => s.name === "reload" && s.command === "reload")).toBe(true);
+    expect(initial.type === "init" && initial.skills.some((s) => s.name === "reloaded-skill")).toBe(false);
+
+    // Seed history and capture initial worker PID.
+    expect((await post(app.url, action, { type: "send", message: "Remember me", clientId: "rel-seed" })).status).toBe(200);
+    await stream.until((m) => rpcEvent(m, "agent_settled"));
+    expect((await post(app.url, action, { type: "send", message: `/fixture-pid ${pidFile}`, clientId: "rel-pid-1" })).status).toBe(200);
+    const pid1 = Number((await readFile(pidFile, "utf8")).trim());
+    expect(isAlive(pid1)).toBe(true);
+
+    // 1. Rejects /reload with image attachments.
+    const withImage = await (await post(app.url, action, {
+      type: "send",
+      message: "/reload",
+      images: [{ type: "image", data: "AAAA", mimeType: "image/png" }],
+      clientId: "rel-img",
+    })).json() as { message: ServerEvent };
+    expect(withImage.message).toMatchObject({ type: "send_result", clientId: "rel-img", ok: false });
+    expect(isAlive(pid1)).toBe(true);
+
+    // 2. Rejects /reload while background task or subagent or streaming is active.
+    expect((await post(app.url, action, { type: "send", message: "/fixture-bg on", clientId: "rel-bg-on" })).status).toBe(200);
+    const busyBg = await (await post(app.url, action, { type: "send", message: "/reload", clientId: "rel-busy-bg" })).json() as { message: ServerEvent };
+    expect(busyBg.message).toMatchObject({ type: "send_result", clientId: "rel-busy-bg", ok: false });
+    expect((await post(app.url, action, { type: "send", message: "/fixture-bg off", clientId: "rel-bg-off" })).status).toBe(200);
+
+    expect((await post(app.url, action, { type: "send", message: "/fixture-subagent running", clientId: "rel-sub-on" })).status).toBe(200);
+    const busySub = await (await post(app.url, action, { type: "send", message: "/reload", clientId: "rel-busy-sub" })).json() as { message: ServerEvent };
+    expect(busySub.message).toMatchObject({ type: "send_result", clientId: "rel-busy-sub", ok: false });
+    expect((await post(app.url, action, { type: "send", message: "/fixture-subagent idle", clientId: "rel-sub-off" })).status).toBe(200);
+
+    model.holdNext();
+    expect((await post(app.url, action, { type: "send", message: "Mid-stream", clientId: "rel-stream" })).status).toBe(200);
+    await stream.until((m) => rpcEvent(m, "agent_start"));
+    const busyStream = await (await post(app.url, action, { type: "send", message: "/reload", clientId: "rel-busy-stream" })).json() as { message: ServerEvent };
+    expect(busyStream.message).toMatchObject({ type: "send_result", clientId: "rel-busy-stream", ok: false });
+    model.release();
+    await stream.until((m) => rpcEvent(m, "agent_settled"));
+    expect(isAlive(pid1)).toBe(true);
+
+    // 3. Add a new skill on disk, then /reload on idle session.
+    const skillDir = join(agentDir, "skills", "reloaded-skill");
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(join(skillDir, "SKILL.md"), "---\nname: reloaded-skill\ndescription: Added before reload\n---\nBody\n");
+
+    const reloadedRes = await (await post(app.url, action, { type: "send", message: "  /reload  ", clientId: "rel-ok" })).json() as { message: ServerEvent };
+    expect(reloadedRes.message).toEqual({ type: "send_result", clientId: "rel-ok", ok: true });
+
+    // Existing SSE stream stays open (no process_exit) and receives fresh init + ui_notice.
+    let sawExit = false;
+    const nextInit = await stream.until((m) => {
+      if (m.type === "process_exit") sawExit = true;
+      return m.type === "init";
+    });
+    expect(sawExit).toBe(false);
+    expect(nextInit.type === "init" && nextInit.skills.some((s) => s.name === "reloaded-skill")).toBe(true);
+    const userTexts = nextInit.type === "init"
+      ? nextInit.messages.filter((m) => m.role === "user").map((m) => typeof m.content === "string" ? m.content : m.content.map((b) => "text" in b ? b.text : "").join(""))
+      : [];
+    expect(userTexts).toContain("Remember me");
+    expect(userTexts.some((text) => text.includes("/reload"))).toBe(false);
+
+    const notice = await stream.until((m) => m.type === "ui_notice");
+    expect(notice).toEqual({ type: "ui_notice", level: "info", message: "Session reloaded." });
+
+    // Old worker terminated, new worker PID is alive.
+    const killDeadline = Date.now() + 3_000;
+    while (isAlive(pid1) && Date.now() < killDeadline) await Bun.sleep(40);
+    expect(isAlive(pid1)).toBe(false);
+
+    expect((await post(app.url, action, { type: "send", message: `/fixture-pid ${pidFile}`, clientId: "rel-pid-2" })).status).toBe(200);
+    const pid2 = Number((await readFile(pidFile, "utf8")).trim());
+    expect(pid2).not.toBe(pid1);
+    expect(isAlive(pid2)).toBe(true);
+
+    // 4. Retrying with the same clientId is idempotent and does not respawn again.
+    const dupRes = await (await post(app.url, action, { type: "send", message: "/reload", clientId: "rel-ok" })).json() as { message: ServerEvent };
+    expect(dupRes.message).toEqual({ type: "send_result", clientId: "rel-ok", ok: true });
+    expect((await post(app.url, action, { type: "send", message: `/fixture-pid ${pidFile}`, clientId: "rel-pid-3" })).status).toBe(200);
+    expect(Number((await readFile(pidFile, "utf8")).trim())).toBe(pid2);
+  } finally {
+    model.release();
+    await stream?.close();
+    await app?.close();
+    await model.server.stop(true);
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 25_000);

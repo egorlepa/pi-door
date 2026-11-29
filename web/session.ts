@@ -75,8 +75,7 @@ export class WebSession {
 
   get stopped(): boolean { return Boolean(this.exit); }
 
-  private get canEvict(): boolean {
-    if (this.subscribers.size > 0 || this.inFlightActions > 0) return false;
+  private get isIdle(): boolean {
     if (this.stopped) return true;
     return !this.view.isStreaming
       && !this.view.isCompacting
@@ -88,6 +87,14 @@ export class WebSession {
       && this.activeTools.size === 0
       && this.backgroundStatuses.size === 0
       && !this.view.subagents.some((agent) => agent.status === "starting" || agent.status === "running");
+  }
+
+  private get canEvict(): boolean {
+    return this.subscribers.size === 0 && this.inFlightActions === 0 && this.isIdle;
+  }
+
+  get canReload(): boolean {
+    return this.inFlightActions === 0 && this.isIdle;
   }
 
   private syncIdleState(now = Date.now()): void {
@@ -121,8 +128,11 @@ export class WebSession {
     ]);
     this.rpcState = { ...state, model: state.model && publicModel(state.model) };
     this.title = state.sessionName || this.title || this.titleFrom(history.messages);
-    this.skills = commands.commands.filter((cmd) => cmd.source === "skill" && cmd.name.startsWith("skill:"))
-      .map((cmd) => ({ name: cmd.name.slice(6), command: cmd.name, description: cmd.description }));
+    this.skills = [
+      ...commands.commands.filter((cmd) => cmd.source === "skill" && cmd.name.startsWith("skill:"))
+        .map((cmd) => ({ name: cmd.name.slice(6), command: cmd.name, description: cmd.description })),
+      { name: "reload", command: "reload", description: "Reload configs, extensions, skills, and MCP servers" },
+    ];
     this.mcpAvailable = commands.commands.some((cmd) => cmd.source === "extension" && cmd.name === "mcp" && cmd.sourceInfo?.path === "builtin:mcp");
     this.view = reduceHostMessage(this.view, {
       ...this.snapshot(), messages: history.messages.filter((message) => message.role !== "system"), models: filterModelsByPatterns(available.models, enabledModels, state.model).map(publicModel), thinkingLevels: thinking.levels,
@@ -170,15 +180,22 @@ export class WebSession {
     for (const event of this.activeTools.values()) send({ type: "rpc_event", event });
     send({ type: "queue_state", items: this.queue.map(toQueuedPromptItem) });
     for (const { dialog } of this.dialogs.values()) send({ type: "ui_dialog", dialog });
-    if (this.view.mcpServers.length) send({ type: "mcp_servers", servers: this.view.mcpServers });
+    send({ type: "mcp_servers", servers: this.view.mcpServers });
     if (this.view.errorMsg) send({ type: "error", message: this.view.errorMsg });
     if (this.exit) send(this.exit);
     this.subscribers.add(send);
     this.syncIdleState();
-    return () => {
-      this.subscribers.delete(send);
-      this.syncIdleState();
-    };
+    return () => { this.unsubscribe(send); };
+  }
+
+  unsubscribe(send: Send): void {
+    this.subscribers.delete(send);
+    this.syncIdleState();
+  }
+
+  detachSubscribers(): void {
+    this.subscribers.clear();
+    this.syncIdleState();
   }
 
   private emit(message: ServerEvent): void {

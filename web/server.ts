@@ -4,7 +4,7 @@ import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ImageContent, SessionAction } from "../vscode/src/protocol";
+import type { ImageContent, ServerEvent, SessionAction } from "../vscode/src/protocol";
 import { listSavedSessions } from "./catalog";
 import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "./client";
 import { WebSession } from "./session";
@@ -158,6 +158,8 @@ export async function startWeb(options: Options) {
   const sessions = new Map<string, WebSession>();
   const starting = new Map<string, StartingWorker>();
   const evicting = new Map<string, Promise<void>>();
+  const sessionSubscribers = new Map<string, Set<(message: ServerEvent) => void>>();
+  const reloadRequests = new Map<string, Promise<ServerEvent>>();
   const listeners = new Set<() => void>();
   const catalogChanged = () => { for (const listen of listeners) listen(); };
   let closing: Promise<void> | undefined;
@@ -170,12 +172,11 @@ export async function startWeb(options: Options) {
   const javascript = bundle.outputs[0];
   const html = await HTML.text();
 
-  const open = async (record: SessionRecord, resumeStopped = false): Promise<WebSession> => {
-    ensureOpen();
-    const pending = starting.get(record.id);
-    if (pending) return pending.ready;
-    const previous = sessions.get(record.id);
-    if (previous && (!resumeStopped || !previous.stopped)) return previous;
+  const spawnWorker = (
+    record: SessionRecord,
+    previous?: WebSession,
+    onReady?: (session: WebSession) => void,
+  ): Promise<WebSession> => {
     record = previous?.summary() ?? record;
     const worker: StartingWorker = {
       ready: Promise.resolve().then(async () => {
@@ -183,6 +184,7 @@ export async function startWeb(options: Options) {
           const closingPrevious = evicting.get(record.id);
           if (closingPrevious) await closingPrevious;
           if (previous) {
+            previous.detachSubscribers();
             if (sessions.get(record.id) === previous) sessions.delete(record.id);
             await previous.close();
           }
@@ -197,6 +199,7 @@ export async function startWeb(options: Options) {
           await session.ready;
           ensureOpen();
           sessions.set(record.id, session);
+          onReady?.(session);
           return session;
         } catch (error) {
           await worker.stop?.();
@@ -209,6 +212,74 @@ export async function startWeb(options: Options) {
     };
     starting.set(record.id, worker);
     return worker.ready;
+  };
+
+  const open = async (record: SessionRecord, resumeStopped = false): Promise<WebSession> => {
+    ensureOpen();
+    const pending = starting.get(record.id);
+    if (pending) return pending.ready;
+    const previous = sessions.get(record.id);
+    if (previous && (!resumeStopped || !previous.stopped)) return previous;
+    return spawnWorker(record, previous);
+  };
+
+  const subscribeClient = (id: string, session: WebSession, send: (message: ServerEvent) => void): () => void => {
+    let set = sessionSubscribers.get(id);
+    if (!set) sessionSubscribers.set(id, set = new Set());
+    set.add(send);
+    const active = sessions.get(id) ?? session;
+    active.subscribe(send);
+    return () => {
+      set.delete(send);
+      if (set.size === 0) sessionSubscribers.delete(id);
+      const current = sessions.get(id);
+      current?.unsubscribe(send);
+      if (current !== active) active.unsubscribe(send);
+    };
+  };
+
+  const reload = (record: SessionRecord, clientId: string): Promise<ServerEvent> => {
+    const key = `${record.id}:${clientId}`;
+    const existing = reloadRequests.get(key);
+    if (existing) return existing;
+    if (reloadRequests.size >= 256) reloadRequests.delete(reloadRequests.keys().next().value!);
+    ensureOpen();
+    if (starting.has(record.id)) {
+      const busy: Promise<ServerEvent> = Promise.resolve({
+        type: "send_result", clientId, ok: false, error: "Session is already starting or reloading.",
+      });
+      reloadRequests.set(key, busy);
+      return busy;
+    }
+    const previous = sessions.get(record.id);
+    if (previous && !previous.canReload) {
+      const busy: Promise<ServerEvent> = Promise.resolve({
+        type: "send_result", clientId, ok: false, error: "Cannot reload while the session is busy.",
+      });
+      reloadRequests.set(key, busy);
+      return busy;
+    }
+    const ready = spawnWorker(record, previous, (session) => {
+      const live = sessionSubscribers.get(record.id);
+      if (!live) return;
+      for (const send of live) {
+        session.subscribe(send);
+        send({ type: "ui_notice", level: "info", message: "Session reloaded." });
+      }
+    });
+    const request = ready.then(
+      (): ServerEvent => ({ type: "send_result", clientId, ok: true }),
+      (error): ServerEvent => {
+        const message = error instanceof Error ? error.message : String(error);
+        const live = sessionSubscribers.get(record.id);
+        if (live) {
+          for (const send of live) send({ type: "error", message: `Reload failed: ${message}` });
+        }
+        return { type: "send_result", clientId, ok: false, error: message };
+      },
+    );
+    reloadRequests.set(key, request);
+    return request;
   };
 
   let listing: Promise<SessionSummary[]> | undefined;
@@ -318,10 +389,19 @@ export async function startWeb(options: Options) {
       if (request.method === "GET" && match[2] === "events") {
         server.timeout(request, 0);
         const session = await open(record, true);
-        return events(request, (send) => session.subscribe(send));
+        return events(request, (send) => subscribeClient(record.id, session, send));
       }
       if (request.method === "POST" && match[2] === "action") {
         const action = validateAction(await readBody(request));
+        if (action.type === "send" && action.message.trim() === "/reload") {
+          const clientId = action.clientId;
+          if (!clientId) throw new RequestError("A prompt request ID is required.");
+          if (action.images?.length) {
+            return json({ message: { type: "send_result", clientId, ok: false, error: "/reload does not accept image attachments." } });
+          }
+          server.timeout(request, 0);
+          return json({ message: await reload(record, clientId) });
+        }
         if (action.type === "mcp_action") server.timeout(request, 0);
         return json({ message: await (await open(record)).action(action) });
       }
