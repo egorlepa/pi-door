@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en" data-pi-door-host="browser">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>Pi Door</title>
+  <link rel="stylesheet" href="/chat.css">
+  <link rel="stylesheet" href="/session-list.css">
+  <link rel="stylesheet" href="/theme.css">
+  <script type="module" src="/browser.js"></script>
+</head>
+<body>
+  <div id="workspace">
+    <main id="conversation" hidden>
+      <header class="top-bar">
+        <a id="back-to-sessions" href="/"><span class="back-arrow" aria-hidden="true">←</span> Sessions</a>
+        <strong id="session-title">Session</strong>
+        <span id="connection" role="status"></span>
+      </header>
+      <div id="app"></div>
+    </main>
+    <main id="project-empty">
+      <h1 id="project-placeholder">Open a project folder</h1>
+      <button id="choose-first-project" class="project-button-primary" type="button">Open folder…</button>
+    </main>
+    <aside id="project-panel" class="session-list-host" aria-label="Project sessions">
+      <header class="project-header">
+        <button id="choose-project" type="button" aria-haspopup="dialog">Open folder…</button>
+        <button id="new-session" type="button" title="New session" aria-label="New session" disabled>+</button>
+      </header>
+      <p id="project-action-status" role="status"></p>
+      <div id="project-sessions"></div>
+    </aside>
+  </div>
+  <dialog id="folder-picker" aria-labelledby="folder-picker-title">
+    <form>
+      <header class="folder-picker-header">
+        <h2 id="folder-picker-title">Open project folder</h2>
+        <button id="close-folder-picker" type="button" aria-label="Close folder picker" autofocus>×</button>
+      </header>
+      <div class="folder-picker-content">
+        <label for="folder-path">Folder path on the Pi host</label>
+        <input id="folder-path" type="text" required autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="~/projects/">
+        <section id="recent-projects" hidden>
+          <h3>Recent projects</h3>
+          <ul class="folder-list"></ul>
+        </section>
+        <nav id="folder-ancestors" aria-label="Parent folders"></nav>
+        <p id="folder-status" role="status"></p>
+        <ul id="folder-directories" class="folder-list" aria-label="Subfolders"></ul>
+      </div>
+      <footer><button class="project-button-primary" type="submit">Open folder</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>

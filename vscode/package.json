@@ -1,7 +1,7 @@
 {
   "name": "pi-door-vscode",
   "displayName": "Pi Door",
-  "description": "Minimal VS Code editor-tab shell for pi (--mode rpc)",
+  "description": "VS Code client for the Pi Door session service",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -19,7 +19,8 @@
   "activationEvents": [
     "onView:piDoor.sessions",
     "onCommand:piDoor.newSession",
-    "onWebviewPanel:piDoor.session"
+    "onWebviewPanel:piDoor.session",
+    "onWebviewPanel:piDoor.sharedSession"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -58,6 +59,11 @@
         "command": "piDoor.openSession",
         "title": "Open Session",
         "category": "Pi Door"
+      },
+      {
+        "command": "piDoor.newSessionInFolder",
+        "title": "New Session in Folder…",
+        "category": "Pi Door"
       }
     ],
     "menus": {
@@ -77,11 +83,13 @@
     "configuration": {
       "title": "Pi Door",
       "properties": {
-        "piDoor.piPath": {
+        "piDoor.webServicePort": {
           "scope": "machine",
-          "type": "string",
-          "default": "",
-          "description": "Optional explicit path to the pi executable. Leave empty to auto-detect."
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 3737,
+          "description": "Port of the local Pi Door session service."
         },
         "piDoor.completionNotifications": {
           "scope": "application",
@@ -113,6 +121,8 @@
     "dist/extension.js",
     "dist/webview.js",
     "dist/webview.css",
+    "dist/sidebar.js",
+    "dist/session-list.css",
     "dist/notification-vendor",
     "media/pi-icon.svg",
     "media/pi-icon.png",

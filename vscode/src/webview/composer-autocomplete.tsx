@@ -1,7 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { SkillItem } from "../protocol";
 import { findMentionTrigger, findSkillTrigger, formatFileCompletion, insertCompletion, matchSkills } from "./autocomplete";
-import { getHostBridge } from "./session-state";
+import { getHostBridge } from "./host";
+import { randomClientId } from "./client-id";
 
 const LIST_ID = "composer-suggestions";
 const optionId = (index: number) => `${LIST_ID}-${index}`;
@@ -41,7 +42,7 @@ export function useComposerAutocomplete(input: string, skills: SkillItem[], bloc
   useLayoutEffect(() => {
     if (fileQuery === undefined) return;
     const bridge = getHostBridge();
-    const requestId = crypto.randomUUID();
+    const requestId = randomClientId();
     const unsubscribe = bridge.onMessage((msg) => {
       if (msg.type === "file_search_results" && msg.requestId === requestId) {
         setFileResults({ query: fileQuery, files: msg.files });

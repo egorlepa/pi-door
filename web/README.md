@@ -1,0 +1,56 @@
+# Pi Door session service
+
+The local service runs your installed Pi. VS Code and the browser use the same catalogue and can connect to the same running session.
+
+## Start from the source checkout
+
+Install Bun and Pi, then run these commands from the repository root.
+
+```sh
+bun install --cwd vscode --frozen-lockfile
+bun web/server.ts
+```
+
+Open `http://127.0.0.1:3737` on the host. In the browser, use **Open folder** to pick a recent project, browse directories, or complete an absolute path or a path starting with `~/`. The right sidebar lists sessions in that project and its subfolders. Click **+** to start a session in the selected folder. On a phone, **Sessions** opens the project list. In VS Code, use the sidebar **+** or **Pi Door: New Session in Folder…**. The folder is on the computer running Pi.
+
+## Start automatically on Linux
+
+Use the included [systemd user unit](pi-door-web.service) to keep the server independent of the editor. From the repository root, create the local configuration and link the unit once.
+
+```sh
+mkdir -p ~/.config/pi-door-web ~/.config/systemd/user
+printf 'PI_DOOR_WEB_ROOT="%s"\nPI_DOOR_WEB_PI="%s"\n' "$PWD" "$(command -v pi)" > ~/.config/pi-door-web/service.env
+ln -s "$PWD/web/pi-door-web.service" ~/.config/systemd/user/pi-door-web.service
+systemctl --user daemon-reload
+systemctl --user enable --now pi-door-web.service
+```
+
+Use `journalctl --user -u pi-door-web.service` for service diagnostics. If Bun is outside the service's `PATH`, set it explicitly in a local systemd override.
+
+## Access on a trusted LAN
+
+Set `PI_DOOR_WEB_LAN_HOST` to the host's LAN IPv4 address in the service environment and restart the service. It listens on that address and on `127.0.0.1`, using the same port and session catalogue. Open `http://<LAN-address>:3737` from the other device.
+
+Allow the port in the host firewall for the networks you use. LAN access uses plain HTTP and gives clients access to Pi sessions without a login. Use it on a trusted network.
+
+## Session lifetime and history
+
+Closing a page or an editor window detaches that client. The session process continues running with the service. Connecting again restores the transcript and the latest partial reply. A service restart interrupts current operations. Reopening a saved session starts a new Pi from its history file.
+
+Pi writes new histories in its native session directory. The catalogue also opens histories from the previous web prototype at their existing paths. Saved histories from the standard Pi session directory are available in both clients. An empty new chat becomes persistent when Pi writes its first history file.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `PI_DOOR_WEB_PORT` | HTTP port. Defaults to `3737`. Set `piDoor.webServicePort` to match in VS Code. |
+| `PI_DOOR_WEB_LAN_HOST` | Optional additional listener on a specific LAN IPv4 address. |
+| `PI_DOOR_WEB_PI` | Optional explicit path to the Pi executable. |
+| `PI_DOOR_WEB_STATE_DIR` | Previous web prototype directory for reading existing histories. Defaults to `$XDG_STATE_HOME/pi-door-web` or `~/.local/state/pi-door-web`. |
+
+## Verification
+
+```sh
+bun test web/tests
+PI_DOOR_WEB_TEST_FIREFOX=1 bun test web/tests
+```
+
+The integration test uses the installed Pi with a temporary configuration and a deterministic local model endpoint. The second command adds a headless Firefox run with a phone-sized viewport. Set `PI_DOOR_WEB_TEST_LAN_HOST` to a local LAN IPv4 address to run the browser over LAN HTTP and the API clients over loopback.

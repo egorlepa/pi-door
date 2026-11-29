@@ -24,7 +24,7 @@ async function buildAll(): Promise<boolean> {
   try {
     fs.mkdirSync(distDir, { recursive: true });
 
-    const [extRes, webRes] = await Promise.allSettled([
+    const results = await Promise.allSettled([
       Bun.build({
         entrypoints: [path.join(root, "src/extension.ts")],
         outdir: distDir,
@@ -35,19 +35,19 @@ async function buildAll(): Promise<boolean> {
         sourcemap: "external",
         minify: false,
       }),
-      Bun.build({
-        entrypoints: [path.join(root, "src/webview/index.tsx")],
+      ...[["vscode.ts", "webview.js"], ["sidebar-vscode.ts", "sidebar.js"]].map(([entry, naming]) => Bun.build({
+        entrypoints: [path.join(root, "src/webview", entry)],
         outdir: distDir,
-        naming: "webview.js",
+        naming,
         target: "browser",
         format: "iife",
         sourcemap: "inline",
         minify: false,
-      }),
+      })),
     ]);
 
     let ok = true;
-    for (const result of [extRes, webRes]) {
+    for (const result of results) {
       if (result.status === "rejected") {
         ok = false;
         console.error(result.reason);
@@ -66,6 +66,10 @@ async function buildAll(): Promise<boolean> {
       fs.copyFileSync(
         path.join(root, "src/webview/styles.css"),
         path.join(distDir, "webview.css"),
+      );
+      fs.copyFileSync(
+        path.join(root, "src/webview/session-list.css"),
+        path.join(distDir, "session-list.css"),
       );
       copyNotificationHelpers();
       console.log(`[pi-door-vscode] built at ${new Date().toLocaleTimeString()}`);

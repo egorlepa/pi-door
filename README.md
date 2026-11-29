@@ -1,10 +1,10 @@
 # Pi Door
 
-Extensions for [pi](https://github.com/earendil-works/pi) and a VS Code frontend. Pi Door adds on-demand loading for tools and skills, tool output limits, background commands, subagents, and directory-specific configuration.
+Extensions for [pi](https://github.com/earendil-works/pi) with a shared browser and VS Code chat. Pi Door adds on-demand loading for tools and skills, tool output limits, background commands, subagents, and directory-specific configuration.
 
 ## 1. Install pi
 
-You need Node.js 22.19 or later and Git. To use the editor frontend, install VS Code 1.95 or later.
+You need Node.js 22.19 or later and Git. The session service from the source checkout also needs Bun. The editor client requires VS Code 1.95 or later.
 
 ```sh
 npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
@@ -40,7 +40,15 @@ Web search and in-session compaction are available as optional extensions. Downl
 - [`web-search.ts`](extensions/web-search.ts) uses Gemini. Set `GEMINI_API_KEY` in pi's environment. Optional settings go in `~/.pi/agent/web-search.json`. To customize the search instructions, copy [web-search.md](config/web-search.md) to `~/.pi/agent/` and edit it there.
 - [`in-session-compaction.ts`](extensions/in-session-compaction.ts) customizes compaction within the current session. It uses a built-in template by default. To override the template, copy [compaction.md](config/compaction.md) to `~/.pi/agent/`.
 
-## 4. Install the VS Code extension
+## 4. Open a graphical client
+
+### Browser and VS Code from the source checkout
+
+Start the [session service](web/README.md) and open `http://127.0.0.1:3737`. Use **Open folder** to select a project on the Pi host, then click **+** or open a session from the project sidebar. The service can also listen on a [trusted LAN](web/README.md#access-on-a-trusted-lan) for use from another device.
+
+For VS Code, run `bun run package` in `vscode/` after installing the dependencies, then install the generated `.vsix` with **Extensions: Install from VSIX...**. Open a project folder and click **+** in the **Pi Door** sidebar. The browser and VS Code can attach to the same running session. The service keeps the Pi process running when a client closes.
+
+### VS Code release v0.1.2
 
 Download `pi-door-vscode-0.1.2.vsix` from [Releases](https://github.com/egorlepa/pi-door/releases) and run this command from the download directory.
 
@@ -48,11 +56,9 @@ Download `pi-door-vscode-0.1.2.vsix` from [Releases](https://github.com/egorlepa
 code --install-extension ./pi-door-vscode-0.1.2.vsix
 ```
 
-You can also use **Extensions: Install from VSIX...** in the VS Code Command Palette. If VS Code cannot find pi, set `piDoor.piPath` to the absolute path of the pi executable.
+In v0.1.2, the extension starts Pi directly. Open a project folder and click **+** in the **Pi Door** sidebar. Set `piDoor.piPath` if the extension needs an explicit path to Pi.
 
-## 5. Start a session
-
-Open a project folder in VS Code, select **Pi Door** in the sidebar, and click **+**. The session starts in that folder and uses the provider and settings from your pi profile. To use Pi Door in a terminal, run `pi` from the same folder.
+To use Pi Door in a terminal, run `pi` from the project folder.
 
 ## Update or roll back
 

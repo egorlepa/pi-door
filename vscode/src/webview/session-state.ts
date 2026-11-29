@@ -24,43 +24,8 @@ import type {
   WebviewToHostMessage,
 } from "../protocol";
 
-declare function acquireVsCodeApi(): {
-  postMessage(msg: unknown): void;
-  setState(state: unknown): void;
-};
-
-interface HostBridge {
-  send(msg: WebviewToHostMessage): void;
-  setState(state: unknown): void;
-  onMessage(handler: (msg: HostToWebviewMessage) => void): () => void;
-}
-
-function createVsCodeBridge(): HostBridge {
-  const api = acquireVsCodeApi();
-  return {
-    send(msg) {
-      api.postMessage(msg);
-    },
-    setState(state) {
-      api.setState(state);
-    },
-    onMessage(handler) {
-      const listener = (ev: MessageEvent) => {
-        if (ev.data && typeof ev.data === "object") {
-          handler(ev.data as HostToWebviewMessage);
-        }
-      };
-      window.addEventListener("message", listener);
-      return () => window.removeEventListener("message", listener);
-    },
-  };
-}
-
-let hostBridge: HostBridge | undefined;
-
-export function getHostBridge(): HostBridge {
-  return (hostBridge ??= createVsCodeBridge());
-}
+import { getHostBridge } from "./host";
+import { randomClientId } from "./client-id";
 
 export function extractTextOnly(content: string | (TextContent | ImageContent)[] | undefined): string {
   if (!content) return "";
@@ -553,7 +518,7 @@ async function fileToPendingImage(file: File): Promise<PendingImage> {
     const supported = SUPPORTED_IMAGE_MIMES.has(file.type);
     const mimeType = supported ? file.type : "image/png";
     const data = supported ? imagePayload(dataUrl, mimeType) : convertImageToPng(img);
-    return { id: crypto.randomUUID(), type: "image", data, mimeType, name };
+    return { id: randomClientId(), type: "image", data, mimeType, name };
   } catch (error) {
     throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -757,6 +722,8 @@ export function reduceHostState(state: WebviewSessionState, msg: HostToWebviewMe
       return {
         ...applySessionSnapshot(state, msg.state, msg.thinkingLevels),
         messages: msg.messages,
+        streamingMsg: null,
+        errorMsg: null,
         toolRuns: buildToolRunsFromMessages(msg.messages),
         models: msg.models,
         statuses: msg.statuses,
@@ -797,7 +764,7 @@ export function reduceHostState(state: WebviewSessionState, msg: HostToWebviewMe
       };
     case "restore_draft": {
       const restoredImages: PendingImage[] = (msg.images ?? []).map((img) => ({
-        id: crypto.randomUUID(),
+        id: randomClientId(),
         type: "image",
         data: img.data,
         mimeType: img.mimeType,
@@ -890,7 +857,10 @@ export function useSessionState() {
     const bridge = getHostBridge();
     const unsubscribe = bridge.onMessage((msg) => {
       if (msg.type === "persist_meta") {
-        bridge.setState({ sessionFile: msg.sessionFile, cwd: msg.cwd, title: msg.title });
+        bridge.setState?.({
+          sessionFile: msg.sessionFile, cwd: msg.cwd, title: msg.title,
+          ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
+        });
       } else {
         updateState((previous) => reduceHostMessage(previous, msg));
       }
@@ -959,7 +929,7 @@ export function useSessionState() {
     const state = current.current;
     if (!canSubmit(state)) return false;
     const { draft } = state;
-    const clientId = crypto.randomUUID();
+    const clientId = randomClientId();
     const images = draft.images.map(({ type, data, mimeType }) => ({ type, data, mimeType }));
     updateState((previous) => ({
       ...previous,

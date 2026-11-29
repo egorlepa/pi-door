@@ -1041,6 +1041,14 @@ body,
   background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.14));
 }
 
+.pill-icon {
+  flex-shrink: 0;
+}
+
+:is(.mcp-anchor, .agents-anchor) .pill-btn {
+  position: relative;
+}
+
 .pill-sep,
 .pill-sub {
   color: var(--vscode-descriptionForeground);
@@ -1305,10 +1313,12 @@ button.popover-item:hover,
 }
 
 .pill-dot {
-  width: 6px;
-  height: 6px;
+  position: absolute;
+  inset-block-start: 4px;
+  inset-inline-end: 4px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
-  flex-shrink: 0;
 }
 
 .dot-warning {

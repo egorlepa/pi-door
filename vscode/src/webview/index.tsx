@@ -1,6 +1,7 @@
 import { render } from "preact";
 import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
+import { configureHostBridge, type HostBridge } from "./host";
 import { useSessionState } from "./session-state";
 import { Transcript } from "./transcript";
 
@@ -119,5 +120,7 @@ function App() {
   );
 }
 
-const root = document.getElementById("app");
-if (root) render(<App />, root);
+export function mountChat(root: HTMLElement, host: HostBridge): void {
+  configureHostBridge(host);
+  render(<App />, root);
+}

@@ -1,10 +1,11 @@
+import { getHostBridge } from "./host";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { McpAction, McpServerItem, PiModel, SessionStats, SubagentItem } from "../protocol";
 import { findMentionTrigger, findSkillTrigger } from "./autocomplete";
 import { AutocompletePopup, useComposerAutocomplete } from "./composer-autocomplete";
 import {
-  canSubmit, formatCost, formatElapsed, formatTokens, getContextTone, getHostBridge, shortModelName,
+  canSubmit, formatCost, formatElapsed, formatTokens, getContextTone, shortModelName,
   type WebviewSessionState,
 } from "./session-state";
 
@@ -474,6 +475,16 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
   const [isDragOver, setIsDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<Menu | null>(null);
   const [composing, setComposing] = useState(false);
+  const browser = document.documentElement.dataset.piDoorHost === "browser";
+  const [compactPlaceholder, setCompactPlaceholder] = useState(() => browser && matchMedia("(max-width: 600px)").matches);
+  useEffect(() => {
+    if (!browser) return;
+    const query = matchMedia("(max-width: 600px)");
+    const update = () => setCompactPlaceholder(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, [browser]);
   const autocomplete = useComposerAutocomplete(input, skills, Boolean(openMenu || previewImage || composing || exited));
   const completionCaret = useRef<number | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -665,6 +676,12 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
     : mcpCounts["needs-auth"] > 0 || mcpCounts.starting > 0 ? "dot-warning"
     : mcpCounts.connected > 0 ? "dot-done" : "dot-idle";
 
+  const placeholder = isStreaming
+    ? (compactPlaceholder ? "Steer the current reply…" : "Type to steer (Enter) or Esc to stop...")
+    : isCompacting
+      ? (compactPlaceholder ? "Queue a message…" : "Compacting... Type to queue (Enter) or Esc to stop...")
+      : (compactPlaceholder ? "Message pi…" : "Message pi... (Enter to send, Shift+Enter for newline)");
+
   const aboveWidgets = widgets.filter((w) => w.placement !== "belowEditor");
   const belowWidgets = widgets.filter((w) => w.placement === "belowEditor");
 
@@ -729,13 +746,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
               ref={inputRef}
               class="prompt-input"
               rows={1}
-              placeholder={
-                isStreaming
-                  ? "Type to steer (Enter) or Esc to stop..."
-                  : isCompacting
-                    ? "Compacting... Type to queue (Enter) or Esc to stop..."
-                    : "Message pi... (Enter to send, Shift+Enter for newline)"
-              }
+              placeholder={placeholder}
               value={input}
               readOnly={Boolean(exited)}
               aria-label="Message pi"
@@ -911,7 +922,10 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
                     onClick={(ev) => toggleMenu("mcp", ev.currentTarget)}
                   >
                     <span class={`pill-dot ${mcpDot}`} aria-hidden="true" />
-                    <span>MCP {mcpCount}</span>
+                    <svg class="pill-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true">
+                      <path d="M5.5 2.75v3m5-3v3m-7 0h9M4.75 5.75V8a3.25 3.25 0 0 0 6.5 0V5.75M8 11.25v2.5" />
+                    </svg>
+                    <span>{mcpCount}<span class="mcp-pill-label"> mcp</span></span>
                   </button>
                   {openMenu === "mcp" && (
                     <McpPopover
@@ -927,11 +941,12 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
               )}
 
               {subagents.length > 0 && (
-                <div class="picker-anchor">
+                <div class="picker-anchor agents-anchor">
                   <button
                     type="button"
                     class={`pill-btn ${openMenu === "agents" ? "pill-active" : ""}`}
                     title="Subagents"
+                    aria-label={`Subagents, ${subagents.length}`}
                     aria-expanded={openMenu === "agents"}
                     onClick={(ev) => toggleMenu("agents", ev.currentTarget)}
                   >
@@ -943,10 +958,13 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
                             ? "dot-done"
                             : "dot-idle"
                       }`}
+                      aria-hidden="true"
                     />
-                    <span>
-                      {subagents.length === 1 ? "1 agent" : `${subagents.length} agents`}
-                    </span>
+                    <svg class="pill-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true">
+                      <circle cx="6" cy="5" r="2" />
+                      <path d="M2.5 12.5v-1a3.5 3.5 0 0 1 7 0v1M10.5 3.2a2 2 0 0 1 0 3.6M11.5 8.5a3 3 0 0 1 2 2.8v1.2" />
+                    </svg>
+                    <span>{subagents.length}<span class="agents-pill-label"> {subagents.length === 1 ? "agent" : "agents"}</span></span>
                   </button>
                   {openMenu === "agents" && (
                     <AgentsPopover
@@ -959,6 +977,12 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
             </div>
 
             <div class="toolbar-right">
+              {(isStreaming || isCompacting) && browser && canSubmit(state) && (
+                <button type="button" class="action-btn action-send" title="Send steering message"
+                  aria-label="Send steering message" onClick={onSubmit}>
+                  <SendIcon />
+                </button>
+              )}
               {statuses.map((s) => (
                 <span class="status-pill" key={s.key}>
                   {s.text}

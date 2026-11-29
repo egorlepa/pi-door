@@ -1,0 +1,15 @@
+[Unit]
+Description=Pi Door session service
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=%h/.config/pi-door-web/service.env
+ExecStart=/usr/bin/env bun ${PI_DOOR_WEB_ROOT}/web/server.ts
+Restart=on-failure
+RestartSec=2s
+KillMode=mixed
+TimeoutStopSec=12s
+
+[Install]
+WantedBy=default.target

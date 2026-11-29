@@ -169,6 +169,10 @@ export interface ExtensionUiStatus {
   text: string;
 }
 
+export function isBackgroundStatus(key: string): boolean {
+  return key === "background" || key === "bg";
+}
+
 export interface ContextUsage {
   tokens: number | null;
   contextWindow: number;
@@ -226,6 +230,18 @@ export type McpAction = "login" | "reconnect";
 
 export type QueuedPromptItem = { id: string; text: string; images?: ImageContent[] };
 
+export interface SessionDialog {
+  id: string;
+  method: "confirm" | "select" | "input" | "editor";
+  title: string;
+  message?: string;
+  options?: string[];
+  placeholder?: string;
+  prefill?: string;
+}
+
+export type DialogResponse = { cancelled: true } | { confirmed: boolean } | { value: string };
+
 export type HostToWebviewMessage =
   | {
       type: "init";
@@ -251,14 +267,18 @@ export type HostToWebviewMessage =
   | { type: "mcp_action_result"; serverName: string }
   | { type: "file_search_results"; requestId: string; files: string[] }
   | { type: "stats_update"; stats: SessionStats }
+  | { type: "ui_dialog"; dialog: SessionDialog }
+  | { type: "ui_dialog_closed"; id: string }
+  | { type: "ui_notice"; level: "info" | "warning" | "error"; message: string }
   | { type: "set_editor_text"; text: string }
   | { type: "restore_draft"; text: string; images?: ImageContent[] }
-  | { type: "persist_meta"; sessionFile?: string; cwd: string; title: string }
+  | { type: "persist_meta"; sessionFile?: string; cwd: string; title: string; sessionId?: string }
   | { type: "error"; message: string }
   | { type: "process_exit"; code: number | null; signal: string | null };
 
 export type WebviewToHostMessage =
   | { type: "ready" }
+  | { type: "respond_dialog"; id: string; response: DialogResponse }
   | { type: "refresh_mcp" }
   | { type: "mcp_action"; action: McpAction; serverName: string }
   | { type: "search_files"; query: string; requestId: string }

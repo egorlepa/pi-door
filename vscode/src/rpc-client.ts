@@ -14,6 +14,8 @@ export interface PiRpcOptions {
   cwd: string;
   sessionFile?: string;
   piPath?: string;
+  extraArgs?: string[];
+  client?: "vscode" | "web";
 }
 
 interface PendingRequest {
@@ -105,6 +107,7 @@ export class PiRpcClient extends EventEmitter {
 
     const args = ["--mode", "rpc"];
     if (this.options.sessionFile) args.push("--session", this.options.sessionFile);
+    if (this.options.extraArgs) args.push(...this.options.extraArgs);
     const mergedPath = [...fallbackBinDirs(), process.env.PATH].filter(Boolean).join(path.delimiter);
 
     let proc: ChildProcessWithoutNullStreams;
@@ -114,7 +117,7 @@ export class PiRpcClient extends EventEmitter {
         cwd: this.options.cwd,
         detached: isPosix,
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, PATH: mergedPath, PI_CLIENT: "vscode" },
+        env: { ...process.env, PATH: mergedPath, PI_CLIENT: this.options.client ?? "vscode" },
       });
     } catch (err) {
       this.exiting = true;

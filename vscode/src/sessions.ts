@@ -49,7 +49,7 @@ function shortenTitle(raw: string): string {
   return `${singleLine.slice(0, 57)}...`;
 }
 
-interface SessionMetadata {
+export interface SessionMetadata {
   cwd: string;
   info: SessionInfo;
 }
@@ -116,7 +116,7 @@ async function readSessionMeta(filePath: string, mtimeMs: number): Promise<Sessi
   };
 }
 
-async function getSessionMetadata(filePath: string): Promise<SessionMetadata | null> {
+export async function getSessionMetadata(filePath: string): Promise<SessionMetadata | null> {
   const stat = await fs.lstat(filePath);
   if (!stat.isFile()) return null;
   const cached = metadataCache.get(filePath);
@@ -132,36 +132,30 @@ async function getSessionMetadata(filePath: string): Promise<SessionMetadata | n
   }
 }
 
-export async function listSessionsForCwd(cwd: string): Promise<SessionInfo[]> {
-  let dir: string;
-  let entries: string[];
-  try {
-    dir = await fs.realpath(getSessionDirForCwd(cwd));
-    entries = (await fs.readdir(dir)).filter((name) => name.endsWith(".jsonl"));
-  } catch {
-    return [];
+async function listSessionDirectory(directory: string): Promise<SessionMetadata[]> {
+  const dir = await fs.realpath(directory).catch(() => undefined);
+  if (!dir) return [];
+  const files = (await fs.readdir(dir, { withFileTypes: true }).catch(() => []))
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"));
+  const sessions: SessionMetadata[] = [];
+  for (let i = 0; i < files.length; i += 8) {
+    const batch = await Promise.all(files.slice(i, i + 8).map((file) =>
+      getSessionMetadata(path.join(dir, file.name)).catch(() => null)));
+    for (const metadata of batch) if (metadata) sessions.push(metadata);
   }
+  return sessions;
+}
 
-  const canonicalCwd = await realpathOrResolved(cwd);
-  const sessions = new Map<string, SessionInfo>();
-  for (let i = 0; i < entries.length; i += 8) {
-    const batch = await Promise.all(entries.slice(i, i + 8).map(async (name) => {
-      try {
-        const filePath = await fs.realpath(path.join(dir, name));
-        const relative = path.relative(dir, filePath);
-        if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-          return null;
-        }
-        return await getSessionMetadata(filePath);
-      } catch {
-        return null;
-      }
-    }));
-    for (const metadata of batch) {
-      if (metadata?.cwd === canonicalCwd) sessions.set(metadata.info.filePath, metadata.info);
-    }
-  }
-  return [...sessions.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
+export async function listNativeSessions(): Promise<SessionMetadata[]> {
+  const root = path.join(getAgentDir(), "sessions");
+  const dirs = (await fs.readdir(root, { withFileTypes: true }).catch(() => []))
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith("--") && entry.name.endsWith("--"))
+    .map((entry) => path.join(root, entry.name));
+  const override = process.env.PI_CODING_AGENT_SESSION_DIR?.trim();
+  if (override && (path.isAbsolute(override) || /^~(\/|$)/.test(override))) dirs.push(getSessionDirForCwd(process.cwd()));
+  const sessions: SessionMetadata[] = [];
+  for (const dir of new Set(dirs)) sessions.push(...await listSessionDirectory(dir));
+  return sessions;
 }
 
 function globToRegex(pattern: string): RegExp {

@@ -1,3 +1,5 @@
+import { getHostBridge } from "./host";
+import { randomClientId } from "./client-id";
 import type { ComponentChildren, RefObject } from "preact";
 import { memo } from "preact/compat";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
@@ -9,7 +11,7 @@ import type {
 import { TranscriptConnectors } from "./transcript-connectors";
 import { CloseIcon, PreviewableImage, type OpenImagePreview } from "./composer";
 import {
-  extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel, getHostBridge,
+  extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel,
   summarizeCustomEvent, summarizeToolArgs, type ToolRuns, type WebviewSessionState,
 } from "./session-state";
 
@@ -98,7 +100,7 @@ export function renderMarkdown(md: string): {
     const link = classifyMarkdownLink(href);
     if (!link) return escapeHtml(renderer.parser.parseInline(tokens, renderer.parser.textRenderer));
     if (link.kind === "file") {
-      nonce ??= crypto.randomUUID();
+      nonce ??= randomClientId();
       const fileId = `${nonce}-f${fileLinks.size}`;
       fileLinks.set(fileId, link.href);
       const titleAttr = ` title="${escapeHtml(title || link.href)}"`;
@@ -122,7 +124,7 @@ export function renderMarkdown(md: string): {
 
     let copyButton = "";
     if (codeBlockStyle !== "indented") {
-      nonce ??= crypto.randomUUID();
+      nonce ??= randomClientId();
       const copyId = `${nonce}-${codeBlocks.size}`;
       codeBlocks.set(copyId, text);
       copyButton = `<button type="button" class="code-copy-btn" data-pi-copy-id="${copyId}" title="Copy code" aria-label="Copy code">${COPY_SVG}</button>`;
@@ -186,7 +188,7 @@ function MarkdownBlock({ text }: { text: string }) {
     ev.stopPropagation();
 
     if (feedbackTimers.current.has(button)) resetCopyButton(button);
-    const requestId = crypto.randomUUID();
+    const requestId = randomClientId();
     const bridge = getHostBridge();
     pendingCopies.current.set(copyId, { requestId, button });
     unsubscribeCopyResults.current ??= bridge.onMessage((msg) => {
@@ -610,7 +612,7 @@ function AssistantMessageActions({ text }: { text: string }) {
 
   const copy = () => {
     cleanupCopy.current?.();
-    const requestId = crypto.randomUUID();
+    const requestId = randomClientId();
     const bridge = getHostBridge();
     const unsubscribe = bridge.onMessage((msg) => {
       if (msg.type !== "copy_result" || msg.requestId !== requestId) return;
