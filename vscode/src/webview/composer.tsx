@@ -23,6 +23,20 @@ function SendIcon() {
   );
 }
 
+function SteerIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M4 13V9C4 6.8 5.8 5 8 5H12.5M12.5 5L9.5 2M12.5 5L9.5 8"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </svg>
+  );
+}
+
 function StopIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -997,7 +1011,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
               ) : (
                 <button
                   type="button"
-                  class="action-btn action-send"
+                  class={`action-btn ${isStreaming || isCompacting ? "action-steer" : "action-send"}`}
                   title={
                     isStreaming
                       ? (touch ? "Steer" : "Steer (Enter)")
@@ -1009,7 +1023,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
                   disabled={!canSubmit(state)}
                   onClick={onSubmit}
                 >
-                  <SendIcon />
+                  {isStreaming || isCompacting ? <SteerIcon /> : <SendIcon />}
                 </button>
               )}
             </div>

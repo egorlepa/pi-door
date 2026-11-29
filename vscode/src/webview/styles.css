@@ -1253,6 +1253,15 @@ button.popover-item:hover,
   cursor: default;
 }
 
+.action-steer {
+  background: #b8650a;
+  color: #ffffff;
+}
+
+.action-steer:hover:not(:disabled) {
+  background: #cc7310;
+}
+
 .action-stop {
   background: #a82424;
   color: #ffffff;
