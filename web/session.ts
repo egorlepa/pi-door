@@ -32,7 +32,10 @@ export class WebSession {
   private readonly activeTools = new Map<string, RpcRecord>();
   private readonly statuses = new Map<string, ExtensionUiStatus>();
   private readonly widgets = new Map<string, ExtensionUiWidget>();
+  private readonly backgroundStatuses = new Set<string>();
   private readonly sendRequests = new Map<string, Promise<ServerEvent>>();
+  private inFlightActions = 0;
+  private idleSince?: number;
   private view = initialSessionState;
   private rpcState?: RpcSessionState;
   private skills: SkillItem[] = [];
@@ -61,6 +64,7 @@ export class WebSession {
     this.rpc.on("error", (error: Error) => this.emit({ type: "error", message: error.message }));
     this.rpc.on("exit", (code: number | null, signal: string | null) => {
       this.exit = { type: "process_exit", code, signal };
+      this.backgroundStatuses.clear();
       this.clearDialogs();
       this.emit(this.exit);
       this.catalogChanged();
@@ -70,6 +74,31 @@ export class WebSession {
   }
 
   get stopped(): boolean { return Boolean(this.exit); }
+
+  private get canEvict(): boolean {
+    if (this.subscribers.size > 0 || this.inFlightActions > 0) return false;
+    if (this.stopped) return true;
+    return !this.view.isStreaming
+      && !this.view.isCompacting
+      && !this.waitingForCompactionRetry
+      && !this.flushScheduled
+      && !this.aborting
+      && this.queue.length === 0
+      && this.dialogs.size === 0
+      && this.activeTools.size === 0
+      && this.backgroundStatuses.size === 0
+      && !this.view.subagents.some((agent) => agent.status === "starting" || agent.status === "running");
+  }
+
+  private syncIdleState(now = Date.now()): void {
+    if (this.canEvict) this.idleSince ??= now;
+    else this.idleSince = undefined;
+  }
+
+  idleDurationMs(now = Date.now()): number {
+    this.syncIdleState(now);
+    return this.idleSince === undefined ? 0 : Math.max(0, now - this.idleSince);
+  }
 
   summary(): SessionSummary {
     return {
@@ -100,6 +129,7 @@ export class WebSession {
     });
     await this.refreshStats();
     void this.refreshMcp();
+    this.syncIdleState();
   }
 
   private snapshot(): Extract<ServerEvent, { type: "init" }> {
@@ -144,11 +174,16 @@ export class WebSession {
     if (this.view.errorMsg) send({ type: "error", message: this.view.errorMsg });
     if (this.exit) send(this.exit);
     this.subscribers.add(send);
-    return () => this.subscribers.delete(send);
+    this.syncIdleState();
+    return () => {
+      this.subscribers.delete(send);
+      this.syncIdleState();
+    };
   }
 
   private emit(message: ServerEvent): void {
     this.view = reduceHostMessage(this.view, message);
+    this.syncIdleState();
     for (const send of this.subscribers) send(message);
   }
 
@@ -207,6 +242,7 @@ export class WebSession {
       if (event.aborted === true) this.discardCompactionQueue();
       else this.scheduleCompactionFlush();
     }
+    this.syncIdleState();
   }
 
   private onUiRequest(event: RpcRecord): void {
@@ -226,7 +262,13 @@ export class WebSession {
         break;
       case "setStatus": {
         const { statusKey: key, statusText: text } = event;
-        if (typeof key !== "string" || isBackgroundStatus(key)) break;
+        if (typeof key !== "string") break;
+        if (isBackgroundStatus(key)) {
+          if (typeof text === "string" && text) this.backgroundStatuses.add(key);
+          else this.backgroundStatuses.delete(key);
+          this.syncIdleState();
+          break;
+        }
         if (key === "subagents_data") {
           let agents: SubagentItem[] = [];
           if (typeof text === "string") {
@@ -359,12 +401,17 @@ export class WebSession {
   private scheduleCompactionFlush(): void {
     if (this.flushScheduled || !this.queue.some(({ origin }) => origin === "compaction")) return;
     this.flushScheduled = true;
+    this.syncIdleState();
     void this.mutate(async () => {
-      this.flushScheduled = false;
-      while (!this.aborting && !this.view.isCompacting && !this.waitingForCompactionRetry) {
-        const item = this.queue.find(({ origin }) => origin === "compaction");
-        if (!item) return;
-        await this.sendPrompt(item);
+      try {
+        this.flushScheduled = false;
+        while (!this.aborting && !this.view.isCompacting && !this.waitingForCompactionRetry) {
+          const item = this.queue.find(({ origin }) => origin === "compaction");
+          if (!item) return;
+          await this.sendPrompt(item);
+        }
+      } finally {
+        this.syncIdleState();
       }
     }).catch((error) => this.emit({ type: "error", message: String(error) }));
   }
@@ -372,6 +419,7 @@ export class WebSession {
   private async abortRun(): Promise<ServerEvent | undefined> {
     if (this.aborting) return;
     this.aborting = true;
+    this.syncIdleState();
     let started = false;
     const abort = this.mutate(async () => {
       started = true;
@@ -396,6 +444,7 @@ export class WebSession {
         return draft.text || draft.images.length ? { type: "restore_draft", text: draft.text, images: draft.images } as const : undefined;
       } finally {
         this.aborting = false;
+        this.syncIdleState();
       }
     });
     // A command waiting for a dialog can hold the mutation queue. Dismiss that dialog first.
@@ -431,6 +480,17 @@ export class WebSession {
   }
 
   async action(message: SessionAction): Promise<ServerEvent | undefined> {
+    this.inFlightActions++;
+    this.syncIdleState();
+    try {
+      return await this.runAction(message);
+    } finally {
+      this.inFlightActions--;
+      this.syncIdleState();
+    }
+  }
+
+  private async runAction(message: SessionAction): Promise<ServerEvent | undefined> {
     if (message.type === "send") {
       const { clientId, images } = message;
       if (!clientId) throw new Error("A prompt request ID is required.");

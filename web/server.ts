@@ -15,6 +15,8 @@ interface Options {
   piPath?: string;
   lanHost?: string;
   allowedHosts?: string[];
+  idleTimeoutMs?: number;
+  scavengeIntervalMs?: number;
 }
 
 interface StartingWorker {
@@ -31,6 +33,8 @@ const THEME = Bun.file(new URL("./theme.css", import.meta.url));
 const SESSION_LIST_CSS = Bun.file(new URL("../vscode/src/webview/session-list.css", import.meta.url));
 const CHAT_CSS = Bun.file(new URL("../vscode/src/webview/styles.css", import.meta.url));
 const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
+const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;
 const LAN_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 32_000];
 const HEADERS = {
   "Cache-Control": "no-store",
@@ -147,8 +151,13 @@ export async function startWeb(options: Options) {
     }
   }
   const prototypeDirectory = options.stateDir ? resolve(options.stateDir) : undefined;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const scavengeIntervalMs = options.scavengeIntervalMs ?? DEFAULT_SCAVENGE_INTERVAL_MS;
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) throw new Error("Invalid idleTimeoutMs.");
+  if (!Number.isFinite(scavengeIntervalMs) || scavengeIntervalMs <= 0) throw new Error("Invalid scavengeIntervalMs.");
   const sessions = new Map<string, WebSession>();
   const starting = new Map<string, StartingWorker>();
+  const evicting = new Map<string, Promise<void>>();
   const listeners = new Set<() => void>();
   const catalogChanged = () => { for (const listen of listeners) listen(); };
   let closing: Promise<void> | undefined;
@@ -171,6 +180,8 @@ export async function startWeb(options: Options) {
     const worker: StartingWorker = {
       ready: Promise.resolve().then(async () => {
         try {
+          const closingPrevious = evicting.get(record.id);
+          if (closingPrevious) await closingPrevious;
           if (previous) {
             if (sessions.get(record.id) === previous) sessions.delete(record.id);
             await previous.close();
@@ -341,6 +352,25 @@ export async function startWeb(options: Options) {
       }
     }
   }
+  const evictSession = (id: string, session: WebSession): void => {
+    if (closing || starting.has(id) || sessions.get(id) !== session) return;
+    sessions.delete(id);
+    catalogChanged();
+    const cleanup = session.close().catch(() => {}).finally(() => {
+      if (evicting.get(id) === cleanup) evicting.delete(id);
+      catalogChanged();
+    });
+    evicting.set(id, cleanup);
+  };
+  const scavenge = () => {
+    if (closing || idleTimeoutMs <= 0) return;
+    const now = Date.now();
+    for (const [id, session] of sessions) {
+      if (starting.has(id) || evicting.has(id)) continue;
+      if (session.idleDurationMs(now) >= idleTimeoutMs) evictSession(id, session);
+    }
+  };
+  const scavenger = idleTimeoutMs > 0 ? setInterval(scavenge, scavengeIntervalMs) : undefined;
   if (lanHost) bindLan(lanHost);
   return {
     url: server.url,
@@ -348,12 +378,14 @@ export async function startWeb(options: Options) {
     close() {
       return closing ??= Promise.resolve().then(async () => {
         clearTimeout(lanRetry);
+        clearInterval(scavenger);
         for (const dispose of streams) dispose();
         await Promise.all([
           server.stop(true),
           lan?.stop(true),
           Promise.allSettled([
             ...[...sessions].filter(([id]) => !starting.has(id)).map(([, session]) => session.close()),
+            ...evicting.values(),
             ...[...starting.values()].map(async (worker) => {
               try { await worker.stop?.(); }
               finally { await worker.ready; }
@@ -374,9 +406,15 @@ if (import.meta.main) {
     port = Number(rawPort);
     if (port < 1 || port > 65535) throw new Error("Invalid PI_DOOR_WEB_PORT.");
   }
+  const rawIdleMinutes = process.env.PI_DOOR_WEB_IDLE_MINUTES?.trim();
+  let idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
+  if (rawIdleMinutes) {
+    if (!/^\d+$/.test(rawIdleMinutes)) throw new Error("Invalid PI_DOOR_WEB_IDLE_MINUTES.");
+    idleTimeoutMs = Number(rawIdleMinutes) * 60_000;
+  }
   const allowedHosts = process.env.PI_DOOR_WEB_ALLOWED_HOSTS?.split(",").map((entry) => entry.trim()).filter(Boolean);
   const service = await startWeb({
-    stateDir, port, piPath: process.env.PI_DOOR_WEB_PI, lanHost: process.env.PI_DOOR_WEB_LAN_HOST, allowedHosts,
+    stateDir, port, piPath: process.env.PI_DOOR_WEB_PI, lanHost: process.env.PI_DOOR_WEB_LAN_HOST, allowedHosts, idleTimeoutMs,
   });
   console.log(`Pi Door Web is listening at ${service.url}`);
   if (service.lanUrl) console.log(`Pi Door Web is also listening at ${service.lanUrl}`);

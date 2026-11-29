@@ -35,7 +35,7 @@ Allow the port in the host firewall for the networks you use. LAN access uses pl
 
 ## Session lifetime and history
 
-Closing a page or an editor window detaches that client. The session process continues running with the service. Connecting again restores the transcript and the latest partial reply. A service restart interrupts current operations. Reopening a saved session starts a new Pi from its history file.
+Closing a page or an editor window detaches that client. The session process continues running with the service. Connecting again restores the transcript and the latest partial reply. A scavenger runs once a minute and stops detached sessions that have been idle for `PI_DOOR_WEB_IDLE_MINUTES` (default `10`; set `0` to disable) with no connected clients, active streaming/compaction, queued prompts, pending dialogs, running subagents, or background tasks/monitors. A service restart interrupts current operations. Reopening a saved session starts a new Pi from its history file.
 
 Pi writes new histories in its native session directory. The catalogue also opens histories from the previous web prototype at their existing paths. Saved histories from the standard Pi session directory are available in both clients. An empty new chat becomes persistent when Pi writes its first history file.
 
@@ -47,6 +47,7 @@ Pi writes new histories in its native session directory. The catalogue also open
 | `PI_DOOR_WEB_ALLOWED_HOSTS` | Optional comma-separated Host/Origin aliases accepted on the LAN listener (for example, a VPN NAT alias). |
 | `PI_DOOR_WEB_PI` | Optional explicit path to the Pi executable. |
 | `PI_DOOR_WEB_STATE_DIR` | Previous web prototype directory for reading existing histories. Defaults to `$XDG_STATE_HOME/pi-door-web` or `~/.local/state/pi-door-web`. |
+| `PI_DOOR_WEB_IDLE_MINUTES` | Minutes before the scavenger unloads a detached idle session process. Defaults to `10`; set `0` to disable. |
 
 ## Verification
 

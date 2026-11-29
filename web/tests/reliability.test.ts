@@ -130,6 +130,22 @@ async function setupAgentDir(temp: string, modelUrl: URL) {
     '    description: "Rename session via setTitle",',
     '    handler(_args, ctx) { ctx.ui.setTitle("Async Renamed Title"); },',
     '  });',
+    '  pi.registerCommand("fixture-pid", {',
+    '    description: "Record current Pi PID",',
+    '    handler(args) { writeFileSync(args.trim(), String(process.pid)); },',
+    '  });',
+    '  pi.registerCommand("fixture-bg", {',
+    '    description: "Toggle background status",',
+    '    handler(args, ctx) { ctx.ui.setStatus("background", args.trim() === "on" ? "bg: 1 running" : undefined); },',
+    '  });',
+    '  pi.registerCommand("fixture-subagent", {',
+    '    description: "Set subagents status",',
+    '    handler(args, ctx) {',
+    '      const status = args.trim();',
+    '      const items = status ? [{ ref: "sub-1", name: "worker", status, turns: 1, tokens: 0, startedAt: 1, activeMs: 1 }] : [];',
+    '      ctx.ui.setStatus("subagents_data", JSON.stringify(items));',
+    '    },',
+    '  });',
     '  pi.registerCommand("fixture-spawn", {',
     '    description: "Spawn a child sleep process and record PIDs",',
     '    handler(args) {',
@@ -330,3 +346,100 @@ test("allowedHosts accepts explicit LAN NAT alias Host/Origin while rejecting ot
     await app.close();
   }
 });
+
+test("idle scavenger evicts detached idle sessions while keeping subscribers, streaming, background tasks, and running subagents alive", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-rel-idle-"));
+  const workspace = join(temp, "fast");
+  const pidFile = join(temp, "pi.pid");
+  const model = mockModelServer();
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let stream: Awaited<ReturnType<typeof connect>> | undefined;
+  const sessionStatus = async (id: string) => {
+    const body = await (await fetch(new URL("api/sessions", app!.url))).json() as { sessions: Array<{ id: string; status: string }> };
+    return body.sessions.find((entry) => entry.id === id)?.status;
+  };
+  const waitForStatus = async (id: string, expected: string, timeoutMs = 4_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if ((await sessionStatus(id)) === expected) return;
+      await Bun.sleep(40);
+    }
+    expect(await sessionStatus(id)).toBe(expected);
+  };
+  try {
+    await mkdir(workspace, { recursive: true });
+    process.env.PI_CODING_AGENT_DIR = await setupAgentDir(temp, model.server.url);
+    app = await startWeb({ port: 0, idleTimeoutMs: 250, scavengeIntervalMs: 50 });
+    const created = await (await post(app.url, "api/sessions", { cwd: workspace })).json();
+    const action = `api/sessions/${created.id}/action`;
+
+    // 1. Connected subscriber keeps an idle session alive past idleTimeoutMs.
+    stream = await connect(app.url, created.id);
+    await stream.until((m) => m.type === "init");
+    expect((await post(app.url, action, { type: "send", message: "Remember me", clientId: "idle-seed" })).status).toBe(200);
+    await stream.until((m) => rpcEvent(m, "agent_settled"));
+    expect((await post(app.url, action, { type: "send", message: `/fixture-pid ${pidFile}`, clientId: "pid-1" })).status).toBe(200);
+    const pid1 = Number((await readFile(pidFile, "utf8")).trim());
+    expect(isAlive(pid1)).toBe(true);
+    await Bun.sleep(450);
+    expect(await sessionStatus(created.id)).toBe("idle");
+    expect(isAlive(pid1)).toBe(true);
+
+    // 2. Active background status prevents eviction even with 0 subscribers.
+    expect((await post(app.url, action, { type: "send", message: "/fixture-bg on", clientId: "bg-on" })).status).toBe(200);
+    await stream.close();
+    stream = undefined;
+    await Bun.sleep(450);
+    expect(await sessionStatus(created.id)).toBe("idle");
+    expect(isAlive(pid1)).toBe(true);
+
+    // 3. Clearing background status but having a running subagent still prevents eviction.
+    expect((await post(app.url, action, { type: "send", message: "/fixture-subagent running", clientId: "sub-run" })).status).toBe(200);
+    expect((await post(app.url, action, { type: "send", message: "/fixture-bg off", clientId: "bg-off" })).status).toBe(200);
+    await Bun.sleep(450);
+    expect(await sessionStatus(created.id)).toBe("idle");
+    expect(isAlive(pid1)).toBe(true);
+
+    // 4. Streaming with 0 subscribers prevents eviction, then settles and evicts cleanly.
+    model.holdNext();
+    expect((await post(app.url, action, { type: "send", message: "/fixture-subagent idle", clientId: "sub-idle" })).status).toBe(200);
+    expect((await post(app.url, action, { type: "send", message: "Still working", clientId: "idle-stream" })).status).toBe(200);
+    await Bun.sleep(450);
+    expect(await sessionStatus(created.id)).toBe("running");
+    expect(isAlive(pid1)).toBe(true);
+    model.release();
+
+    // 5. After streaming settles with 0 subscribers, scavenger evicts the process to saved.
+    await waitForStatus(created.id, "saved");
+    const killDeadline = Date.now() + 3_000;
+    while (isAlive(pid1) && Date.now() < killDeadline) await Bun.sleep(40);
+    expect(isAlive(pid1)).toBe(false);
+
+    // 6. Reconnecting resumes history from JSONL on a fresh Pi process.
+    stream = await connect(app.url, created.id);
+    const resumed = await stream.until((m) => m.type === "init");
+    expect(resumed.type === "init" && resumed.messages.some((m) => m.role === "user")).toBe(true);
+    expect((await post(app.url, action, { type: "send", message: `/fixture-pid ${pidFile}`, clientId: "pid-2" })).status).toBe(200);
+    const pid2 = Number((await readFile(pidFile, "utf8")).trim());
+    expect(pid2).not.toBe(pid1);
+    expect(isAlive(pid2)).toBe(true);
+
+    // 7. CLI PI_DOOR_WEB_IDLE_MINUTES rejects invalid values.
+    const cli = Bun.spawn([process.execPath, "web/server.ts"], {
+      env: { ...process.env, PI_DOOR_WEB_IDLE_MINUTES: "abc" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await cli.exited).not.toBe(0);
+    expect(await new Response(cli.stderr).text()).toContain("Invalid PI_DOOR_WEB_IDLE_MINUTES.");
+  } finally {
+    model.release();
+    await stream?.close();
+    await app?.close();
+    await model.server.stop(true);
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 25_000);
