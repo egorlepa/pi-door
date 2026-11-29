@@ -2,12 +2,12 @@ import { getHostBridge } from "./host";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { McpAction, McpServerItem, PiModel, SessionStats, SubagentItem } from "../protocol";
-import { findMentionTrigger, findSkillTrigger } from "./autocomplete";
+import { findSkillTrigger } from "./autocomplete";
 import { AutocompletePopup, useComposerAutocomplete } from "./composer-autocomplete";
 import {
   canSubmit, formatCost, formatElapsed, formatTokens, getContextTone, shortModelName,
   type WebviewSessionState,
-} from "./session-state";
+} from "../../../shared/session-state";
 
 function SendIcon() {
   return (
@@ -475,7 +475,8 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
   const [isDragOver, setIsDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<Menu | null>(null);
   const [composing, setComposing] = useState(false);
-  const browser = document.documentElement.dataset.piDoorHost === "browser";
+  const browser = getHostBridge().kind === "browser";
+  const touch = browser && matchMedia("(pointer: coarse)").matches;
   const [compactPlaceholder, setCompactPlaceholder] = useState(() => browser && matchMedia("(max-width: 600px)").matches);
   useEffect(() => {
     if (!browser) return;
@@ -612,7 +613,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
 
   const updateAutocomplete = (el: HTMLTextAreaElement) => {
     if (openMenu && el.selectionStart === el.selectionEnd &&
-        ((skills.length > 0 && findSkillTrigger(el.value, el.selectionStart)) || findMentionTrigger(el.value, el.selectionStart))) {
+        skills.length > 0 && findSkillTrigger(el.value, el.selectionStart)) {
       closeMenu(false);
     }
     autocomplete.updatePosition(el);
@@ -634,10 +635,10 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
           ev.preventDefault();
           autocomplete.move(ev.key === "ArrowUp" ? -1 : 1);
           return;
-        case "Tab":
-          if (autocomplete.activeIndex < 0) return;
-          // Fall through to accept the active suggestion.
         case "Enter":
+          if (touch || ev.shiftKey) return;
+          // Fall through to accept the active suggestion.
+        case "Tab":
           ev.preventDefault();
           selectCompletion(autocomplete.activeIndex);
           return;
@@ -648,7 +649,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
           return;
       }
     }
-    if (ev.key === "Enter" && !ev.shiftKey) {
+    if (ev.key === "Enter" && !ev.shiftKey && !touch) {
       ev.preventDefault();
       onSubmit();
     } else if (ev.key === "Escape" && !ev.repeat && (isStreaming || isCompacting)) {
@@ -676,11 +677,12 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
     : mcpCounts["needs-auth"] > 0 || mcpCounts.starting > 0 ? "dot-warning"
     : mcpCounts.connected > 0 ? "dot-done" : "dot-idle";
 
+  const shortPlaceholder = compactPlaceholder || touch;
   const placeholder = isStreaming
-    ? (compactPlaceholder ? "Steer the current reply…" : "Type to steer (Enter) or Esc to stop...")
+    ? (shortPlaceholder ? "Steer the current reply…" : "Type to steer (Enter) or Esc to stop...")
     : isCompacting
-      ? (compactPlaceholder ? "Queue a message…" : "Compacting... Type to queue (Enter) or Esc to stop...")
-      : (compactPlaceholder ? "Message pi…" : "Message pi... (Enter to send, Shift+Enter for newline)");
+      ? (shortPlaceholder ? "Queue a message…" : "Compacting... Type to queue (Enter) or Esc to stop...")
+      : (shortPlaceholder ? "Message pi…" : "Message pi... (Enter to send, Shift+Enter for newline)");
 
   const aboveWidgets = widgets.filter((w) => w.placement !== "belowEditor");
   const belowWidgets = widgets.filter((w) => w.placement === "belowEditor");
@@ -698,8 +700,6 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
             <AutocompletePopup
               options={autocomplete.options}
               activeIndex={autocomplete.activeIndex}
-              label={autocomplete.label}
-              status={autocomplete.status}
               onActivate={autocomplete.setActive}
               onSelect={selectCompletion}
             />
@@ -747,6 +747,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
               class="prompt-input"
               rows={1}
               placeholder={placeholder}
+              enterkeyhint={touch ? "enter" : "send"}
               value={input}
               readOnly={Boolean(exited)}
               aria-label="Message pi"
@@ -1003,7 +1004,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
                 <button
                   type="button"
                   class="action-btn action-send"
-                  title="Send (Enter)"
+                  title={touch ? "Send" : "Send (Enter)"}
                   aria-label="Send"
                   disabled={!canSubmit(state)}
                   onClick={onSubmit}

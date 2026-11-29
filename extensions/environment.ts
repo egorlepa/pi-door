@@ -59,7 +59,11 @@ function formatShellInfo(shellPath: string | undefined, selectedTools: readonly 
   if (selectedTools.includes("powershell")) shells.push("PowerShell");
 
   const toolLabel = shells.join(", ") || "no shell tool selected";
-  const loginShell = process.env.SHELL ? path.basename(process.env.SHELL) : undefined;
+  let userShell = process.env.SHELL;
+  if (!userShell) {
+    try { userShell = os.userInfo().shell ?? undefined; } catch { /* ignore */ }
+  }
+  const loginShell = userShell ? path.basename(userShell) : undefined;
   if (loginShell && !shells.some((shell) => normalizeShellName(shell) === normalizeShellName(loginShell))) {
     return `${toolLabel} (login shell: ${loginShell})`;
   }
@@ -173,8 +177,7 @@ function buildEnvironmentSection(
   return lines.join("\n");
 }
 
-const VSCODE_SECTION = [
-  "You are running inside a VS Code extension.",
+const FILE_LINKS_SECTION = [
   "For workspace file, directory, and line references in prose, use Markdown links with workspace-relative paths instead of inline code:",
   "- File: [filename.ts](src/filename.ts)",
   "- Line or range: [filename.ts:42](src/filename.ts#L42), [filename.ts:42-51](src/filename.ts#L42-L51)",
@@ -202,8 +205,8 @@ export default function environmentExtension(pi: ExtensionAPI) {
       );
     }
     event.systemPromptOptions.sections.environment = cachedSection;
-    if (process.env.PI_CLIENT === "vscode" && !process.env.PI_AGENT_BUS_PARENT) {
-      event.systemPromptOptions.sections.vscode = VSCODE_SECTION;
+    if (ctx.mode === "rpc" && !process.env.PI_AGENT_BUS_PARENT) {
+      event.systemPromptOptions.sections.file_links = FILE_LINKS_SECTION;
     }
   });
 }

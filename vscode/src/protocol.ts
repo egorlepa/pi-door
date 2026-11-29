@@ -242,7 +242,14 @@ export interface SessionDialog {
 
 export type DialogResponse = { cancelled: true } | { confirmed: boolean } | { value: string };
 
-export type HostToWebviewMessage =
+export interface SessionMeta {
+  id: string;
+  cwd: string;
+  title: string;
+  sessionFile?: string;
+}
+
+export type SessionUiMessage =
   | {
       type: "init";
       state: RpcSessionState;
@@ -257,7 +264,6 @@ export type HostToWebviewMessage =
     }
   | { type: "queue_state"; items: QueuedPromptItem[] }
   | { type: "send_result"; clientId: string; ok: boolean; error?: string }
-  | { type: "copy_result"; requestId: string; ok: boolean }
   | { type: "rpc_event"; event: Record<string, unknown> }
   | { type: "state_update"; state: RpcSessionState; thinkingLevels?: string[] }
   | { type: "statuses"; statuses: ExtensionUiStatus[] }
@@ -265,29 +271,38 @@ export type HostToWebviewMessage =
   | { type: "subagents"; agents: SubagentItem[] }
   | { type: "mcp_servers"; servers: McpServerItem[] }
   | { type: "mcp_action_result"; serverName: string }
-  | { type: "file_search_results"; requestId: string; files: string[] }
   | { type: "stats_update"; stats: SessionStats }
-  | { type: "ui_dialog"; dialog: SessionDialog }
-  | { type: "ui_dialog_closed"; id: string }
-  | { type: "ui_notice"; level: "info" | "warning" | "error"; message: string }
   | { type: "set_editor_text"; text: string }
   | { type: "restore_draft"; text: string; images?: ImageContent[] }
-  | { type: "persist_meta"; sessionFile?: string; cwd: string; title: string; sessionId?: string }
   | { type: "error"; message: string }
   | { type: "process_exit"; code: number | null; signal: string | null };
 
-export type WebviewToHostMessage =
-  | { type: "ready" }
+export type ServerEvent =
+  | SessionUiMessage
+  | { type: "session_meta"; session: SessionMeta }
+  | { type: "ui_dialog"; dialog: SessionDialog }
+  | { type: "ui_dialog_closed"; id: string }
+  | { type: "ui_notice"; level: "info" | "warning" | "error"; message: string };
+
+export type HostToWebviewMessage =
+  | SessionUiMessage
+  | { type: "copy_result"; requestId: string; ok: boolean }
+  | { type: "persist_meta"; sessionFile?: string; cwd: string; title: string; sessionId?: string };
+
+export type SessionAction =
   | { type: "respond_dialog"; id: string; response: DialogResponse }
   | { type: "refresh_mcp" }
   | { type: "mcp_action"; action: McpAction; serverName: string }
-  | { type: "search_files"; query: string; requestId: string }
   | { type: "send"; message: string; images?: ImageContent[]; clientId?: string }
   | { type: "abort" }
   | { type: "set_model"; provider: string; modelId: string }
   | { type: "set_thinking_level"; level: string }
-  | { type: "cancel_steer"; id?: string; index?: number }
-  | { type: "compact" }
+  | { type: "cancel_steer"; id: string }
+  | { type: "compact" };
+
+export type WebviewToHostMessage =
+  | Exclude<SessionAction, { type: "respond_dialog" }>
+  | { type: "ready" }
   | { type: "copy_text"; text: string; requestId?: string }
   | { type: "save_markdown"; text: string }
   | { type: "open_file"; href: string };

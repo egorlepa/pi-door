@@ -1,8 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { SkillItem } from "../protocol";
-import { findMentionTrigger, findSkillTrigger, formatFileCompletion, insertCompletion, matchSkills } from "./autocomplete";
-import { getHostBridge } from "./host";
-import { randomClientId } from "./client-id";
+import { findSkillTrigger, insertCompletion, matchSkills } from "./autocomplete";
 
 const LIST_ID = "composer-suggestions";
 const optionId = (index: number) => `${LIST_ID}-${index}`;
@@ -16,48 +14,20 @@ interface Suggestion {
 export function useComposerAutocomplete(input: string, skills: SkillItem[], blocked: boolean) {
   const [position, setPosition] = useState<{ text: string; caret: number } | null>(null);
   const [active, setActive] = useState(0);
-  const [fileResults, setFileResults] = useState<{ query: string; files: string[] } | null>(null);
-  const skillTrigger = !blocked && skills.length > 0 && position?.text === input
+  const trigger = !blocked && skills.length > 0 && position?.text === input
     ? findSkillTrigger(input, position.caret)
     : null;
-  const fileTrigger = !blocked && !skillTrigger && position?.text === input
-    ? findMentionTrigger(input, position.caret)
-    : null;
-  const fileQuery = fileTrigger?.query;
-  const skillQuery = skillTrigger?.query;
-  const skillOptions = useMemo(() => skillQuery === undefined ? [] : matchSkills(skills, skillQuery).map((skill) => ({
+  const query = trigger?.query;
+  const options = useMemo(() => query === undefined ? [] : matchSkills(skills, query).map((skill) => ({
     label: `/${skill.name}`,
     value: `/${skill.command}`,
     description: skill.description,
-  })), [skills, skillQuery]);
-  const fileOptions = useMemo(() => fileQuery === undefined || fileResults?.query !== fileQuery ? [] : fileResults.files.map((file) => ({
-    label: file,
-    value: formatFileCompletion(file),
-  })), [fileResults, fileQuery]);
-  const trigger = skillTrigger ?? fileTrigger;
-  const options = skillTrigger ? skillOptions : fileOptions;
+  })), [skills, query]);
   const activeIndex = Math.min(active, options.length - 1);
-  const open = !!fileTrigger || skillOptions.length > 0;
-
-  useLayoutEffect(() => {
-    if (fileQuery === undefined) return;
-    const bridge = getHostBridge();
-    const requestId = randomClientId();
-    const unsubscribe = bridge.onMessage((msg) => {
-      if (msg.type === "file_search_results" && msg.requestId === requestId) {
-        setFileResults({ query: fileQuery, files: msg.files });
-      }
-    });
-    const timer = setTimeout(() => bridge.send({ type: "search_files", query: fileQuery, requestId }), 70);
-    return () => {
-      clearTimeout(timer);
-      unsubscribe();
-    };
-  }, [fileQuery]);
+  const open = options.length > 0;
 
   const close = () => {
     setPosition(null);
-    setFileResults(null);
     setActive(0);
   };
   const updatePosition = (el: HTMLTextAreaElement) => {
@@ -85,19 +55,13 @@ export function useComposerAutocomplete(input: string, skills: SkillItem[], bloc
     open,
     listId: open ? LIST_ID : undefined,
     activeId: open && activeIndex >= 0 ? optionId(activeIndex) : undefined,
-    label: skillTrigger ? "Skills" : "Workspace files",
-    status: fileTrigger && options.length === 0
-      ? fileResults?.query === fileQuery ? "No matching files" : "Searching files..."
-      : undefined,
     options, activeIndex, setActive, close, updatePosition, move, select,
   };
 }
 
-export function AutocompletePopup({ options, activeIndex, label, status, onActivate, onSelect }: {
+export function AutocompletePopup({ options, activeIndex, onActivate, onSelect }: {
   options: Suggestion[];
   activeIndex: number;
-  label: string;
-  status?: string;
   onActivate: (index: number) => void;
   onSelect: (index: number) => void;
 }) {
@@ -108,7 +72,7 @@ export function AutocompletePopup({ options, activeIndex, label, status, onActiv
 
   return (
     <div class="popover-menu composer-autocomplete">
-      <div class="autocomplete-list" id={LIST_ID} role="listbox" aria-label={label}>
+      <div class="autocomplete-list" id={LIST_ID} role="listbox" aria-label="Skills">
         {options.map(({ label, value, description }, index) => (
           <div
             key={value}
@@ -129,7 +93,6 @@ export function AutocompletePopup({ options, activeIndex, label, status, onActiv
           </div>
         ))}
       </div>
-      {status && <div class="autocomplete-status" role="status">{status}</div>}
     </div>
   );
 }

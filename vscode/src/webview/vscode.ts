@@ -10,6 +10,7 @@ const root = document.getElementById("app");
 if (root) {
   const api = acquireVsCodeApi();
   mountChat(root, {
+    kind: "vscode",
     send: (message) => api.postMessage(message),
     setState: (state) => api.setState(state),
     onMessage(handler) {

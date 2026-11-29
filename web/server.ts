@@ -4,16 +4,21 @@ import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ImageContent, WebviewToHostMessage } from "../vscode/src/protocol";
+import type { ImageContent, SessionAction } from "../vscode/src/protocol";
 import { listSavedSessions } from "./catalog";
 import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "./client";
 import { WebSession } from "./session";
 
 interface Options {
-  stateDir: string;
+  stateDir?: string;
   port?: number;
   piPath?: string;
   lanHost?: string;
+}
+
+interface StartingWorker {
+  ready: Promise<WebSession>;
+  stop?: () => Promise<void>;
 }
 
 class RequestError extends Error {
@@ -25,6 +30,7 @@ const THEME = Bun.file(new URL("./theme.css", import.meta.url));
 const SESSION_LIST_CSS = Bun.file(new URL("../vscode/src/webview/session-list.css", import.meta.url));
 const CHAT_CSS = Bun.file(new URL("../vscode/src/webview/styles.css", import.meta.url));
 const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
+const LAN_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 32_000];
 const HEADERS = {
   "Cache-Control": "no-store",
   "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
@@ -85,7 +91,7 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
-function validateAction(body: Record<string, unknown>): WebviewToHostMessage {
+function validateAction(body: Record<string, unknown>): SessionAction {
   const string = (key: string, max = 1024): string => {
     const value = body[key];
     if (typeof value !== "string" || value.length > max) throw new RequestError(`Invalid ${key}.`);
@@ -108,7 +114,6 @@ function validateAction(body: Record<string, unknown>): WebviewToHostMessage {
     }
     case "set_model": return { type: body.type, provider: string("provider"), modelId: string("modelId") };
     case "set_thinking_level": return { type: body.type, level: string("level", 100) };
-    case "search_files": return { type: body.type, requestId: string("requestId", 100), query: string("query") };
     case "cancel_steer": return { type: body.type, id: string("id", 100) };
     case "mcp_action": {
       if (body.action !== "login" && body.action !== "reconnect") throw new RequestError("Unknown MCP action.");
@@ -128,14 +133,21 @@ function validateAction(body: Record<string, unknown>): WebviewToHostMessage {
 }
 
 export async function startWeb(options: Options) {
-  const { lanHost } = options;
-  if (lanHost !== undefined && (!isIPv4(lanHost) || lanHost === "0.0.0.0" || lanHost.startsWith("127."))) {
+  const port = options.port ?? 3737;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid PI_DOOR_WEB_PORT.");
+  const lanHost = options.lanHost?.trim();
+  if (lanHost && (!isIPv4(lanHost) || lanHost === "0.0.0.0" || lanHost.startsWith("127."))) {
     throw new Error("PI_DOOR_WEB_LAN_HOST must be a specific non-loopback IPv4 address.");
   }
-  const prototypeDirectory = resolve(options.stateDir);
-  const processes = new Map<string, Promise<WebSession>>();
+  const prototypeDirectory = options.stateDir ? resolve(options.stateDir) : undefined;
+  const sessions = new Map<string, WebSession>();
+  const starting = new Map<string, StartingWorker>();
   const listeners = new Set<() => void>();
   const catalogChanged = () => { for (const listen of listeners) listen(); };
+  let closing: Promise<void> | undefined;
+  const ensureOpen = () => {
+    if (closing) throw new RequestError("The service is shutting down.", 503);
+  };
 
   const bundle = await Bun.build({ entrypoints: [fileURLToPath(new URL("./browser.ts", import.meta.url))], target: "browser" });
   if (!bundle.success || !bundle.outputs[0]) throw new Error(bundle.logs.map(String).join("\n") || "Browser build failed.");
@@ -143,40 +155,48 @@ export async function startWeb(options: Options) {
   const html = await HTML.text();
 
   const open = async (record: SessionRecord, resumeStopped = false): Promise<WebSession> => {
-    const existing = processes.get(record.id);
-    if (existing) {
-      const session = await existing;
-      if (!resumeStopped || !session.stopped) return session;
-      if (processes.get(record.id) !== existing) return open(record, resumeStopped);
-      processes.delete(record.id);
-      record = session.summary();
-    }
-    const start = (async () => {
-      const cwd = await canonicalDirectory(record.cwd);
-      const canResume = record.sessionFile && (await stat(record.sessionFile).catch(() => undefined))?.isFile();
-      const sessionArgs = canResume ? ["--session", record.sessionFile!] : ["--session-id", record.id];
-      const session = new WebSession({ ...record, cwd }, sessionArgs, options.piPath, catalogChanged);
-      try {
-        await session.ready;
-        return session;
-      } catch (error) {
-        await session.close();
-        throw error;
-      }
-    })();
-    processes.set(record.id, start);
-    void start.then(catalogChanged, () => {
-      if (processes.get(record.id) === start) processes.delete(record.id);
-      catalogChanged();
-    });
-    return start;
+    ensureOpen();
+    const pending = starting.get(record.id);
+    if (pending) return pending.ready;
+    const previous = sessions.get(record.id);
+    if (previous && (!resumeStopped || !previous.stopped)) return previous;
+    record = previous?.summary() ?? record;
+    const worker: StartingWorker = {
+      ready: Promise.resolve().then(async () => {
+        try {
+          if (previous) {
+            if (sessions.get(record.id) === previous) sessions.delete(record.id);
+            await previous.close();
+          }
+          const cwd = await canonicalDirectory(record.cwd);
+          const sessionFile = record.sessionFile;
+          const canResume = sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile();
+          const sessionArgs = canResume ? ["--session", sessionFile] : ["--session-id", record.id];
+          ensureOpen();
+          const session = new WebSession({ ...record, cwd }, sessionArgs, options.piPath, catalogChanged);
+          let stopped: Promise<void> | undefined;
+          worker.stop = () => stopped ??= session.close();
+          await session.ready;
+          ensureOpen();
+          sessions.set(record.id, session);
+          return session;
+        } catch (error) {
+          await worker.stop?.();
+          throw error;
+        } finally {
+          starting.delete(record.id);
+          catalogChanged();
+        }
+      }),
+    };
+    starting.set(record.id, worker);
+    return worker.ready;
   };
 
   let listing: Promise<SessionSummary[]> | undefined;
   const listSessions = (): Promise<SessionSummary[]> => listing ??= (async () => {
     const saved = await listSavedSessions(prototypeDirectory);
-    const live = await Promise.all([...processes.values()].map((start) => start.catch(() => undefined)));
-    for (const session of live) if (session) saved.set(session.record.id, session.summary());
+    for (const [id, session] of sessions) saved.set(id, session.summary());
     return [...saved.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   })().finally(() => { listing = undefined; });
 
@@ -190,6 +210,7 @@ export async function startWeb(options: Options) {
   const streams = new Set<() => void>();
   const encoder = new TextEncoder();
   function events(request: Request, subscribe: (push: (data: unknown) => void) => () => void): Response {
+    ensureOpen();
     let cleanup: () => void;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -270,7 +291,7 @@ export async function startWeb(options: Options) {
       const match = /^\/api\/sessions\/([^/]+)\/(events|action)$/.exec(path);
       const id = match?.[1];
       if (!match || !isSessionId(id)) return json({ error: "Session or route not found." }, 404);
-      const record = (await processes.get(id)?.catch(() => undefined))?.summary()
+      const record = ((await starting.get(id)?.ready.catch(() => undefined)) ?? sessions.get(id))?.summary()
         ?? (await listSessions()).find((session) => session.id === id);
       if (!record) return json({ error: "Session or route not found." }, 404);
       if (request.method === "GET" && match[2] === "events") {
@@ -289,30 +310,60 @@ export async function startWeb(options: Options) {
     }
   };
   const settings = { idleTimeout: 120, maxRequestBodySize: MAX_REQUEST_BYTES, fetch };
-  const server = Bun.serve({ ...settings, hostname: "127.0.0.1", port: options.port ?? 3737 });
+  const server = Bun.serve({ ...settings, hostname: "127.0.0.1", port });
   let lan: Bun.Server<undefined> | undefined;
-  try {
-    if (lanHost) lan = Bun.serve({ ...settings, hostname: lanHost, port: server.port });
-  } catch (error) {
-    await server.stop(true);
-    throw error;
+  let lanRetry: ReturnType<typeof setTimeout> | undefined;
+  function bindLan(hostname: string, attempt = 0): void {
+    try {
+      lan = Bun.serve({ ...settings, hostname, port: server.port });
+      if (attempt) console.log(`Pi Door Web is also listening at ${lan.url}`);
+    } catch (error) {
+      const delay = LAN_RETRY_DELAYS_MS[attempt];
+      const retry = (error as NodeJS.ErrnoException).code === "EADDRNOTAVAIL" && delay !== undefined;
+      if (attempt === 0 || !retry) {
+        console.warn(`Could not listen on ${hostname}:${server.port}: ${error}${retry ? " Retrying." : ""}`);
+      }
+      if (retry) {
+        lanRetry = setTimeout(() => {
+          lanRetry = undefined;
+          if (!closing) bindLan(hostname, attempt + 1);
+        }, delay);
+      }
+    }
   }
+  if (lanHost) bindLan(lanHost);
   return {
     url: server.url,
-    lanUrl: lan?.url,
-    async close() {
-      for (const dispose of streams) dispose();
-      const stopped = Promise.all([server.stop(true), lan?.stop(true)]);
-      await Promise.allSettled([...processes.values()].map(async (start) => (await start).close()));
-      await stopped;
+    get lanUrl() { return lan?.url; },
+    close() {
+      return closing ??= Promise.resolve().then(async () => {
+        clearTimeout(lanRetry);
+        for (const dispose of streams) dispose();
+        await Promise.all([
+          server.stop(true),
+          lan?.stop(true),
+          Promise.allSettled([
+            ...[...sessions].filter(([id]) => !starting.has(id)).map(([, session]) => session.close()),
+            ...[...starting.values()].map(async (worker) => {
+              try { await worker.stop?.(); }
+              finally { await worker.ready; }
+            }),
+          ]),
+        ]);
+      });
     },
   };
 }
 
 if (import.meta.main) {
   const stateDir = process.env.PI_DOOR_WEB_STATE_DIR || join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi-door-web");
-  const port = Number(process.env.PI_DOOR_WEB_PORT ?? "3737");
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid PI_DOOR_WEB_PORT.");
+  const rawPort = process.env.PI_DOOR_WEB_PORT?.trim();
+  let port = 3737;
+  if (rawPort) {
+    if (!/^\d+$/.test(rawPort)) throw new Error("Invalid PI_DOOR_WEB_PORT.");
+    port = Number(rawPort);
+    if (port < 1 || port > 65535) throw new Error("Invalid PI_DOOR_WEB_PORT.");
+  }
   const service = await startWeb({
     stateDir, port, piPath: process.env.PI_DOOR_WEB_PI, lanHost: process.env.PI_DOOR_WEB_LAN_HOST,
   });

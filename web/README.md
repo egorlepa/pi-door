@@ -15,7 +15,7 @@ Open `http://127.0.0.1:3737` on the host. In the browser, use **Open folder** to
 
 ## Start automatically on Linux
 
-Use the included [systemd user unit](pi-door-web.service) to keep the server independent of the editor. From the repository root, create the local configuration and link the unit once.
+Use the included [systemd user unit](pi-door-web.service) to keep the server independent of the editor. Run `bun install --cwd vscode --frozen-lockfile` once so the service can bundle the browser UI. From the repository root, create the local configuration and link the unit once.
 
 ```sh
 mkdir -p ~/.config/pi-door-web ~/.config/systemd/user
@@ -25,7 +25,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now pi-door-web.service
 ```
 
-Use `journalctl --user -u pi-door-web.service` for service diagnostics. If Bun is outside the service's `PATH`, set it explicitly in a local systemd override.
+Use `journalctl --user -u pi-door-web.service` for service diagnostics. If Bun or Node.js (used by `pi`) is outside the service's `PATH`, set `PATH` explicitly in a local systemd override.
 
 ## Access on a trusted LAN
 
@@ -41,7 +41,8 @@ Pi writes new histories in its native session directory. The catalogue also open
 
 | Environment variable | Purpose |
 | --- | --- |
-| `PI_DOOR_WEB_PORT` | HTTP port. Defaults to `3737`. Set `piDoor.webServicePort` to match in VS Code. |
+| `PI_DOOR_WEB_ROOT` | Repository root used by `pi-door-web.service` to run `web/server.ts`. |
+| `PI_DOOR_WEB_PORT` | HTTP port (`1`-`65535`). Defaults to `3737`. Set `piDoor.webServicePort` to match in VS Code. |
 | `PI_DOOR_WEB_LAN_HOST` | Optional additional listener on a specific LAN IPv4 address. |
 | `PI_DOOR_WEB_PI` | Optional explicit path to the Pi executable. |
 | `PI_DOOR_WEB_STATE_DIR` | Previous web prototype directory for reading existing histories. Defaults to `$XDG_STATE_HOME/pi-door-web` or `~/.local/state/pi-door-web`. |

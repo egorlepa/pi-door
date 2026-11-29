@@ -1,5 +1,5 @@
 import { getHostBridge } from "./host";
-import { randomClientId } from "./client-id";
+import { randomClientId } from "../../../shared/client-id";
 import type { ComponentChildren, RefObject } from "preact";
 import { memo } from "preact/compat";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
@@ -13,7 +13,7 @@ import { CloseIcon, PreviewableImage, type OpenImagePreview } from "./composer";
 import {
   extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel,
   summarizeCustomEvent, summarizeToolArgs, type ToolRuns, type WebviewSessionState,
-} from "./session-state";
+} from "../../../shared/session-state";
 
 function escapeHtml(raw: string): string {
   return raw

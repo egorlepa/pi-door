@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import type { SessionSummary } from "../../web/client";
@@ -57,7 +58,12 @@ export class SessionsWebviewProvider implements vscode.WebviewViewProvider {
 
   render(): void {
     if (!this.view) return;
-    const cwd = this.getCwd();
+    const rawCwd = this.getCwd();
+    let cwd = rawCwd;
+    if (rawCwd) {
+      try { cwd = fs.realpathSync(rawCwd); }
+      catch { cwd = path.resolve(rawCwd); }
+    }
     const items = [...this.sessions.values()].filter((session) => {
       if (!cwd) return true;
       const relative = path.relative(cwd, session.cwd);

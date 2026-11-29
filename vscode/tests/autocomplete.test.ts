@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { findMentionTrigger, findSkillTrigger, formatFileCompletion, insertCompletion, matchSkills } from "../src/webview/autocomplete";
+import { findSkillTrigger, insertCompletion, matchSkills } from "../src/webview/autocomplete";
 
 test("recognizes skills only at the leading token up to the caret", () => {
   expect(findSkillTrigger("/", 1)).toEqual({ query: "", start: 0, end: 1 });
@@ -16,22 +16,8 @@ test("ranks skill prefixes before substrings across names and commands", () => {
   expect(matchSkills(skills, "skill:gr").map(({ name }) => name)).toEqual(["grilling"]);
 });
 
-test("recognizes a file mention after whitespace while ignoring emails and completed tokens", () => {
-  expect(findMentionTrigger("@", 1)).toEqual({ query: "", start: 0, end: 1 });
-  expect(findMentionTrigger("check\n@src/p next", 12)).toEqual({ query: "src/p", start: 6, end: 12 });
-  expect(findMentionTrigger("me@example", 10)).toBeNull();
-  expect(findMentionTrigger("@file ", 6)).toBeNull();
-  expect(findMentionTrigger("text@@file", 10)).toBeNull();
-});
-
-test("quotes paths with spaces and preserves all content after the mention caret", () => {
-  const text = "Review @my-old suffix";
-  const trigger = findMentionTrigger(text, 10)!;
-  expect(insertCompletion(text, trigger, formatFileCompletion("src/my file.ts"))).toEqual({
-    text: 'Review "src/my file.ts" -old suffix', caret: 24,
-  });
-  expect(formatFileCompletion("src/file.ts")).toBe("src/file.ts");
-  expect(insertCompletion("/dialectic", findSkillTrigger("/dialectic", 4)!, "/skill:dialectic")).toEqual({
-    text: "/skill:dialectic ", caret: 17,
+test("replaces the skill token and preserves its arguments", () => {
+  expect(insertCompletion("/dialectic argument", findSkillTrigger("/dialectic argument", 4)!, "/skill:dialectic")).toEqual({
+    text: "/skill:dialectic  argument", caret: 17,
   });
 });

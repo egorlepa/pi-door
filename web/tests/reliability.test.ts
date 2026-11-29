@@ -1,0 +1,303 @@
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ServerEvent } from "../../vscode/src/protocol";
+import { startWeb } from "../server";
+
+function mockModelServer() {
+  let requests = 0;
+  let hold: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  let failNextStatus: number | undefined;
+  const bodies: Array<Record<string, unknown>> = [];
+  const encoder = new TextEncoder();
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (!new URL(request.url).pathname.endsWith("/chat/completions")) return new Response(null, { status: 404 });
+      const body = (await request.json()) as Record<string, unknown>;
+      bodies.push(body);
+      const number = ++requests;
+      const failStatus = failNextStatus;
+      failNextStatus = undefined;
+      if (failStatus) {
+        if (hold) await hold.promise;
+        return Response.json({ error: { message: `Forced failure ${failStatus}` } }, { status: failStatus });
+      }
+      const gate = hold;
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const chunk = (delta: object, finish_reason: string | null = null) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+            id: `rel-${number}`, object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason }],
+          })}\n\n`));
+          chunk({ role: "assistant" });
+          chunk({ content: `Reply ${number}.` });
+          if (gate) await gate.promise;
+          chunk({ content: " Done." });
+          chunk({}, "stop");
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      }), { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+
+  return {
+    server,
+    get requests() { return requests; },
+    bodies,
+    holdNext() { hold = Promise.withResolvers<void>(); },
+    release() { hold?.resolve(); hold = undefined; },
+    failNext(status = 400) { failNextStatus = status; },
+  };
+}
+
+const post = (url: URL, path: string, body: object) => fetch(new URL(path, url), {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+});
+
+async function connect(url: URL, id: string) {
+  const response = await fetch(new URL(`api/sessions/${id}/events`, url));
+  expect(response.status).toBe(200);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  return {
+    async until(match: (message: ServerEvent) => boolean, timeoutMs = 9_000) {
+      const timeout = setTimeout(() => void reader.cancel(), timeoutMs);
+      try {
+        for (;;) {
+          const end = buffer.indexOf("\n\n");
+          if (end >= 0) {
+            const frame = buffer.slice(0, end);
+            buffer = buffer.slice(end + 2);
+            if (!frame.startsWith("data: ")) continue;
+            const message = JSON.parse(frame.slice(6)) as ServerEvent;
+            if (match(message)) return message;
+            continue;
+          }
+          const next = await reader.read();
+          if (next.done) throw new Error("Stream ended before the expected event arrived.");
+          buffer += decoder.decode(next.value, { stream: true });
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+    close: () => reader.cancel(),
+  };
+}
+
+const rpcEvent = (message: ServerEvent, type: string) => message.type === "rpc_event" && message.event.type === type;
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function setupAgentDir(temp: string, modelUrl: URL) {
+  const config = join(temp, "agent");
+  await mkdir(join(config, "extensions"), { recursive: true });
+  await writeFile(join(config, "models.json"), JSON.stringify({
+    providers: {
+      fixture: {
+        baseUrl: new URL("/v1", modelUrl).href,
+        api: "openai-completions",
+        apiKey: "fixture-token",
+        models: [{ id: "fixture", name: "Fixture", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 65536, maxTokens: 512 }],
+      },
+    },
+  }));
+  await writeFile(join(config, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "fixture", defaultThinkingLevel: "off", compaction: { enabled: false, keepRecentTokens: 1 } }));
+  await writeFile(join(config, "extensions", "fixture.ts"), [
+    'import { spawn } from "node:child_process";',
+    'import { writeFileSync } from "node:fs";',
+    'export default function(pi) {',
+    '  pi.on("session_start", async (_event, ctx) => {',
+    '    if (ctx.cwd.endsWith("/slow")) await new Promise((resolve) => setTimeout(resolve, 1500));',
+    '  });',
+    '  pi.registerCommand("fixture-confirm", {',
+    '    description: "Open a confirmation dialog",',
+    '    async handler(_args, ctx) { await ctx.ui.confirm("Confirm?", "Blocking dialog"); },',
+    '  });',
+    '  pi.registerCommand("fixture-rename", {',
+    '    description: "Rename session via setTitle",',
+    '    handler(_args, ctx) { ctx.ui.setTitle("Async Renamed Title"); },',
+    '  });',
+    '  pi.registerCommand("fixture-spawn", {',
+    '    description: "Spawn a child sleep process and record PIDs",',
+    '    handler(args) {',
+    '      const child = spawn("sleep", ["30"], { stdio: "ignore" });',
+    '      writeFileSync(args.trim(), JSON.stringify({ piPid: process.pid, childPid: child.pid }));',
+    '    },',
+    '  });',
+    '}',
+  ].join("\n"));
+  return config;
+}
+
+test("session actions: abort unblocks dialog, session_meta updates live, failed compaction discards queue, thinking persists", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-rel-actions-"));
+  const workspace = join(temp, "fast");
+  const model = mockModelServer();
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let streamA: Awaited<ReturnType<typeof connect>> | undefined;
+  let streamB: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    await mkdir(workspace, { recursive: true });
+    process.env.PI_CODING_AGENT_DIR = await setupAgentDir(temp, model.server.url);
+    app = await startWeb({ port: 0 });
+    const created = await (await post(app.url, "api/sessions", { cwd: workspace })).json();
+    const action = `api/sessions/${created.id}/action`;
+
+    streamA = await connect(app.url, created.id);
+    await streamA.until((m) => m.type === "init");
+    const initialMeta = await streamA.until((m) => m.type === "session_meta");
+    expect(initialMeta.type === "session_meta" && initialMeta.session.id).toBe(created.id);
+
+    // 1. Abort unblocks a slash command holding mutation lock on a pending dialog.
+    const dialogCmd = post(app.url, action, { type: "send", message: "/fixture-confirm", clientId: "dlg-1" });
+    await streamA.until((m) => m.type === "ui_dialog");
+    const abortStarted = Date.now();
+    const [abortRes, closed, cmdRes] = await Promise.all([
+      post(app.url, action, { type: "abort" }),
+      streamA.until((m) => m.type === "ui_dialog_closed"),
+      dialogCmd,
+    ]);
+    expect(abortRes.status).toBe(200);
+    expect(cmdRes.status).toBe(200);
+    expect(closed.type).toBe("ui_dialog_closed");
+    expect(Date.now() - abortStarted).toBeLessThan(3_000);
+
+    // 2. Async setTitle emits session_meta on the session SSE stream immediately.
+    expect((await post(app.url, action, { type: "send", message: "/fixture-rename", clientId: "ren-1" })).status).toBe(200);
+    const renamed = await streamA.until((m) => m.type === "session_meta" && m.session.title === "Async Renamed Title");
+    expect(renamed.type === "session_meta" && renamed.session.title).toBe("Async Renamed Title");
+
+    // 3. Thinking level change survives SSE reconnect snapshot.
+    expect((await post(app.url, action, { type: "set_thinking_level", level: "low" })).status).toBe(200);
+    streamB = await connect(app.url, created.id);
+    const initB = await streamB.until((m) => m.type === "init");
+    expect(initB.type === "init" && initB.state.thinkingLevel).toBe("low");
+    const metaB = await streamB.until((m) => m.type === "session_meta");
+    expect(metaB.type === "session_meta" && metaB.session.title).toBe("Async Renamed Title");
+    await streamB.close();
+    streamB = undefined;
+
+    // 4. Failed compaction discards compaction-queued prompt instead of flushing it to the model.
+    expect((await post(app.url, action, { type: "send", message: "Seed turn one " + "x".repeat(400), clientId: "seed-1" })).status).toBe(200);
+    await streamA.until((m) => rpcEvent(m, "agent_settled"));
+    expect((await post(app.url, action, { type: "send", message: "Seed turn two " + "y".repeat(400), clientId: "seed-2" })).status).toBe(200);
+    await streamA.until((m) => rpcEvent(m, "agent_settled"));
+    expect(model.requests).toBe(2);
+
+    model.holdNext();
+    model.failNext(400);
+    const compactReq = post(app.url, action, { type: "compact" });
+    await streamA.until((m) => rpcEvent(m, "compaction_start"));
+    expect((await post(app.url, action, { type: "send", message: "MUST_NOT_FLUSH", clientId: "cmp-1" })).status).toBe(200);
+    await streamA.until((m) => m.type === "queue_state" && m.items.some((i) => i.text === "MUST_NOT_FLUSH"));
+    model.release();
+    await compactReq;
+    await streamA.until((m) => rpcEvent(m, "compaction_end"));
+    await Bun.sleep(250);
+    expect(JSON.stringify(model.bodies)).not.toContain("MUST_NOT_FLUSH");
+  } finally {
+    model.release();
+    await streamA?.close();
+    await streamB?.close();
+    await app?.close();
+    await model.server.stop(true);
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 25_000);
+
+test("service lifecycle: slow worker does not block catalogue, resume reaps crashed children, LAN failure preserves loopback", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-rel-svc-"));
+  const fastDir = join(temp, "fast");
+  const slowDir = join(temp, "slow");
+  const pidFile = join(temp, "pids.json");
+  const model = mockModelServer();
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let stream: Awaited<ReturnType<typeof connect>> | undefined;
+  let childPid: number | undefined;
+  try {
+    await mkdir(fastDir, { recursive: true });
+    await mkdir(slowDir, { recursive: true });
+    process.env.PI_CODING_AGENT_DIR = await setupAgentDir(temp, model.server.url);
+
+    // 1. Unavailable LAN IP keeps loopback alive.
+    app = await startWeb({ port: 0, lanHost: "192.0.2.1" });
+    expect(app.lanUrl).toBeUndefined();
+    expect((await fetch(new URL("api/sessions", app.url))).status).toBe(200);
+
+    // Create and save a session in fastDir.
+    const fast = await (await post(app.url, "api/sessions", { cwd: fastDir })).json();
+    const fastAction = `api/sessions/${fast.id}/action`;
+    stream = await connect(app.url, fast.id);
+    await stream.until((m) => m.type === "init");
+    expect((await post(app.url, fastAction, { type: "send", message: "Save history", clientId: "save-1" })).status).toBe(200);
+    await stream.until((m) => rpcEvent(m, "agent_settled"));
+
+    // 2. Crashed worker child process group is reaped when session resumes.
+    expect((await post(app.url, fastAction, { type: "send", message: `/fixture-spawn ${pidFile}`, clientId: "spawn-1" })).status).toBe(200);
+    const { piPid, childPid: spawnedChild } = JSON.parse(await readFile(pidFile, "utf8")) as { piPid: number; childPid: number };
+    childPid = spawnedChild;
+    expect(isAlive(childPid)).toBe(true);
+    process.kill(piPid, "SIGKILL");
+    await stream.until((m) => m.type === "process_exit");
+    await stream.close();
+    stream = undefined;
+    expect(isAlive(childPid)).toBe(true);
+
+    stream = await connect(app.url, fast.id);
+    await stream.until((m) => m.type === "init");
+    expect(isAlive(childPid)).toBe(false);
+    await stream.close();
+    stream = undefined;
+
+    // 3. Restart service so fast is saved-only, then start slowDir worker (1500ms delay) and verify catalogue + fastDir are unblocked.
+    await app.close();
+    app = await startWeb({ port: 0 });
+    const slowCreate = post(app.url, "api/sessions", { cwd: slowDir });
+    await Bun.sleep(100);
+    const t0 = Date.now();
+    const listRes = await fetch(new URL("api/sessions", app.url));
+    const listMs = Date.now() - t0;
+    expect(listRes.status).toBe(200);
+    expect(listMs).toBeLessThan(900);
+    const slowRes = await slowCreate;
+    expect(slowRes.status).toBe(201);
+
+    // 4. CLI port=0 validation rejects ephemeral port in standalone CLI mode.
+    const cli = Bun.spawn([process.execPath, "web/server.ts"], {
+      env: { ...process.env, PI_DOOR_WEB_PORT: "0" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const code = await cli.exited;
+    const stderr = await new Response(cli.stderr).text();
+    expect(code).not.toBe(0);
+    expect(stderr).toContain("Invalid PI_DOOR_WEB_PORT.");
+  } finally {
+    if (childPid && isAlive(childPid)) {
+      try { process.kill(childPid, "SIGKILL"); } catch {}
+    }
+    await stream?.close();
+    await app?.close();
+    await model.server.stop(true);
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 25_000);

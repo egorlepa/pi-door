@@ -1214,12 +1214,6 @@ button.popover-item:hover,
   color: var(--vscode-descriptionForeground);
 }
 
-.autocomplete-status {
-  padding: 5px 8px;
-  color: var(--vscode-descriptionForeground);
-  font-size: 0.88em;
-}
-
 .status-pill {
   font-size: 0.82em;
   padding: 2px 8px;

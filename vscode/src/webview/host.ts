@@ -1,6 +1,7 @@
 import type { HostToWebviewMessage, WebviewToHostMessage } from "../protocol";
 
 export interface HostBridge {
+  kind: "browser" | "vscode";
   send(message: WebviewToHostMessage): void;
   setState?(state: unknown): void;
   onMessage(handler: (message: HostToWebviewMessage) => void): () => void;

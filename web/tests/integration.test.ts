@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HostToWebviewMessage } from "../../vscode/src/protocol";
+import type { ServerEvent } from "../../vscode/src/protocol";
 import { startWeb } from "../server";
 import { getSessionDirForCwd } from "../../vscode/src/sessions";
 import { startFirefox, waitFor } from "./firefox";
@@ -40,7 +40,7 @@ function modelServer() {
   return { server, finishFirst: () => firstResponse.resolve() };
 }
 
-const rpcEvent = (message: HostToWebviewMessage, type: string) => message.type === "rpc_event" && message.event.type === type;
+const rpcEvent = (message: ServerEvent, type: string) => message.type === "rpc_event" && message.event.type === type;
 const post = (url: URL, path: string, body: object, headers?: Record<string, string>) => fetch(new URL(path, url), {
   method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
 });
@@ -52,7 +52,7 @@ async function connect(url: URL, id: string) {
   const decoder = new TextDecoder();
   let buffer = "";
   return {
-    async until(match: (message: HostToWebviewMessage) => boolean) {
+    async until(match: (message: ServerEvent) => boolean) {
       const timeout = setTimeout(() => void reader.cancel(), 9_000);
       try {
         for (;;) {
@@ -61,7 +61,7 @@ async function connect(url: URL, id: string) {
             const frame = buffer.slice(0, end);
             buffer = buffer.slice(end + 2);
             if (!frame.startsWith("data: ")) continue;
-            const message = JSON.parse(frame.slice(6)) as HostToWebviewMessage;
+            const message = JSON.parse(frame.slice(6)) as ServerEvent;
             if (match(message)) return message;
             continue;
           }

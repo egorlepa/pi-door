@@ -11,11 +11,18 @@ function recentProjects(): string[] {
   } catch { return []; }
 }
 
+function trimTrailingSlash(value: string): string {
+  if (/^[A-Za-z]:[\\/]+$/.test(value)) return `${value.slice(0, 2)}/`;
+  return value.length > 1 ? value.replace(/[\\/]+$/, "") || "/" : value;
+}
+
 function inProject(cwd: string, project: string): boolean {
   if (/^[A-Za-z]:[\\/]|^\\\\/.test(project)) {
     cwd = cwd.toLowerCase().replaceAll("\\", "/");
     project = project.toLowerCase().replaceAll("\\", "/");
   }
+  cwd = trimTrailingSlash(cwd);
+  project = trimTrailingSlash(project);
   return cwd === project || cwd.startsWith(project.endsWith("/") ? project : `${project}/`);
 }
 
@@ -36,7 +43,8 @@ export function mountProjects(sessionId?: string) {
   const actionStatus = document.querySelector<HTMLElement>("#project-action-status")!;
   let sessions: SessionSummary[] = [];
   let remembered = recentProjects();
-  let project = new URLSearchParams(location.search).get("folder") || (sessionId ? undefined : remembered[0]);
+  const queryFolder = new URLSearchParams(location.search).get("folder")?.trim();
+  let project = queryFolder ? trimTrailingSlash(queryFolder) : (sessionId ? undefined : remembered[0]);
   let loaded = false;
   let creating = false;
   let requestId = 0;
@@ -113,9 +121,18 @@ export function mountProjects(sessionId?: string) {
     render();
   }
 
+  if (queryFolder) {
+    void webApi<{ path: string }>(`/api/folders?${new URLSearchParams({ path: queryFolder, select: "1" })}`)
+      .then(({ path }) => {
+        if (project && trimTrailingSlash(queryFolder) === project && path !== project) {
+          project = path;
+          render();
+        }
+      }, () => {});
+  }
+
   const catalogue = new EventSource("/api/sessions/events");
   catalogue.onmessage = () => { void refresh(); };
+  catalogue.onerror = () => { if (!loaded) void refresh(); };
   render();
-  void refresh();
-  return refresh;
 }

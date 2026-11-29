@@ -1,5 +1,5 @@
 import { mountChat } from "../vscode/src/webview/index";
-import type { HostToWebviewMessage, WebviewToHostMessage } from "../vscode/src/protocol";
+import type { HostToWebviewMessage, ServerEvent, SessionAction, WebviewToHostMessage } from "../vscode/src/protocol";
 import { isSessionId, webApi } from "./client";
 import { mountProjects } from "./projects";
 import { browserDialogs } from "./dialogs";
@@ -38,9 +38,10 @@ async function copyText(text: string): Promise<void> {
   }
 }
 
-function openChat(id: string, refreshProjects: () => Promise<void>): void {
+function openChat(id: string): void {
   const base = `/api/sessions/${id}`;
   const connection = element("connection");
+  const title = element("session-title");
   let events: EventSource | undefined;
   const listeners = new Set<(message: HostToWebviewMessage) => void>();
   const respond = (message: HostToWebviewMessage) => {
@@ -49,15 +50,21 @@ function openChat(id: string, refreshProjects: () => Promise<void>): void {
   element("conversation").hidden = false;
   connection.textContent = "Connecting…";
 
-  const dialogs = browserDialogs((dialogId, response) => void send({ type: "respond_dialog", id: dialogId, response }));
+  const dialogs = browserDialogs((dialogId, response) => void sendAction({ type: "respond_dialog", id: dialogId, response }));
   const connect = () => {
     if (events) return;
     const source = events = new EventSource(`${base}/events`);
     source.onerror = () => {
+      dialogs.reset();
       connection.textContent = source.readyState === EventSource.CLOSED ? "Session unavailable" : "Reconnecting…";
     };
     source.onmessage = (event) => {
-      const message = JSON.parse(event.data) as HostToWebviewMessage;
+      const message = JSON.parse(event.data) as ServerEvent;
+      if (message.type === "session_meta") {
+        title.textContent = message.session.title;
+        title.title = message.session.cwd;
+        return;
+      }
       if (message.type === "ui_dialog") { dialogs.open(message.dialog); return; }
       if (message.type === "ui_dialog_closed") { dialogs.close(message.id); return; }
       if (message.type === "ui_notice") {
@@ -68,17 +75,27 @@ function openChat(id: string, refreshProjects: () => Promise<void>): void {
       if (message.type === "init") {
         dialogs.reset();
         connection.textContent = "";
-        void refreshProjects();
       } else if (message.type === "process_exit") {
         dialogs.reset();
         connection.textContent = "Pi stopped";
         source.close();
-      } else if (message.type === "rpc_event" && message.event.type === "agent_settled") {
-        void refreshProjects();
       }
       respond(message);
     };
   };
+
+  async function sendAction(message: SessionAction): Promise<void> {
+    try {
+      const answer = await webApi<{ message?: HostToWebviewMessage }>(`${base}/action`, message);
+      if (answer.message) respond(answer.message);
+    } catch (error) {
+      if (message.type === "send" && message.clientId) {
+        respond({ type: "send_result", clientId: message.clientId, ok: false, error: describe(error) });
+      } else {
+        respond({ type: "error", message: describe(error) });
+      }
+    }
+  }
 
   async function send(message: WebviewToHostMessage): Promise<void> {
     switch (message.type) {
@@ -109,19 +126,11 @@ function openChat(id: string, refreshProjects: () => Promise<void>): void {
         respond({ type: "error", message: `This link refers to a file on the Pi host: ${message.href}` });
         return;
     }
-    try {
-      const answer = await webApi<{ message?: HostToWebviewMessage }>(`${base}/action`, message);
-      if (answer.message) respond(answer.message);
-    } catch (error) {
-      if (message.type === "send" && message.clientId) {
-        respond({ type: "send_result", clientId: message.clientId, ok: false, error: describe(error) });
-      } else {
-        respond({ type: "error", message: describe(error) });
-      }
-    }
+    await sendAction(message);
   }
 
   mountChat(element("app"), {
+    kind: "browser",
     send: (message) => { void send(message); },
     onMessage(listener) {
       listeners.add(listener);
@@ -139,5 +148,5 @@ if (viewport) {
 
 const routeId = location.pathname.split("/")[2];
 const sessionId = isSessionId(routeId) ? routeId : undefined;
-const refreshProjects = mountProjects(sessionId);
-if (sessionId) openChat(sessionId, refreshProjects);
+mountProjects(sessionId);
+if (sessionId) openChat(sessionId);

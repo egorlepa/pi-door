@@ -1,4 +1,4 @@
-import type { HostToWebviewMessage } from "../vscode/src/protocol";
+import type { ServerEvent } from "../vscode/src/protocol";
 export interface SessionRecord {
   id: string;
   cwd: string;
@@ -43,7 +43,7 @@ export async function webApi<T>(url: URL | string, body?: unknown, signal?: Abor
   return data as T;
 }
 
-export async function* readWebEvents<T = HostToWebviewMessage>(response: Response): AsyncGenerator<T> {
+export async function* readWebEvents<T = ServerEvent>(response: Response): AsyncGenerator<T> {
   if (!response.ok || !response.body) throw new Error(`Unable to connect to the session (${response.status}).`);
   const reader = response.body.getReader();
   const decoder = new TextDecoder();

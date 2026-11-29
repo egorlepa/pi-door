@@ -12,10 +12,8 @@ const isPosix = process.platform !== "win32";
 
 export interface PiRpcOptions {
   cwd: string;
-  sessionFile?: string;
   piPath?: string;
   extraArgs?: string[];
-  client?: "vscode" | "web";
 }
 
 interface PendingRequest {
@@ -37,7 +35,7 @@ function isExecutable(file: string): boolean {
 
 function fallbackBinDirs(): string[] {
   const home = os.homedir();
-  return [path.join(home, ".local", "bin"), path.join(home, ".cache", ".bun", "bin")];
+  return [path.join(home, ".local", "bin"), path.join(home, ".bun", "bin"), path.join(home, ".cache", ".bun", "bin")];
 }
 
 export function resolvePiBinary(explicitPath?: string, cwd = process.cwd()): string {
@@ -54,7 +52,7 @@ export function resolvePiBinary(explicitPath?: string, cwd = process.cwd()): str
     const file = path.resolve(cwd, dir, binName);
     if (isExecutable(file)) return file;
   }
-  throw new Error("Cannot find an executable pi. Set piDoor.piPath to its location.");
+  throw new Error("Cannot find an executable pi. Install it or set PI_DOOR_WEB_PI to its location.");
 }
 
 function hasProcessGroup(pid: number): boolean {
@@ -106,9 +104,8 @@ export class PiRpcClient extends EventEmitter {
     if (this.proc || this.exiting || this.disposed) return;
 
     const args = ["--mode", "rpc"];
-    if (this.options.sessionFile) args.push("--session", this.options.sessionFile);
     if (this.options.extraArgs) args.push(...this.options.extraArgs);
-    const mergedPath = [...fallbackBinDirs(), process.env.PATH].filter(Boolean).join(path.delimiter);
+    const mergedPath = [process.env.PATH, ...fallbackBinDirs()].filter(Boolean).join(path.delimiter);
 
     let proc: ChildProcessWithoutNullStreams;
     try {
@@ -117,7 +114,7 @@ export class PiRpcClient extends EventEmitter {
         cwd: this.options.cwd,
         detached: isPosix,
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, PATH: mergedPath, PI_CLIENT: this.options.client ?? "vscode" },
+        env: { ...process.env, PATH: mergedPath },
       });
     } catch (err) {
       this.exiting = true;
