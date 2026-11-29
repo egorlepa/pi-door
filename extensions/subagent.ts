@@ -78,7 +78,9 @@ interface TemplateFrontmatter {
   model?: unknown;
   thinking?: unknown;
   mcp?: unknown;
+  mcpFiles?: unknown;
   skills?: unknown;
+  projectContext?: unknown;
 }
 
 interface AgentTemplate {
@@ -88,7 +90,9 @@ interface AgentTemplate {
   model?: string;
   thinking?: ThinkingLevel;
   mcp?: boolean;
+  mcpFiles?: string[];
   skills?: boolean;
+  projectContext?: boolean;
   systemPrompt: string;
   filePath: string;
 }
@@ -431,7 +435,9 @@ function loadTemplatesFromDir(dir: string): AgentTemplate[] {
       model: typeof frontmatter.model === "string" && frontmatter.model.trim() ? frontmatter.model.trim() : undefined,
       thinking: parseThinking(frontmatter.thinking),
       mcp: typeof frontmatter.mcp === "boolean" ? frontmatter.mcp : undefined,
+      mcpFiles: parseToolList(frontmatter.mcpFiles),
       skills: typeof frontmatter.skills === "boolean" ? frontmatter.skills : undefined,
+      projectContext: typeof frontmatter.projectContext === "boolean" ? frontmatter.projectContext : undefined,
       systemPrompt: body.trim(),
       filePath,
     });
@@ -466,6 +472,47 @@ function getScopeAgentDirs(cwd: string): string[] {
     return dirs;
   } catch {
     return [];
+  }
+}
+
+function readTemplateMcpServers(filePath: string, baseDir: string): {
+  servers: Record<string, Record<string, unknown>>;
+  error?: string;
+} {
+  try {
+    const lstat = fs.lstatSync(filePath);
+    if (lstat.isSymbolicLink()) {
+      const realTarget = safeRealpath(filePath);
+      const allowedParents = [safeRealpath(path.dirname(filePath)), safeRealpath(baseDir)];
+      if (!allowedParents.some((parent) => isInsideOrEqual(realTarget, parent))) {
+        return {
+          servers: {},
+          error: `${filePath}: refused symlink escaping its configured directory (${realTarget})`,
+        };
+      }
+    } else if (!lstat.isFile()) {
+      return { servers: {}, error: `${filePath}: expected a regular file` };
+    }
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+      mcpServers?: Record<string, Record<string, unknown>>;
+    };
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      !parsed.mcpServers ||
+      typeof parsed.mcpServers !== "object" ||
+      Array.isArray(parsed.mcpServers)
+    ) {
+      return { servers: {}, error: `${filePath}: expected { "mcpServers": { ... } }` };
+    }
+    return { servers: parsed.mcpServers };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { servers: {} };
+    const message = err instanceof SyntaxError
+      ? "invalid JSON"
+      : `cannot read MCP file (${code ?? "unknown error"})`;
+    return { servers: {}, error: `${filePath}: ${message}` };
   }
 }
 
@@ -1188,8 +1235,58 @@ export default function subagentExtension(pi: ExtensionAPI) {
     return lines.join("\n");
   };
 
+  const registeredTemplateMcp = new Set<string>();
+  const clearTemplateMcp = () => {
+    for (const name of registeredTemplateMcp) {
+      try {
+        pi.unregisterMcpServer(name);
+      } catch {
+        // ignore if already unregistered
+      }
+    }
+    registeredTemplateMcp.clear();
+  };
+
   pi.on("session_start", async (_event, ctx) => {
     await stopAllChildrenAsync("session_restart");
+    clearTemplateMcp();
+    if (process.env.PI_NO_MCP !== "1" && process.env.PI_SUBAGENT_MCP_FILES) {
+      let mcpFiles: string[] = [];
+      try {
+        const parsed = JSON.parse(process.env.PI_SUBAGENT_MCP_FILES);
+        if (Array.isArray(parsed)) {
+          mcpFiles = parsed.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+        }
+      } catch {
+        // ignore malformed env
+      }
+      const baseDir = getAgentDir();
+      for (const rawFile of mcpFiles) {
+        const filePath = resolveUserPath(rawFile, baseDir);
+        const { servers, error } = readTemplateMcpServers(filePath, baseDir);
+        if (error && ctx.hasUI) {
+          ctx.ui.notify(`subagent: ${error}`, "warning");
+        }
+        for (const [name, rawCfg] of Object.entries(servers)) {
+          if (!rawCfg || typeof rawCfg !== "object") continue;
+          const cfg: Record<string, unknown> = {
+            ...rawCfg,
+            exposure: rawCfg.exposure ?? "deferred",
+          };
+          try {
+            pi.registerMcpServer(name, cfg as Parameters<typeof pi.registerMcpServer>[1]);
+            registeredTemplateMcp.add(name);
+          } catch (err) {
+            if (ctx.hasUI) {
+              ctx.ui.notify(
+                `subagent: failed to register MCP "${name}": ${err instanceof Error ? err.message : String(err)}`,
+                "warning",
+              );
+            }
+          }
+        }
+      }
+    }
     disposed = false;
     currentCtx = ctx;
     canonicalSessionCwd = resolveWorkingDirectory(ctx.cwd);
@@ -1230,6 +1327,10 @@ export default function subagentExtension(pi: ExtensionAPI) {
     currentCtx = ctx;
     const sessionId = ctx.sessionManager.getSessionId();
 
+    if (process.env.PI_SUBAGENT_NO_PROJECT_CONTEXT === "1") {
+      event.systemPromptOptions.contextFiles = [];
+    }
+
     if (parentSessionIdEnv) {
       if (cachedSubagentIdentityKey !== sessionId || cachedSubagentIdentity === null) {
         cachedSubagentIdentityKey = sessionId;
@@ -1238,7 +1339,9 @@ export default function subagentExtension(pi: ExtensionAPI) {
       event.systemPromptOptions.sections.subagent = cachedSubagentIdentity;
     }
 
-    if (canSpawn) {
+    const activeTools = pi.getActiveTools();
+    const canActuallySpawn = canSpawn && (activeTools.includes("agent_spawn") || activeTools.includes("tool_search"));
+    if (canActuallySpawn) {
       const key = `${sessionId}\0${ctx.cwd}`;
       if (cachedAgentsSectionKey !== key || cachedAgentsSection === null) {
         cachedAgentsSectionKey = key;
@@ -1361,7 +1464,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
       );
     }
 
-    const useMcp = template?.mcp ?? session.mcp ?? config.mcp;
+    const useMcp = template?.mcp ?? (template?.mcpFiles?.length ? true : undefined) ?? session.mcp ?? config.mcp;
     const useSkills = template?.skills ?? session.skills ?? config.skills;
     const nextDepth = currentDepth + 1;
 
@@ -1388,6 +1491,16 @@ export default function subagentExtension(pi: ExtensionAPI) {
       env.PI_NO_MCP = "1";
     } else {
       delete env.PI_NO_MCP;
+    }
+    if (useMcp && template?.mcpFiles && template.mcpFiles.length > 0) {
+      env.PI_SUBAGENT_MCP_FILES = JSON.stringify(template.mcpFiles);
+    } else {
+      delete env.PI_SUBAGENT_MCP_FILES;
+    }
+    if (template?.projectContext === false) {
+      env.PI_SUBAGENT_NO_PROJECT_CONTEXT = "1";
+    } else {
+      delete env.PI_SUBAGENT_NO_PROJECT_CONTEXT;
     }
 
     let child: LiveSubagent | undefined;

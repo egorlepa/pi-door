@@ -154,7 +154,7 @@ export default function dirScopeExtension(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     clearRegisteredMcp();
 
-    if (process.env.PI_NO_MCP === "1" || noMcp) {
+    if (process.env.PI_NO_MCP === "1" || noMcp || process.env.PI_SUBAGENT_MCP_FILES) {
       return;
     }
 

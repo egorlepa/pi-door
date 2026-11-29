@@ -477,7 +477,9 @@ export default function webSearchExtension(pi: ExtensionAPI) {
     if (cachedSystemHint === undefined) {
       cachedSystemHint = resolveSystemHint();
     }
-    if (cachedSystemHint) {
+    const activeTools = pi.getActiveTools();
+    const canUseWebSearch = activeTools.includes(TOOL_NAME) || activeTools.includes("tool_search");
+    if (cachedSystemHint && canUseWebSearch) {
       event.systemPromptOptions.sections.web_search = cachedSystemHint;
     } else {
       delete event.systemPromptOptions.sections.web_search;

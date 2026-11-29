@@ -225,8 +225,12 @@ export default function exactToolSearchExtension(pi: ExtensionAPI) {
 
   pi.on("before_agent_start", async (event, ctx) => {
     const sections = event.systemPromptOptions.sections;
-    if (!pi.getActiveTools().includes("tool_search")) {
+    const activeTools = pi.getActiveTools();
+    if (!activeTools.includes("tool_search")) {
       delete sections.deferred_tools;
+      if (!activeTools.includes("codemode")) {
+        delete sections.mcp_servers;
+      }
       return;
     }
 
