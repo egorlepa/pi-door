@@ -1878,7 +1878,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
     name: "agent_spawn",
     label: "agent_spawn",
     description:
-      'Spawn a background subagent in an isolated context and return its `ref` immediately. It starts with no parent history - include all required context, paths, and criteria in `prompt`. Each turn\'s final output arrives as `<subagent_result ref="...">` and the subagent stays `idle` on the agent bus. Continue or steer it via `agent_send` with its `ref`; abort early via `agent_stop`.',
+      'Spawn a background subagent in an isolated context and return its `ref` immediately. It starts with no parent history - include all required context, paths, and criteria in `prompt`. Each turn\'s final output is pushed as `<subagent_result ref="...">` and the subagent stays `idle` on the agent bus. Continue or steer it via `agent_send` with its `ref`; abort early via `agent_stop`.',
     exposure: "deferred",
     executionMode: "parallel",
     parameters: Type.Object({
@@ -1973,7 +1973,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
       metaParts.push(`cwd=${activeChild.cwd}`);
 
       return {
-        content: [{ type: "text", text: `Spawned subagent (${metaParts.join(", ")}).` }],
+        content: [{ type: "text", text: `Spawned subagent (${metaParts.join(", ")}). Result is pushed as <subagent_result>.` }],
         details: {
           id: activeChild.id,
           ref: activeChild.ref,

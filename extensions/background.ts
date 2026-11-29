@@ -38,7 +38,7 @@ const SHUTDOWN_CLEANUP_TIMEOUT_MS = 2000;
 const MONITOR_STDERR_RING_BYTES = 4096;
 
 const DEFAULT_SYSTEM_HINT =
-  "For live stream watching or periodic wakeups, use `monitor`.";
+  "For live shell streams or polling external state, use `monitor`.";
 
 interface BackgroundConfig {
   autoBackgroundSeconds: number;
@@ -1399,7 +1399,7 @@ export default function backgroundExtension(pi: ExtensionAPI) {
 
         const initialText = ringToUtf8Tail(initialCombined, config.notificationTailBytes).trimEnd();
         const lines = [
-          "Started in background (notifies on exit; stop via `bg_stop`).",
+          "Started in background (pushes exit notification; stop via `bg_stop`).",
           `id: ${id}`,
           ...(description ? [`description: ${description}`] : []),
           `pid: ${pid}`,
