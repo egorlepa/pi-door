@@ -8,7 +8,7 @@
     "url": "git+https://github.com/egorlepa/pi-door.git",
     "directory": "vscode"
   },
-  "version": "0.1.2",
+  "version": "0.2.0",
   "publisher": "pi-door",
   "engines": {
     "vscode": "^1.95.0"
