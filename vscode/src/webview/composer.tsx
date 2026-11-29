@@ -978,19 +978,13 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
             </div>
 
             <div class="toolbar-right">
-              {(isStreaming || isCompacting) && browser && canSubmit(state) && (
-                <button type="button" class="action-btn action-send" title="Send steering message"
-                  aria-label="Send steering message" onClick={onSubmit}>
-                  <SendIcon />
-                </button>
-              )}
               {statuses.map((s) => (
                 <span class="status-pill" key={s.key}>
                   {s.text}
                 </span>
               ))}
 
-              {isStreaming || isCompacting ? (
+              {(isStreaming || isCompacting) && (
                 <button
                   type="button"
                   class="action-btn action-stop"
@@ -1000,18 +994,24 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
                 >
                   <StopIcon />
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  class="action-btn action-send"
-                  title={touch ? "Send" : "Send (Enter)"}
-                  aria-label="Send"
-                  disabled={!canSubmit(state)}
-                  onClick={onSubmit}
-                >
-                  <SendIcon />
-                </button>
               )}
+
+              <button
+                type="button"
+                class="action-btn action-send"
+                title={
+                  isStreaming
+                    ? (touch ? "Steer" : "Steer (Enter)")
+                    : isCompacting
+                      ? (touch ? "Queue" : "Queue (Enter)")
+                      : (touch ? "Send" : "Send (Enter)")
+                }
+                aria-label={isStreaming || isCompacting ? "Send steering message" : "Send"}
+                disabled={!canSubmit(state)}
+                onClick={onSubmit}
+              >
+                <SendIcon />
+              </button>
             </div>
           </div>
 
