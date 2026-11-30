@@ -288,11 +288,18 @@ export type HostToWebviewMessage =
   | SessionUiMessage
   | { type: "copy_result"; requestId: string; ok: boolean };
 
+export interface FileAttachment {
+  name: string;
+  mimeType: string;
+  encoding: "utf8" | "base64";
+  data: string;
+}
+
 export type SessionAction =
   | { type: "respond_dialog"; id: string; response: DialogResponse }
   | { type: "refresh_mcp" }
   | { type: "mcp_action"; action: McpAction; serverName: string }
-  | { type: "send"; message: string; images?: ImageContent[]; clientId?: string }
+  | { type: "send"; message: string; images?: ImageContent[]; files?: FileAttachment[]; clientId?: string }
   | { type: "abort" }
   | { type: "set_model"; provider: string; modelId: string }
   | { type: "set_thinking_level"; level: string }

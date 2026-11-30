@@ -9,6 +9,7 @@ import type {
   ExtensionUiWidget,
   HostToWebviewMessage,
   ServerEvent,
+  FileAttachment,
   ImageContent,
   McpServerItem,
   PiModel,
@@ -454,9 +455,15 @@ export interface PendingImage extends ImageContent {
   name: string;
 }
 
+export interface PendingFile extends FileAttachment {
+  id: string;
+  size: number;
+}
+
 interface Draft {
   text: string;
   images: PendingImage[];
+  files: PendingFile[];
   decodingCount: number;
   generation: number;
 }
@@ -465,6 +472,7 @@ interface SubmittedDraft {
   clientId: string;
   text: string;
   images: PendingImage[];
+  files: PendingFile[];
 }
 
 export interface WebviewSessionState {
@@ -519,7 +527,7 @@ export const initialSessionState: WebviewSessionState = {
   postCompactTokens: null,
   errorMsg: null,
   exited: null,
-  draft: { text: "", images: [], decodingCount: 0, generation: 0 },
+  draft: { text: "", images: [], files: [], decodingCount: 0, generation: 0 },
   pendingSend: null,
   editorFocusRequest: 0,
 };
@@ -537,11 +545,12 @@ function applySessionSnapshot(state: WebviewSessionState, snapshot: RpcSessionSt
 
 function restoreSubmittedDraft(state: WebviewSessionState): Draft {
   if (!state.pendingSend) return state.draft;
-  const { text, images } = state.pendingSend;
+  const { text, images, files } = state.pendingSend;
   return {
     ...state.draft,
     text: [text, state.draft.text].filter(Boolean).join("\n\n"),
     images: [...images, ...state.draft.images],
+    files: [...files, ...state.draft.files],
   };
 }
 
@@ -771,5 +780,5 @@ export function getActivityLabel(state: WebviewSessionState): string | null {
 export function canSubmit(state: WebviewSessionState): boolean {
   const { loaded, exited, pendingSend, draft } = state;
   return loaded && !exited && !pendingSend && draft.decodingCount === 0 &&
-    (draft.text.trim().length > 0 || draft.images.length > 0);
+    (draft.text.trim().length > 0 || draft.images.length > 0 || draft.files.length > 0);
 }

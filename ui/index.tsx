@@ -6,7 +6,7 @@ import { useSessionState } from "./session-state";
 import { Transcript } from "./transcript";
 
 function App() {
-  const { state, setDraftText, addImageFiles, removeImage, submit, runMcpAction } = useSessionState();
+  const { state, setDraftText, addFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState();
   const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
   const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
   const closePreview = useCallback(() => setPreviewImage(null), []);
@@ -108,8 +108,9 @@ function App() {
       <Composer
         state={state}
         setDraftText={setDraftText}
-        addImageFiles={addImageFiles}
+        addFiles={addFiles}
         removeImage={removeImage}
+        removeFile={removeFile}
         onSubmit={handleSubmit}
         onMcpAction={runMcpAction}
         previewImage={previewImage}

@@ -2,6 +2,7 @@ import { getHostBridge } from "./host";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { McpAction, McpServerItem, PiModel, SessionStats, SubagentItem } from "../shared/protocol";
+import { formatFileSize } from "./attachments";
 import { findSkillTrigger } from "./autocomplete";
 import { AutocompletePopup, useComposerAutocomplete } from "./composer-autocomplete";
 import {
@@ -54,6 +55,20 @@ function PlusIcon() {
         stroke-width="1.7"
         stroke-linecap="round"
       />
+    </svg>
+  );
+}
+
+export function FileIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M4 2.25h5.25L12.5 5.5v8.25a.75.75 0 0 1-.75.75H4.25a.75.75 0 0 1-.75-.75V3a.75.75 0 0 1 .5-.75Z"
+        stroke="currentColor"
+        stroke-width="1.3"
+        stroke-linejoin="round"
+      />
+      <path d="M9 2.5V5.75H12.25" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
     </svg>
   );
 }
@@ -470,11 +485,12 @@ function ImageLightbox({ preview, onClose, fallbackFocus }: {
 
 type Menu = "context" | "agents" | "mcp" | "model";
 
-export function Composer({ state, setDraftText, addImageFiles, removeImage, onSubmit, onMcpAction, previewImage, onPreviewImage, onClosePreview }: {
+export function Composer({ state, setDraftText, addFiles, removeImage, removeFile, onSubmit, onMcpAction, previewImage, onPreviewImage, onClosePreview }: {
   state: WebviewSessionState;
   setDraftText: (text: string) => void;
-  addImageFiles: (files: Iterable<File>) => Promise<void>;
+  addFiles: (files: Iterable<File>) => Promise<void>;
   removeImage: (id: string) => void;
+  removeFile: (id: string) => void;
   onSubmit: () => void;
   onMcpAction: (action: McpAction, serverName: string) => void;
   previewImage: ImagePreview | null;
@@ -484,7 +500,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
   const {
     isStreaming, isCompacting, models, thinkingLevels, currentModel, thinkingLevel,
     statuses, widgets, subagents, mcpServers, mcpBusy, skills, stats, postCompactTokens, exited, editorFocusRequest,
-    draft: { text: input, images: pendingImages },
+    draft: { text: input, images: pendingImages, files: pendingFiles },
   } = state;
   const [isDragOver, setIsDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<Menu | null>(null);
@@ -572,20 +588,18 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
     const files: File[] = [];
     if (dt.items) {
       for (const item of Array.from(dt.items)) {
-        if (item.kind === "file" && item.type.startsWith("image/")) {
+        if (item.kind === "file") {
           const f = item.getAsFile();
           if (f) files.push(f);
         }
       }
     }
-    if (files.length === 0 && dt.files) {
-      for (const f of Array.from(dt.files)) {
-        if (f.type.startsWith("image/")) files.push(f);
-      }
+    if (files.length === 0 && dt.files && dt.files.length > 0) {
+      files.push(...Array.from(dt.files));
     }
     if (files.length > 0) {
       ev.preventDefault();
-      void addImageFiles(files);
+      void addFiles(files);
     }
   };
 
@@ -608,17 +622,14 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
     setIsDragOver(false);
     const files = ev.dataTransfer?.files;
     if (!files || files.length === 0) return;
-    const hasImg = Array.from(files).some((f) => f.type.startsWith("image/"));
-    if (hasImg) {
-      ev.preventDefault();
-      void addImageFiles(Array.from(files));
-    }
+    ev.preventDefault();
+    void addFiles(Array.from(files));
   };
 
   const handleFileInputChange = (ev: Event) => {
     const el = ev.currentTarget as HTMLInputElement;
     if (el.files && el.files.length > 0) {
-      void addImageFiles(Array.from(el.files));
+      void addFiles(Array.from(el.files));
       el.value = "";
     }
   };
@@ -730,7 +741,7 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
             </div>
           )}
 
-          {pendingImages.length > 0 && (
+          {(pendingImages.length > 0 || pendingFiles.length > 0) && (
             <div class="attachments-strip">
               {pendingImages.map((img) => (
                 <div class="attachment-thumb" key={img.id}>
@@ -745,6 +756,28 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
                     title="Remove image"
                     aria-label="Remove image"
                     onClick={() => removeImage(img.id)}
+                  >
+                    <CloseIcon size={10} />
+                  </button>
+                </div>
+              ))}
+              {pendingFiles.map((file) => (
+                <div class="attachment-file" key={file.id} title={`${file.name} (${formatFileSize(file.size)})`}>
+                  <span class="attachment-file-icon">
+                    <FileIcon size={14} />
+                  </span>
+                  <span class="attachment-file-meta">
+                    <span class="attachment-file-name">{file.name}</span>
+                    <span class="attachment-file-size">
+                      {file.mimeType === "application/pdf" ? "PDF · " : ""}{formatFileSize(file.size)}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    class="attachment-remove"
+                    title={`Remove ${file.name}`}
+                    aria-label={`Remove ${file.name}`}
+                    onClick={() => removeFile(file.id)}
                   >
                     <CloseIcon size={10} />
                   </button>
@@ -793,7 +826,6 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
                 multiple
                 style={{ display: "none" }}
                 onChange={handleFileInputChange}
@@ -801,8 +833,8 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
               <button
                 type="button"
                 class="icon-btn"
-                title="Attach image (or paste Ctrl+V / drop)"
-                aria-label="Attach image"
+                title="Attach image, text file, or PDF (or paste Ctrl+V / drop)"
+                aria-label="Attach file"
                 disabled={Boolean(exited)}
                 onClick={() => fileInputRef.current?.click()}
               >

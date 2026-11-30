@@ -1,14 +1,23 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { McpAction } from "../shared/protocol";
-import { canSubmit, initialSessionState, reduceHostMessage, type PendingImage, type WebviewSessionState } from "../shared/session-state";
+import type { FileAttachment, McpAction } from "../shared/protocol";
+import {
+  canSubmit,
+  initialSessionState,
+  reduceHostMessage,
+  type PendingFile,
+  type PendingImage,
+  type WebviewSessionState,
+} from "../shared/session-state";
 import { randomClientId } from "../shared/client-id";
+import { fileToPendingFile, isImageFile, MAX_TEXT_TOTAL_BYTES } from "./attachments";
 import { getHostBridge } from "./host";
 
 const SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_ATTACHMENTS = 10;
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-const ATTACHMENT_LIMIT = "Attachments are limited to 10 images and 25 MB of encoded data.";
+const ATTACHMENT_LIMIT = "Attachments are limited to 10 files and 25 MB of encoded data.";
+const TEXT_TOTAL_LIMIT = "Attached text files are limited to 512 KB total.";
 
 function readBlobAsDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -70,6 +79,10 @@ async function fileToPendingImage(file: File): Promise<PendingImage> {
   }
 }
 
+type DecodedAttachment =
+  | { kind: "image"; value: PendingImage }
+  | { kind: "file"; value: PendingFile };
+
 export function useSessionState() {
   const [state, setState] = useState(initialSessionState);
   const current = useRef(state);
@@ -106,40 +119,85 @@ export function useSessionState() {
     }));
   };
 
-  const addImageFiles = async (files: Iterable<File>) => {
+  const removeFile = (id: string) => {
+    updateState((previous) => ({
+      ...previous,
+      draft: { ...previous.draft, files: previous.draft.files.filter((file) => file.id !== id) },
+    }));
+  };
+
+  const addFiles = async (incoming: Iterable<File>) => {
     const { draft, pendingSend, exited } = current.current;
     if (exited) return;
-    const imageFiles = Array.from(files).filter((file) => file.type.startsWith("image/"));
-    if (imageFiles.length === 0) return;
-    // Reserve room for the submitted images until the host confirms they can be discarded.
-    const capacity = MAX_ATTACHMENTS - draft.images.length - draft.decodingCount - (pendingSend?.images.length ?? 0);
-    const batch = imageFiles.slice(0, capacity);
+    const allFiles = Array.from(incoming);
+    if (allFiles.length === 0) return;
+    const usedSlots =
+      draft.images.length + draft.files.length +
+      (pendingSend?.images.length ?? 0) + (pendingSend?.files.length ?? 0) +
+      draft.decodingCount;
+    const capacity = Math.max(0, MAX_ATTACHMENTS - usedSlots);
+    const batch = allFiles.slice(0, capacity);
+    if (batch.length === 0) {
+      updateState((previous) => ({ ...previous, errorMsg: ATTACHMENT_LIMIT }));
+      return;
+    }
+
     updateState((previous) => ({
       ...previous,
       draft: { ...previous.draft, decodingCount: previous.draft.decodingCount + batch.length },
-      errorMsg: batch.length < imageFiles.length ? ATTACHMENT_LIMIT : previous.errorMsg,
+      errorMsg: null,
     }));
-    const results = await Promise.allSettled(batch.map(fileToPendingImage));
+
+    const results = await Promise.allSettled<DecodedAttachment>(
+      batch.map(async (file) =>
+        isImageFile(file)
+          ? { kind: "image", value: await fileToPendingImage(file) }
+          : { kind: "file", value: await fileToPendingFile(file) },
+      ),
+    );
+
     updateState((previous) => {
       if (previous.draft.generation !== draft.generation) return previous;
       const images = [...previous.draft.images];
-      let totalBytes = [...images, ...(previous.pendingSend?.images ?? [])]
-        .reduce((bytes, image) => bytes + image.data.length, 0);
+      const files = [...previous.draft.files];
+      let totalBytes = [
+        ...images,
+        ...files,
+        ...(previous.pendingSend?.images ?? []),
+        ...(previous.pendingSend?.files ?? []),
+      ].reduce((bytes, item) => bytes + item.data.length, 0);
+      let totalTextBytes = [...files, ...(previous.pendingSend?.files ?? [])]
+        .filter((f) => f.encoding === "utf8")
+        .reduce((bytes, f) => bytes + f.size, 0);
+
       const errors = new Set<string>();
-      if (batch.length < imageFiles.length) errors.add(ATTACHMENT_LIMIT);
+      if (batch.length < allFiles.length) errors.add(ATTACHMENT_LIMIT);
       for (const result of results) {
         if (result.status === "rejected") {
           errors.add(result.reason instanceof Error ? result.reason.message : String(result.reason));
-        } else if (totalBytes + result.value.data.length > MAX_ATTACHMENT_BYTES) {
+          continue;
+        }
+        const item = result.value;
+        if (totalBytes + item.value.data.length > MAX_ATTACHMENT_BYTES) {
           errors.add(ATTACHMENT_LIMIT);
+          continue;
+        }
+        if (item.kind === "image") {
+          images.push(item.value);
+          totalBytes += item.value.data.length;
         } else {
-          images.push(result.value);
-          totalBytes += result.value.data.length;
+          if (item.value.encoding === "utf8" && totalTextBytes + item.value.size > MAX_TEXT_TOTAL_BYTES) {
+            errors.add(TEXT_TOTAL_LIMIT);
+            continue;
+          }
+          files.push(item.value);
+          totalBytes += item.value.data.length;
+          if (item.value.encoding === "utf8") totalTextBytes += item.value.size;
         }
       }
       return {
         ...previous,
-        draft: { ...previous.draft, images, decodingCount: previous.draft.decodingCount - batch.length },
+        draft: { ...previous.draft, images, files, decodingCount: previous.draft.decodingCount - batch.length },
         errorMsg: errors.size > 0 ? [...errors].join(" ") : previous.errorMsg,
       };
     });
@@ -151,10 +209,16 @@ export function useSessionState() {
     const { draft } = state;
     const clientId = randomClientId();
     const images = draft.images.map(({ type, data, mimeType }) => ({ type, data, mimeType }));
+    const files: FileAttachment[] = draft.files.map(({ name, mimeType, encoding, data }) => ({
+      name,
+      mimeType,
+      encoding,
+      data,
+    }));
     updateState((previous) => ({
       ...previous,
-      draft: { text: "", images: [], generation: draft.generation + 1, decodingCount: 0 },
-      pendingSend: { clientId, text: draft.text, images: draft.images },
+      draft: { text: "", images: [], files: [], generation: draft.generation + 1, decodingCount: 0 },
+      pendingSend: { clientId, text: draft.text, images: draft.images, files: draft.files },
       errorMsg: null,
     }));
     try {
@@ -163,6 +227,7 @@ export function useSessionState() {
         clientId,
         message: draft.text.trim(),
         images: images.length > 0 ? images : undefined,
+        files: files.length > 0 ? files : undefined,
       });
     } catch (error) {
       updateState((previous) => reduceHostMessage(previous, {
@@ -176,5 +241,5 @@ export function useSessionState() {
     return true;
   };
 
-  return { state, setDraftText, removeImage, addImageFiles, submit, runMcpAction };
+  return { state, setDraftText, removeImage, removeFile, addFiles, submit, runMcpAction };
 }

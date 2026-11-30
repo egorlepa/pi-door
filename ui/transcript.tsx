@@ -9,7 +9,8 @@ import type {
   AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock, ImageContent, ToolCallBlock, ToolExecutionState,
 } from "../shared/protocol";
 import { TranscriptConnectors } from "./transcript-connectors";
-import { CloseIcon, PreviewableImage, type OpenImagePreview } from "./composer";
+import { parseAttachedFiles, type AttachedFileBlock } from "../shared/attached-files";
+import { CloseIcon, FileIcon, PreviewableImage, type OpenImagePreview } from "./composer";
 import {
   extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel,
   summarizeCustomEvent, summarizeToolArgs, type ToolRuns, type WebviewSessionState,
@@ -904,6 +905,26 @@ function AgentMessageCard({ details, from, text }: { details: Record<string, unk
   );
 }
 
+function MessageFiles({ files }: { files: readonly AttachedFileBlock[] }) {
+  if (files.length === 0) return null;
+  return (
+    <div class="user-files">
+      {files.map((file, idx) => (
+        <details class="user-file-card" key={`${file.name}-${idx}`}>
+          <summary class="user-file-summary">
+            <FileIcon size={13} />
+            <span class="user-file-name">{file.name}</span>
+            {file.pages !== undefined && (
+              <span class="user-file-meta">{file.pages} {file.pages === 1 ? "page" : "pages"}</span>
+            )}
+          </summary>
+          <pre class="user-file-content">{file.content}</pre>
+        </details>
+      ))}
+    </div>
+  );
+}
+
 function MessageItemView({
   msg,
   toolRuns,
@@ -918,13 +939,14 @@ function MessageItemView({
   }
 
   if (msg.role === "user") {
-    const text = extractTextOnly(msg.content);
+    const parsed = parseAttachedFiles(extractTextOnly(msg.content));
     const images = extractImages(msg.content);
     return (
       <div class="msg msg-user">
         <div class="user-bubble">
           <MessageImages images={images} alt="attached image" onPreviewImage={onPreviewImage} />
-          {text && <div class="user-text">{text}</div>}
+          <MessageFiles files={parsed.files} />
+          {parsed.text && <div class="user-text">{parsed.text}</div>}
         </div>
       </div>
     );
@@ -1074,12 +1096,15 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
       <div class="activity-slot">
         {activityLabel && runStartedAt !== null && <ActivityRow label={activityLabel} startedAt={runStartedAt} />}
       </div>
-      {queuedPrompts.map((item) => (
+      {queuedPrompts.map((item) => {
+        const parsed = parseAttachedFiles(item.text);
+        return (
         <div class="msg msg-user" key={item.id}>
           <div class="user-bubble user-bubble-queued">
             <div class="queued-body">
               {item.images && <MessageImages images={item.images} alt="attached image" onPreviewImage={onPreviewImage} />}
-              {item.text && <div class="queued-text">{item.text}</div>}
+              <MessageFiles files={parsed.files} />
+              {parsed.text && <div class="queued-text">{parsed.text}</div>}
             </div>
             <button
               type="button"
@@ -1092,7 +1117,8 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
             </button>
           </div>
         </div>
-      ))}
+        );
+      })}
       {errorMsg && <div class="error-banner">{errorMsg}</div>}
       {exited && <div class="error-banner">{exited}</div>}
     </div>

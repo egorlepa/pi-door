@@ -1543,10 +1543,117 @@ button.popover-item:hover,
   justify-content: center;
 }
 
+.attachment-file {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 220px;
+  height: 56px;
+  padding: 0 12px 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--pi-border);
+  background: var(--pi-bg);
+  color: var(--pi-fg);
+}
+
+.attachment-file-icon {
+  flex-shrink: 0;
+  color: var(--pi-fg-muted);
+  display: inline-flex;
+  align-items: center;
+}
+
+.attachment-file-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.attachment-file-name {
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.attachment-file-size {
+  font-size: 10.5px;
+  line-height: 1.1;
+  color: var(--pi-fg-muted);
+}
+
 .attachment-remove:hover {
   background: var(--pi-error-bg, #5a1d1d);
   color: var(--pi-error-fg, #ffffff);
   border-color: var(--pi-error-fg);
+}
+
+.user-files {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.user-files:last-child {
+  margin-bottom: 0;
+}
+
+.user-file-card {
+  border: 1px solid var(--pi-border);
+  border-radius: 5px;
+  background: var(--pi-bg);
+  white-space: normal;
+}
+
+.user-file-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--pi-fg);
+  list-style: none;
+}
+
+.user-file-summary::-webkit-details-marker {
+  display: none;
+}
+
+.user-file-summary:hover {
+  background: var(--pi-list-hover-bg);
+}
+
+.user-file-name {
+  font-family: var(--pi-font-mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-file-meta {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--pi-fg-muted);
+}
+
+.user-file-content {
+  margin: 0;
+  padding: 8px 10px;
+  border-top: 1px solid var(--pi-border);
+  font-family: var(--pi-font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
 }
 
 .msg-images {

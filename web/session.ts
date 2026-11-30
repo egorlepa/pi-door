@@ -5,7 +5,9 @@ import type {
   AgentMessage, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, PiModel,
   RpcSessionState, ServerEvent, SessionAction, SessionMeta, SessionStats, SkillItem, SubagentItem,
 } from "../shared/protocol";
+import { parseAttachedFiles } from "../shared/attached-files";
 import { initialSessionState, reduceHostMessage } from "../shared/session-state";
+import { prepareMessageWithFiles } from "./attachments";
 import { parseMcpStatusMessage } from "./mcp-status";
 import { filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
 import { collectRestoredDraft, planClearedQueue, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RpcQueue } from "./queue";
@@ -212,8 +214,11 @@ export class WebSession {
 
   private titleFrom(messages: AgentMessage[]): string {
     const user = messages.find((message) => message.role === "user");
-    const text = typeof user?.content === "string" ? user.content : user?.content.find((block) => block.type === "text")?.text;
-    return text?.replace(/\s+/g, " ").trim().slice(0, 100) ?? "";
+    const raw = typeof user?.content === "string" ? user.content : user?.content.find((block) => block.type === "text")?.text;
+    if (!raw) return "";
+    const parsed = parseAttachedFiles(raw);
+    const label = parsed.text || parsed.files.map((file) => file.name).join(", ");
+    return label.replace(/\s+/g, " ").trim().slice(0, 100);
   }
 
   private onEvent(event: RpcRecord): void {
@@ -528,15 +533,16 @@ export class WebSession {
 
   private async runAction(message: SessionAction): Promise<ServerEvent | undefined> {
     if (message.type === "send") {
-      const { clientId, images } = message;
+      const { clientId, images, files } = message;
       if (!clientId) throw new Error("A prompt request ID is required.");
       const existing = this.sendRequests.get(clientId);
       if (existing) return existing;
       if (this.sendRequests.size >= 256) this.sendRequests.delete(this.sendRequests.keys().next().value!);
       const request = this.mutate(async (): Promise<ServerEvent> => {
         try {
-          if (!message.message.trim() && !images?.length) throw new Error("Enter a message or attach an image.");
-          const item: QueuedPrompt = { id: randomUUID(), text: message.message, images, origin: "compaction" };
+          if (!message.message.trim() && !images?.length && !files?.length) throw new Error("Enter a message or attach a file.");
+          const text = await prepareMessageWithFiles(this.record.id, message.message, files);
+          const item: QueuedPrompt = { id: randomUUID(), text, images, origin: "compaction" };
           if (this.aborting || this.view.isCompacting || this.waitingForCompactionRetry || this.flushScheduled) {
             this.queue.push(item);
             this.postQueue();
