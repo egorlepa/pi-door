@@ -116,3 +116,14 @@ test("queue_state preserves attached images on queued prompts", () => {
     { id: "q-2", text: "", images: [img] },
   ]);
 });
+
+test("restore_draft restores attached text files as pending file chips", () => {
+  const next = reduceHostState(initialSessionState, {
+    type: "restore_draft",
+    text: 'Check this\n\n<attached_file name="notes.md">\n# Heading\n</attached_file>',
+  });
+  expect(next.draft.text).toBe("Check this");
+  expect(next.draft.files).toHaveLength(1);
+  expect(next.draft.files[0].name).toBe("notes.md");
+  expect(next.draft.files[0].content).toBe("# Heading");
+});

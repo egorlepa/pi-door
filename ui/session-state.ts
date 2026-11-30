@@ -10,11 +10,10 @@ import {
   type WebviewSessionState,
 } from "../shared/session-state";
 import { randomClientId } from "../shared/client-id";
-import { fileToPendingFile, isImageFile, MAX_TEXT_TOTAL_BYTES } from "./attachments";
+import { fileToPendingFile, isImageFile, MAX_IMAGE_BYTES, MAX_TEXT_TOTAL_BYTES } from "./attachments";
 import { getHostBridge, type ResolvedHostFiles } from "./host";
 
 const SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_ATTACHMENTS = 10;
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const ATTACHMENT_LIMIT = "Attachments are limited to 10 files and 25 MB of encoded data.";

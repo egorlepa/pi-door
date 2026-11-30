@@ -8,10 +8,9 @@ import { isSessionId, readWebEvents, webApi, type SessionSummary } from "../../s
 import { getWebviewHtml, openSessionFileLink } from "./panel";
 import { sendDesktopNotification } from "./notifications";
 import type { DialogResponse, SessionDialog, HostToWebviewMessage, WebviewToHostMessage } from "../../shared/protocol";
+import { isRejectedBinaryType, MAX_IMAGE_BYTES, MAX_TEXT_FILE_BYTES } from "../../ui/attachments";
 
 const VIEW_TYPE = "piDoor.session";
-const MAX_DROPPED_IMAGE_BYTES = 20 * 1024 * 1024;
-const MAX_DROPPED_TEXT_BYTES = 256 * 1024;
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -67,24 +66,27 @@ function parseClipboardFileLines(raw: string): vscode.Uri[] {
 
 async function readClipboardFileUris(): Promise<vscode.Uri[]> {
   if (process.platform === "linux") {
-    const candidates: Array<[string, string[]]> = [];
     if (process.env.WAYLAND_DISPLAY) {
-      candidates.push(
-        ["wl-paste", ["--no-newline", "-t", "code/file-list"]],
-        ["wl-paste", ["--no-newline", "-t", "text/uri-list"]],
-      );
+      const typesRaw = await runClipboardTool("wl-paste", ["--list-types"]);
+      if (!typesRaw) return [];
+      const types = new Set(typesRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
+      for (const mime of ["code/file-list", "text/uri-list"]) {
+        if (!types.has(mime)) continue;
+        const out = await runClipboardTool("wl-paste", ["--no-newline", "-t", mime]);
+        if (out) {
+          const parsed = parseClipboardFileLines(out);
+          if (parsed.length > 0) return parsed;
+        }
+      }
+      return [];
     }
     if (process.env.DISPLAY) {
-      candidates.push(
-        ["xclip", ["-selection", "clipboard", "-o", "-t", "code/file-list"]],
-        ["xclip", ["-selection", "clipboard", "-o", "-t", "text/uri-list"]],
-      );
-    }
-    for (const [cmd, args] of candidates) {
-      const out = await runClipboardTool(cmd, args);
-      if (out) {
-        const parsed = parseClipboardFileLines(out);
-        if (parsed.length > 0) return parsed;
+      for (const mime of ["code/file-list", "text/uri-list"]) {
+        const out = await runClipboardTool("xclip", ["-selection", "clipboard", "-o", "-t", mime]);
+        if (out) {
+          const parsed = parseClipboardFileLines(out);
+          if (parsed.length > 0) return parsed;
+        }
       }
     }
     return [];
@@ -117,8 +119,9 @@ async function readClipboardFileUris(): Promise<vscode.Uri[]> {
   if (process.platform === "win32") {
     const out = await runClipboardTool("powershell", [
       "-NoProfile",
+      "-STA",
       "-Command",
-      "[System.Windows.Forms.Clipboard]::GetFileDropList() -join [Environment]::NewLine",
+      "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::GetFileDropList() -join [Environment]::NewLine",
     ]);
     return out ? parseClipboardFileLines(out) : [];
   }
@@ -138,7 +141,11 @@ async function readClipboardFiles(): Promise<{ files: ReadFilePayload[]; errors:
         continue;
       }
       const mimeType = IMAGE_MIME_BY_EXT[extname(name).toLowerCase()] ?? "";
-      const maxBytes = mimeType ? MAX_DROPPED_IMAGE_BYTES : MAX_DROPPED_TEXT_BYTES;
+      if (!mimeType && isRejectedBinaryType({ name, type: "" })) {
+        errors.push(`${name}: Unsupported file type (attach images or text files)`);
+        continue;
+      }
+      const maxBytes = mimeType ? MAX_IMAGE_BYTES : MAX_TEXT_FILE_BYTES;
       if (stat.size > maxBytes) {
         errors.push(mimeType ? `${name}: Image too large (max 20 MB)` : `${name}: Text file too large (max 256 KB)`);
         continue;

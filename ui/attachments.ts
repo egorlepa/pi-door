@@ -1,6 +1,7 @@
 import { randomClientId } from "../shared/client-id";
 import type { PendingFile } from "../shared/session-state";
 
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_TEXT_FILE_BYTES = 256 * 1024;
 export const MAX_TEXT_TOTAL_BYTES = 400 * 1024;
 
@@ -23,7 +24,7 @@ function fileExtension(name: string): string {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
-function isRejectedBinaryType(file: Pick<File, "name" | "type">): boolean {
+export function isRejectedBinaryType(file: Pick<File, "name" | "type">): boolean {
   const mime = file.type.toLowerCase();
   if (mime === "application/pdf" || mime.startsWith("audio/") || mime.startsWith("video/") || mime.startsWith("font/")) {
     return true;

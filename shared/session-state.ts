@@ -21,6 +21,7 @@ import type {
   ToolExecutionState,
   ToolResultAgentMessage,
 } from "./protocol";
+import { parseAttachedFiles } from "./attached-files";
 import { randomClientId } from "./client-id";
 
 export function extractTextOnly(content: string | (TextContent | ImageContent)[] | undefined): string {
@@ -704,6 +705,7 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
         editorFocusRequest: state.editorFocusRequest + 1,
       };
     case "restore_draft": {
+      const parsed = parseAttachedFiles(msg.text);
       const restoredImages: PendingImage[] = (msg.images ?? []).map((img) => ({
         id: randomClientId(),
         type: "image",
@@ -711,12 +713,19 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
         mimeType: img.mimeType,
         name: "Restored image",
       }));
+      const restoredFiles: PendingFile[] = parsed.files.map((file) => ({
+        id: randomClientId(),
+        name: file.name,
+        content: file.content,
+        size: new TextEncoder().encode(file.content).byteLength,
+      }));
       return {
         ...state,
         draft: {
           ...state.draft,
-          text: [msg.text, state.draft.text].filter(Boolean).join("\n\n"),
+          text: [parsed.text, state.draft.text].filter(Boolean).join("\n\n"),
           images: [...restoredImages, ...state.draft.images],
+          files: [...restoredFiles, ...state.draft.files],
         },
         editorFocusRequest: state.editorFocusRequest + 1,
       };
