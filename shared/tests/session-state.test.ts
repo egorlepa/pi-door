@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import type { AgentMessage } from "../src/protocol";
-import { buildToolRunsFromMessages, initialSessionState, reduceHostState } from "../../shared/session-state";
+import type { AgentMessage } from "../protocol";
+import { buildToolRunsFromMessages, initialSessionState, reduceHostState } from "../session-state";
 
 test("restore_draft prepends restored text and images to the current draft and focuses the editor", () => {
   const existingImg = { id: "img-cur", type: "image" as const, data: "cur", mimeType: "image/png", name: "cur.png" };

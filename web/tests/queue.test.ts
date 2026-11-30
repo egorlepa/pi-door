@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { collectRestoredDraft, planClearedQueue, toQueuedPromptItem, type QueuedPrompt } from "../src/queue";
+import { collectRestoredDraft, planClearedQueue, toQueuedPromptItem, type QueuedPrompt } from "../queue";
 
 test("restores steering, follow-up, and compaction prompts in clear order with original text and images", () => {
   const img1 = { type: "image" as const, data: "abc", mimeType: "image/png" };

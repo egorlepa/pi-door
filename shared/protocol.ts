@@ -286,8 +286,7 @@ export type ServerEvent =
 
 export type HostToWebviewMessage =
   | SessionUiMessage
-  | { type: "copy_result"; requestId: string; ok: boolean }
-  | { type: "persist_meta"; sessionFile?: string; cwd: string; title: string; sessionId?: string };
+  | { type: "copy_result"; requestId: string; ok: boolean };
 
 export type SessionAction =
   | { type: "respond_dialog"; id: string; response: DialogResponse }

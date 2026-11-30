@@ -4,9 +4,9 @@ import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ImageContent, ServerEvent, SessionAction } from "../vscode/src/protocol";
+import type { ImageContent, ServerEvent, SessionAction } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
-import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "./client";
+import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "../shared/client";
 import { WebSession } from "./session";
 
 interface Options {
@@ -30,8 +30,8 @@ class RequestError extends Error {
 
 const HTML = Bun.file(new URL("./workspace.html", import.meta.url));
 const THEME = Bun.file(new URL("./theme.css", import.meta.url));
-const SESSION_LIST_CSS = Bun.file(new URL("../vscode/src/webview/session-list.css", import.meta.url));
-const CHAT_CSS = Bun.file(new URL("../vscode/src/webview/styles.css", import.meta.url));
+const SESSION_LIST_CSS = Bun.file(new URL("../ui/session-list.css", import.meta.url));
+const CHAT_CSS = Bun.file(new URL("../ui/styles.css", import.meta.url));
 const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;

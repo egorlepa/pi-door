@@ -106,10 +106,7 @@
     "package": "bun run build && npm exec --yes --package @vscode/vsce@4.0.0 -- vsce package --no-dependencies"
   },
   "dependencies": {
-    "highlight.js": "^11.12.0",
-    "marked": "^15.0.0",
-    "node-notifier": "12.1.0",
-    "preact": "^10.26.0"
+    "node-notifier": "12.1.0"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

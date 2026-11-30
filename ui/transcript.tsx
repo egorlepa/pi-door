@@ -1,5 +1,5 @@
 import { getHostBridge } from "./host";
-import { randomClientId } from "../../../shared/client-id";
+import { randomClientId } from "../shared/client-id";
 import type { ComponentChildren, RefObject } from "preact";
 import { memo } from "preact/compat";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
@@ -7,13 +7,13 @@ import { Marked, Renderer } from "marked";
 import hljs from "highlight.js/lib/common";
 import type {
   AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock, ImageContent, ToolCallBlock, ToolExecutionState,
-} from "../protocol";
+} from "../shared/protocol";
 import { TranscriptConnectors } from "./transcript-connectors";
 import { CloseIcon, PreviewableImage, type OpenImagePreview } from "./composer";
 import {
   extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel,
   summarizeCustomEvent, summarizeToolArgs, type ToolRuns, type WebviewSessionState,
-} from "../../../shared/session-state";
+} from "../shared/session-state";
 
 function escapeHtml(raw: string): string {
   return raw

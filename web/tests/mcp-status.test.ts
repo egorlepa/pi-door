@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseMcpStatusMessage } from "../src/mcp-status";
+import { parseMcpStatusMessage } from "../mcp-status";
 
 test("parses the built-in status rows and associates multiline errors with their server", () => {
   const status = [

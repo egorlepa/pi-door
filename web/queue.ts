@@ -1,5 +1,5 @@
 import * as crypto from "node:crypto";
-import type { ImageContent, QueuedPromptItem } from "./protocol";
+import type { ImageContent, QueuedPromptItem } from "../shared/protocol";
 
 export type QueueKind = "steering" | "followUp";
 export type RpcQueue = Partial<Record<QueueKind, string[]>>;

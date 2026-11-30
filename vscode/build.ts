@@ -35,7 +35,7 @@ async function buildAll(): Promise<boolean> {
         sourcemap: "external",
         minify: false,
       }),
-      ...[["vscode.ts", "webview.js"], ["sidebar-vscode.ts", "sidebar.js"]].map(([entry, naming]) => Bun.build({
+      ...[["chat.ts", "webview.js"], ["sidebar.ts", "sidebar.js"]].map(([entry, naming]) => Bun.build({
         entrypoints: [path.join(root, "src/webview", entry)],
         outdir: distDir,
         naming,
@@ -64,11 +64,11 @@ async function buildAll(): Promise<boolean> {
 
     if (ok) {
       fs.copyFileSync(
-        path.join(root, "src/webview/styles.css"),
+        path.join(root, "../ui/styles.css"),
         path.join(distDir, "webview.css"),
       );
       fs.copyFileSync(
-        path.join(root, "src/webview/session-list.css"),
+        path.join(root, "../ui/session-list.css"),
         path.join(distDir, "session-list.css"),
       );
       copyNotificationHelpers();
@@ -97,11 +97,13 @@ if (isWatch) {
     } while (pending);
     building = false;
   };
-  fs.watch(path.join(root, "src"), { recursive: true }, () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => { void rebuild(); }, 100);
-  });
-  console.log("[pi-door-vscode] watching src/...");
+  for (const dir of [path.join(root, "src"), path.join(root, "../ui"), path.join(root, "../shared")]) {
+    fs.watch(dir, { recursive: true }, () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { void rebuild(); }, 100);
+    });
+  }
+  console.log("[pi-door-vscode] watching src/, ../ui/, ../shared/...");
   await rebuild();
 } else if (!await buildAll()) {
   process.exitCode = 1;

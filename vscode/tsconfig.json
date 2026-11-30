@@ -13,5 +13,5 @@
     "isolatedModules": true,
     "types": ["node", "bun"]
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "../shared/**/*.ts", "../web/**/*.ts"]
+  "include": ["src/**/*.ts", "../shared/**/*.ts", "../ui/*.ts", "../ui/*.tsx"]
 }

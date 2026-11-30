@@ -47,7 +47,7 @@ Clone the same release tag as the installed Pi package and start the session ser
 ```sh
 git clone --branch v0.2.0 --depth 1 https://github.com/egorlepa/pi-door.git
 cd pi-door
-bun install --cwd vscode --frozen-lockfile
+bun install --cwd ui --frozen-lockfile
 bun web/server.ts
 ```
 
@@ -65,7 +65,7 @@ Open a project folder and use the **Pi Door** sidebar to start or open a session
 
 1. Finish active work before restarting the service. Check [Releases](https://github.com/egorlepa/pi-door/releases) for the compatible Pi version and any settings changes.
 2. In `~/.pi/agent/settings.json`, change the tag in the Pi Door entry under `packages`. If the entry is an object, edit `source` and keep its resource filters. Run `pi update` with the full new source, then check `pi list`.
-3. For browser or VS Code use, update the service checkout to the same tag, run `bun install --cwd vscode --frozen-lockfile` there, and restart the service. If you use VS Code, install the matching VSIX with `code --install-extension ./pi-door-vscode-<version>.vsix --force`.
+3. For browser or VS Code use, update the service checkout to the same tag, run `bun install --cwd ui --frozen-lockfile` there, and restart the service. If you use VS Code, install the matching VSIX with `code --install-extension ./pi-door-vscode-<version>.vsix --force`.
 
 When upgrading from `v0.1.2`, start the service from step 4 before opening a session in the new VS Code extension. The `piDoor.piPath` setting previously used by the extension is now `PI_DOOR_WEB_PI` in the service environment. See the [service guide](web/README.md) for that setting and for history locations.
 

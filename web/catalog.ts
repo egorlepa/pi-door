@@ -1,7 +1,7 @@
 import { readFile, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
-import { getSessionMetadata, listNativeSessions, type SessionMetadata } from "../vscode/src/sessions";
-import { isSessionId, type SessionSummary } from "./client";
+import { getSessionMetadata, listNativeSessions, type SessionMetadata } from "./sessions";
+import { isSessionId, type SessionSummary } from "../shared/client";
 
 function saved({ cwd, info }: SessionMetadata): SessionSummary {
   return {

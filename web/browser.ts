@@ -1,6 +1,6 @@
-import { mountChat } from "../vscode/src/webview/index";
-import type { HostToWebviewMessage, ServerEvent, SessionAction, WebviewToHostMessage } from "../vscode/src/protocol";
-import { isSessionId, webApi } from "./client";
+import { mountChat } from "../ui/index";
+import type { HostToWebviewMessage, ServerEvent, SessionAction, WebviewToHostMessage } from "../shared/protocol";
+import { isSessionId, webApi } from "../shared/client";
 import { mountProjects } from "./projects";
 import { browserDialogs } from "./dialogs";
 
@@ -130,7 +130,6 @@ function openChat(id: string): void {
   }
 
   mountChat(element("app"), {
-    kind: "browser",
     send: (message) => { void send(message); },
     onMessage(listener) {
       listeners.add(listener);

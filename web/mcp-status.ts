@@ -1,4 +1,4 @@
-import type { McpServerItem } from "./protocol";
+import type { McpServerItem } from "../shared/protocol";
 
 const SERVER_LINE = /^(.+?): (.+) \((codemode|deferred|direct|hidden)\)$/;
 const CONNECTED = /^connected, (\d+) tools$/;

@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import * as vscode from "vscode";
-import { readWebEvents, type SessionSummary } from "../../web/client";
+import { readWebEvents, type SessionSummary } from "../../shared/client";
 import { getServiceUrl, listSessions, SessionTabs } from "./shared-web";
 import { SessionsWebviewProvider } from "./sidebar";
 

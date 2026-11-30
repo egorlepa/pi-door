@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { SkillItem } from "../protocol";
+import type { SkillItem } from "../shared/protocol";
 import { findSkillTrigger, insertCompletion, matchSkills } from "./autocomplete";
 
 const LIST_ID = "composer-suggestions";

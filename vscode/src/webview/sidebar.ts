@@ -1,4 +1,4 @@
-import { mountSessionList, type SessionListData } from "./session-list";
+import { mountSessionList, type SessionListData } from "../../../ui/session-list";
 
 declare function acquireVsCodeApi(): {
   postMessage(message: { type: "ready" } | { type: "open"; id: string }): void;

@@ -4,12 +4,14 @@
 2. Install dependencies, test the session service and VS Code client, then build the `.vsix`. Run these commands from the repository root.
 
    ```sh
+   bun install --cwd ui --frozen-lockfile
    bun install --cwd vscode --frozen-lockfile
-   bun test web/tests
+   bun run --cwd ui typecheck
+   bun run --cwd ui test
+   bun test shared/tests web/tests
    PI_DOOR_WEB_TEST_FIREFOX=1 bun test web/tests
    cd vscode
    bun run typecheck
-   bun test
    bun run package
    ```
 

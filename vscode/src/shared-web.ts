@@ -3,10 +3,10 @@ import { randomBytes } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { isSessionId, readWebEvents, webApi, type SessionSummary } from "../../web/client";
+import { isSessionId, readWebEvents, webApi, type SessionSummary } from "../../shared/client";
 import { getWebviewHtml, openSessionFileLink } from "./panel";
 import { sendDesktopNotification } from "./notifications";
-import type { DialogResponse, SessionDialog, HostToWebviewMessage, WebviewToHostMessage } from "./protocol";
+import type { DialogResponse, SessionDialog, HostToWebviewMessage, WebviewToHostMessage } from "../../shared/protocol";
 
 const VIEW_TYPE = "piDoor.session";
 
@@ -306,7 +306,7 @@ export class SessionTabs implements vscode.Disposable {
     const controller = new AbortController();
     const { signal } = controller;
     const base = new URL(`api/sessions/${session.id}/`, url);
-    const post = (message: HostToWebviewMessage) => {
+    const post = (message: HostToWebviewMessage | { type: "persist_meta"; sessionFile?: string; cwd: string; title: string; sessionId?: string }) => {
       if (!signal.aborted) return panel.webview.postMessage(message);
     };
     const report = (error: unknown) => post({ type: "error", message: errorMessage(error) });

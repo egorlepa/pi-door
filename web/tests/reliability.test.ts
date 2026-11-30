@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ServerEvent } from "../../vscode/src/protocol";
+import type { ServerEvent } from "../../shared/protocol";
 import { startWeb } from "../server";
 
 function mockModelServer() {

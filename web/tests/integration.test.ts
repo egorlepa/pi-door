@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ServerEvent } from "../../vscode/src/protocol";
+import type { ServerEvent } from "../../shared/protocol";
 import { startWeb } from "../server";
-import { getSessionDirForCwd } from "../../vscode/src/sessions";
+import { getSessionDirForCwd } from "../sessions";
 import { startFirefox, waitFor } from "./firefox";
 
 function modelServer() {

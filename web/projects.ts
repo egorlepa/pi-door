@@ -1,5 +1,5 @@
-import { mountSessionList } from "../vscode/src/webview/session-list";
-import { webApi, type SessionSummary } from "./client";
+import { mountSessionList } from "../ui/session-list";
+import { webApi, type SessionSummary } from "../shared/client";
 import { createFolderPicker, folderName } from "./folder-picker";
 
 const RECENT_KEY = "pi-door.recent-projects";

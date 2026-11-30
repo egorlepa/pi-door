@@ -1,17 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import { isBackgroundStatus } from "../vscode/src/protocol";
+import { isBackgroundStatus } from "../shared/protocol";
 import type {
   AgentMessage, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, PiModel,
   RpcSessionState, ServerEvent, SessionAction, SessionMeta, SessionStats, SkillItem, SubagentItem,
-} from "../vscode/src/protocol";
+} from "../shared/protocol";
 import { initialSessionState, reduceHostMessage } from "../shared/session-state";
-import { parseMcpStatusMessage } from "../vscode/src/mcp-status";
-import { filterModelsByPatterns, readEnabledModelPatterns } from "../vscode/src/sessions";
-import { collectRestoredDraft, planClearedQueue, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RpcQueue } from "../vscode/src/queue";
-import { PiRpcClient, resolvePiBinary } from "../vscode/src/rpc-client";
+import { parseMcpStatusMessage } from "./mcp-status";
+import { filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
+import { collectRestoredDraft, planClearedQueue, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RpcQueue } from "./queue";
+import { PiRpcClient, resolvePiBinary } from "./rpc-client";
 
-import type { SessionRecord, SessionSummary } from "./client";
+import type { SessionRecord, SessionSummary } from "../shared/client";
 
 type RpcRecord = Record<string, unknown>;
 type Send = (message: ServerEvent) => void;

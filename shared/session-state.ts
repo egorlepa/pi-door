@@ -20,7 +20,7 @@ import type {
   TextContent,
   ToolExecutionState,
   ToolResultAgentMessage,
-} from "../vscode/src/protocol";
+} from "./protocol";
 import { randomClientId } from "./client-id";
 
 export function extractTextOnly(content: string | (TextContent | ImageContent)[] | undefined): string {

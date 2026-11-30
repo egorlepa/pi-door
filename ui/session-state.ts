@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { McpAction } from "../protocol";
-import { canSubmit, initialSessionState, reduceHostMessage, type PendingImage, type WebviewSessionState } from "../../../shared/session-state";
-import { randomClientId } from "../../../shared/client-id";
+import type { McpAction } from "../shared/protocol";
+import { canSubmit, initialSessionState, reduceHostMessage, type PendingImage, type WebviewSessionState } from "../shared/session-state";
+import { randomClientId } from "../shared/client-id";
 import { getHostBridge } from "./host";
 
 const SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -83,14 +83,7 @@ export function useSessionState() {
   useEffect(() => {
     const bridge = getHostBridge();
     const unsubscribe = bridge.onMessage((msg) => {
-      if (msg.type === "persist_meta") {
-        bridge.setState?.({
-          sessionFile: msg.sessionFile, cwd: msg.cwd, title: msg.title,
-          ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
-        });
-      } else {
-        updateState((previous) => reduceHostMessage(previous, msg));
-      }
+      updateState((previous) => reduceHostMessage(previous, msg));
     });
     bridge.send({ type: "ready" });
     return unsubscribe;

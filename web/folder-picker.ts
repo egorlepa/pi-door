@@ -1,4 +1,4 @@
-import { webApi, type FolderEntry, type FolderListing } from "./client";
+import { webApi, type FolderEntry, type FolderListing } from "../shared/client";
 
 export function folderName(path: string): string {
   const separator = /^[A-Za-z]:[\\/]|^\\\\/.test(path) ? /[\\/]/ : "/";

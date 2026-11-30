@@ -1,4 +1,4 @@
-import type { ServerEvent } from "../vscode/src/protocol";
+import type { ServerEvent } from "./protocol";
 export interface SessionRecord {
   id: string;
   cwd: string;

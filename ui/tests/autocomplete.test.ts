@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { findSkillTrigger, insertCompletion, matchSkills } from "../src/webview/autocomplete";
+import { findSkillTrigger, insertCompletion, matchSkills } from "../autocomplete";
 
 test("recognizes skills only at the leading token up to the caret", () => {
   expect(findSkillTrigger("/", 1)).toEqual({ query: "", start: 0, end: 1 });

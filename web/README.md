@@ -7,7 +7,7 @@ The local service runs your installed Pi. VS Code and the browser use the same c
 Install Bun and Pi, then run these commands from the repository root.
 
 ```sh
-bun install --cwd vscode --frozen-lockfile
+bun install --cwd ui --frozen-lockfile
 bun web/server.ts
 ```
 
@@ -15,7 +15,7 @@ Open `http://127.0.0.1:3737` on the host. In the browser, use **Open folder** to
 
 ## Start automatically on Linux
 
-Use the included [systemd user unit](pi-door-web.service) to keep the server independent of the editor. Run `bun install --cwd vscode --frozen-lockfile` once so the service can bundle the browser UI. From the repository root, create the local configuration and link the unit once.
+Use the included [systemd user unit](pi-door-web.service) to keep the server independent of the editor. Run `bun install --cwd ui --frozen-lockfile` once so the service can bundle the browser UI. From the repository root, create the local configuration and link the unit once.
 
 ```sh
 mkdir -p ~/.config/pi-door-web ~/.config/systemd/user

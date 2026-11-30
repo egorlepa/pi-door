@@ -1,4 +1,4 @@
-import type { SkillItem } from "../protocol";
+import type { SkillItem } from "../shared/protocol";
 
 interface Trigger {
   query: string;

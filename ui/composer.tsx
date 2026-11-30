@@ -1,13 +1,13 @@
 import { getHostBridge } from "./host";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { McpAction, McpServerItem, PiModel, SessionStats, SubagentItem } from "../protocol";
+import type { McpAction, McpServerItem, PiModel, SessionStats, SubagentItem } from "../shared/protocol";
 import { findSkillTrigger } from "./autocomplete";
 import { AutocompletePopup, useComposerAutocomplete } from "./composer-autocomplete";
 import {
   canSubmit, formatCost, formatElapsed, formatTokens, getContextTone, shortModelName,
   type WebviewSessionState,
-} from "../../../shared/session-state";
+} from "../shared/session-state";
 
 function SendIcon() {
   return (
@@ -489,17 +489,15 @@ export function Composer({ state, setDraftText, addImageFiles, removeImage, onSu
   const [isDragOver, setIsDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<Menu | null>(null);
   const [composing, setComposing] = useState(false);
-  const browser = getHostBridge().kind === "browser";
-  const touch = browser && matchMedia("(pointer: coarse)").matches;
-  const [compactPlaceholder, setCompactPlaceholder] = useState(() => browser && matchMedia("(max-width: 600px)").matches);
+  const touch = matchMedia("(pointer: coarse)").matches;
+  const [compactPlaceholder, setCompactPlaceholder] = useState(() => matchMedia("(max-width: 600px)").matches);
   useEffect(() => {
-    if (!browser) return;
     const query = matchMedia("(max-width: 600px)");
     const update = () => setCompactPlaceholder(query.matches);
     update();
     query.addEventListener("change", update);
     return () => query.removeEventListener("change", update);
-  }, [browser]);
+  }, []);
   const autocomplete = useComposerAutocomplete(input, skills, Boolean(openMenu || previewImage || composing || exited));
   const completionCaret = useRef<number | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);

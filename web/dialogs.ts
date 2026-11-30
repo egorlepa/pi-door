@@ -1,4 +1,4 @@
-import type { DialogResponse, SessionDialog } from "../vscode/src/protocol";
+import type { DialogResponse, SessionDialog } from "../shared/protocol";
 
 export function browserDialogs(send: (id: string, response: DialogResponse) => void) {
   const pending = new Map<string, SessionDialog>();

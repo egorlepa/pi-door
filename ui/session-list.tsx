@@ -1,5 +1,5 @@
 import { render } from "preact";
-import type { SessionSummary } from "../../../web/client";
+import type { SessionSummary } from "../shared/client";
 
 export interface SessionListData {
   items: SessionSummary[];

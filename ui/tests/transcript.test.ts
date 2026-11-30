@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import type { AssistantBlock } from "../src/protocol";
-import { groupAssistantBlocks } from "../src/webview/transcript";
+import type { AssistantBlock } from "../../shared/protocol";
+import { groupAssistantBlocks } from "../transcript";
 
 test("groupAssistantBlocks merges adjacent thinking blocks while preserving interleaved blocks", () => {
   const content: AssistantBlock[] = [
