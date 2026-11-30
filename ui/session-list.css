@@ -1,5 +1,6 @@
 .session-list-host {
   margin: 0;
+  padding: 0;
   color: var(--pi-sidebar-fg, var(--pi-fg-ui));
   font-family: var(--pi-font-family);
   font-size: var(--pi-font-size);
