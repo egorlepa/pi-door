@@ -43,6 +43,7 @@ export class WebSession {
   private mcpAvailable = false;
   private mcpProbe?: Promise<void>;
   private statsRefresh?: Promise<void>;
+  private statsDirty = false;
   private title = "";
   private updatedAt: number;
   private queue: QueuedPrompt[] = [];
@@ -234,9 +235,11 @@ export class WebSession {
       const previous = this.activeTools.get(event.toolCallId);
       this.activeTools.set(event.toolCallId, { ...event, args: previous?.args ?? event.args });
     }
+    let refreshStats = type === "agent_settled" || type === "compaction_end";
     if (type === "message_end") {
       const message = event.message as AgentMessage;
       if (message?.role === "toolResult") this.activeTools.delete(message.toolCallId);
+      if (message?.role === "assistant") refreshStats = true;
       if (!this.title && message?.role === "user") {
         const nextTitle = this.titleFrom([message]);
         if (nextTitle) { this.title = nextTitle; this.emitMeta(); this.catalogChanged(); }
@@ -247,7 +250,7 @@ export class WebSession {
       this.rpcState = { ...this.rpcState, thinkingLevel: event.level };
     }
     this.emit({ type: "rpc_event", event });
-    if (type === "agent_settled" || type === "compaction_end") void this.refreshStats();
+    if (refreshStats) void this.refreshStats();
     if (type === "agent_start" || type === "agent_settled" || type === "compaction_start" || type === "compaction_end") this.catalogChanged();
     if (type === "compaction_end") {
       const failed = event.aborted === true || Boolean(event.errorMessage);
@@ -470,9 +473,25 @@ export class WebSession {
   }
 
   private refreshStats(): Promise<void> {
-    return this.statsRefresh ??= this.rpc.request<SessionStats>({ type: "get_session_stats" }).then((stats) => {
-      this.emit({ type: "stats_update", stats });
-    }).catch(() => {}).finally(() => { this.statsRefresh = undefined; });
+    if (this.stopped) return Promise.resolve();
+    if (this.statsRefresh) {
+      this.statsDirty = true;
+      return this.statsRefresh;
+    }
+    this.statsRefresh = (async () => {
+      try {
+        do {
+          this.statsDirty = false;
+          const stats = await this.rpc.request<SessionStats>({ type: "get_session_stats" });
+          if (!this.stopped) this.emit({ type: "stats_update", stats });
+        } while (this.statsDirty && !this.stopped);
+      } catch {
+      } finally {
+        this.statsRefresh = undefined;
+        this.statsDirty = false;
+      }
+    })();
+    return this.statsRefresh;
   }
 
   private refreshMcp(): Promise<void> {
@@ -539,7 +558,11 @@ export class WebSession {
         break;
       case "set_model":
       case "set_thinking_level":
-        await this.mutate(async () => { await this.rpc.request(message); await this.refreshState(); });
+        await this.mutate(async () => {
+          await this.rpc.request(message);
+          await this.refreshState();
+          if (message.type === "set_model") await this.refreshStats();
+        });
         break;
       case "cancel_steer":
         await this.mutate(async () => {

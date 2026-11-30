@@ -552,3 +552,119 @@ test("/reload restarts an idle session worker in place, preserves history and SS
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
+
+test("stats_update refreshes mid-turn after assistant message_end and after set_model", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-web-stats-"));
+  const project = join(temp, "project");
+  const stateDir = join(temp, "state");
+  await mkdir(project, { recursive: true });
+
+  const encoder = new TextEncoder();
+  let requests = 0;
+  const secondStepGate = Promise.withResolvers<void>();
+  const modelServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (!new URL(request.url).pathname.endsWith("/chat/completions")) return new Response(null, { status: 404 });
+      await request.json();
+      const step = ++requests;
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const send = (payload: object) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+          if (step === 1) {
+            send({
+              id: "stats-1", object: "chat.completion.chunk", created: 1, model: "fixture",
+              choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: '{"command":"echo hi"}' } }] }, finish_reason: null }],
+            });
+            send({
+              id: "stats-1", object: "chat.completion.chunk", created: 1, model: "fixture",
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 1200, completion_tokens: 40, total_tokens: 1240 },
+            });
+          } else {
+            send({
+              id: `stats-${step}`, object: "chat.completion.chunk", created: 1, model: "fixture",
+              choices: [{ index: 0, delta: { role: "assistant", content: "Done." }, finish_reason: null }],
+            });
+            await secondStepGate.promise;
+            send({
+              id: `stats-${step}`, object: "chat.completion.chunk", created: 1, model: "fixture",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage: { prompt_tokens: 2400, completion_tokens: 50, total_tokens: 2450 },
+            });
+          }
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      }), { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+
+  const agentDir = join(temp, "agent");
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(join(agentDir, "models.json"), JSON.stringify({
+    providers: {
+      fixture: {
+        baseUrl: new URL("/v1", modelServer.url).href,
+        api: "openai-completions",
+        apiKey: "fixture-token",
+        models: [
+          { id: "fixture", name: "Fixture", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 65536, maxTokens: 512 },
+          { id: "fixture-large", name: "Fixture Large", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 131072, maxTokens: 512 },
+        ],
+      },
+    },
+  }));
+  await writeFile(join(agentDir, "settings.json"), JSON.stringify({
+    defaultProvider: "fixture", defaultModel: "fixture", defaultThinkingLevel: "off", compaction: { enabled: false },
+  }));
+
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let stream: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    app = await startWeb({ port: 0, stateDir });
+    const created = await (await post(app.url, "api/sessions", { cwd: project })).json() as { id: string };
+    const id = created.id;
+    const action = `api/sessions/${id}/action`;
+    stream = await connect(app.url, id);
+    const init = await stream.until((m) => m.type === "init");
+    expect(init.type === "init" && init.stats?.contextUsage?.contextWindow).toBe(65536);
+
+    expect((await post(app.url, action, { type: "send", message: "Run a tool", clientId: "stats-1" })).status).toBe(200);
+
+    // Mid-turn stats_update arrives after step 1's assistant message_end while step 2 is still streaming.
+    let settled = false;
+    const midStats = await stream.until((m) => {
+      if (rpcEvent(m, "agent_settled")) settled = true;
+      return m.type === "stats_update" && (m.stats.contextUsage?.tokens ?? 0) > 0;
+    });
+    expect(settled).toBe(false);
+    expect(midStats.type === "stats_update" && midStats.stats.toolCalls).toBe(1);
+    expect(midStats.type === "stats_update" && midStats.stats.tokens.input).toBe(1200);
+    expect(midStats.type === "stats_update" && midStats.stats.tokens.output).toBe(40);
+    expect(midStats.type === "stats_update" && midStats.stats.contextUsage?.tokens).toBe(1240);
+
+    // Release step 2 and verify final stats_update captures the second step too.
+    secondStepGate.resolve();
+    const finalStats = await stream.until((m) => m.type === "stats_update" && m.stats.tokens.input >= 3600);
+    expect(finalStats.type === "stats_update" && finalStats.stats.tokens.output).toBe(90);
+    expect(finalStats.type === "stats_update" && finalStats.stats.contextUsage?.tokens).toBe(2450);
+
+    // Switching models updates contextWindow in stats_update immediately.
+    expect((await post(app.url, action, { type: "set_model", provider: "fixture", modelId: "fixture-large" })).status).toBe(200);
+    const switchedStats = await stream.until((m) => m.type === "stats_update" && m.stats.contextUsage?.contextWindow === 131072);
+    expect(switchedStats.type === "stats_update" && switchedStats.stats.contextUsage?.contextWindow).toBe(131072);
+  } finally {
+    secondStepGate.resolve();
+    await stream?.close();
+    await app?.close();
+    await modelServer.stop(true);
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 25_000);
