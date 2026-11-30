@@ -19,41 +19,7 @@ declare function acquireVsCodeApi(): {
   setState(state: unknown): void;
 };
 
-const URI_LIST_TYPES = ["application/vnd.code.uri-list", "text/uri-list", "resourceurls"];
-const READ_FILES_TIMEOUT_MS = 15_000;
-
-function extractFileUris(transfer: DataTransfer): string[] {
-  const uris: string[] = [];
-  const seen = new Set<string>();
-  const add = (raw: string) => {
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith("#") || !trimmed.startsWith("file://") || seen.has(trimmed)) return;
-    seen.add(trimmed);
-    uris.push(trimmed);
-  };
-
-  for (const type of ["application/vnd.code.uri-list", "text/uri-list"]) {
-    const raw = transfer.getData(type);
-    if (!raw) continue;
-    for (const line of raw.split(/\r?\n/)) add(line);
-  }
-  if (uris.length === 0) {
-    const raw = transfer.getData("resourceurls");
-    if (raw) {
-      try {
-        const parsed: unknown = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (typeof item === "string") add(item);
-          }
-        }
-      } catch {
-        // Ignore malformed resourceurls payloads.
-      }
-    }
-  }
-  return uris.slice(0, 10);
-}
+const READ_FILES_TIMEOUT_MS = 10_000;
 
 function base64ToFile(payload: ReadFilePayload): File {
   const binary = atob(payload.data);
@@ -103,20 +69,15 @@ if (root) {
       window.addEventListener("message", listener);
       return () => window.removeEventListener("message", listener);
     },
-    canResolveFiles(transfer) {
-      return URI_LIST_TYPES.some((type) => transfer.types.includes(type));
-    },
-    resolveFiles(transfer) {
-      const uris = extractFileUris(transfer);
-      if (uris.length === 0) return null;
+    resolveClipboardFiles() {
       const requestId = randomClientId();
       return new Promise<ResolvedHostFiles>((resolve, reject) => {
         const timer = window.setTimeout(() => {
           pendingReads.delete(requestId);
-          reject(new Error("Timed out reading files from VS Code."));
+          reject(new Error("Timed out reading clipboard files from VS Code."));
         }, READ_FILES_TIMEOUT_MS);
         pendingReads.set(requestId, { resolve, timer });
-        api.postMessage({ type: "read_files", requestId, uris });
+        api.postMessage({ type: "read_clipboard_files", requestId });
       });
     },
   });

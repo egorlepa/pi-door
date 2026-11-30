@@ -521,6 +521,14 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   const fileInputRef = useRef<HTMLInputElement>(null);
   const menuWrapRef = useRef<HTMLDivElement>(null);
   const menuTrigger = useRef<HTMLButtonElement | null>(null);
+  const pasteFallbackTimer = useRef<number | null>(null);
+  const clearPasteFallback = () => {
+    if (pasteFallbackTimer.current !== null) {
+      window.clearTimeout(pasteFallbackTimer.current);
+      pasteFallbackTimer.current = null;
+    }
+  };
+  useEffect(() => clearPasteFallback, []);
 
   const closeMenu = (restoreFocus = true) => {
     setOpenMenu(null);
@@ -584,6 +592,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   }, [editorFocusRequest]);
 
   const handlePaste = (ev: ClipboardEvent) => {
+    clearPasteFallback();
     const dt = ev.clipboardData;
     if (!dt) return;
     const files: File[] = [];
@@ -603,16 +612,17 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
       void addFiles(files);
       return;
     }
-    const resolved = getHostBridge().resolveFiles?.(dt);
-    if (resolved) {
-      ev.preventDefault();
-      void addResolvedFiles(resolved);
+    if (!dt.getData("text/plain") && !dt.getData("text/html")) {
+      const resolveClipboardFiles = getHostBridge().resolveClipboardFiles;
+      if (resolveClipboardFiles) {
+        ev.preventDefault();
+        void addResolvedFiles(resolveClipboardFiles());
+      }
     }
   };
 
   const handleDragOver = (ev: DragEvent) => {
-    const dt = ev.dataTransfer;
-    if (dt && (dt.types?.includes("Files") || getHostBridge().canResolveFiles?.(dt))) {
+    if (ev.dataTransfer?.types?.includes("Files")) {
       ev.preventDefault();
       setIsDragOver(true);
     }
@@ -628,18 +638,10 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
 
   const handleDrop = (ev: DragEvent) => {
     setIsDragOver(false);
-    const dt = ev.dataTransfer;
-    if (!dt) return;
-    if (dt.files && dt.files.length > 0) {
-      ev.preventDefault();
-      void addFiles(Array.from(dt.files));
-      return;
-    }
-    const resolved = getHostBridge().resolveFiles?.(dt);
-    if (resolved) {
-      ev.preventDefault();
-      void addResolvedFiles(resolved);
-    }
+    const files = ev.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    ev.preventDefault();
+    void addFiles(Array.from(files));
   };
 
   const handleFileInputChange = (ev: Event) => {
@@ -687,6 +689,17 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
           autocomplete.close();
           return;
       }
+    }
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && (ev.code === "KeyV" || ev.key.toLowerCase() === "v")) {
+      const resolveClipboardFiles = getHostBridge().resolveClipboardFiles;
+      if (resolveClipboardFiles) {
+        clearPasteFallback();
+        pasteFallbackTimer.current = window.setTimeout(() => {
+          pasteFallbackTimer.current = null;
+          void addResolvedFiles(resolveClipboardFiles());
+        }, 60);
+      }
+      return;
     }
     if (ev.key === "Enter" && !ev.shiftKey && !touch) {
       ev.preventDefault();

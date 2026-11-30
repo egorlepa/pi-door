@@ -8,8 +8,7 @@ export interface ResolvedHostFiles {
 export interface HostBridge {
   send(message: WebviewToHostMessage): void;
   onMessage(handler: (message: HostToWebviewMessage) => void): () => void;
-  canResolveFiles?(transfer: DataTransfer): boolean;
-  resolveFiles?(transfer: DataTransfer): Promise<ResolvedHostFiles> | null;
+  resolveClipboardFiles?(): Promise<ResolvedHostFiles>;
 }
 
 let bridge: HostBridge | undefined;

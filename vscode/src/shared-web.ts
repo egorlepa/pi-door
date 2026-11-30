@@ -1,7 +1,8 @@
 import * as vscode from "vscode";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { basename, extname, resolve } from "node:path";
+import { basename, extname, isAbsolute, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isSessionId, readWebEvents, webApi, type SessionSummary } from "../../shared/client";
 import { getWebviewHtml, openSessionFileLink } from "./panel";
@@ -32,20 +33,103 @@ type VsCodeHostMessage =
 
 type VsCodeInboundMessage =
   | WebviewToHostMessage
-  | { type: "read_files"; requestId: string; uris: string[] };
+  | { type: "read_clipboard_files"; requestId: string };
 
-async function readDroppedFiles(uris: string[]): Promise<{ files: ReadFilePayload[]; errors: string[] }> {
-  const files: ReadFilePayload[] = [];
-  const errors: string[] = [];
-  for (const raw of uris.slice(0, 10)) {
-    if (typeof raw !== "string" || !raw.startsWith("file://")) continue;
+function runClipboardTool(command: string, args: string[]): Promise<string | undefined> {
+  return new Promise((done) => {
+    execFile(command, args, { timeout: 1_500, maxBuffer: 256 * 1024, encoding: "utf8" }, (err, stdout) => {
+      done(err ? undefined : stdout);
+    });
+  });
+}
+
+function parseClipboardFileLines(raw: string): vscode.Uri[] {
+  const uris: vscode.Uri[] = [];
+  const seen = new Set<string>();
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
     let uri: vscode.Uri;
     try {
-      uri = vscode.Uri.parse(raw, true);
+      if (trimmed.startsWith("file://")) uri = vscode.Uri.parse(trimmed, true);
+      else if (isAbsolute(trimmed)) uri = vscode.Uri.file(trimmed);
+      else continue;
     } catch {
       continue;
     }
-    if (uri.scheme !== "file") continue;
+    if (uri.scheme !== "file" || seen.has(uri.fsPath)) continue;
+    seen.add(uri.fsPath);
+    uris.push(uri);
+    if (uris.length >= 10) break;
+  }
+  return uris;
+}
+
+async function readClipboardFileUris(): Promise<vscode.Uri[]> {
+  if (process.platform === "linux") {
+    const candidates: Array<[string, string[]]> = [];
+    if (process.env.WAYLAND_DISPLAY) {
+      candidates.push(
+        ["wl-paste", ["--no-newline", "-t", "code/file-list"]],
+        ["wl-paste", ["--no-newline", "-t", "text/uri-list"]],
+      );
+    }
+    if (process.env.DISPLAY) {
+      candidates.push(
+        ["xclip", ["-selection", "clipboard", "-o", "-t", "code/file-list"]],
+        ["xclip", ["-selection", "clipboard", "-o", "-t", "text/uri-list"]],
+      );
+    }
+    for (const [cmd, args] of candidates) {
+      const out = await runClipboardTool(cmd, args);
+      if (out) {
+        const parsed = parseClipboardFileLines(out);
+        if (parsed.length > 0) return parsed;
+      }
+    }
+    return [];
+  }
+  if (process.platform === "darwin") {
+    const out = await runClipboardTool("osascript", [
+      "-e",
+      'use framework "AppKit"',
+      "-e",
+      'set pb to current application\'s NSPasteboard\'s generalPasteboard()',
+      "-e",
+      'set urls to pb\'s readObjectsForClasses:{current application\'s NSURL} options:(missing value)',
+      "-e",
+      'if urls is missing value then return ""',
+      "-e",
+      'set out to {}',
+      "-e",
+      'repeat with u in urls',
+      "-e",
+      'if (u\'s isFileURL() as boolean) then set end of out to (u\'s |path|() as text)',
+      "-e",
+      'end repeat',
+      "-e",
+      'set AppleScript\'s text item delimiters to linefeed',
+      "-e",
+      'return out as text',
+    ]);
+    return out ? parseClipboardFileLines(out) : [];
+  }
+  if (process.platform === "win32") {
+    const out = await runClipboardTool("powershell", [
+      "-NoProfile",
+      "-Command",
+      "[System.Windows.Forms.Clipboard]::GetFileDropList() -join [Environment]::NewLine",
+    ]);
+    return out ? parseClipboardFileLines(out) : [];
+  }
+  return [];
+}
+
+async function readClipboardFiles(): Promise<{ files: ReadFilePayload[]; errors: string[] }> {
+  const uris = await readClipboardFileUris();
+  const files: ReadFilePayload[] = [];
+  const errors: string[] = [];
+  for (const uri of uris) {
     const name = basename(uri.fsPath) || "file";
     try {
       const stat = await vscode.workspace.fs.stat(uri);
@@ -472,9 +556,8 @@ export class SessionTabs implements vscode.Disposable {
             else if (!ok) await report("Unable to copy text.");
             return;
           }
-          case "read_files": {
-            const uris = Array.isArray(message.uris) ? message.uris : [];
-            const { files, errors } = await readDroppedFiles(uris);
+          case "read_clipboard_files": {
+            const { files, errors } = await readClipboardFiles();
             await post({
               type: "read_files_result",
               requestId: message.requestId,
