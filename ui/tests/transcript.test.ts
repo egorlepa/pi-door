@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AssistantBlock } from "../../shared/protocol";
-import { groupAssistantBlocks } from "../transcript";
+import { groupAssistantBlocks, renderMarkdown } from "../transcript";
 
 test("groupAssistantBlocks merges adjacent thinking blocks while preserving interleaved blocks", () => {
   const content: AssistantBlock[] = [
@@ -110,4 +110,23 @@ test("groupAssistantBlocks handles redacted blocks, empty non-streaming blocks, 
       },
     },
   ]);
+});
+
+test("renderMarkdown only applies strikethrough to double tildes", () => {
+  const approx = "10 слоёв в VRAM (~7.6 ГБ) + 30 слоёв в ОЗУ (~20 ГБ), считает гибрид GPU+CPU";
+  const approxHtml = renderMarkdown(approx).html;
+  expect(approxHtml).not.toContain("<del>");
+  expect(approxHtml).toContain("(~7.6 ГБ) + 30 слоёв в ОЗУ (~20 ГБ)");
+
+  const singleTilde = renderMarkdown("range ~10-~20 and ~text~").html;
+  expect(singleTilde).not.toContain("<del>");
+  expect(singleTilde).toContain("~10-~20 and ~text~");
+
+  const doubleTilde = renderMarkdown("keep ~~removed **part**~~ and ~approx~").html;
+  expect(doubleTilde).toContain("<del>removed <strong>part</strong></del>");
+  expect(doubleTilde).toContain("~approx~");
+
+  const table = renderMarkdown("| A | B |\n| --- | --- |\n| mem | (~7.6 ГБ) + (~20 ГБ) |").html;
+  expect(table).not.toContain("<del>");
+  expect(table).toContain("(~7.6 ГБ) + (~20 ГБ)");
 });

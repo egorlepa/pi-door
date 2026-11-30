@@ -36,9 +36,24 @@ const CHECK_SVG =
   "<path d=\"M3.5 8.5L6.5 11.5L12.5 4.5\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>" +
   "</svg>";
 
+const DOUBLE_TILDE_DEL_RE = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
+
 const marked = new Marked({
   gfm: true,
   breaks: false,
+  tokenizer: {
+    // GFM allows single-tilde ~strikethrough~, which misfires on approximations like (~7.6 GB) ... (~20 GB).
+    del(src) {
+      const cap = DOUBLE_TILDE_DEL_RE.exec(src);
+      if (!cap) return undefined;
+      return {
+        type: "del",
+        raw: cap[0],
+        text: cap[2],
+        tokens: this.lexer.inlineTokens(cap[2]),
+      };
+    },
+  },
   walkTokens(token) {
     // Marked treats text in raw HTML as pre-escaped. These tokens still contain source text.
     if (token.type === "text" && "escaped" in token) token.escaped = false;
