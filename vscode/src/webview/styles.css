@@ -204,6 +204,7 @@ body,
 .markdown-body code {
   font-family: var(--vscode-editor-font-family);
   font-size: 0.9em;
+  color: var(--vscode-textPreformat-foreground);
   background: var(--vscode-textPreformat-background, rgba(127, 127, 127, 0.15));
   padding: 1px 5px;
   border-radius: 3px;

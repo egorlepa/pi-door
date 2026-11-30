@@ -34,7 +34,8 @@
   --vscode-textLink-foreground: #4daafc;
   --vscode-textLink-activeForeground: #79c0ff;
   --vscode-textCodeBlock-background: #252526;
-  --vscode-textPreformat-background: #282828;
+  --vscode-textPreformat-foreground: #d7ba7d;
+  --vscode-textPreformat-background: #ffffff1a;
   --vscode-scrollbarSlider-background: #79797967;
   --vscode-scrollbarSlider-hoverBackground: #646464b3;
   --vscode-terminal-ansiGreen: #89d185;
