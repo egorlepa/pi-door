@@ -1,4 +1,4 @@
-import { getHostBridge } from "./host";
+import { getHostBridge, type ResolvedHostFiles } from "./host";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { McpAction, McpServerItem, PiModel, SessionStats, SubagentItem } from "../shared/protocol";
@@ -485,10 +485,11 @@ function ImageLightbox({ preview, onClose, fallbackFocus }: {
 
 type Menu = "context" | "agents" | "mcp" | "model";
 
-export function Composer({ state, setDraftText, addFiles, removeImage, removeFile, onSubmit, onMcpAction, previewImage, onPreviewImage, onClosePreview }: {
+export function Composer({ state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, onSubmit, onMcpAction, previewImage, onPreviewImage, onClosePreview }: {
   state: WebviewSessionState;
   setDraftText: (text: string) => void;
   addFiles: (files: Iterable<File>) => Promise<void>;
+  addResolvedFiles: (pending: Promise<ResolvedHostFiles>) => Promise<void>;
   removeImage: (id: string) => void;
   removeFile: (id: string) => void;
   onSubmit: () => void;
@@ -600,11 +601,18 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
     if (files.length > 0) {
       ev.preventDefault();
       void addFiles(files);
+      return;
+    }
+    const resolved = getHostBridge().resolveFiles?.(dt);
+    if (resolved) {
+      ev.preventDefault();
+      void addResolvedFiles(resolved);
     }
   };
 
   const handleDragOver = (ev: DragEvent) => {
-    if (ev.dataTransfer?.types?.includes("Files")) {
+    const dt = ev.dataTransfer;
+    if (dt && (dt.types?.includes("Files") || getHostBridge().canResolveFiles?.(dt))) {
       ev.preventDefault();
       setIsDragOver(true);
     }
@@ -620,10 +628,18 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
 
   const handleDrop = (ev: DragEvent) => {
     setIsDragOver(false);
-    const files = ev.dataTransfer?.files;
-    if (!files || files.length === 0) return;
-    ev.preventDefault();
-    void addFiles(Array.from(files));
+    const dt = ev.dataTransfer;
+    if (!dt) return;
+    if (dt.files && dt.files.length > 0) {
+      ev.preventDefault();
+      void addFiles(Array.from(dt.files));
+      return;
+    }
+    const resolved = getHostBridge().resolveFiles?.(dt);
+    if (resolved) {
+      ev.preventDefault();
+      void addResolvedFiles(resolved);
+    }
   };
 
   const handleFileInputChange = (ev: Event) => {

@@ -6,7 +6,7 @@ import { useSessionState } from "./session-state";
 import { Transcript } from "./transcript";
 
 function App() {
-  const { state, setDraftText, addFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState();
+  const { state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState();
   const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
   const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
   const closePreview = useCallback(() => setPreviewImage(null), []);
@@ -109,6 +109,7 @@ function App() {
         state={state}
         setDraftText={setDraftText}
         addFiles={addFiles}
+        addResolvedFiles={addResolvedFiles}
         removeImage={removeImage}
         removeFile={removeFile}
         onSubmit={handleSubmit}

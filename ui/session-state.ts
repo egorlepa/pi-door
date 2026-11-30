@@ -11,7 +11,7 @@ import {
 } from "../shared/session-state";
 import { randomClientId } from "../shared/client-id";
 import { fileToPendingFile, isImageFile, MAX_TEXT_TOTAL_BYTES } from "./attachments";
-import { getHostBridge } from "./host";
+import { getHostBridge, type ResolvedHostFiles } from "./host";
 
 const SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -127,11 +127,17 @@ export function useSessionState() {
     }));
   };
 
-  const addFiles = async (incoming: Iterable<File>) => {
+  const addFiles = async (incoming: Iterable<File>, initialErrors?: string[]) => {
     const { draft, pendingSend, exited } = current.current;
     if (exited) return;
     const allFiles = Array.from(incoming);
-    if (allFiles.length === 0) return;
+    const seedErrors = (initialErrors ?? []).filter(Boolean);
+    if (allFiles.length === 0) {
+      if (seedErrors.length > 0) {
+        updateState((previous) => ({ ...previous, errorMsg: seedErrors.join(" ") }));
+      }
+      return;
+    }
     const usedSlots =
       draft.images.length + draft.files.length +
       (pendingSend?.images.length ?? 0) + (pendingSend?.files.length ?? 0) +
@@ -166,7 +172,7 @@ export function useSessionState() {
       let totalTextBytes = [...files, ...(previous.pendingSend?.files ?? [])]
         .reduce((bytes, file) => bytes + file.size, 0);
 
-      const errors = new Set<string>();
+      const errors = new Set<string>(seedErrors);
       if (batch.length < allFiles.length) errors.add(ATTACHMENT_LIMIT);
       for (const result of results) {
         if (result.status === "rejected") {
@@ -196,6 +202,38 @@ export function useSessionState() {
         errorMsg: errors.size > 0 ? [...errors].join(" ") : previous.errorMsg,
       };
     });
+  };
+
+  const addResolvedFiles = async (pending: Promise<ResolvedHostFiles>) => {
+    const { draft, exited } = current.current;
+    if (exited) return;
+    updateState((previous) => ({
+      ...previous,
+      draft: { ...previous.draft, decodingCount: previous.draft.decodingCount + 1 },
+      errorMsg: null,
+    }));
+    let resolved: ResolvedHostFiles | undefined;
+    let error: string | undefined;
+    try {
+      resolved = await pending;
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+    let stale = false;
+    updateState((previous) => {
+      if (previous.draft.generation !== draft.generation) {
+        stale = true;
+        return previous;
+      }
+      return {
+        ...previous,
+        draft: { ...previous.draft, decodingCount: previous.draft.decodingCount - 1 },
+        errorMsg: error ?? previous.errorMsg,
+      };
+    });
+    if (!stale && resolved) {
+      await addFiles(resolved.files, resolved.errors);
+    }
   };
 
   const submit = (): boolean => {
@@ -230,5 +268,5 @@ export function useSessionState() {
     return true;
   };
 
-  return { state, setDraftText, removeImage, removeFile, addFiles, submit, runMcpAction };
+  return { state, setDraftText, removeImage, removeFile, addFiles, addResolvedFiles, submit, runMcpAction };
 }

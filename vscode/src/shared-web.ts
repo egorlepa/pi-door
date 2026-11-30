@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { randomBytes } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isSessionId, readWebEvents, webApi, type SessionSummary } from "../../shared/client";
 import { getWebviewHtml, openSessionFileLink } from "./panel";
@@ -9,6 +9,64 @@ import { sendDesktopNotification } from "./notifications";
 import type { DialogResponse, SessionDialog, HostToWebviewMessage, WebviewToHostMessage } from "../../shared/protocol";
 
 const VIEW_TYPE = "piDoor.session";
+const MAX_DROPPED_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_DROPPED_TEXT_BYTES = 256 * 1024;
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+interface ReadFilePayload {
+  name: string;
+  mimeType: string;
+  data: string;
+}
+
+type VsCodeHostMessage =
+  | HostToWebviewMessage
+  | { type: "persist_meta"; sessionFile?: string; cwd: string; title: string; sessionId?: string }
+  | { type: "read_files_result"; requestId: string; files: ReadFilePayload[]; errors?: string[] };
+
+type VsCodeInboundMessage =
+  | WebviewToHostMessage
+  | { type: "read_files"; requestId: string; uris: string[] };
+
+async function readDroppedFiles(uris: string[]): Promise<{ files: ReadFilePayload[]; errors: string[] }> {
+  const files: ReadFilePayload[] = [];
+  const errors: string[] = [];
+  for (const raw of uris.slice(0, 10)) {
+    if (typeof raw !== "string" || !raw.startsWith("file://")) continue;
+    let uri: vscode.Uri;
+    try {
+      uri = vscode.Uri.parse(raw, true);
+    } catch {
+      continue;
+    }
+    if (uri.scheme !== "file") continue;
+    const name = basename(uri.fsPath) || "file";
+    try {
+      const stat = await vscode.workspace.fs.stat(uri);
+      if ((stat.type & vscode.FileType.Directory) !== 0) {
+        errors.push(`${name}: folders cannot be attached.`);
+        continue;
+      }
+      const mimeType = IMAGE_MIME_BY_EXT[extname(name).toLowerCase()] ?? "";
+      const maxBytes = mimeType ? MAX_DROPPED_IMAGE_BYTES : MAX_DROPPED_TEXT_BYTES;
+      if (stat.size > maxBytes) {
+        errors.push(mimeType ? `${name}: Image too large (max 20 MB)` : `${name}: Text file too large (max 256 KB)`);
+        continue;
+      }
+      const bytes = await vscode.workspace.fs.readFile(uri);
+      files.push({ name, mimeType, data: Buffer.from(bytes).toString("base64") });
+    } catch (error) {
+      errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return { files, errors };
+}
 
 interface SavedTab {
   cwd: string;
@@ -306,7 +364,7 @@ export class SessionTabs implements vscode.Disposable {
     const controller = new AbortController();
     const { signal } = controller;
     const base = new URL(`api/sessions/${session.id}/`, url);
-    const post = (message: HostToWebviewMessage | { type: "persist_meta"; sessionFile?: string; cwd: string; title: string; sessionId?: string }) => {
+    const post = (message: VsCodeHostMessage) => {
       if (!signal.aborted) return panel.webview.postMessage(message);
     };
     const report = (error: unknown) => post({ type: "error", message: errorMessage(error) });
@@ -401,7 +459,7 @@ export class SessionTabs implements vscode.Disposable {
       }
     };
 
-    const messages = panel.webview.onDidReceiveMessage(async (message: WebviewToHostMessage) => {
+    const messages = panel.webview.onDidReceiveMessage(async (message: VsCodeInboundMessage) => {
       try {
         switch (message.type) {
           case "ready":
@@ -412,6 +470,17 @@ export class SessionTabs implements vscode.Disposable {
             const ok = await Promise.resolve(vscode.env.clipboard.writeText(message.text)).then(() => true, () => false);
             if (message.requestId !== undefined) await post({ type: "copy_result", requestId: message.requestId, ok });
             else if (!ok) await report("Unable to copy text.");
+            return;
+          }
+          case "read_files": {
+            const uris = Array.isArray(message.uris) ? message.uris : [];
+            const { files, errors } = await readDroppedFiles(uris);
+            await post({
+              type: "read_files_result",
+              requestId: message.requestId,
+              files,
+              errors: errors.length > 0 ? errors : undefined,
+            });
             return;
           }
           case "open_file":
