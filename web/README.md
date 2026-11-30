@@ -31,7 +31,9 @@ Use `journalctl --user -u pi-door-web.service` for service diagnostics. If Bun o
 
 Set `PI_DOOR_WEB_LAN_HOST` to the host's LAN IPv4 address in the service environment and restart the service. It listens on that address and on `127.0.0.1`, using the same port and session catalogue. Open `http://<LAN-address>:3737` from the other device.
 
-Allow the port in the host firewall for the networks you use. LAN access uses plain HTTP and gives clients access to Pi sessions without a login. Use it on a trusted network.
+Allow the port in the host firewall for the networks you use. LAN access gives clients access to Pi sessions without a login, so use it on a trusted network.
+
+To enable HTTPS on the LAN listener (required for full PWA installation and Web Push on mobile browsers while keeping loopback `127.0.0.1` on plain HTTP for VS Code), set `PI_DOOR_WEB_TLS_CERT` and `PI_DOOR_WEB_TLS_KEY` to PEM files readable by the service. Use a certificate trusted by each client device, with the LAN IP address or hostname used in the URL listed in `subjectAltName`. For a local CA, install its CA certificate on the client device. A browser may show the page after a certificate warning while still refusing to register the service worker required for Web Push. VAPID keys and browser push subscriptions are stored with mode `0600` in `<PI_DOOR_WEB_STATE_DIR>/push.json`. Push endpoints are checked against IP literals and localhost only; the LAN listener is trusted, so DNS names resolving to private addresses are not blocked.
 
 ## Session lifetime and history
 
@@ -45,6 +47,8 @@ Pi writes new histories in its native session directory. The catalogue also open
 | `PI_DOOR_WEB_PORT` | HTTP port (`1`-`65535`). Defaults to `3737`. Set `piDoor.webServicePort` to match in VS Code. |
 | `PI_DOOR_WEB_LAN_HOST` | Optional additional listener on a specific LAN IPv4 address. |
 | `PI_DOOR_WEB_ALLOWED_HOSTS` | Optional comma-separated Host/Origin aliases accepted on the LAN listener (for example, a VPN NAT alias). |
+| `PI_DOOR_WEB_TLS_CERT` | Optional PEM certificate file enabling HTTPS on the LAN listener (requires `PI_DOOR_WEB_LAN_HOST` and `PI_DOOR_WEB_TLS_KEY`). |
+| `PI_DOOR_WEB_TLS_KEY` | Optional PEM private key file for the LAN HTTPS listener. |
 | `PI_DOOR_WEB_PI` | Optional explicit path to the Pi executable. |
 | `PI_DOOR_WEB_STATE_DIR` | Previous web prototype directory for reading existing histories. Defaults to `$XDG_STATE_HOME/pi-door-web` or `~/.local/state/pi-door-web`. |
 | `PI_DOOR_WEB_IDLE_MINUTES` | Minutes before the scavenger unloads a detached idle session process. Defaults to `10`; set `0` to disable. |

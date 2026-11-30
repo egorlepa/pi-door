@@ -3,6 +3,7 @@ import type { HostToWebviewMessage, ServerEvent, SessionAction, WebviewToHostMes
 import { isSessionId, webApi } from "../shared/client";
 import { mountProjects } from "./projects";
 import { browserDialogs } from "./dialogs";
+import { initPushNotifications } from "./push-client";
 
 function element<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -63,8 +64,10 @@ function openChat(id: string): void {
       if (message.type === "session_meta") {
         title.textContent = message.session.title;
         title.title = message.session.cwd;
+        document.title = `${message.session.title} - Pi Door`;
         return;
       }
+      if (message.type === "session_notification") return;
       if (message.type === "ui_dialog") { dialogs.open(message.dialog); return; }
       if (message.type === "ui_dialog_closed") { dialogs.close(message.id); return; }
       if (message.type === "ui_notice") {
@@ -148,4 +151,5 @@ if (viewport) {
 const routeId = location.pathname.split("/")[2];
 const sessionId = isSessionId(routeId) ? routeId : undefined;
 mountProjects(sessionId);
+initPushNotifications();
 if (sessionId) openChat(sessionId);

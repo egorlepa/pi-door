@@ -249,6 +249,13 @@ export interface SessionMeta {
   sessionFile?: string;
 }
 
+export interface SessionNotification {
+  sessionId: string;
+  title: string;
+  kind: "done" | "error" | "dialog";
+  body: string;
+}
+
 export type SessionUiMessage =
   | {
       type: "init";
@@ -280,6 +287,7 @@ export type SessionUiMessage =
 export type ServerEvent =
   | SessionUiMessage
   | { type: "session_meta"; session: SessionMeta }
+  | { type: "session_notification"; notification: SessionNotification }
   | { type: "ui_dialog"; dialog: SessionDialog }
   | { type: "ui_dialog_closed"; id: string }
   | { type: "ui_notice"; level: "info" | "warning" | "error"; message: string };

@@ -94,7 +94,7 @@
           "scope": "application",
           "type": "boolean",
           "default": true,
-          "description": "Show a desktop notification when a Pi Door session finishes responding."
+          "description": "Show a desktop notification when a Pi Door session finishes, fails, or needs input."
         }
       }
     }

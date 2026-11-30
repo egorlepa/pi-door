@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { isBackgroundStatus } from "../shared/protocol";
 import type {
   AgentMessage, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, PiModel,
-  RpcSessionState, ServerEvent, SessionAction, SessionMeta, SessionStats, SkillItem, SubagentItem,
+  RpcSessionState, ServerEvent, SessionAction, SessionMeta, SessionNotification, SessionStats, SkillItem, SubagentItem,
 } from "../shared/protocol";
 import { parseAttachedFiles } from "../shared/attached-files";
 import { initialSessionState, reduceHostMessage } from "../shared/session-state";
@@ -51,12 +51,19 @@ export class WebSession {
   private waitingForCompactionRetry = false;
   private flushScheduled = false;
   private aborting = false;
+  private lastAssistantFailed = false;
   private submitting?: { item: QueuedPrompt; kind: QueueKind; queued: boolean };
   private readonly dialogs = new Map<string, { dialog: SessionDialog; timer?: ReturnType<typeof setTimeout> }>();
   private mutation = Promise.resolve();
   readonly ready: Promise<void>;
 
-  constructor(readonly record: SessionRecord, sessionArgs: string[], piPath?: string, private readonly onCatalogChange = () => {}) {
+  constructor(
+    readonly record: SessionRecord,
+    sessionArgs: string[],
+    piPath?: string,
+    private readonly onCatalogChange = () => {},
+    private readonly onNotify?: (notification: SessionNotification) => void,
+  ) {
     this.updatedAt = record.updatedAt ?? record.createdAt;
     // Resolve executable and PATH entries before switching to the selected project folder.
     const binary = resolvePiBinary(piPath);
@@ -206,6 +213,17 @@ export class WebSession {
     for (const send of this.subscribers) send(message);
   }
 
+  private notify(kind: SessionNotification["kind"], body: string): void {
+    const notification: SessionNotification = {
+      sessionId: this.record.id,
+      title: this.summary().title,
+      kind,
+      body,
+    };
+    this.emit({ type: "session_notification", notification });
+    this.onNotify?.(notification);
+  }
+
   private catalogChanged(): void {
     this.updatedAt = Date.now();
     this.onCatalogChange();
@@ -240,10 +258,14 @@ export class WebSession {
       this.activeTools.set(event.toolCallId, { ...event, args: previous?.args ?? event.args });
     }
     let refreshStats = type === "agent_settled" || type === "compaction_end";
+    if (type === "agent_start") this.lastAssistantFailed = false;
     if (type === "message_end") {
       const message = event.message as AgentMessage;
       if (message?.role === "toolResult") this.activeTools.delete(message.toolCallId);
-      if (message?.role === "assistant") refreshStats = true;
+      if (message?.role === "assistant") {
+        refreshStats = true;
+        this.lastAssistantFailed = message.stopReason === "error";
+      }
       if (!this.title && message?.role === "user") {
         const nextTitle = this.titleFrom([message]);
         if (nextTitle) { this.title = nextTitle; this.emitMeta(); this.catalogChanged(); }
@@ -254,6 +276,12 @@ export class WebSession {
       this.rpcState = { ...this.rpcState, thinkingLevel: event.level };
     }
     this.emit({ type: "rpc_event", event });
+    if (type === "agent_settled" && event.aborted !== true) {
+      this.notify(
+        this.lastAssistantFailed ? "error" : "done",
+        this.lastAssistantFailed ? "Response failed" : "Response ready",
+      );
+    }
     if (refreshStats) void this.refreshStats();
     if (type === "agent_start" || type === "agent_settled" || type === "compaction_start" || type === "compaction_end") this.catalogChanged();
     if (type === "compaction_end") {
@@ -349,6 +377,7 @@ export class WebSession {
       ? setTimeout(() => this.respondDialog(id, { cancelled: true }), Math.min(event.timeout, 2_147_483_647)) : undefined;
     this.dialogs.set(id, { dialog, timer });
     this.emit({ type: "ui_dialog", dialog });
+    this.notify("dialog", dialog.title ? `Action required: ${dialog.title.slice(0, 120)}` : "Action required");
   }
 
   private respondDialog(id: string, response: DialogResponse): void {

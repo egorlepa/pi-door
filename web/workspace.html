@@ -3,7 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#1e1e1e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Pi Door">
   <title>Pi Door</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <link rel="stylesheet" href="/chat.css">
   <link rel="stylesheet" href="/session-list.css">
   <link rel="stylesheet" href="/theme.css">
@@ -26,6 +33,12 @@
     <aside id="project-panel" class="session-list-host" aria-label="Project sessions">
       <header class="project-header">
         <button id="choose-project" type="button" aria-haspopup="dialog">Open folder…</button>
+        <button id="toggle-notifications" type="button" title="Enable push notifications" aria-label="Enable push notifications" aria-pressed="false" hidden>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+          </svg>
+        </button>
         <button id="new-session" type="button" title="New session" aria-label="New session" disabled>+</button>
       </header>
       <p id="project-action-status" role="status"></p>

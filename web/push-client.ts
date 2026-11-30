@@ -1,0 +1,138 @@
+import { webApi } from "../shared/client";
+
+function base64UrlToBytes(base64Url: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (base64Url.length % 4)) % 4);
+  const base64 = (base64Url + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const bytes = new Uint8Array(new ArrayBuffer(raw.length));
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+function sameBytes(a: ArrayBuffer | null | undefined, b: Uint8Array): boolean {
+  if (!a || a.byteLength !== b.byteLength) return false;
+  const view = new Uint8Array(a);
+  for (let i = 0; i < view.length; i++) {
+    if (view[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function initPushNotifications(): void {
+  if (!window.isSecureContext || !("serviceWorker" in navigator)) return;
+
+  const registrationPromise = navigator.serviceWorker
+    .register("/sw.js", { scope: "/" })
+    .then(() => navigator.serviceWorker.ready)
+    .catch((error) => {
+      console.warn("Service worker registration failed:", error);
+      return undefined;
+    });
+
+  const button = document.getElementById("toggle-notifications") as HTMLButtonElement | null;
+  const statusEl = document.getElementById("project-action-status");
+  if (!button || !("PushManager" in window) || !("Notification" in window)) return;
+
+  let subscribed = false;
+  let busy = true;
+  let statusTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const showStatus = (message: string) => {
+    if (!statusEl) return;
+    clearTimeout(statusTimer);
+    statusEl.textContent = message;
+    statusTimer = setTimeout(() => {
+      if (statusEl.textContent === message) statusEl.textContent = "";
+    }, 3_500);
+  };
+
+  const render = () => {
+    const denied = Notification.permission === "denied";
+    button.disabled = busy;
+    button.setAttribute("aria-pressed", String(subscribed));
+    button.dataset.state = subscribed ? "on" : denied ? "denied" : "off";
+    const label = subscribed
+      ? "Push notifications enabled (click to disable)"
+      : denied
+        ? "Notifications blocked in browser settings"
+        : "Enable push notifications";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+  };
+
+  void registrationPromise.then(async (reg) => {
+    if (!reg) return;
+    button.hidden = false;
+    render();
+    try {
+      const existing = await reg.pushManager.getSubscription().catch(() => null);
+      if (existing && Notification.permission === "granted") {
+        const { publicKey } = await webApi<{ publicKey: string }>("/api/push/vapid-key");
+        if (sameBytes(existing.options?.applicationServerKey, base64UrlToBytes(publicKey))) {
+          await webApi("/api/push/subscribe", existing.toJSON());
+          subscribed = true;
+        }
+      }
+    } catch (error) {
+      subscribed = false;
+      showStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      busy = false;
+      render();
+    }
+  });
+
+  button.addEventListener("click", async () => {
+    if (busy) return;
+    busy = true;
+    render();
+    try {
+      const reg = await registrationPromise;
+      if (!reg) {
+        showStatus("Service worker unavailable.");
+        return;
+      }
+      if (subscribed) {
+        const existing = await reg.pushManager.getSubscription();
+        if (existing) {
+          await webApi("/api/push/unsubscribe", { endpoint: existing.endpoint }).catch(() => {});
+          await existing.unsubscribe();
+        }
+        subscribed = false;
+        showStatus("Notifications disabled.");
+        return;
+      }
+      if (Notification.permission === "denied") {
+        showStatus("Notifications are blocked in browser settings.");
+        return;
+      }
+      const permission = Notification.permission === "granted"
+        ? "granted"
+        : await Notification.requestPermission();
+      if (permission !== "granted") {
+        showStatus("Notification permission was not granted.");
+        return;
+      }
+      const { publicKey } = await webApi<{ publicKey: string }>("/api/push/vapid-key");
+      const keyBytes = base64UrlToBytes(publicKey);
+      let current = await reg.pushManager.getSubscription();
+      if (current?.options?.applicationServerKey && !sameBytes(current.options.applicationServerKey, keyBytes)) {
+        await webApi("/api/push/unsubscribe", { endpoint: current.endpoint }).catch(() => {});
+        await current.unsubscribe().catch(() => {});
+        current = null;
+      }
+      current ??= await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: keyBytes,
+      });
+      await webApi("/api/push/subscribe", current.toJSON());
+      subscribed = true;
+      showStatus("Notifications enabled.");
+    } catch (error) {
+      showStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      busy = false;
+      render();
+    }
+  });
+}

@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isSessionId, readWebEvents, webApi, type SessionSummary } from "../../shared/client";
 import { getWebviewHtml, openSessionFileLink } from "./panel";
 import { sendDesktopNotification } from "./notifications";
-import type { DialogResponse, SessionDialog, HostToWebviewMessage, WebviewToHostMessage } from "../../shared/protocol";
+import type { DialogResponse, SessionDialog, SessionNotification, HostToWebviewMessage, WebviewToHostMessage } from "../../shared/protocol";
 import { isRejectedBinaryType, MAX_IMAGE_BYTES, MAX_TEXT_FILE_BYTES } from "../../ui/attachments";
 
 const VIEW_TYPE = "piDoor.session";
@@ -334,17 +334,16 @@ export class SessionTabs implements vscode.Disposable {
     return this.withService(async (url) => this.attach(url, await this.create(url, cwd)));
   }
 
-  private async notify(title: string, failed: boolean): Promise<void> {
+  private async notify(notification: SessionNotification): Promise<void> {
     if (!vscode.workspace.getConfiguration("piDoor").get("completionNotifications", true)) return;
-    const status = failed ? "Сессия завершилась с ошибкой" : "Ответ готов";
     try {
-      await sendDesktopNotification(title, status, this.extensionUri.fsPath, vscode.env.remoteName, (asset, error) => {
+      await sendDesktopNotification(notification.title, notification.body, this.extensionUri.fsPath, vscode.env.remoteName, (asset, error) => {
         this.output.appendLine(`[Pi Door] Notification ${asset} failed: ${errorMessage(error)}`);
       });
     } catch (error) {
       this.output.appendLine(`[Pi Door] Desktop notification failed: ${errorMessage(error)}`);
-      const fallback = `${title} - ${status}`;
-      if (failed) void vscode.window.showWarningMessage(fallback);
+      const fallback = `${notification.title} - ${notification.body}`;
+      if (notification.kind === "error") void vscode.window.showWarningMessage(fallback);
       else void vscode.window.showInformationMessage(fallback);
     }
   }
@@ -483,7 +482,6 @@ export class SessionTabs implements vscode.Disposable {
     };
 
     let streaming = false;
-    let failed = false;
     const connect = async (): Promise<void> => {
       let initialized = false;
       let reported = false;
@@ -508,6 +506,7 @@ export class SessionTabs implements vscode.Disposable {
               await post({ type: "persist_meta", cwd: current.cwd, title: current.title, sessionFile: current.sessionFile, sessionId: current.id });
               continue;
             }
+            if (message.type === "session_notification") { void this.notify(message.notification); continue; }
             if (message.type === "ui_dialog") { openDialog(message.dialog); continue; }
             if (message.type === "ui_dialog_closed") { closeDialog(message.id); continue; }
             if (message.type === "ui_notice") {
@@ -521,17 +520,6 @@ export class SessionTabs implements vscode.Disposable {
             if (message.type === "init") {
               initialized = true;
               reported = false;
-            }
-            if (message.type === "rpc_event") {
-              const event = message.event;
-              if (event.type === "agent_start") failed = false;
-              if (event.type === "message_end") {
-                const result = event.message as { role?: string; stopReason?: string } | undefined;
-                if (result?.role === "assistant") failed = result.stopReason === "error";
-              }
-              if (event.type === "agent_settled" && event.aborted !== true) {
-                void this.notify(panel.title, failed);
-              }
             }
             if (message.type === "process_exit") {
               resetDialogs();

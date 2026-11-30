@@ -4,9 +4,10 @@ import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ImageContent, ServerEvent, SessionAction } from "../shared/protocol";
+import type { ImageContent, ServerEvent, SessionAction, SessionNotification } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
 import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "../shared/client";
+import { PushService, PushStorageError, type PushSender } from "./push";
 import { WebSession } from "./session";
 
 interface Options {
@@ -17,6 +18,10 @@ interface Options {
   allowedHosts?: string[];
   idleTimeoutMs?: number;
   scavengeIntervalMs?: number;
+  tlsCert?: string;
+  tlsKey?: string;
+  pushFile?: string;
+  pushSender?: PushSender;
 }
 
 interface StartingWorker {
@@ -29,16 +34,25 @@ class RequestError extends Error {
 }
 
 const HTML = Bun.file(new URL("./workspace.html", import.meta.url));
-const THEME = Bun.file(new URL("./theme.css", import.meta.url));
-const SESSION_LIST_CSS = Bun.file(new URL("../ui/session-list.css", import.meta.url));
-const CHAT_CSS = Bun.file(new URL("../ui/styles.css", import.meta.url));
+const STATIC_ASSETS = new Map<string, { file: ReturnType<typeof Bun.file>; headers?: Record<string, string> }>([
+  ["/theme.css", { file: Bun.file(new URL("./theme.css", import.meta.url)) }],
+  ["/session-list.css", { file: Bun.file(new URL("../ui/session-list.css", import.meta.url)) }],
+  ["/chat.css", { file: Bun.file(new URL("../ui/styles.css", import.meta.url)) }],
+  ["/manifest.json", { file: Bun.file(new URL("./manifest.json", import.meta.url)), headers: { "Content-Type": "application/manifest+json; charset=utf-8" } }],
+  ["/sw.js", { file: Bun.file(new URL("./sw.js", import.meta.url)), headers: { "Cache-Control": "no-cache", "Content-Type": "text/javascript; charset=utf-8", "Service-Worker-Allowed": "/" } }],
+  ["/icons/icon.svg", { file: Bun.file(new URL("./icons/icon.svg", import.meta.url)), headers: { "Content-Type": "image/svg+xml" } }],
+  ["/icons/icon-192.png", { file: Bun.file(new URL("./icons/icon-192.png", import.meta.url)), headers: { "Content-Type": "image/png" } }],
+  ["/icons/icon-512.png", { file: Bun.file(new URL("./icons/icon-512.png", import.meta.url)), headers: { "Content-Type": "image/png" } }],
+  ["/icons/icon-maskable-512.png", { file: Bun.file(new URL("./icons/icon-maskable-512.png", import.meta.url)), headers: { "Content-Type": "image/png" } }],
+  ["/icons/badge-96.png", { file: Bun.file(new URL("./icons/badge-96.png", import.meta.url)), headers: { "Content-Type": "image/png" } }],
+]);
 const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;
 const LAN_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 32_000];
 const HEADERS = {
   "Cache-Control": "no-store",
-  "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+  "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
 };
@@ -151,10 +165,36 @@ export async function startWeb(options: Options) {
     }
   }
   const prototypeDirectory = options.stateDir ? resolve(options.stateDir) : undefined;
+  const tlsCertPath = options.tlsCert?.trim();
+  const tlsKeyPath = options.tlsKey?.trim();
+  if (Boolean(tlsCertPath) !== Boolean(tlsKeyPath)) {
+    throw new Error("Both PI_DOOR_WEB_TLS_CERT and PI_DOOR_WEB_TLS_KEY must be set together.");
+  }
+  if (tlsCertPath && !lanHost) {
+    throw new Error("PI_DOOR_WEB_TLS_CERT and PI_DOOR_WEB_TLS_KEY require PI_DOOR_WEB_LAN_HOST.");
+  }
+  const lanTls = tlsCertPath && tlsKeyPath
+    ? { cert: await Bun.file(tlsCertPath).text(), key: await Bun.file(tlsKeyPath).text() }
+    : undefined;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const scavengeIntervalMs = options.scavengeIntervalMs ?? DEFAULT_SCAVENGE_INTERVAL_MS;
   if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) throw new Error("Invalid idleTimeoutMs.");
   if (!Number.isFinite(scavengeIntervalMs) || scavengeIntervalMs <= 0) throw new Error("Invalid scavengeIntervalMs.");
+  const pushService = new PushService({
+    filePath: options.pushFile,
+    sender: options.pushSender,
+  });
+  await pushService.ready;
+  const notifySession = (event: SessionNotification) => {
+    void pushService.notify({
+      title: event.title,
+      body: event.body,
+      url: `/sessions/${event.sessionId}`,
+      tag: `pi-door:${event.sessionId}`,
+      sessionId: event.sessionId,
+      kind: event.kind,
+    });
+  };
   const sessions = new Map<string, WebSession>();
   const starting = new Map<string, StartingWorker>();
   const evicting = new Map<string, Promise<void>>();
@@ -193,7 +233,7 @@ export async function startWeb(options: Options) {
           const canResume = sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile();
           const sessionArgs = canResume ? ["--session", sessionFile] : ["--session-id", record.id];
           ensureOpen();
-          const session = new WebSession({ ...record, cwd }, sessionArgs, options.piPath, catalogChanged);
+          const session = new WebSession({ ...record, cwd }, sessionArgs, options.piPath, catalogChanged, notifySession);
           let stopped: Promise<void> | undefined;
           worker.stop = () => stopped ??= session.close();
           await session.ready;
@@ -338,37 +378,57 @@ export async function startWeb(options: Options) {
   }
 
   const fetch = async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
+    const protocol = server.url.protocol;
     const host = request.headers.get("host")?.toLowerCase() ?? "";
     const accepted = server.hostname === "127.0.0.1" ? ["127.0.0.1", "localhost"] : [server.hostname, ...allowedHosts];
     const matched = accepted.find((name) => {
-      const candidate = new URL(`http://${name}:${server.port}`);
+      const candidate = new URL(`${protocol}//${name}:${server.port}`);
       return host === candidate.host || host === `${candidate.hostname}:${server.port}`;
     });
     if (!matched) {
       return Response.json({ error: "This service only accepts its configured addresses." }, { status: 403, headers: HEADERS });
     }
-    const address = new URL(`http://${matched}:${server.port}`);
+    const address = new URL(`${protocol}//${matched}:${server.port}`);
     const url = new URL(request.url);
+    const path = url.pathname;
     const origin = request.headers.get("origin");
     const site = request.headers.get("sec-fetch-site");
-    if ((origin && origin !== address.origin) || site === "cross-site" || site === "same-site") {
+    const isDocumentNavigation = request.method === "GET"
+      && request.headers.get("sec-fetch-mode") === "navigate"
+      && request.headers.get("sec-fetch-dest") === "document"
+      && (path === "/" || /^\/sessions\/[A-Za-z0-9_-]{1,128}$/.test(path));
+    if ((origin && origin !== address.origin) || (!isDocumentNavigation && (site === "cross-site" || site === "same-site"))) {
       return Response.json({ error: "Cross-origin requests are unavailable." }, { status: 403, headers: HEADERS });
     }
     const json = (data: unknown, status = 200) => Response.json(data, { status, headers: HEADERS });
     try {
-      const path = url.pathname;
       if (request.method === "GET") {
         if (path === "/" || /^\/sessions\/[A-Za-z0-9_-]{1,128}$/.test(path)) return new Response(html, { headers: { ...HEADERS, "Content-Type": "text/html; charset=utf-8" } });
         if (path === "/browser.js") return new Response(javascript, { headers: { ...HEADERS, "Content-Type": "text/javascript; charset=utf-8" } });
-        if (path === "/theme.css") return new Response(THEME, { headers: HEADERS });
-        if (path === "/session-list.css") return new Response(SESSION_LIST_CSS, { headers: HEADERS });
-        if (path === "/chat.css") return new Response(CHAT_CSS, { headers: HEADERS });
+        const asset = STATIC_ASSETS.get(path);
+        if (asset) return new Response(asset.file, { headers: asset.headers ? { ...HEADERS, ...asset.headers } : HEADERS });
+        if (path === "/api/push/vapid-key") {
+          try { return json({ publicKey: pushService.publicKey }); }
+          catch (error) { throw new RequestError(error instanceof Error ? error.message : String(error), error instanceof PushStorageError ? 503 : 500); }
+        }
         if (path === "/api/sessions") return json({ sessions: await listSessions() });
         if (path === "/api/folders") {
           const folder = url.searchParams.get("path") ?? "~";
           if (url.searchParams.get("select") === "1") return json({ path: await canonicalDirectory(folder) });
           return json(await listFolders(folder, url.searchParams.get("complete") === "1"));
         }
+      }
+      if (request.method === "POST" && path === "/api/push/subscribe") {
+        const body = await readBody(request);
+        try { await pushService.subscribe(body); }
+        catch (error) { throw new RequestError(error instanceof Error ? error.message : String(error), error instanceof PushStorageError ? 503 : 400); }
+        return json({ ok: true });
+      }
+      if (request.method === "POST" && path === "/api/push/unsubscribe") {
+        const body = await readBody(request);
+        try { await pushService.unsubscribe(body.endpoint); }
+        catch (error) { throw new RequestError(error instanceof Error ? error.message : String(error), error instanceof PushStorageError ? 503 : 400); }
+        return json({ ok: true });
       }
       if (request.method === "POST" && path === "/api/sessions") return json(await create(request), 201);
       if (request.method === "GET" && path === "/api/sessions/events") {
@@ -416,7 +476,7 @@ export async function startWeb(options: Options) {
   let lanRetry: ReturnType<typeof setTimeout> | undefined;
   function bindLan(hostname: string, attempt = 0): void {
     try {
-      lan = Bun.serve({ ...settings, hostname, port: server.port });
+      lan = Bun.serve({ ...settings, hostname, port: server.port, ...(lanTls ? { tls: lanTls } : {}) });
       if (attempt) console.log(`Pi Door Web is also listening at ${lan.url}`);
     } catch (error) {
       const delay = LAN_RETRY_DELAYS_MS[attempt];
@@ -494,7 +554,15 @@ if (import.meta.main) {
   }
   const allowedHosts = process.env.PI_DOOR_WEB_ALLOWED_HOSTS?.split(",").map((entry) => entry.trim()).filter(Boolean);
   const service = await startWeb({
-    stateDir, port, piPath: process.env.PI_DOOR_WEB_PI, lanHost: process.env.PI_DOOR_WEB_LAN_HOST, allowedHosts, idleTimeoutMs,
+    stateDir,
+    port,
+    piPath: process.env.PI_DOOR_WEB_PI,
+    lanHost: process.env.PI_DOOR_WEB_LAN_HOST,
+    allowedHosts,
+    idleTimeoutMs,
+    tlsCert: process.env.PI_DOOR_WEB_TLS_CERT,
+    tlsKey: process.env.PI_DOOR_WEB_TLS_KEY,
+    pushFile: join(stateDir, "push.json"),
   });
   console.log(`Pi Door Web is listening at ${service.url}`);
   if (service.lanUrl) console.log(`Pi Door Web is also listening at ${service.lanUrl}`);

@@ -106,6 +106,19 @@ a { color: var(--pi-link-fg); }
 #choose-project::after { content: "⌄"; margin-inline-start: 8px; color: var(--pi-fg-muted); }
 #new-session { width: 32px; height: 30px; padding: 0; font-size: 20px; line-height: 1; }
 #new-session:disabled { opacity: 0.45; cursor: default; }
+#toggle-notifications {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 30px;
+  padding: 0;
+  color: var(--pi-fg-muted);
+}
+#toggle-notifications[hidden] { display: none; }
+#toggle-notifications[data-state="on"] { color: var(--pi-accent-blue); }
+#toggle-notifications[data-state="denied"] { opacity: 0.45; }
+#toggle-notifications:disabled { opacity: 0.45; cursor: default; }
 #project-action-status { margin: 0; color: var(--pi-fg-muted); }
 #project-action-status:not(:empty) { padding: 8px 12px; }
 #project-sessions { min-height: 0; overflow-y: auto; }
@@ -235,7 +248,7 @@ a { color: var(--pi-link-fg); }
 
 @media (max-width: 600px) {
   .top-bar { gap: 10px; }
-  #new-session { width: 40px; height: 38px; }
+  #new-session, #toggle-notifications { width: 40px; height: 38px; }
   #choose-project, #folder-ancestors button, .folder-list button { min-height: 38px; }
   #project-panel .session-list-row { min-height: 44px; }
   #connection:not(:empty) {
