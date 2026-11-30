@@ -63,13 +63,16 @@ async function buildAll(): Promise<boolean> {
     }
 
     if (ok) {
-      fs.copyFileSync(
-        path.join(root, "../ui/styles.css"),
+      const themeCss = fs.readFileSync(path.join(root, "src/webview/theme.css"), "utf8");
+      fs.writeFileSync(
         path.join(distDir, "webview.css"),
+        `${themeCss}
+${fs.readFileSync(path.join(root, "../ui/styles.css"), "utf8")}`,
       );
-      fs.copyFileSync(
-        path.join(root, "../ui/session-list.css"),
+      fs.writeFileSync(
         path.join(distDir, "session-list.css"),
+        `${themeCss}
+${fs.readFileSync(path.join(root, "../ui/session-list.css"), "utf8")}`,
       );
       copyNotificationHelpers();
       console.log(`[pi-door-vscode] built at ${new Date().toLocaleTimeString()}`);

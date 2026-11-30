@@ -1,56 +1,56 @@
 :root {
   color-scheme: dark;
-  --vscode-editor-background: #1e1e1e;
-  --vscode-editor-foreground: #d4d4d4;
-  --vscode-foreground: #ccc;
-  --vscode-font-family: system-ui, "Apple Color Emoji", "Noto Color Emoji", "Segoe UI Emoji", sans-serif;
-  --vscode-font-size: 14px;
-  --vscode-editor-font-family: ui-monospace, monospace;
-  --vscode-sideBar-background: #252526;
-  --vscode-panel-border: #3b3b3b;
-  --vscode-descriptionForeground: #aaa;
-  --vscode-focusBorder: #007fd4;
-  --vscode-input-background: #292929;
-  --vscode-input-foreground: #eee;
-  --vscode-input-border: #3b3b3b;
-  --vscode-input-placeholderForeground: #aaa;
-  --vscode-inputValidation-errorBackground: #44272b;
-  --vscode-editorWidget-background: #252526;
-  --vscode-editorWidget-foreground: #ddd;
-  --vscode-editorWidget-border: #3b3b3b;
-  --vscode-widget-shadow: #0008;
-  --vscode-menu-background: #252526;
-  --vscode-menu-foreground: #ddd;
-  --vscode-menu-border: #3b3b3b;
-  --vscode-menu-selectionBackground: #094771;
-  --vscode-menu-selectionForeground: #fff;
-  --vscode-list-hoverBackground: #2a2d2e;
-  --vscode-toolbar-hoverBackground: #303030;
-  --vscode-button-background: #0e639c;
-  --vscode-button-hoverBackground: #1177bb;
-  --vscode-button-foreground: #fff;
-  --vscode-errorForeground: #f48771;
-  --vscode-editorWarning-foreground: #cca700;
-  --vscode-textLink-foreground: #4daafc;
-  --vscode-textLink-activeForeground: #79c0ff;
-  --vscode-textCodeBlock-background: #252526;
-  --vscode-textPreformat-foreground: #d7ba7d;
-  --vscode-textPreformat-background: #ffffff1a;
-  --vscode-scrollbarSlider-background: #79797967;
-  --vscode-scrollbarSlider-hoverBackground: #646464b3;
-  --vscode-terminal-ansiGreen: #89d185;
-  --vscode-terminal-ansiCyan: #56b6c2;
-  --vscode-testing-iconPassed: #89d185;
-  --vscode-charts-blue: #4daafc;
-  --vscode-charts-orange: #d18616;
-  --vscode-charts-purple: #b180d7;
-  --vscode-charts-yellow: #cca700;
+  --pi-bg: #1e1e1e;
+  --pi-fg: #d4d4d4;
+  --pi-fg-ui: #ccc;
+  --pi-font-family: system-ui, "Apple Color Emoji", "Noto Color Emoji", "Segoe UI Emoji", sans-serif;
+  --pi-font-size: 14px;
+  --pi-font-mono: ui-monospace, monospace;
+  --pi-sidebar-bg: #252526;
+  --pi-border: #3b3b3b;
+  --pi-fg-muted: #aaa;
+  --pi-focus-border: #007fd4;
+  --pi-input-bg: #292929;
+  --pi-input-fg: #eee;
+  --pi-input-border: #3b3b3b;
+  --pi-input-placeholder: #aaa;
+  --pi-error-bg: #44272b;
+  --pi-widget-bg: #252526;
+  --pi-widget-fg: #ddd;
+  --pi-widget-border: #3b3b3b;
+  --pi-shadow: #0008;
+  --pi-menu-bg: #252526;
+  --pi-menu-fg: #ddd;
+  --pi-menu-border: #3b3b3b;
+  --pi-menu-selection-bg: #094771;
+  --pi-menu-selection-fg: #fff;
+  --pi-list-hover-bg: #2a2d2e;
+  --pi-toolbar-hover-bg: #303030;
+  --pi-button-bg: #0e639c;
+  --pi-button-hover-bg: #1177bb;
+  --pi-button-fg: #fff;
+  --pi-error-fg: #f48771;
+  --pi-warning-fg: #cca700;
+  --pi-link-fg: #4daafc;
+  --pi-link-active-fg: #79c0ff;
+  --pi-code-block-bg: #252526;
+  --pi-code-inline-fg: #d7ba7d;
+  --pi-code-inline-bg: #ffffff1a;
+  --pi-scrollbar-bg: #79797967;
+  --pi-scrollbar-hover-bg: #646464b3;
+  --pi-accent-green: #89d185;
+  --pi-accent-cyan: #56b6c2;
+  --pi-success-fg: #89d185;
+  --pi-accent-blue: #4daafc;
+  --pi-accent-orange: #d18616;
+  --pi-accent-purple: #b180d7;
+  --pi-accent-yellow: #cca700;
 }
 
 [hidden] { display: none !important; }
 button, input { font: inherit; }
-a { color: var(--vscode-textLink-foreground); }
-:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
+a { color: var(--pi-link-fg); }
+:focus-visible { outline: 2px solid var(--pi-focus-border); outline-offset: 2px; }
 .prompt-input:focus-visible { outline: none; }
 
 #workspace {
@@ -72,8 +72,8 @@ a { color: var(--vscode-textLink-foreground); }
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  background: var(--vscode-sideBar-background);
-  border-inline-start: 1px solid var(--vscode-panel-border);
+  background: var(--pi-sidebar-bg);
+  border-inline-start: 1px solid var(--pi-border);
 }
 .project-header {
   display: flex;
@@ -81,7 +81,7 @@ a { color: var(--vscode-textLink-foreground); }
   gap: 6px;
   padding: max(5px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 5px 8px;
   min-height: 42px;
-  border-bottom: 1px solid var(--vscode-panel-border);
+  border-bottom: 1px solid var(--pi-border);
 }
 .project-header button, .folder-picker-header button, #folder-ancestors button, .folder-list button {
   border: 0;
@@ -91,7 +91,7 @@ a { color: var(--vscode-textLink-foreground); }
   cursor: pointer;
 }
 .project-header button:hover, .folder-picker-header button:hover, #folder-ancestors button:hover, .folder-list button:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--pi-list-hover-bg);
 }
 #choose-project {
   flex: 1;
@@ -103,31 +103,31 @@ a { color: var(--vscode-textLink-foreground); }
   text-align: start;
   font-weight: 600;
 }
-#choose-project::after { content: "⌄"; margin-inline-start: 8px; color: var(--vscode-descriptionForeground); }
+#choose-project::after { content: "⌄"; margin-inline-start: 8px; color: var(--pi-fg-muted); }
 #new-session { width: 32px; height: 30px; padding: 0; font-size: 20px; line-height: 1; }
 #new-session:disabled { opacity: 0.45; cursor: default; }
-#project-action-status { margin: 0; color: var(--vscode-descriptionForeground); }
+#project-action-status { margin: 0; color: var(--pi-fg-muted); }
 #project-action-status:not(:empty) { padding: 8px 12px; }
 #project-sessions { min-height: 0; overflow-y: auto; }
 .project-button-primary {
   padding: 8px 12px;
   border: 0;
   border-radius: 5px;
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
+  background: var(--pi-button-bg);
+  color: var(--pi-button-fg);
   cursor: pointer;
 }
-.project-button-primary:hover { background: var(--vscode-button-hoverBackground); }
+.project-button-primary:hover { background: var(--pi-button-hover-bg); }
 .project-button-primary:disabled { opacity: 0.55; }
 #folder-picker {
   width: min(560px, calc(100vw - 24px));
   max-height: calc(var(--chat-viewport-height, 100dvh) - 24px);
   padding: 0;
   overflow: hidden;
-  border: 1px solid var(--vscode-editorWidget-border);
+  border: 1px solid var(--pi-widget-border);
   border-radius: 10px;
-  background: var(--vscode-editorWidget-background);
-  color: var(--vscode-editor-foreground);
+  background: var(--pi-widget-bg);
+  color: var(--pi-fg);
 }
 #folder-picker::backdrop { background: #0008; }
 #folder-picker form { display: flex; flex-direction: column; max-height: inherit; }
@@ -137,7 +137,7 @@ a { color: var(--vscode-textLink-foreground); }
   justify-content: space-between;
   padding: 8px 14px;
 }
-.folder-picker-header { border-bottom: 1px solid var(--vscode-panel-border); }
+.folder-picker-header { border-bottom: 1px solid var(--pi-border); }
 .folder-picker-header h2 { margin: 0; font-size: 1.1em; }
 .folder-picker-header button { width: 36px; height: 36px; padding: 0; font-size: 22px; }
 .folder-picker-content { min-height: 0; overflow: auto; padding: 12px 14px; }
@@ -145,33 +145,33 @@ a { color: var(--vscode-textLink-foreground); }
 #folder-path {
   width: 100%;
   padding: 8px 10px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border);
+  background: var(--pi-input-bg);
+  color: var(--pi-input-fg);
+  border: 1px solid var(--pi-input-border);
   border-radius: 5px;
   font-size: 16px;
 }
 #folder-ancestors { display: flex; gap: 3px; overflow-x: auto; margin-top: 6px; }
 #folder-ancestors button { flex: none; padding: 3px 6px; }
-#folder-ancestors button[aria-current] { color: var(--vscode-descriptionForeground); }
-#folder-status { margin: 0; color: var(--vscode-descriptionForeground); }
+#folder-ancestors button[aria-current] { color: var(--pi-fg-muted); }
+#folder-status { margin: 0; color: var(--pi-fg-muted); }
 #folder-status:not(:empty) { margin-block: 8px; }
 .folder-list { list-style: none; margin: 0; padding: 0; }
 .folder-list button { width: 100%; padding: 5px 7px; text-align: start; overflow-wrap: anywhere; }
-.folder-list small { display: block; color: var(--vscode-descriptionForeground); }
-#recent-projects { border-top: 1px solid var(--vscode-panel-border); margin-top: 10px; }
-#recent-projects h3 { margin: 8px 0 2px; font-size: 0.9em; color: var(--vscode-descriptionForeground); }
-#folder-picker footer { justify-content: flex-end; border-top: 1px solid var(--vscode-panel-border); }
+.folder-list small { display: block; color: var(--pi-fg-muted); }
+#recent-projects { border-top: 1px solid var(--pi-border); margin-top: 10px; }
+#recent-projects h3 { margin: 8px 0 2px; font-size: 0.9em; color: var(--pi-fg-muted); }
+#folder-picker footer { justify-content: flex-end; border-top: 1px solid var(--pi-border); }
 
 #conversation #app {
   flex: 1;
   min-height: 0;
-  --vscode-input-background: #3a3a3a;
-  --vscode-input-border: #626262;
+  --pi-input-bg: #3a3a3a;
+  --pi-input-border: #626262;
 }
 #conversation .shell { height: 100%; }
 #conversation :is(.composer-top, .composer-bottom, .composer-toolbar) {
-  border-color: var(--vscode-input-border);
+  border-color: var(--pi-input-border);
 }
 .top-bar {
   flex: none;
@@ -180,17 +180,17 @@ a { color: var(--vscode-textLink-foreground); }
   gap: 14px;
   min-height: 42px;
   padding: max(5px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 5px max(12px, env(safe-area-inset-left));
-  border-bottom: 1px solid var(--vscode-panel-border);
+  border-bottom: 1px solid var(--pi-border);
 }
 #back-to-sessions { display: none; flex-shrink: 0; text-decoration: none; }
 #session-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-#connection:not(:empty) { margin-left: auto; flex-shrink: 0; color: var(--vscode-descriptionForeground); }
+#connection:not(:empty) { margin-left: auto; flex-shrink: 0; color: var(--pi-fg-muted); }
 
 .session-dialog {
   width: min(440px, calc(100vw - 28px));
-  background: var(--vscode-editorWidget-background);
-  color: var(--vscode-editor-foreground);
-  border: 1px solid var(--vscode-editorWidget-border);
+  background: var(--pi-widget-bg);
+  color: var(--pi-fg);
+  border: 1px solid var(--pi-widget-border);
   border-radius: 8px;
   padding: 16px;
 }
