@@ -1,17 +1,17 @@
 import { expect, test } from "bun:test";
 import { formatAttachedFile, formatMessageWithAttachedFiles, parseAttachedFiles } from "../attached-files";
 
-test("format and parse text and PDF attached files round-trip cleanly", () => {
+test("format and parse attached text files round-trip cleanly", () => {
   const formatted = formatMessageWithAttachedFiles("Summarize these", [
     { name: "notes.md", content: "# Title\n\nContains </attached_file> literally." },
-    { name: "report.pdf", path: "/tmp/pi-door-attachments/s1/report.pdf", pages: 3, content: "Page 1 text" },
+    { name: "config.json", content: "{\"ok\": true}" },
   ]);
 
   const parsed = parseAttachedFiles(formatted);
   expect(parsed.text).toBe("Summarize these");
   expect(parsed.files).toEqual([
     { name: "notes.md", content: "# Title\n\nContains </attached_file> literally." },
-    { name: "report.pdf", path: "/tmp/pi-door-attachments/s1/report.pdf", pages: 3, content: "Page 1 text" },
+    { name: "config.json", content: "{\"ok\": true}" },
   ]);
 });
 

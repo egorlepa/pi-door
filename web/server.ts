@@ -4,8 +4,7 @@ import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { FileAttachment, ImageContent, ServerEvent, SessionAction } from "../shared/protocol";
-import { MAX_PDF_FILE_BYTES, MAX_TEXT_FILE_BYTES, MAX_TEXT_TOTAL_BYTES } from "./attachments";
+import type { ImageContent, ServerEvent, SessionAction } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
 import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "../shared/client";
 import { WebSession } from "./session";
@@ -33,7 +32,7 @@ const HTML = Bun.file(new URL("./workspace.html", import.meta.url));
 const THEME = Bun.file(new URL("./theme.css", import.meta.url));
 const SESSION_LIST_CSS = Bun.file(new URL("../ui/session-list.css", import.meta.url));
 const CHAT_CSS = Bun.file(new URL("../ui/styles.css", import.meta.url));
-const MAX_REQUEST_BYTES = 20 * 1024 * 1024;
+const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;
 const LAN_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 32_000];
@@ -107,7 +106,7 @@ function validateAction(body: Record<string, unknown>): SessionAction {
     case "send": {
       let images: ImageContent[] | undefined;
       if (body.images !== undefined) {
-        if (!Array.isArray(body.images) || body.images.length > 10) throw new RequestError("Invalid image attachments.");
+        if (!Array.isArray(body.images) || body.images.length > 8) throw new RequestError("Invalid image attachments.");
         images = body.images.map((image) => {
           if (!image || image.type !== "image" || typeof image.data !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data) ||
               typeof image.mimeType !== "string" || !/^image\/(png|jpeg|gif|webp)$/.test(image.mimeType)) {
@@ -116,40 +115,7 @@ function validateAction(body: Record<string, unknown>): SessionAction {
           return { type: "image", data: image.data, mimeType: image.mimeType };
         });
       }
-      let files: FileAttachment[] | undefined;
-      if (body.files !== undefined) {
-        if (!Array.isArray(body.files) || body.files.length > 10) throw new RequestError("Invalid file attachments.");
-        let totalTextBytes = 0;
-        const maxPdfBase64 = Math.ceil(MAX_PDF_FILE_BYTES / 3) * 4 + 4;
-        files = body.files.map((item) => {
-          if (!item || typeof item !== "object" || Array.isArray(item)) throw new RequestError("Invalid file attachment.");
-          const { name, mimeType, encoding, data } = item as Record<string, unknown>;
-          if (typeof name !== "string" || !name.trim() || name.length > 255 ||
-              typeof mimeType !== "string" || !mimeType.trim() || mimeType.length > 128 ||
-              typeof data !== "string") {
-            throw new RequestError("Invalid file attachment.");
-          }
-          if (encoding === "utf8") {
-            const byteLen = Buffer.byteLength(data, "utf8");
-            if (byteLen > MAX_TEXT_FILE_BYTES || (totalTextBytes += byteLen) > MAX_TEXT_TOTAL_BYTES) {
-              throw new RequestError("Attached text file exceeds size limit.");
-            }
-            return { name, mimeType, encoding, data };
-          }
-          if (encoding === "base64") {
-            if (mimeType !== "application/pdf" || data.length === 0 || data.length > maxPdfBase64 ||
-                data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-              throw new RequestError("Invalid PDF attachment.");
-            }
-            return { name, mimeType, encoding, data };
-          }
-          throw new RequestError("Invalid file attachment encoding.");
-        });
-      }
-      if ((images?.length ?? 0) + (files?.length ?? 0) > 10) {
-        throw new RequestError("Attachments are limited to 10 files.");
-      }
-      return { type: body.type, clientId: string("clientId", 100), message: string("message", 512_000), images, files };
+      return { type: body.type, clientId: string("clientId", 100), message: string("message", 512_000), images };
     }
     case "set_model": return { type: body.type, provider: string("provider"), modelId: string("modelId") };
     case "set_thinking_level": return { type: body.type, level: string("level", 100) };

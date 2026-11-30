@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { FileAttachment, McpAction } from "../shared/protocol";
+import { formatMessageWithAttachedFiles } from "../shared/attached-files";
+import type { McpAction } from "../shared/protocol";
 import {
   canSubmit,
   initialSessionState,
@@ -17,7 +18,7 @@ const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_ATTACHMENTS = 10;
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const ATTACHMENT_LIMIT = "Attachments are limited to 10 files and 25 MB of encoded data.";
-const TEXT_TOTAL_LIMIT = "Attached text files are limited to 512 KB total.";
+const TEXT_TOTAL_LIMIT = "Attached text files are limited to 400 KB total.";
 
 function readBlobAsDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -160,15 +161,10 @@ export function useSessionState() {
       if (previous.draft.generation !== draft.generation) return previous;
       const images = [...previous.draft.images];
       const files = [...previous.draft.files];
-      let totalBytes = [
-        ...images,
-        ...files,
-        ...(previous.pendingSend?.images ?? []),
-        ...(previous.pendingSend?.files ?? []),
-      ].reduce((bytes, item) => bytes + item.data.length, 0);
+      let totalImageBytes = [...images, ...(previous.pendingSend?.images ?? [])]
+        .reduce((bytes, image) => bytes + image.data.length, 0);
       let totalTextBytes = [...files, ...(previous.pendingSend?.files ?? [])]
-        .filter((f) => f.encoding === "utf8")
-        .reduce((bytes, f) => bytes + f.size, 0);
+        .reduce((bytes, file) => bytes + file.size, 0);
 
       const errors = new Set<string>();
       if (batch.length < allFiles.length) errors.add(ATTACHMENT_LIMIT);
@@ -178,21 +174,20 @@ export function useSessionState() {
           continue;
         }
         const item = result.value;
-        if (totalBytes + item.value.data.length > MAX_ATTACHMENT_BYTES) {
-          errors.add(ATTACHMENT_LIMIT);
-          continue;
-        }
         if (item.kind === "image") {
+          if (totalImageBytes + item.value.data.length > MAX_ATTACHMENT_BYTES) {
+            errors.add(ATTACHMENT_LIMIT);
+            continue;
+          }
           images.push(item.value);
-          totalBytes += item.value.data.length;
+          totalImageBytes += item.value.data.length;
         } else {
-          if (item.value.encoding === "utf8" && totalTextBytes + item.value.size > MAX_TEXT_TOTAL_BYTES) {
+          if (totalTextBytes + item.value.size > MAX_TEXT_TOTAL_BYTES) {
             errors.add(TEXT_TOTAL_LIMIT);
             continue;
           }
           files.push(item.value);
-          totalBytes += item.value.data.length;
-          if (item.value.encoding === "utf8") totalTextBytes += item.value.size;
+          totalTextBytes += item.value.size;
         }
       }
       return {
@@ -209,12 +204,7 @@ export function useSessionState() {
     const { draft } = state;
     const clientId = randomClientId();
     const images = draft.images.map(({ type, data, mimeType }) => ({ type, data, mimeType }));
-    const files: FileAttachment[] = draft.files.map(({ name, mimeType, encoding, data }) => ({
-      name,
-      mimeType,
-      encoding,
-      data,
-    }));
+    const message = formatMessageWithAttachedFiles(draft.text, draft.files);
     updateState((previous) => ({
       ...previous,
       draft: { text: "", images: [], files: [], generation: draft.generation + 1, decodingCount: 0 },
@@ -225,9 +215,8 @@ export function useSessionState() {
       getHostBridge().send({
         type: "send",
         clientId,
-        message: draft.text.trim(),
+        message,
         images: images.length > 0 ? images : undefined,
-        files: files.length > 0 ? files : undefined,
       });
     } catch (error) {
       updateState((previous) => reduceHostMessage(previous, {

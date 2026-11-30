@@ -914,9 +914,6 @@ function MessageFiles({ files }: { files: readonly AttachedFileBlock[] }) {
           <summary class="user-file-summary">
             <FileIcon size={13} />
             <span class="user-file-name">{file.name}</span>
-            {file.pages !== undefined && (
-              <span class="user-file-meta">{file.pages} {file.pages === 1 ? "page" : "pages"}</span>
-            )}
           </summary>
           <pre class="user-file-content">{file.content}</pre>
         </details>

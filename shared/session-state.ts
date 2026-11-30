@@ -9,7 +9,6 @@ import type {
   ExtensionUiWidget,
   HostToWebviewMessage,
   ServerEvent,
-  FileAttachment,
   ImageContent,
   McpServerItem,
   PiModel,
@@ -455,8 +454,10 @@ export interface PendingImage extends ImageContent {
   name: string;
 }
 
-export interface PendingFile extends FileAttachment {
+export interface PendingFile {
   id: string;
+  name: string;
+  content: string;
   size: number;
 }
 

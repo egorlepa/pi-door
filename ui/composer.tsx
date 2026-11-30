@@ -768,9 +768,7 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
                   </span>
                   <span class="attachment-file-meta">
                     <span class="attachment-file-name">{file.name}</span>
-                    <span class="attachment-file-size">
-                      {file.mimeType === "application/pdf" ? "PDF · " : ""}{formatFileSize(file.size)}
-                    </span>
+                    <span class="attachment-file-size">{formatFileSize(file.size)}</span>
                   </span>
                   <button
                     type="button"
@@ -833,7 +831,7 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
               <button
                 type="button"
                 class="icon-btn"
-                title="Attach image, text file, or PDF (or paste Ctrl+V / drop)"
+                title="Attach image or text file (or paste Ctrl+V / drop)"
                 aria-label="Attach file"
                 disabled={Boolean(exited)}
                 onClick={() => fileInputRef.current?.click()}
