@@ -588,7 +588,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   }, [input]);
 
   useEffect(() => {
-    if (editorFocusRequest > 0 && !previewImage) inputRef.current?.focus();
+    if (editorFocusRequest > 0 && !previewImage && !touch) inputRef.current?.focus();
   }, [editorFocusRequest]);
 
   const handlePaste = (ev: ClipboardEvent) => {

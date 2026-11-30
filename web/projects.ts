@@ -1,6 +1,7 @@
 import { mountSessionList } from "../ui/session-list";
 import { webApi, type SessionSummary } from "../shared/client";
 import { createFolderPicker, folderName } from "./folder-picker";
+import { openResilientEventSource } from "./sse";
 
 const RECENT_KEY = "pi-door.recent-projects";
 
@@ -131,8 +132,10 @@ export function mountProjects(sessionId?: string) {
       }, () => {});
   }
 
-  const catalogue = new EventSource("/api/sessions/events");
-  catalogue.onmessage = () => { void refresh(); };
-  catalogue.onerror = () => { if (!loaded) void refresh(); };
+  openResilientEventSource({
+    url: "/api/sessions/events",
+    onMessage: () => { void refresh(); },
+    onError: () => { if (!loaded) void refresh(); },
+  });
   render();
 }

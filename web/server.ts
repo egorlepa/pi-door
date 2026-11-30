@@ -18,6 +18,7 @@ interface Options {
   allowedHosts?: string[];
   idleTimeoutMs?: number;
   scavengeIntervalMs?: number;
+  heartbeatIntervalMs?: number;
   tlsCert?: string;
   tlsKey?: string;
   pushFile?: string;
@@ -178,8 +179,10 @@ export async function startWeb(options: Options) {
     : undefined;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const scavengeIntervalMs = options.scavengeIntervalMs ?? DEFAULT_SCAVENGE_INTERVAL_MS;
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
   if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) throw new Error("Invalid idleTimeoutMs.");
   if (!Number.isFinite(scavengeIntervalMs) || scavengeIntervalMs <= 0) throw new Error("Invalid scavengeIntervalMs.");
+  if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) throw new Error("Invalid heartbeatIntervalMs.");
   const pushService = new PushService({
     filePath: options.pushFile,
     sender: options.pushSender,
@@ -364,7 +367,7 @@ export async function startWeb(options: Options) {
           }
           controller.enqueue(encoder.encode(data));
         };
-        const heartbeat = setInterval(() => push(": keepalive\n\n"), 15_000);
+        const heartbeat = setInterval(() => push("event: ping\ndata: \n\n"), heartbeatIntervalMs);
         request.signal.addEventListener("abort", finish, { once: true });
         streams.add(finish);
         if (request.signal.aborted) { finish(); return; }

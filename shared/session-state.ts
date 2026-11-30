@@ -675,7 +675,7 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
         stats: msg.stats ?? null,
         postCompactTokens: msg.stats?.contextUsage?.tokens != null ? null : state.postCompactTokens,
         loaded: true,
-        editorFocusRequest: state.editorFocusRequest + 1,
+        editorFocusRequest: state.loaded ? state.editorFocusRequest : state.editorFocusRequest + 1,
       };
     case "state_update":
       return applySessionSnapshot(state, msg.state, msg.thinkingLevels);

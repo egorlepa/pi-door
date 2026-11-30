@@ -83,14 +83,14 @@ a { color: var(--pi-link-fg); }
   min-height: 42px;
   border-bottom: 1px solid var(--pi-border);
 }
-.project-header button, .folder-picker-header button, #folder-ancestors button, .folder-list button {
+.project-header button, .top-bar button, .folder-picker-header button, #folder-ancestors button, .folder-list button {
   border: 0;
   border-radius: 5px;
   background: transparent;
   color: inherit;
   cursor: pointer;
 }
-.project-header button:hover, .folder-picker-header button:hover, #folder-ancestors button:hover, .folder-list button:hover {
+.project-header button:hover, .top-bar button:hover, .folder-picker-header button:hover, #folder-ancestors button:hover, .folder-list button:hover {
   background: var(--pi-list-hover-bg);
 }
 #choose-project {
@@ -196,8 +196,19 @@ a { color: var(--pi-link-fg); }
   border-bottom: 1px solid var(--pi-border);
 }
 #back-to-sessions { display: none; flex-shrink: 0; text-decoration: none; }
-#session-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-#connection:not(:empty) { margin-left: auto; flex-shrink: 0; color: var(--pi-fg-muted); }
+#session-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#connection:empty { display: none; }
+#connection:not(:empty) { flex-shrink: 0; color: var(--pi-fg-muted); }
+#reconnect-session {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 30px;
+  padding: 0;
+  color: var(--pi-fg-muted);
+}
 
 .session-dialog {
   width: min(440px, calc(100vw - 28px));
@@ -248,7 +259,7 @@ a { color: var(--pi-link-fg); }
 
 @media (max-width: 600px) {
   .top-bar { gap: 10px; }
-  #new-session, #toggle-notifications { width: 40px; height: 38px; }
+  #new-session, #toggle-notifications, #reconnect-session { width: 40px; height: 38px; }
   #choose-project, #folder-ancestors button, .folder-list button { min-height: 38px; }
   #project-panel .session-list-row { min-height: 44px; }
   #connection:not(:empty) {

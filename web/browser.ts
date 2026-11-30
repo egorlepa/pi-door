@@ -4,6 +4,7 @@ import { isSessionId, webApi } from "../shared/client";
 import { mountProjects } from "./projects";
 import { browserDialogs } from "./dialogs";
 import { initPushNotifications } from "./push-client";
+import { openResilientEventSource, type ResilientEventSource } from "./sse";
 
 function element<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -42,8 +43,9 @@ async function copyText(text: string): Promise<void> {
 function openChat(id: string): void {
   const base = `/api/sessions/${id}`;
   const connection = element("connection");
+  const reconnectButton = element<HTMLButtonElement>("reconnect-session");
   const title = element("session-title");
-  let events: EventSource | undefined;
+  let events: ResilientEventSource | undefined;
   const listeners = new Set<(message: HostToWebviewMessage) => void>();
   const respond = (message: HostToWebviewMessage) => {
     for (const listener of listeners) listener(message);
@@ -54,38 +56,47 @@ function openChat(id: string): void {
   const dialogs = browserDialogs((dialogId, response) => void sendAction({ type: "respond_dialog", id: dialogId, response }));
   const connect = () => {
     if (events) return;
-    const source = events = new EventSource(`${base}/events`);
-    source.onerror = () => {
-      dialogs.reset();
-      connection.textContent = source.readyState === EventSource.CLOSED ? "Session unavailable" : "Reconnecting…";
-    };
-    source.onmessage = (event) => {
-      const message = JSON.parse(event.data) as ServerEvent;
-      if (message.type === "session_meta") {
-        title.textContent = message.session.title;
-        title.title = message.session.cwd;
-        document.title = `${message.session.title} - Pi Door`;
-        return;
-      }
-      if (message.type === "session_notification") return;
-      if (message.type === "ui_dialog") { dialogs.open(message.dialog); return; }
-      if (message.type === "ui_dialog_closed") { dialogs.close(message.id); return; }
-      if (message.type === "ui_notice") {
-        if (message.level === "info") connection.textContent = message.message;
-        else respond({ type: "error", message: message.message });
-        return;
-      }
-      if (message.type === "init") {
+    events = openResilientEventSource({
+      url: `${base}/events`,
+      onReconnect() {
+        connection.textContent = "Reconnecting…";
+      },
+      onError(source) {
         dialogs.reset();
-        connection.textContent = "";
-      } else if (message.type === "process_exit") {
-        dialogs.reset();
-        connection.textContent = "Pi stopped";
-        source.close();
-      }
-      respond(message);
-    };
+        connection.textContent = source.readyState === EventSource.CLOSED ? "Session unavailable" : "Reconnecting…";
+      },
+      onMessage(event) {
+        const message = JSON.parse(event.data) as ServerEvent;
+        if (message.type === "session_meta") {
+          title.textContent = message.session.title;
+          title.title = message.session.cwd;
+          document.title = `${message.session.title} - Pi Door`;
+          return;
+        }
+        if (message.type === "session_notification") return;
+        if (message.type === "ui_dialog") { dialogs.open(message.dialog); return; }
+        if (message.type === "ui_dialog_closed") { dialogs.close(message.id); return; }
+        if (message.type === "ui_notice") {
+          if (message.level === "info") connection.textContent = message.message;
+          else respond({ type: "error", message: message.message });
+          return;
+        }
+        if (message.type === "init") {
+          dialogs.reset();
+          connection.textContent = "";
+        } else if (message.type === "process_exit") {
+          dialogs.reset();
+          connection.textContent = "Pi stopped";
+          events?.pause();
+        }
+        respond(message);
+      },
+    });
   };
+  reconnectButton.addEventListener("click", () => {
+    if (events) events.reconnect();
+    else connect();
+  });
 
   async function sendAction(message: SessionAction): Promise<void> {
     try {

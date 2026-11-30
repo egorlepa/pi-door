@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage } from "../protocol";
-import { buildToolRunsFromMessages, initialSessionState, reduceHostState } from "../session-state";
+import { buildToolRunsFromMessages, initialSessionState, reduceHostMessage, reduceHostState } from "../session-state";
 
 test("restore_draft prepends restored text and images to the current draft and focuses the editor", () => {
   const existingImg = { id: "img-cur", type: "image" as const, data: "cur", mimeType: "image/png", name: "cur.png" };
@@ -126,4 +126,52 @@ test("restore_draft restores attached text files as pending file chips", () => {
   expect(next.draft.files).toHaveLength(1);
   expect(next.draft.files[0].name).toBe("notes.md");
   expect(next.draft.files[0].content).toBe("# Heading");
+});
+
+test("init requests editor focus only on initial load and preserves draft and timer across reconnect", () => {
+  const first = reduceHostMessage(initialSessionState, {
+    type: "init",
+    state: { sessionId: "s1", isStreaming: true, isCompacting: false, thinkingLevel: "low", messageCount: 0, pendingMessageCount: 0 },
+    messages: [],
+    models: [],
+    thinkingLevels: ["low"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    skills: [],
+  });
+  expect(first.loaded).toBe(true);
+  expect(first.editorFocusRequest).toBe(1);
+  expect(first.runStartedAt).not.toBeNull();
+
+  const withDraft = { ...first, draft: { ...first.draft, text: "in progress" } };
+  const reconnectedStreaming = reduceHostMessage(withDraft, {
+    type: "init",
+    state: { sessionId: "s1", isStreaming: true, isCompacting: false, thinkingLevel: "low", messageCount: 0, pendingMessageCount: 0 },
+    messages: [],
+    models: [],
+    thinkingLevels: ["low"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    skills: [],
+  });
+  expect(reconnectedStreaming.editorFocusRequest).toBe(1);
+  expect(reconnectedStreaming.draft.text).toBe("in progress");
+  expect(reconnectedStreaming.runStartedAt).toBe(first.runStartedAt);
+
+  const reconnectedDone = reduceHostMessage(reconnectedStreaming, {
+    type: "init",
+    state: { sessionId: "s1", isStreaming: false, isCompacting: false, thinkingLevel: "low", messageCount: 1, pendingMessageCount: 0 },
+    messages: [],
+    models: [],
+    thinkingLevels: ["low"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    skills: [],
+  });
+  expect(reconnectedDone.editorFocusRequest).toBe(1);
+  expect(reconnectedDone.draft.text).toBe("in progress");
+  expect(reconnectedDone.runStartedAt).toBeNull();
 });
