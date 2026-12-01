@@ -50,8 +50,7 @@
 [hidden] { display: none !important; }
 button, input { font: inherit; }
 a { color: var(--pi-link-fg); }
-:focus-visible { outline: 2px solid var(--pi-focus-border); outline-offset: 2px; }
-.prompt-input:focus-visible { outline: none; }
+:focus, :focus-visible { outline: none; }
 
 #workspace {
   display: grid;
@@ -90,7 +89,7 @@ a { color: var(--pi-link-fg); }
   color: inherit;
   cursor: pointer;
 }
-.project-header button:hover, .top-bar button:hover, .folder-picker-header button:hover, #folder-ancestors button:hover, .folder-list button:hover {
+.project-header button:hover, .top-bar button:hover, .folder-picker-header button:hover, #folder-ancestors button:hover, .folder-list button:hover, .folder-list button:focus-visible {
   background: var(--pi-list-hover-bg);
 }
 #choose-project {

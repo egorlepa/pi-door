@@ -79,7 +79,7 @@ function App() {
     <div class="shell">
       <div class="transcript-pane">
         <div class="messages" ref={listRef} onScroll={handleScroll} onWheel={handleWheel}
-          role="region" aria-label="Conversation" tabIndex={0}>
+          role="region" aria-label="Conversation" tabIndex={-1}>
           <Transcript state={state} innerRef={innerRef} onPreviewImage={openPreview} />
         </div>
         {showJump && (

@@ -1,3 +1,8 @@
+:focus,
+:focus-visible {
+  outline: none;
+}
+
 .session-list-host {
   margin: 0;
   padding: 0;
@@ -39,11 +44,6 @@
 .session-list-row[aria-current="page"] {
   background: var(--pi-list-active-bg, var(--pi-list-hover-bg));
   color: var(--pi-list-active-fg, inherit);
-}
-
-.session-list-row:focus-visible {
-  outline: 1px solid var(--pi-focus-border);
-  outline-offset: -1px;
 }
 
 .session-list-dot {

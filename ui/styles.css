@@ -2,6 +2,11 @@
   box-sizing: border-box;
 }
 
+:focus,
+:focus-visible {
+  outline: none;
+}
+
 html,
 body,
 #app {
@@ -63,11 +68,6 @@ body,
 .jump-to-bottom:hover {
   background: color-mix(in srgb, var(--jump-foreground) 10%, var(--jump-background));
   color: var(--jump-foreground);
-}
-
-.jump-to-bottom:focus-visible {
-  outline: 1px solid var(--pi-focus-border, currentColor);
-  outline-offset: 2px;
 }
 
 .messages-inner {
@@ -241,7 +241,6 @@ body,
 }
 
 .code-block:hover .code-copy-btn,
-.code-copy-btn:focus-visible,
 .code-copy-btn.copied {
   opacity: 1;
   pointer-events: auto;
@@ -488,8 +487,7 @@ body,
   display: block;
 }
 
-.assistant-message-actions button:hover,
-.assistant-message-actions button:focus-visible {
+.assistant-message-actions button:hover {
   background: var(--pi-toolbar-hover-bg);
   color: var(--pi-fg);
 }
@@ -1163,11 +1161,6 @@ button.popover-item:hover,
   accent-color: var(--pi-focus-border, var(--pi-button-bg));
 }
 
-.thinking-slider:focus,
-.thinking-slider:focus-visible {
-  outline: none;
-}
-
 .thinking-steps {
   flex-wrap: wrap;
 }
@@ -1180,10 +1173,6 @@ button.popover-item:hover,
   background: transparent;
   font: inherit;
   font-size: 0.88em;
-}
-
-.thinking-steps button:focus:not(:focus-visible) {
-  outline: none;
 }
 
 .thinking-steps button:not(:disabled) {
@@ -1445,7 +1434,6 @@ button.popover-item:hover,
   white-space: nowrap;
 }
 
-
 .mcp-header-actions {
   display: flex;
   gap: 2px;
@@ -1635,7 +1623,6 @@ button.popover-item:hover,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
 
 .user-file-content {
   margin: 0;

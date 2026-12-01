@@ -440,7 +440,7 @@ function LongToolArgument({ text }: { text: string }) {
               <CloseIcon size={14} />
             </button>
           </div>
-          <div class="tool-value-body" tabIndex={0}>
+          <div class="tool-value-body" tabIndex={-1}>
             {open && <pre>{text}</pre>}
           </div>
         </div>

@@ -180,6 +180,7 @@ function getRestoreHtml(): string {
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
   <style nonce="${nonce}">
+    :focus, :focus-visible { outline: none; }
     body { padding: 24px; font-family: var(--vscode-font-family); }
     button { font: inherit; color: var(--vscode-button-foreground); background: var(--vscode-button-background); border: 0; padding: 4px 12px; }
     button:hover { background: var(--vscode-button-hoverBackground); }
