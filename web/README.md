@@ -2,12 +2,18 @@
 
 The local service runs your installed Pi. VS Code and the browser use the same catalogue and can connect to the same running session.
 
-## Start from the source checkout
+## Start the service
 
-Install Bun and Pi, then run these commands from the repository root.
+Install Bun and Pi Door (`pi install git:github.com/egorlepa/pi-door@v0.3.0`), then run the service from the installed package directory.
 
 ```sh
-bun install --cwd ui --frozen-lockfile
+bun ~/.pi/agent/git/github.com/egorlepa/pi-door/web/server.ts
+```
+
+When developing from a local source checkout instead of `pi install`, install root dependencies once and start from the repository root:
+
+```sh
+bun install --frozen-lockfile
 bun web/server.ts
 ```
 
@@ -15,12 +21,13 @@ Open `http://127.0.0.1:3737` on the host. In the browser, use **Open folder** to
 
 ## Start automatically on Linux
 
-Use the included [systemd user unit](pi-door-web.service) to keep the server independent of the editor. Run `bun install --cwd ui --frozen-lockfile` once so the service can bundle the browser UI. From the repository root, create the local configuration and link the unit once.
+Use the included [systemd user unit](pi-door-web.service) to keep the server independent of the editor. Point `PI_DOOR_ROOT` to the package directory installed by `pi install` (or to your local repository root after running `bun install --frozen-lockfile`), create the local configuration, and link the unit once.
 
 ```sh
+PI_DOOR_ROOT="$HOME/.pi/agent/git/github.com/egorlepa/pi-door"
 mkdir -p ~/.config/pi-door-web ~/.config/systemd/user
-printf 'PI_DOOR_WEB_ROOT="%s"\nPI_DOOR_WEB_PI="%s"\n' "$PWD" "$(command -v pi)" > ~/.config/pi-door-web/service.env
-ln -s "$PWD/web/pi-door-web.service" ~/.config/systemd/user/pi-door-web.service
+printf 'PI_DOOR_WEB_ROOT="%s"\nPI_DOOR_WEB_PI="%s"\n' "$PI_DOOR_ROOT" "$(command -v pi)" > ~/.config/pi-door-web/service.env
+ln -sf "$PI_DOOR_ROOT/web/pi-door-web.service" ~/.config/systemd/user/pi-door-web.service
 systemctl --user daemon-reload
 systemctl --user enable --now pi-door-web.service
 ```
@@ -43,14 +50,14 @@ Pi writes new histories in its native session directory. The catalogue also open
 
 | Environment variable | Purpose |
 | --- | --- |
-| `PI_DOOR_WEB_ROOT` | Repository root used by `pi-door-web.service` to run `web/server.ts`. |
+| `PI_DOOR_WEB_ROOT` | Installed Pi Door package directory (or repository root) used by `pi-door-web.service` to run `web/server.ts`. |
 | `PI_DOOR_WEB_PORT` | HTTP port (`1`-`65535`). Defaults to `3737`. Set `piDoor.webServicePort` to match in VS Code. |
 | `PI_DOOR_WEB_LAN_HOST` | Optional additional listener on a specific LAN IPv4 address. |
 | `PI_DOOR_WEB_ALLOWED_HOSTS` | Optional comma-separated Host/Origin aliases accepted on the LAN listener (for example, a VPN NAT alias). |
 | `PI_DOOR_WEB_TLS_CERT` | Optional PEM certificate file enabling HTTPS on the LAN listener (requires `PI_DOOR_WEB_LAN_HOST` and `PI_DOOR_WEB_TLS_KEY`). |
 | `PI_DOOR_WEB_TLS_KEY` | Optional PEM private key file for the LAN HTTPS listener. |
 | `PI_DOOR_WEB_PI` | Optional explicit path to the Pi executable. |
-| `PI_DOOR_WEB_STATE_DIR` | Previous web prototype directory for reading existing histories. Defaults to `$XDG_STATE_HOME/pi-door-web` or `~/.local/state/pi-door-web`. |
+| `PI_DOOR_WEB_STATE_DIR` | Previous web prototype directory for reading existing histories and storing `push.json`. Defaults to `$XDG_STATE_HOME/pi-door-web` or `~/.local/state/pi-door-web`. |
 | `PI_DOOR_WEB_IDLE_MINUTES` | Minutes before the scavenger unloads a detached idle session process. Defaults to `10`; set `0` to disable. |
 
 ## Verification
