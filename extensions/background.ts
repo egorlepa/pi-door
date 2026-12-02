@@ -42,6 +42,7 @@ const DEFAULT_SYSTEM_HINT =
 
 interface BackgroundConfig {
   autoBackgroundSeconds: number;
+  backgroundDefaultTimeoutSeconds: number;
   startupGraceMs: number;
   monitorDefaultTimeoutSeconds: number;
   monitorMaxTimeoutSeconds: number;
@@ -55,7 +56,8 @@ interface BackgroundConfig {
 }
 
 const DEFAULT_CONFIG: BackgroundConfig = {
-  autoBackgroundSeconds: 120,
+  autoBackgroundSeconds: 60,
+  backgroundDefaultTimeoutSeconds: 1800,
   startupGraceMs: 1000,
   monitorDefaultTimeoutSeconds: 300,
   monitorMaxTimeoutSeconds: 3600,
@@ -179,6 +181,12 @@ function loadConfig(): BackgroundConfig {
         0,
         MAX_TIMEOUT_SECONDS,
       ),
+      backgroundDefaultTimeoutSeconds: readBoundedNumber(
+        raw.backgroundDefaultTimeoutSeconds,
+        DEFAULT_CONFIG.backgroundDefaultTimeoutSeconds,
+        0,
+        MAX_TIMEOUT_SECONDS,
+      ),
       startupGraceMs: readBoundedNumber(raw.startupGraceMs, DEFAULT_CONFIG.startupGraceMs, 0, 10_000),
       monitorDefaultTimeoutSeconds,
       monitorMaxTimeoutSeconds,
@@ -287,9 +295,10 @@ function ringToUtf8Tail(ring: Buffer[], maxBytes: number): string {
 function formatElapsed(ms: number): string {
   const secs = Math.max(0, ms) / 1000;
   if (secs < 60) return `${secs.toFixed(1)}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = Math.round(secs % 60);
-  return `${mins}m${rem}s`;
+  const totalSecs = Math.round(secs);
+  const mins = Math.floor(totalSecs / 60);
+  const rem = totalSecs % 60;
+  return rem === 0 ? `${mins}m` : `${mins}m${rem}s`;
 }
 
 function truncateSingleLine(text: string, maxLen = 80): string {
@@ -1021,6 +1030,43 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     });
   };
 
+  const ensureBgStopActive = () => {
+    const active = pi.getActiveTools();
+    if (active.includes("bg_stop")) return;
+    if (!pi.getAllTools().some((tool) => tool.name === "bg_stop")) return;
+    pi.setActiveTools([...active, "bg_stop"]);
+  };
+
+  const buildActiveTasksMessage = () => {
+    if (activeTasks.size === 0) return undefined;
+    const now = Date.now();
+    const rows: string[] = [];
+    for (const task of activeTasks.values()) {
+      const elapsed = formatElapsed(now - task.startedAt);
+      const remainingPart =
+        task.deadlineAt !== undefined
+          ? ` remaining=${formatElapsed(Math.max(0, task.deadlineAt - performance.now()))}`
+          : "";
+      const label =
+        task.kind === "monitor" && task.description
+          ? `desc="${escapeXmlAttr(truncateSingleLine(task.description, 80))}"`
+          : `cmd="${escapeXmlAttr(truncateSingleLine(task.command, 80))}"`;
+      rows.push(`- ${task.id} [${task.kind}] elapsed=${elapsed}${remainingPart} log=${task.logPath} ${label}`);
+    }
+    const content = [
+      "<active-background-tasks>",
+      "Still running from earlier in this session (will wake this session on exit; stop via `bg_stop` if no longer needed):",
+      ...rows,
+      "</active-background-tasks>",
+    ].join("\n");
+    return {
+      customType: STATE_MESSAGE_TYPE,
+      content,
+      display: false as const,
+      details: { count: activeTasks.size, ids: [...activeTasks.keys()] },
+    };
+  };
+
   const attachLiveTask = (task: LiveTask) => {
     activeTasks.set(task.id, task);
     updateStatus();
@@ -1119,6 +1165,10 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     if (task.exited) {
       maybeFinishAfterExit();
       if (!task.ended) armPostExitGrace();
+    }
+
+    if (!task.ended) {
+      ensureBgStopActive();
     }
 
     if (task.timeoutSeconds !== undefined && !task.ended) {
@@ -1379,7 +1429,6 @@ export default function backgroundExtension(pi: ExtensionAPI) {
             "Monitor started (stop via `bg_stop`).",
             `id: ${id}`,
             ...(description ? [`description: ${description}`] : []),
-            `pid: ${pid}`,
             `timeout: ${timeoutSeconds}s`,
             `log: ${logPath}`,
           ];
@@ -1399,10 +1448,9 @@ export default function backgroundExtension(pi: ExtensionAPI) {
 
         const initialText = ringToUtf8Tail(initialCombined, config.notificationTailBytes).trimEnd();
         const lines = [
-          "Started in background (pushes exit notification; stop via `bg_stop`).",
+          "Started in background (will wake this session on exit; stop via `bg_stop`).",
           `id: ${id}`,
           ...(description ? [`description: ${description}`] : []),
-          `pid: ${pid}`,
           ...(timeoutSeconds !== undefined ? [`timeout: ${timeoutSeconds}s`] : []),
           `log: ${logPath}`,
         ];
@@ -1712,6 +1760,15 @@ export default function backgroundExtension(pi: ExtensionAPI) {
         const tailRing: Buffer[] = [];
         const tailRingBytes = appendToRing(tailRing, 0, tailBuf, tailRingLimit);
 
+        const defaultCapSeconds =
+          config.backgroundDefaultTimeoutSeconds > 0 ? config.backgroundDefaultTimeoutSeconds : undefined;
+        const nowPerf = performance.now();
+        const remainingMs =
+          defaultCapSeconds === undefined
+            ? undefined
+            : Math.max(1000, startedPerf + defaultCapSeconds * 1000 - nowPerf);
+        const deadlineAt = remainingMs === undefined ? undefined : nowPerf + remainingMs;
+
         const task: LiveTask = {
           id,
           kind: "bash",
@@ -1723,6 +1780,8 @@ export default function backgroundExtension(pi: ExtensionAPI) {
           startedAt,
           logPath,
           log,
+          timeoutSeconds: defaultCapSeconds,
+          deadlineAt,
           stoppedByUser: false,
           ended: false,
           tailRing,
@@ -1746,17 +1805,29 @@ export default function backgroundExtension(pi: ExtensionAPI) {
 
         const preview = ringToUtf8Tail(tailRing, config.notificationTailBytes).trimEnd();
         const lines = [
-          `Still running after ${config.autoBackgroundSeconds}s; moved to background (notifies on exit; stop via \`bg_stop\`).`,
+          `Still running after ${config.autoBackgroundSeconds}s; moved to background and will wake this session on exit.`,
+          `Decide now: if hung or no longer needed, call \`bg_stop({ id: "${id}" })\` (do not \`kill\` directly); otherwise continue or end your turn to wait.`,
           `id: ${id}`,
           ...(description ? [`description: ${description}`] : []),
-          `pid: ${pid}`,
+          ...(defaultCapSeconds !== undefined && remainingMs !== undefined
+            ? [`timeout: ${defaultCapSeconds}s (remaining ${formatElapsed(remainingMs)})`]
+            : []),
           `log: ${logPath}`,
         ];
         if (preview) lines.push("", "Recent output:", preview);
 
         resolve({
           content: [{ type: "text", text: lines.join("\n") + log.note }],
-          details: { id, kind: "bash", pid, logPath, description, autoBackgrounded: true, ...log.details },
+          details: {
+            id,
+            kind: "bash",
+            pid,
+            logPath,
+            ...(defaultCapSeconds !== undefined ? { timeoutSeconds: defaultCapSeconds } : {}),
+            description,
+            autoBackgrounded: true,
+            ...log.details,
+          },
           structuredContent: { backgrounded: true, id, pid, log_path: logPath, auto_backgrounded: true },
         });
       };
@@ -1882,6 +1953,10 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     } else {
       delete event.systemPromptOptions.sections.background;
     }
+    if (event.messageType === "user") {
+      const message = buildActiveTasksMessage();
+      if (message) return { message };
+    }
   });
 
   pi.on("session_before_compact", () => {
@@ -1905,37 +1980,10 @@ export default function backgroundExtension(pi: ExtensionAPI) {
   // retry. Keep the persisted history consistent with stateful bridges.
   pi.on("session_compact", (event, ctx) => {
     endCompaction(event, ctx);
-    if (activeTasks.size === 0) return;
-    const now = Date.now();
-    const rows: string[] = [];
-    for (const task of activeTasks.values()) {
-      const elapsed = formatElapsed(now - task.startedAt);
-      const remainingPart =
-        task.deadlineAt !== undefined ? ` remaining=${formatElapsed(Math.max(0, task.deadlineAt - performance.now()))}` : "";
-      const label =
-        task.kind === "monitor" && task.description
-          ? `desc="${escapeXmlAttr(truncateSingleLine(task.description, 80))}"`
-          : `cmd="${escapeXmlAttr(truncateSingleLine(task.command, 80))}"`;
-      rows.push(
-        `- ${task.id} [${task.kind}] pid=${task.pid} elapsed=${elapsed}${remainingPart} log=${task.logPath} ${label}`,
-      );
-    }
-    const text = [
-      "<active-background-tasks>",
-      "Running tasks from this session (stop via `bg_stop`):",
-      ...rows,
-      "</active-background-tasks>",
-    ].join("\n");
+    const message = buildActiveTasksMessage();
+    if (!message) return;
     try {
-      pi.sendMessage(
-        {
-          customType: STATE_MESSAGE_TYPE,
-          content: text,
-          display: false,
-          details: { count: activeTasks.size, ids: [...activeTasks.keys()] },
-        },
-        { triggerTurn: false },
-      );
+      pi.sendMessage(message, { triggerTurn: false });
     } catch {
       // Ignore if session is closing
     }
@@ -2061,15 +2109,24 @@ export default function backgroundExtension(pi: ExtensionAPI) {
   });
 
   // 1. Override built-in `bash` tool
-  const autoBgSentence =
-    config.autoBackgroundSeconds > 0
-      ? ` Commands without \`timeout\` auto-background after ${config.autoBackgroundSeconds}s.`
+  const bgDescParts: string[] = [];
+  if (config.autoBackgroundSeconds > 0) {
+    bgDescParts.push(`Commands without \`timeout\` auto-background after ${config.autoBackgroundSeconds}s`);
+  }
+  if (config.backgroundDefaultTimeoutSeconds > 0) {
+    bgDescParts.push(
+      `background tasks default to a ${config.backgroundDefaultTimeoutSeconds}s cap (pass \`timeout\` for longer jobs)`,
+    );
+  }
+  const bgDescSentence =
+    bgDescParts.length > 0
+      ? ` ${bgDescParts.join("; ").replace(/^[a-z]/, (char) => char.toUpperCase())}.`
       : "";
 
   pi.registerTool({
     name: "bash",
     label: "bash",
-    description: `Run a bash command in cwd. Returns combined stdout/stderr; large output is truncated with a temp file path.${autoBgSentence}`,
+    description: `Run a bash command in cwd. Returns combined stdout/stderr; large output is truncated with a temp file path.${bgDescSentence}`,
     promptSnippet: baseBash.promptSnippet,
     promptGuidelines: baseBash.promptGuidelines,
     parameters: Type.Object({
@@ -2079,7 +2136,12 @@ export default function backgroundExtension(pi: ExtensionAPI) {
           description: "Clear, concise description of what this command does in active voice",
         }),
       ),
-      timeout: Type.Optional(Type.Number({ description: "Hard kill timeout in seconds" })),
+      timeout: Type.Optional(
+        Type.Number({
+          description:
+            "Hard kill timeout in seconds (disables auto-background in foreground; overrides default cap in background)",
+        }),
+      ),
       run_in_background: Type.Optional(
         Type.Boolean({ description: "Run in background; logs to file and notifies on exit" }),
       ),
@@ -2115,13 +2177,19 @@ export default function backgroundExtension(pi: ExtensionAPI) {
       const description = params.description?.trim() || undefined;
 
       if (params.run_in_background) {
-        if (params.timeout !== undefined) resolveTimeoutMs(params.timeout);
+        const effectiveTimeout =
+          params.timeout !== undefined
+            ? params.timeout
+            : config.backgroundDefaultTimeoutSeconds > 0
+              ? config.backgroundDefaultTimeoutSeconds
+              : undefined;
+        if (effectiveTimeout !== undefined) resolveTimeoutMs(effectiveTimeout);
         return await runShellTool(signal, (runSignal) => startImmediateBackground({
           kind: "bash",
           command: params.command,
           description,
           cwd,
-          timeoutSeconds: params.timeout,
+          timeoutSeconds: effectiveTimeout,
           signal: runSignal,
           ctx,
         }));
