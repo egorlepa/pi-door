@@ -1092,7 +1092,7 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
   innerRef: RefObject<HTMLDivElement>;
   onPreviewImage: OpenImagePreview;
 }) {
-  const { loaded, messages, streamingMsg, toolRuns, runStartedAt, queuedPrompts, errorMsg, exited } = state;
+  const { loaded, messages, streamingMsg, toolRuns, runStartedAt, isCompacting, queuedPrompts, errorMsg, exited } = state;
   const activityLabel = getActivityLabel(state);
   return (
     <div class="messages-inner" ref={innerRef}>
@@ -1108,29 +1108,46 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
       <div class="activity-slot">
         {activityLabel && runStartedAt !== null && <ActivityRow label={activityLabel} startedAt={runStartedAt} />}
       </div>
-      {queuedPrompts.map((item) => {
-        const parsed = parseAttachedFiles(item.text);
-        return (
-        <div class="msg msg-user" key={item.id}>
-          <div class="user-bubble user-bubble-queued">
-            <div class="queued-body">
-              {item.images && <MessageImages images={item.images} alt="attached image" onPreviewImage={onPreviewImage} />}
-              <MessageFiles files={parsed.files} />
-              {parsed.text && <div class="queued-text">{parsed.text}</div>}
+      {queuedPrompts.length > 0 && (
+        <div class="queued-group">
+          {queuedPrompts.map((item) => {
+            const parsed = parseAttachedFiles(item.text);
+            return (
+            <div class="msg msg-user" key={item.id}>
+              <div class="user-bubble user-bubble-queued">
+                <div class="queued-body">
+                  {item.images && <MessageImages images={item.images} alt="attached image" onPreviewImage={onPreviewImage} />}
+                  <MessageFiles files={parsed.files} />
+                  {parsed.text && <div class="queued-text">{parsed.text}</div>}
+                </div>
+                <button
+                  type="button"
+                  class="queued-cancel"
+                  title="Cancel queued message"
+                  aria-label="Cancel queued message"
+                  onClick={() => getHostBridge().send({ type: "cancel_steer", id: item.id })}
+                >
+                  <CloseIcon size={11} />
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              class="queued-cancel"
-              title="Cancel queued message"
-              aria-label="Cancel queued message"
-              onClick={() => getHostBridge().send({ type: "cancel_steer", id: item.id })}
-            >
-              <CloseIcon size={11} />
-            </button>
-          </div>
+            );
+          })}
+          {!isCompacting && (
+            <div class="queued-actions">
+              <button
+                type="button"
+                class="queued-send-now"
+                title="Interrupt current run and send queued messages now"
+                aria-label="Send now"
+                onClick={() => getHostBridge().send({ type: "send_steer_now" })}
+              >
+                Send now
+              </button>
+            </div>
+          )}
         </div>
-        );
-      })}
+      )}
       {errorMsg && <div class="error-banner">{errorMsg}</div>}
       {exited && <div class="error-banner">{exited}</div>}
     </div>

@@ -175,3 +175,41 @@ test("init requests editor focus only on initial load and preserves draft and ti
   expect(reconnectedDone.draft.text).toBe("in progress");
   expect(reconnectedDone.runStartedAt).toBeNull();
 });
+
+test("restore_draft still recovers text, files, and images after process_exit while other events remain ignored", () => {
+  const existingImg = { id: "img-existing", type: "image" as const, name: "existing.png", data: "aaa", mimeType: "image/png" };
+  const recoveredImg = { type: "image" as const, data: "bbb", mimeType: "image/jpeg" };
+  const base = {
+    ...initialSessionState,
+    loaded: true,
+    draft: {
+      ...initialSessionState.draft,
+      text: "existing",
+      images: [existingImg],
+      files: [{ id: "file-existing", name: "keep.ts", content: "export {};", size: 10 }],
+    },
+  };
+  const restoreMsg = {
+    type: "restore_draft" as const,
+    text: `<attached_file name="notes.md">\nhello\n</attached_file>\n\nrecovered`,
+    images: [recoveredImg],
+  };
+
+  // process_exit before restore_draft
+  let afterExit = reduceHostMessage(base, { type: "process_exit", code: 1, signal: null });
+  afterExit = reduceHostMessage(afterExit, restoreMsg);
+  afterExit = reduceHostMessage(afterExit, { type: "rpc_event", event: { type: "agent_start" } });
+  expect(afterExit.exited).toContain("code=1");
+  expect(afterExit.isStreaming).toBe(false);
+  expect(afterExit.draft.text).toBe("recovered\n\nexisting");
+  expect(afterExit.draft.files.map((file) => file.name)).toEqual(["notes.md", "keep.ts"]);
+  expect(afterExit.draft.images.map((img) => img.data)).toEqual(["bbb", "aaa"]);
+
+  // restore_draft before process_exit
+  let beforeExit = reduceHostMessage(base, restoreMsg);
+  beforeExit = reduceHostMessage(beforeExit, { type: "process_exit", code: 1, signal: null });
+  expect(beforeExit.exited).toContain("code=1");
+  expect(beforeExit.draft.text).toBe("recovered\n\nexisting");
+  expect(beforeExit.draft.files.map((file) => file.name)).toEqual(["notes.md", "keep.ts"]);
+  expect(beforeExit.draft.images.map((img) => img.data)).toEqual(["bbb", "aaa"]);
+});

@@ -147,7 +147,7 @@ function validateAction(body: Record<string, unknown>): SessionAction {
       if (typeof response?.value === "string" && response.value.length <= 512_000) return { type: body.type, id, response: { value: response.value } };
       throw new RequestError("Invalid dialog response.");
     }
-    case "abort": case "compact": case "refresh_mcp": return { type: body.type };
+    case "abort": case "compact": case "refresh_mcp": case "send_steer_now": return { type: body.type };
     default: throw new RequestError("Unknown chat action.");
   }
 }

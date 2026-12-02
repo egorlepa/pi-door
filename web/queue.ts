@@ -32,6 +32,19 @@ export function toQueuedPromptItem(item: QueuedPrompt): QueuedPromptItem {
   };
 }
 
+export function queueCandidates(
+  previous: QueuedPrompt[],
+  kind: QueueKind,
+  texts: string[],
+): QueuedPrompt[] {
+  const candidates = previous.filter((item) => item.rpc?.kind === kind);
+  const consumed = candidates.length - texts.length;
+  if (consumed > 0 && texts.every((text, i) => candidates[consumed + i]?.rpc?.text === text)) {
+    return candidates.slice(consumed);
+  }
+  return candidates;
+}
+
 function matchClearedRpcItems(
   beforeClear: QueuedPrompt[],
   cleared: RpcQueue | undefined,
@@ -39,8 +52,9 @@ function matchClearedRpcItems(
 ): QueuedPrompt[] {
   const items: QueuedPrompt[] = [];
   for (const kind of ["steering", "followUp"] as const) {
-    const candidates = beforeClear.filter((queued) => queued.rpc?.kind === kind);
-    for (const text of cleared?.[kind] ?? []) {
+    const texts = cleared?.[kind] ?? [];
+    const candidates = queueCandidates(beforeClear, kind, texts);
+    for (const text of texts) {
       const index = candidates.findIndex((queued) => queued.rpc?.text === text);
       const [queued] = index >= 0 ? candidates.splice(index, 1) : [];
       items.push(queued ?? { id: createId(), text, origin: "rpc", rpc: { kind, text } });

@@ -657,7 +657,7 @@ function reduceRpcEvent(state: WebviewSessionState, ev: Record<string, unknown>)
 }
 
 export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | HostToWebviewMessage): WebviewSessionState {
-  if (state.exited) return state;
+  if (state.exited && msg.type !== "restore_draft") return state;
   switch (msg.type) {
     case "init":
       return {

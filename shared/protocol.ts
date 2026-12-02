@@ -305,6 +305,7 @@ export type SessionAction =
   | { type: "set_model"; provider: string; modelId: string }
   | { type: "set_thinking_level"; level: string }
   | { type: "cancel_steer"; id: string }
+  | { type: "send_steer_now" }
   | { type: "compact" };
 
 export type WebviewToHostMessage =

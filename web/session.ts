@@ -9,7 +9,7 @@ import { parseAttachedFiles } from "../shared/attached-files";
 import { initialSessionState, reduceHostMessage } from "../shared/session-state";
 import { parseMcpStatusMessage } from "./mcp-status";
 import { filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
-import { collectRestoredDraft, planClearedQueue, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RpcQueue } from "./queue";
+import { collectRestoredDraft, planClearedQueue, queueCandidates, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RpcQueue } from "./queue";
 import { PiRpcClient, resolvePiBinary } from "./rpc-client";
 
 import type { SessionRecord, SessionSummary } from "../shared/client";
@@ -51,6 +51,7 @@ export class WebSession {
   private waitingForCompactionRetry = false;
   private flushScheduled = false;
   private aborting = false;
+  private stopPendingSteer?: () => Promise<ServerEvent | undefined>;
   private lastAssistantFailed = false;
   private submitting?: { item: QueuedPrompt; kind: QueueKind; queued: boolean };
   private readonly dialogs = new Map<string, { dialog: SessionDialog; timer?: ReturnType<typeof setTimeout> }>();
@@ -413,16 +414,19 @@ export class WebSession {
     const previous = [...this.queue];
     this.queue = (["steering", "followUp"] as const).flatMap((kind): QueuedPrompt[] => {
       const texts = event[kind];
-      return Array.isArray(texts) ? texts.filter((text): text is string => typeof text === "string").map((text): QueuedPrompt => {
-        const index = previous.findIndex((item) => item.rpc?.kind === kind && item.rpc.text === text);
-        if (index >= 0) return previous.splice(index, 1)[0]!;
+      if (!Array.isArray(texts)) return [];
+      const updates = texts.filter((text): text is string => typeof text === "string");
+      const candidates = queueCandidates(previous, kind, updates);
+      return updates.map((text): QueuedPrompt => {
+        const index = candidates.findIndex((item) => item.rpc?.text === text);
+        if (index >= 0) return candidates.splice(index, 1)[0]!;
         const submitting = this.submitting;
         if (submitting?.kind === kind && !submitting.queued) {
           submitting.queued = true;
           return { ...submitting.item, origin: "rpc", rpc: { kind, text } };
         }
         return { id: randomUUID(), text, origin: "rpc", rpc: { kind, text } };
-      }) : [];
+      });
     });
     this.queue.push(...previous.filter((item) => !item.rpc && !this.queue.some(({ id }) => id === item.id)));
     this.postQueue();
@@ -470,6 +474,7 @@ export class WebSession {
   }
 
   private async abortRun(): Promise<ServerEvent | undefined> {
+    if (this.stopPendingSteer) return this.stopPendingSteer();
     if (this.aborting) return;
     this.aborting = true;
     this.syncIdleState();
@@ -503,6 +508,83 @@ export class WebSession {
     // A command waiting for a dialog can hold the mutation queue. Dismiss that dialog first.
     queueMicrotask(() => { if (!started) this.cancelDialogs(); });
     return abort;
+  }
+
+  private async sendSteerNow(): Promise<ServerEvent | undefined> {
+    if (this.aborting || this.view.isCompacting || this.queue.length === 0) return;
+    this.aborting = true;
+    let ownsAbort = true;
+    const token = { stopRequested: false };
+    const releaseAbort = () => {
+      if (!ownsAbort) return;
+      ownsAbort = false;
+      this.stopPendingSteer = undefined;
+      this.aborting = false;
+      this.syncIdleState();
+    };
+    this.syncIdleState();
+    let started = false;
+    const run = this.mutate(async (): Promise<ServerEvent | undefined> => {
+      started = true;
+      try {
+        if (!token.stopRequested && (this.view.isCompacting || this.queue.length === 0)) return;
+        const previous = this.queue.map((item): QueuedPrompt => item.rpc ? item : { ...item, origin: "compaction" });
+        let cleared: RpcQueue | undefined;
+        try {
+          cleared = await this.rpc.request<RpcQueue>({ type: "clear_queue" });
+        } catch (error) {
+          this.emit({ type: "error", message: String(error) });
+          if (!token.stopRequested) return;
+        }
+        const draft = collectRestoredDraft(previous, cleared, { includeCompaction: true });
+        this.queue = this.queue.filter(({ id }) => !draft.restoredIds.has(id));
+        this.postQueue();
+        const restore: ServerEvent | undefined = draft.text || draft.images.length
+          ? { type: "restore_draft", text: draft.text, images: draft.images }
+          : undefined;
+        if (!restore && !token.stopRequested) return;
+        if (this.view.isCompacting && !token.stopRequested) return restore;
+
+        const stop = this.rpc.request({ type: "abort" });
+        this.cancelDialogs();
+        try {
+          await stop;
+        } catch (error) {
+          this.emit({ type: "error", message: String(error) });
+          return restore;
+        }
+
+        if (token.stopRequested) return restore;
+
+        releaseAbort();
+
+        try {
+          await this.sendPrompt({
+            id: randomUUID(),
+            text: draft.text,
+            images: draft.images.length ? draft.images : undefined,
+            origin: "rpc",
+          });
+        } catch (error) {
+          this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) });
+          return restore;
+        }
+        return undefined;
+      } finally {
+        releaseAbort();
+        if (!this.aborting && !this.view.isCompacting && !this.waitingForCompactionRetry) {
+          this.scheduleCompactionFlush();
+        }
+      }
+    });
+    // A command waiting for a dialog can hold the mutation queue. Dismiss that dialog first.
+    queueMicrotask(() => { if (!started) this.cancelDialogs(); });
+    this.stopPendingSteer = () => {
+      token.stopRequested = true;
+      this.stopPendingSteer = undefined;
+      return run;
+    };
+    return run.then((result) => token.stopRequested ? undefined : result);
   }
 
   private refreshStats(): Promise<void> {
@@ -586,6 +668,8 @@ export class WebSession {
       case "respond_dialog": this.respondDialog(message.id, message.response); break;
       case "abort":
         return this.abortRun();
+      case "send_steer_now":
+        return this.sendSteerNow();
       case "compact":
         await this.rpc.request({ type: "compact" });
         break;

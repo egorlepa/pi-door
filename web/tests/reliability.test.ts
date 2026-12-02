@@ -126,6 +126,10 @@ async function setupAgentDir(temp: string, modelUrl: URL) {
     '    description: "Open a confirmation dialog",',
     '    async handler(_args, ctx) { await ctx.ui.confirm("Confirm?", "Blocking dialog"); },',
     '  });',
+    '  pi.registerCommand("fixture-wait", {',
+    '    description: "Hold the session mutation queue briefly",',
+    '    async handler() { await new Promise((resolve) => setTimeout(resolve, 200)); },',
+    '  });',
     '  pi.registerCommand("fixture-rename", {',
     '    description: "Rename session via setTitle",',
     '    handler(_args, ctx) { ctx.ui.setTitle("Async Renamed Title"); },',
@@ -220,11 +224,59 @@ test("session actions: abort unblocks dialog, session_meta updates live, failed 
     await streamA.until((m) => rpcEvent(m, "compaction_start"));
     expect((await post(app.url, action, { type: "send", message: "MUST_NOT_FLUSH", clientId: "cmp-1" })).status).toBe(200);
     await streamA.until((m) => m.type === "queue_state" && m.items.some((i) => i.text === "MUST_NOT_FLUSH"));
+    // send_steer_now is ignored while compacting so it does not abort compaction.
+    expect((await post(app.url, action, { type: "send_steer_now" })).status).toBe(200);
     model.release();
     await compactReq;
     await streamA.until((m) => rpcEvent(m, "compaction_end"));
     await Bun.sleep(250);
     expect(JSON.stringify(model.bodies)).not.toContain("MUST_NOT_FLUSH");
+
+    // 5. send_steer_now interrupts an active stream and immediately sends the entire queue together.
+    const requestsBefore = model.requests;
+    model.holdNext();
+    expect((await post(app.url, action, { type: "send", message: "Slow first turn", clientId: "now-1" })).status).toBe(200);
+    await streamA.until((m) => rpcEvent(m, "message_update"));
+    expect((await post(app.url, action, { type: "send", message: "First queued", clientId: "now-2" })).status).toBe(200);
+    expect((await post(app.url, action, { type: "send", message: "Second queued", clientId: "now-3" })).status).toBe(200);
+    await streamA.until((m) => m.type === "queue_state" && m.items.length === 2);
+
+    const sendNowReq = post(app.url, action, { type: "send_steer_now" });
+    await streamA.until((m) => m.type === "rpc_event" && m.event.type === "message_end" && (m.event.message as { stopReason?: string } | undefined)?.stopReason === "aborted");
+    model.release();
+    expect((await sendNowReq).status).toBe(200);
+    await streamA.until((m) => rpcEvent(m, "message_end") && JSON.stringify(m).includes(`Reply ${requestsBefore + 2}.`));
+    await streamA.until((m) => rpcEvent(m, "agent_settled"));
+    expect(model.requests).toBe(requestsBefore + 2);
+    const sentMessages = (model.bodies[requestsBefore + 1]?.messages ?? []) as Array<{ role?: string; content?: unknown }>;
+    const lastUser = [...sentMessages].reverse().find((msg) => msg.role === "user");
+    expect(JSON.stringify(lastUser?.content)).toContain("First queued\\n\\nSecond queued");
+
+    // 6. Stop arriving during pending send_steer_now cancels the replacement prompt and returns restore_draft to the Stop caller.
+    const requestsBeforeStop = model.requests;
+    model.holdNext();
+    expect((await post(app.url, action, { type: "send", message: "Slow for stop race", clientId: "stp-1" })).status).toBe(200);
+    await streamA.until((m) => rpcEvent(m, "message_update"));
+    expect((await post(app.url, action, { type: "send", message: "Queued A", clientId: "stp-2" })).status).toBe(200);
+    expect((await post(app.url, action, { type: "send", message: "Queued B", clientId: "stp-3" })).status).toBe(200);
+    await streamA.until((m) => m.type === "queue_state" && m.items.length === 2);
+
+    const holdMutate = post(app.url, action, { type: "send", message: "/fixture-wait", clientId: "stp-wait" });
+    await Bun.sleep(30);
+    const sendNowRace = post(app.url, action, { type: "send_steer_now" });
+    await Bun.sleep(30);
+    const stopRace = post(app.url, action, { type: "abort" });
+    const [holdRes, sendNowRes, stopRes] = await Promise.all([holdMutate, sendNowRace, stopRace]);
+    expect(holdRes.status).toBe(200);
+    expect(sendNowRes.status).toBe(200);
+    expect(stopRes.status).toBe(200);
+    const sendNowBody = (await sendNowRes.json()) as { message?: ServerEvent };
+    const stopBody = (await stopRes.json()) as { message?: ServerEvent };
+    expect(sendNowBody.message).toBeUndefined();
+    expect(stopBody.message).toEqual({ type: "restore_draft", text: "Queued A\n\nQueued B", images: [] });
+    await streamA.until((m) => rpcEvent(m, "agent_settled"));
+    expect(model.requests).toBe(requestsBeforeStop + 1);
+    model.release();
   } finally {
     model.release();
     await streamA?.close();

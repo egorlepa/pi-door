@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { collectRestoredDraft, planClearedQueue, toQueuedPromptItem, type QueuedPrompt } from "../queue";
+import { collectRestoredDraft, planClearedQueue, queueCandidates, toQueuedPromptItem, type QueuedPrompt } from "../queue";
 
 test("restores steering, follow-up, and compaction prompts in clear order with original text and images", () => {
   const img1 = { type: "image" as const, data: "abc", mimeType: "image/png" };
@@ -112,4 +112,21 @@ test("toQueuedPromptItem preserves attached images for webview queue preview", (
     id: "q-2",
     text: "text only",
   });
+});
+
+test("FIFO prefix consumption preserves surviving image attachments for duplicate or empty captions", () => {
+  const imgA = { type: "image" as const, data: "img-a", mimeType: "image/png" };
+  const imgB = { type: "image" as const, data: "img-b", mimeType: "image/png" };
+  const first: QueuedPrompt = { id: "q-a", text: "", images: [imgA], origin: "rpc", rpc: { kind: "steering", text: "" } };
+  const second: QueuedPrompt = { id: "q-b", text: "", images: [imgB], origin: "rpc", rpc: { kind: "steering", text: "" } };
+
+  expect(queueCandidates([first, second], "steering", [""]).map((item) => item.id)).toEqual(["q-b"]);
+  expect(queueCandidates([first, second], "steering", ["", ""]).map((item) => item.id)).toEqual(["q-a", "q-b"]);
+
+  const restoredOne = collectRestoredDraft([first, second], { steering: [""] });
+  expect(restoredOne.images).toEqual([imgB]);
+  expect([...restoredOne.restoredIds]).toEqual(["q-b"]);
+
+  const restoredBoth = collectRestoredDraft([first, second], { steering: ["", ""] });
+  expect(restoredBoth.images).toEqual([imgA, imgB]);
 });
