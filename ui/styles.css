@@ -537,6 +537,11 @@ body,
   white-space: nowrap;
 }
 
+.tool-bg-running > .card-toggle .tool-meta {
+  color: var(--pi-success-fg, #4ec9b0);
+  opacity: 0.9;
+}
+
 .tool-panel {
   margin: 6px 0 0 23px;
   border: 1px solid var(--pi-border);

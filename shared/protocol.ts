@@ -212,6 +212,11 @@ export interface SubagentItem {
   runStartedAt?: number;
 }
 
+export interface BackgroundTaskItem {
+  id: string;
+  startedAt: number;
+}
+
 export interface SkillItem {
   name: string;
   command: string;
@@ -266,6 +271,7 @@ export type SessionUiMessage =
       statuses: ExtensionUiStatus[];
       widgets: ExtensionUiWidget[];
       subagents: SubagentItem[];
+      backgroundTasks?: BackgroundTaskItem[];
       skills: SkillItem[];
       stats?: SessionStats;
     }
@@ -276,6 +282,7 @@ export type SessionUiMessage =
   | { type: "statuses"; statuses: ExtensionUiStatus[] }
   | { type: "widgets"; widgets: ExtensionUiWidget[] }
   | { type: "subagents"; agents: SubagentItem[] }
+  | { type: "background_tasks"; tasks: BackgroundTaskItem[] }
   | { type: "mcp_servers"; servers: McpServerItem[] }
   | { type: "mcp_action_result"; serverName: string }
   | { type: "stats_update"; stats: SessionStats }

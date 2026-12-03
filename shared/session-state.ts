@@ -5,6 +5,7 @@ import type {
   AgentSendResult,
   AssistantAgentMessage,
   AssistantBlock,
+  BackgroundTaskItem,
   ExtensionUiStatus,
   ExtensionUiWidget,
   HostToWebviewMessage,
@@ -494,6 +495,7 @@ export interface WebviewSessionState {
   statuses: ExtensionUiStatus[];
   widgets: ExtensionUiWidget[];
   subagents: SubagentItem[];
+  backgroundTasks: BackgroundTaskItem[];
   skills: SkillItem[];
   mcpServers: McpServerItem[];
   mcpBusy: ReadonlySet<string>;
@@ -522,6 +524,7 @@ export const initialSessionState: WebviewSessionState = {
   statuses: [],
   widgets: [],
   subagents: [],
+  backgroundTasks: [],
   skills: [],
   mcpServers: [],
   mcpBusy: new Set(),
@@ -671,6 +674,7 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
         statuses: msg.statuses,
         widgets: msg.widgets,
         subagents: msg.subagents ?? [],
+        backgroundTasks: msg.backgroundTasks ?? [],
         skills: msg.skills,
         stats: msg.stats ?? null,
         postCompactTokens: msg.stats?.contextUsage?.tokens != null ? null : state.postCompactTokens,
@@ -685,6 +689,8 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
       return { ...state, widgets: msg.widgets };
     case "subagents":
       return { ...state, subagents: msg.agents ?? [] };
+    case "background_tasks":
+      return { ...state, backgroundTasks: msg.tasks ?? [] };
     case "mcp_servers":
       return { ...state, mcpServers: msg.servers };
     case "mcp_action_result": {
@@ -752,6 +758,7 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
           activeMs: agent.activeMs + (agent.runStartedAt === undefined ? 0 : Math.max(0, now - agent.runStartedAt)),
           runStartedAt: undefined,
         }),
+        backgroundTasks: [],
         mcpServers: [],
         mcpBusy: new Set(),
         exited: `pi process exited (code=${msg.code ?? "null"}${msg.signal ? `, signal=${msg.signal}` : ""})`,

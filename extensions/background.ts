@@ -25,6 +25,7 @@ import { Type } from "typebox";
 
 const CONFIG_FILENAME = "background.json";
 const STATUS_KEY = "background";
+const DATA_STATUS_KEY = "background_data";
 const EVENT_MESSAGE_TYPE = "background-task-event";
 const STATE_MESSAGE_TYPE = "background-state";
 
@@ -746,6 +747,11 @@ export default function backgroundExtension(pi: ExtensionAPI) {
   const updateStatus = (ctx?: ExtensionContext) => {
     const target = ctx ?? latestCtx;
     if (!target?.hasUI) return;
+    if (target.mode === "rpc") {
+      const payload = [...activeTasks.values()].map(({ id, startedAt }) => ({ id, startedAt }));
+      target.ui.setStatus(DATA_STATUS_KEY, payload.length === 0 ? undefined : JSON.stringify(payload));
+      return;
+    }
     if (activeTasks.size === 0) {
       target.ui.setStatus(STATUS_KEY, undefined);
       return;

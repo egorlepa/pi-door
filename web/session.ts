@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { isBackgroundStatus } from "../shared/protocol";
 import type {
-  AgentMessage, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, PiModel,
+  AgentMessage, BackgroundTaskItem, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, PiModel,
   RpcSessionState, ServerEvent, SessionAction, SessionMeta, SessionNotification, SessionStats, SkillItem, SubagentItem,
 } from "../shared/protocol";
 import { parseAttachedFiles } from "../shared/attached-files";
@@ -25,6 +25,19 @@ const UI_EVENTS = new Set([
 
 function publicModel({ provider, id, name, reasoning, contextWindow, maxTokens }: PiModel): PiModel {
   return { provider, id, name, reasoning, contextWindow, maxTokens };
+}
+
+function parseBackgroundTasks(raw: unknown): BackgroundTaskItem[] {
+  if (!Array.isArray(raw)) return [];
+  const tasks: BackgroundTaskItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const { id, startedAt } = item as Record<string, unknown>;
+    if (typeof id === "string" && id && typeof startedAt === "number" && Number.isFinite(startedAt)) {
+      tasks.push({ id, startedAt });
+    }
+  }
+  return tasks;
 }
 
 export class WebSession {
@@ -96,6 +109,7 @@ export class WebSession {
       && this.dialogs.size === 0
       && this.activeTools.size === 0
       && this.backgroundStatuses.size === 0
+      && this.view.backgroundTasks.length === 0
       && !this.view.subagents.some((agent) => agent.status === "starting" || agent.status === "running");
   }
 
@@ -163,6 +177,7 @@ export class WebSession {
       statuses: this.view.statuses,
       widgets: this.view.widgets,
       subagents: this.view.subagents,
+      backgroundTasks: this.view.backgroundTasks,
       skills: this.skills,
       stats: this.view.stats ?? undefined,
     };
@@ -320,6 +335,16 @@ export class WebSession {
           if (typeof text === "string" && text) this.backgroundStatuses.add(key);
           else this.backgroundStatuses.delete(key);
           this.syncIdleState();
+          break;
+        }
+        if (key === "background_data") {
+          let tasks: BackgroundTaskItem[] = [];
+          if (typeof text === "string") {
+            try {
+              tasks = parseBackgroundTasks(JSON.parse(text));
+            } catch { /* An invalid extension status is ignored. */ }
+          }
+          this.emit({ type: "background_tasks", tasks });
           break;
         }
         if (key === "subagents_data") {

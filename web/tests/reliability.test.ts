@@ -142,6 +142,13 @@ async function setupAgentDir(temp: string, modelUrl: URL) {
     '    description: "Toggle background status",',
     '    handler(args, ctx) { ctx.ui.setStatus("background", args.trim() === "on" ? "bg: 1 running" : undefined); },',
     '  });',
+    '  pi.registerCommand("fixture-bg-data", {',
+    '    description: "Toggle structured background tasks status",',
+    '    handler(args, ctx) {',
+    '      const on = args.trim() === "on";',
+    '      ctx.ui.setStatus("background_data", on ? JSON.stringify([{ id: "bg_1", startedAt: 1000 }]) : undefined);',
+    '    },',
+    '  });',
     '  pi.registerCommand("fixture-subagent", {',
     '    description: "Set subagents status",',
     '    handler(args, ctx) {',
@@ -438,7 +445,22 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
     expect(await sessionStatus(created.id)).toBe("idle");
     expect(isAlive(pid1)).toBe(true);
 
-    // 2. Active background status prevents eviction even with 0 subscribers.
+    // 2. Active background_data streams live updates, persists in init snapshot, and prevents eviction.
+    expect((await post(app.url, action, { type: "send", message: "/fixture-bg-data on", clientId: "bg-data-on" })).status).toBe(200);
+    const bgUpdate = await stream.until((message) => message.type === "background_tasks" && message.tasks.length === 1);
+    expect(bgUpdate).toMatchObject({
+      type: "background_tasks",
+      tasks: [{ id: "bg_1", startedAt: 1000 }],
+    });
+    const recheck = await connect(app.url, created.id);
+    const recheckInit = await recheck.until((message) => message.type === "init");
+    expect(recheckInit).toMatchObject({
+      type: "init",
+      backgroundTasks: [{ id: "bg_1", startedAt: 1000 }],
+    });
+    await recheck.close();
+
+    // Active background status prevents eviction even with 0 subscribers.
     expect((await post(app.url, action, { type: "send", message: "/fixture-bg on", clientId: "bg-on" })).status).toBe(200);
     await stream.close();
     stream = undefined;
@@ -449,6 +471,7 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
     // 3. Clearing background status but having a running subagent still prevents eviction.
     expect((await post(app.url, action, { type: "send", message: "/fixture-subagent running", clientId: "sub-run" })).status).toBe(200);
     expect((await post(app.url, action, { type: "send", message: "/fixture-bg off", clientId: "bg-off" })).status).toBe(200);
+    expect((await post(app.url, action, { type: "send", message: "/fixture-bg-data off", clientId: "bg-data-off" })).status).toBe(200);
     await Bun.sleep(450);
     expect(await sessionStatus(created.id)).toBe("idle");
     expect(isAlive(pid1)).toBe(true);

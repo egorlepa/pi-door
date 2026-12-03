@@ -6,7 +6,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { Marked, Renderer } from "marked";
 import hljs from "highlight.js/lib/common";
 import type {
-  AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock, ImageContent, ToolCallBlock, ToolExecutionState,
+  AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock, BackgroundTaskItem, ImageContent, ToolCallBlock, ToolExecutionState,
 } from "../shared/protocol";
 import { TranscriptConnectors } from "./transcript-connectors";
 import { parseAttachedFiles, type AttachedFileBlock } from "../shared/attached-files";
@@ -569,14 +569,18 @@ function ToolOutput({ run, onPreviewImage }: {
   );
 }
 
+type ActiveBackgroundTasks = ReadonlyMap<string, BackgroundTaskItem>;
+
 function ToolCallCard({
   block,
   run,
+  activeBackgroundTasks,
   onPreviewImage,
   aborted = false,
 }: {
   block: ToolCallBlock;
   run?: ToolExecutionState;
+  activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
   aborted?: boolean;
 }) {
@@ -584,26 +588,34 @@ function ToolCallCard({
   const summary = summarizeToolArgs(block.name, args);
   const status = run?.status ?? (aborted ? "stopped" : block.partialJson !== undefined ? "running" : "done");
   const completed = status === "done" ? run : undefined;
+  const activeBackgroundTask = completed?.backgroundTaskId
+    ? activeBackgroundTasks.get(completed.backgroundTaskId)
+    : undefined;
+  const isBackgroundRunning = Boolean(activeBackgroundTask);
+  const bgElapsedMs = useLiveElapsed(isBackgroundRunning, activeBackgroundTask?.startedAt);
   const connectorStart = completed?.backgroundTaskId ? `task:${completed.backgroundTaskId}` :
     completed?.spawnedSubagentRef ? `subagent:${completed.spawnedSubagentRef}` : undefined;
   const connectorEvent = completed?.agentSend ? `subagent:${completed.agentSend.to}` : undefined;
   const duration = formatDuration(run?.durationMs);
+  const dotClass = isBackgroundRunning ? "dot-running" : `dot-${status}`;
   const metaText =
-    status === "running"
-      ? "running"
-      : status === "error"
-        ? "error"
-        : status === "stopped"
-          ? "stopped"
-          : duration || undefined;
+    isBackgroundRunning
+      ? `bg · ${formatElapsed(bgElapsedMs)}`
+      : status === "running"
+        ? "running"
+        : status === "error"
+          ? "error"
+          : status === "stopped"
+            ? "stopped"
+            : duration || undefined;
 
   return (
     <CollapsibleCard
-      className={`tool-card tool-${status}`}
+      className={`tool-card tool-${status}${isBackgroundRunning ? " tool-bg-running" : ""}`}
       headerClassName="tool-summary"
       header={
         <>
-          <span class={`tool-dot dot-${status}`} data-connector-start={connectorStart} data-connector-event={connectorEvent} />
+          <span class={`tool-dot ${dotClass}`} data-connector-start={connectorStart} data-connector-event={connectorEvent} />
           <span class="tool-name">{block.name}</span>
           {summary.text && (
             <span class={`tool-arg ${summary.mono ? "tool-arg-mono" : ""}`}>{summary.text}</span>
@@ -730,11 +742,13 @@ export function groupAssistantBlocks(content: readonly (AssistantBlock | undefin
 function AssistantMessageView({
   msg,
   toolRuns,
+  activeBackgroundTasks,
   onPreviewImage,
   streaming = false,
 }: {
   msg: AssistantAgentMessage;
   toolRuns: ToolRuns;
+  activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
   streaming?: boolean;
 }) {
@@ -758,6 +772,7 @@ function AssistantMessageView({
             key={block.id || `tc-${idx}`}
             block={block}
             run={toolRuns.get(block.id)}
+            activeBackgroundTasks={activeBackgroundTasks}
             onPreviewImage={onPreviewImage}
             aborted={isAborted}
           />
@@ -940,10 +955,12 @@ function MessageFiles({ files }: { files: readonly AttachedFileBlock[] }) {
 function MessageItemView({
   msg,
   toolRuns,
+  activeBackgroundTasks,
   onPreviewImage,
 }: {
   msg: AgentMessage;
   toolRuns: ToolRuns;
+  activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
 }) {
   if (msg.role === "system" || msg.role === "toolResult") {
@@ -965,7 +982,7 @@ function MessageItemView({
   }
 
   if (msg.role === "assistant") {
-    return <AssistantMessageView msg={msg} toolRuns={toolRuns} onPreviewImage={onPreviewImage} />;
+    return <AssistantMessageView msg={msg} toolRuns={toolRuns} activeBackgroundTasks={activeBackgroundTasks} onPreviewImage={onPreviewImage} />;
   }
 
   if (msg.role === "compactionSummary") {
@@ -1072,18 +1089,32 @@ function MessageItemView({
 
 const MessageItem = memo(MessageItemView, (prev, next) => {
   if (prev.msg !== next.msg || prev.onPreviewImage !== next.onPreviewImage) return false;
-  return prev.toolRuns === next.toolRuns || prev.msg.role !== "assistant" || prev.msg.content.every(
-    (block) => block?.type !== "toolCall" || prev.toolRuns.get(block.id) === next.toolRuns.get(block.id),
-  );
+  if (prev.msg.role !== "assistant") return true;
+  if (prev.toolRuns === next.toolRuns && prev.activeBackgroundTasks === next.activeBackgroundTasks) return true;
+  return prev.msg.content.every((block) => {
+    if (block?.type !== "toolCall") return true;
+    const prevRun = prev.toolRuns.get(block.id);
+    const nextRun = next.toolRuns.get(block.id);
+    if (prevRun !== nextRun) return false;
+    const bgId = nextRun?.backgroundTaskId;
+    return !bgId || prev.activeBackgroundTasks.get(bgId) === next.activeBackgroundTasks.get(bgId);
+  });
 });
 
-const MessageHistory = memo(function MessageHistory({ messages, toolRuns, onPreviewImage }: {
+const MessageHistory = memo(function MessageHistory({ messages, toolRuns, activeBackgroundTasks, onPreviewImage }: {
   messages: AgentMessage[];
   toolRuns: ToolRuns;
+  activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
 }) {
   return <>{messages.map((msg, i) => (
-    <MessageItem key={`${msg.timestamp}-${i}`} msg={msg} toolRuns={toolRuns} onPreviewImage={onPreviewImage} />
+    <MessageItem
+      key={`${msg.timestamp}-${i}`}
+      msg={msg}
+      toolRuns={toolRuns}
+      activeBackgroundTasks={activeBackgroundTasks}
+      onPreviewImage={onPreviewImage}
+    />
   ))}</>;
 });
 
@@ -1092,7 +1123,11 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
   innerRef: RefObject<HTMLDivElement>;
   onPreviewImage: OpenImagePreview;
 }) {
-  const { loaded, messages, streamingMsg, toolRuns, runStartedAt, isCompacting, queuedPrompts, errorMsg, exited } = state;
+  const { loaded, messages, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, errorMsg, exited } = state;
+  const activeBackgroundTasks = useMemo(
+    () => new Map(backgroundTasks.map((task) => [task.id, task])),
+    [backgroundTasks],
+  );
   const activityLabel = getActivityLabel(state);
   return (
     <div class="messages-inner" ref={innerRef}>
@@ -1101,9 +1136,20 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
       {loaded && messages.length === 0 && !streamingMsg && (
         <div class="empty-hint">Type a prompt below to start.</div>
       )}
-      <MessageHistory messages={messages} toolRuns={toolRuns} onPreviewImage={onPreviewImage} />
+      <MessageHistory
+        messages={messages}
+        toolRuns={toolRuns}
+        activeBackgroundTasks={activeBackgroundTasks}
+        onPreviewImage={onPreviewImage}
+      />
       {streamingMsg && (
-        <AssistantMessageView msg={streamingMsg} toolRuns={toolRuns} onPreviewImage={onPreviewImage} streaming />
+        <AssistantMessageView
+          msg={streamingMsg}
+          toolRuns={toolRuns}
+          activeBackgroundTasks={activeBackgroundTasks}
+          onPreviewImage={onPreviewImage}
+          streaming
+        />
       )}
       <div class="activity-slot">
         {activityLabel && runStartedAt !== null && <ActivityRow label={activityLabel} startedAt={runStartedAt} />}

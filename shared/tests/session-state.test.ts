@@ -213,3 +213,29 @@ test("restore_draft still recovers text, files, and images after process_exit wh
   expect(beforeExit.draft.files.map((file) => file.name)).toEqual(["notes.md", "keep.ts"]);
   expect(beforeExit.draft.images.map((img) => img.data)).toEqual(["bbb", "aaa"]);
 });
+
+test("background_tasks updates active tasks, persists across init, and clears on process_exit", () => {
+  const task = { id: "bg_1", startedAt: 1000 };
+  let state = reduceHostMessage(initialSessionState, {
+    type: "init",
+    state: { sessionId: "s1", isStreaming: false, isCompacting: false, thinkingLevel: "low", messageCount: 0, pendingMessageCount: 0 },
+    messages: [],
+    models: [],
+    thinkingLevels: ["low"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    backgroundTasks: [task],
+    skills: [],
+  });
+  expect(state.backgroundTasks).toEqual([task]);
+
+  state = reduceHostMessage(state, { type: "background_tasks", tasks: [] });
+  expect(state.backgroundTasks).toEqual([]);
+
+  state = reduceHostMessage(state, { type: "background_tasks", tasks: [task] });
+  expect(state.backgroundTasks).toEqual([task]);
+
+  state = reduceHostMessage(state, { type: "process_exit", code: 0, signal: null });
+  expect(state.backgroundTasks).toEqual([]);
+});
