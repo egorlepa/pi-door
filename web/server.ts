@@ -4,7 +4,7 @@ import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ImageContent, ServerEvent, SessionAction, SessionNotification } from "../shared/protocol";
+import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction, type SessionNotification } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
 import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "../shared/client";
 import { PushService, PushStorageError, type PushSender } from "./push";
@@ -47,7 +47,6 @@ const STATIC_ASSETS = new Map<string, { file: ReturnType<typeof Bun.file>; heade
   ["/icons/icon-maskable-512.png", { file: Bun.file(new URL("./icons/icon-maskable-512.png", import.meta.url)), headers: { "Content-Type": "image/png" } }],
   ["/icons/badge-96.png", { file: Bun.file(new URL("./icons/badge-96.png", import.meta.url)), headers: { "Content-Type": "image/png" } }],
 ]);
-const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;
 const LAN_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 32_000];
@@ -121,7 +120,7 @@ function validateAction(body: Record<string, unknown>): SessionAction {
     case "send": {
       let images: ImageContent[] | undefined;
       if (body.images !== undefined) {
-        if (!Array.isArray(body.images) || body.images.length > 8) throw new RequestError("Invalid image attachments.");
+        if (!Array.isArray(body.images) || body.images.length > MAX_IMAGES_PER_MESSAGE) throw new RequestError("Invalid image attachments.");
         images = body.images.map((image) => {
           if (!image || image.type !== "image" || typeof image.data !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data) ||
               typeof image.mimeType !== "string" || !/^image\/(png|jpeg|gif|webp)$/.test(image.mimeType)) {
@@ -130,7 +129,7 @@ function validateAction(body: Record<string, unknown>): SessionAction {
           return { type: "image", data: image.data, mimeType: image.mimeType };
         });
       }
-      return { type: body.type, clientId: string("clientId", 100), message: string("message", 512_000), images };
+      return { type: body.type, clientId: string("clientId", 100), message: string("message", MAX_MESSAGE_CHARS), images };
     }
     case "set_model": return { type: body.type, provider: string("provider"), modelId: string("modelId") };
     case "set_thinking_level": return { type: body.type, level: string("level", 100) };

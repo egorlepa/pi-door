@@ -1277,6 +1277,19 @@ button.popover-item:hover,
   color: var(--pi-fg-muted);
 }
 
+.user-bubble-sending {
+  opacity: 0.78;
+}
+
+.user-sending-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 0.85em;
+  color: var(--pi-fg-muted);
+}
+
 .queued-body {
   min-width: 0;
   flex: 1;

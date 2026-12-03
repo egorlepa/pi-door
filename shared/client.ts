@@ -30,16 +30,38 @@ export interface FolderListing {
 }
 
 export async function webApi<T>(url: URL | string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(url, {
-    signal,
-    ...(body === undefined ? {} : {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      signal,
+      ...(body === undefined ? {} : {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    throw new Error("Could not reach the Pi Door service. Check your connection and try again.");
+  }
+  const text = await response.text();
+  let data: Record<string, unknown> | undefined;
+  if (text) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        data = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Fall back to HTTP status messaging for non-JSON responses (e.g. 413).
+    }
+  }
+  if (!response.ok) {
+    const message = typeof data?.error === "string" && data.error ? data.error : undefined;
+    if (response.status === 413) throw new Error(message || "Message is too large to send.");
+    throw new Error(message || `Request failed (${response.status}).`);
+  }
+  if (data === undefined) throw new Error("Unexpected response from the Pi Door service.");
   return data as T;
 }
 

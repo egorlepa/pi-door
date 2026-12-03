@@ -269,6 +269,7 @@ export class WebSession {
       return;
     }
     if (event.message && (event.message as AgentMessage).role === "system") return;
+    if (type === "message_start" && (event.message as AgentMessage)?.role !== "assistant") return;
     if (TOOL_EVENTS.has(type) && typeof event.toolCallId === "string") {
       const previous = this.activeTools.get(event.toolCallId);
       this.activeTools.set(event.toolCallId, { ...event, args: previous?.args ?? event.args });

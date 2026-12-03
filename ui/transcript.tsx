@@ -1123,7 +1123,7 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
   innerRef: RefObject<HTMLDivElement>;
   onPreviewImage: OpenImagePreview;
 }) {
-  const { loaded, messages, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, errorMsg, exited } = state;
+  const { loaded, messages, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
   const activeBackgroundTasks = useMemo(
     () => new Map(backgroundTasks.map((task) => [task.id, task])),
     [backgroundTasks],
@@ -1133,7 +1133,7 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
     <div class="messages-inner" ref={innerRef}>
       <TranscriptConnectors innerRef={innerRef} />
       {!loaded && <div class="empty-hint">Loading session...</div>}
-      {loaded && messages.length === 0 && !streamingMsg && (
+      {loaded && messages.length === 0 && !streamingMsg && !pendingSend && (
         <div class="empty-hint">Type a prompt below to start.</div>
       )}
       <MessageHistory
@@ -1192,6 +1192,19 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
               </button>
             </div>
           )}
+        </div>
+      )}
+      {pendingSend && (
+        <div class="msg msg-user" key={`pending-${pendingSend.clientId}`}>
+          <div class="user-bubble user-bubble-sending" aria-live="polite">
+            <MessageImages images={pendingSend.images} alt="attached image" onPreviewImage={onPreviewImage} />
+            <MessageFiles files={pendingSend.files} />
+            {pendingSend.text && <div class="user-text">{pendingSend.text}</div>}
+            <div class="user-sending-meta">
+              <span class="tool-dot dot-running" aria-hidden="true" />
+              <span>Sending...</span>
+            </div>
+          </div>
         </div>
       )}
       {errorMsg && <div class="error-banner">{errorMsg}</div>}

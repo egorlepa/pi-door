@@ -712,11 +712,25 @@ test("stats_update refreshes mid-turn after assistant message_end and after set_
     expect((await post(app.url, action, { type: "send", message: "Run a tool", clientId: "stats-1" })).status).toBe(200);
 
     // Mid-turn stats_update arrives after step 1's assistant message_end while step 2 is still streaming.
+    // Also verify non-assistant message_start events (user/toolResult) are never echoed over SSE.
     let settled = false;
+    const messageStartRoles: string[] = [];
+    const messageEndRoles: string[] = [];
+    const recordMessageRoles = (m: { type: string; event?: Record<string, unknown> }) => {
+      if (m.type !== "rpc_event" || !m.event) return;
+      const role = (m.event.message as { role?: string } | undefined)?.role;
+      if (!role) return;
+      if (m.event.type === "message_start") messageStartRoles.push(role);
+      if (m.event.type === "message_end") messageEndRoles.push(role);
+    };
     const midStats = await stream.until((m) => {
+      recordMessageRoles(m);
       if (rpcEvent(m, "agent_settled")) settled = true;
       return m.type === "stats_update" && (m.stats.contextUsage?.tokens ?? 0) > 0;
     });
+    expect(messageStartRoles).toEqual(["assistant"]);
+    expect(messageEndRoles).toContain("user");
+    expect(messageEndRoles).toContain("assistant");
     expect(settled).toBe(false);
     expect(midStats.type === "stats_update" && midStats.stats.toolCalls).toBe(1);
     expect(midStats.type === "stats_update" && midStats.stats.tokens.input).toBe(1200);

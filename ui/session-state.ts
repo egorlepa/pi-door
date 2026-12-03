@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { formatMessageWithAttachedFiles } from "../shared/attached-files";
-import type { McpAction } from "../shared/protocol";
+import {
+  IMAGE_LOSSY_QUALITY,
+  MAX_ATTACHMENTS,
+  MAX_IMAGE_ENCODED_BYTES,
+  MAX_IMAGES_PER_MESSAGE,
+  MAX_TOTAL_IMAGE_ENCODED_BYTES,
+  type McpAction,
+} from "../shared/protocol";
 import {
   canSubmit,
   initialSessionState,
@@ -10,13 +17,22 @@ import {
   type WebviewSessionState,
 } from "../shared/session-state";
 import { randomClientId } from "../shared/client-id";
-import { fileToPendingFile, isImageFile, MAX_IMAGE_BYTES, MAX_TEXT_TOTAL_BYTES } from "./attachments";
+import {
+  clampImageDimensions,
+  fileToPendingFile,
+  isImageFile,
+  MAX_IMAGE_BYTES,
+  MAX_TEXT_TOTAL_BYTES,
+  parseImageDataUrl,
+  SUPPORTED_IMAGE_MIMES,
+  targetCanvasMime,
+} from "./attachments";
 import { getHostBridge, type ResolvedHostFiles } from "./host";
 
-const SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-const MAX_ATTACHMENTS = 10;
-const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-const ATTACHMENT_LIMIT = "Attachments are limited to 10 files and 25 MB of encoded data.";
+const ATTACHMENT_COUNT_LIMIT = `Attachments are limited to ${MAX_ATTACHMENTS} files.`;
+const IMAGE_COUNT_LIMIT = `At most ${MAX_IMAGES_PER_MESSAGE} images can be attached per message.`;
+const IMAGE_TOTAL_LIMIT = `Attached images are limited to ${Math.round(MAX_TOTAL_IMAGE_ENCODED_BYTES / (1024 * 1024))} MB of encoded data.`;
+const IMAGE_SINGLE_LIMIT = `Image exceeds ${Math.round(MAX_IMAGE_ENCODED_BYTES / (1024 * 1024))} MB encoded limit.`;
 const TEXT_TOTAL_LIMIT = "Attached text files are limited to 400 KB total.";
 
 function readBlobAsDataUrl(blob: Blob): Promise<string> {
@@ -41,39 +57,48 @@ function decodeImage(dataUrl: string): Promise<HTMLImageElement> {
   });
 }
 
-function imagePayload(dataUrl: string, mimeType: string): string {
-  const prefix = `data:${mimeType};base64,`;
-  if (!dataUrl.startsWith(prefix)) throw new Error("Invalid image data");
-  const data = dataUrl.slice(prefix.length);
-  if (data.length > MAX_ATTACHMENT_BYTES) throw new Error(ATTACHMENT_LIMIT);
-  if (data.length === 0 || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-    throw new Error("Invalid image data");
-  }
-  return data;
-}
-
-function convertImageToPng(img: HTMLImageElement): string {
-  const { naturalWidth: width, naturalHeight: height } = img;
+function encodeOnCanvas(
+  img: HTMLImageElement,
+  width: number,
+  height: number,
+  mimeType: "image/jpeg" | "image/webp" | "image/png",
+  opaqueBackground = false,
+): { mimeType: string; data: string } {
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Canvas unavailable");
-  ctx.drawImage(img, 0, 0);
-  return imagePayload(canvas.toDataURL("image/png"), "image/png");
+  if (opaqueBackground) {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, width, height);
+  }
+  ctx.drawImage(img, 0, 0, width, height);
+  return parseImageDataUrl(canvas.toDataURL(mimeType, IMAGE_LOSSY_QUALITY));
 }
 
 async function fileToPendingImage(file: File): Promise<PendingImage> {
   const name = file.name || "Clipboard image";
   try {
     if (file.size > MAX_IMAGE_BYTES) throw new Error("Image too large (max 20 MB)");
-    if (Math.ceil(file.size / 3) * 4 > MAX_ATTACHMENT_BYTES) throw new Error(ATTACHMENT_LIMIT);
     const dataUrl = await readBlobAsDataUrl(file);
     const img = await decodeImage(dataUrl);
-    const supported = SUPPORTED_IMAGE_MIMES.has(file.type);
-    const mimeType = supported ? file.type : "image/png";
-    const data = supported ? imagePayload(dataUrl, mimeType) : convertImageToPng(img);
-    return { id: randomClientId(), type: "image", data, mimeType, name };
+    const clamped = clampImageDimensions(img.naturalWidth, img.naturalHeight);
+    if (SUPPORTED_IMAGE_MIMES.has(file.type) && !clamped.resized) {
+      const original = parseImageDataUrl(dataUrl);
+      if (original.data.length <= MAX_IMAGE_ENCODED_BYTES) {
+        return { id: randomClientId(), type: "image", data: original.data, mimeType: original.mimeType, name };
+      }
+    }
+    const targetMime = targetCanvasMime(file.type);
+    let encoded = encodeOnCanvas(img, clamped.width, clamped.height, targetMime, targetMime === "image/jpeg");
+    if (encoded.data.length > MAX_IMAGE_ENCODED_BYTES && encoded.mimeType !== "image/jpeg") {
+      encoded = encodeOnCanvas(img, clamped.width, clamped.height, "image/jpeg", true);
+    }
+    if (encoded.data.length > MAX_IMAGE_ENCODED_BYTES) {
+      throw new Error(IMAGE_SINGLE_LIMIT);
+    }
+    return { id: randomClientId(), type: "image", data: encoded.data, mimeType: encoded.mimeType, name };
   } catch (error) {
     throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -144,7 +169,7 @@ export function useSessionState() {
     const capacity = Math.max(0, MAX_ATTACHMENTS - usedSlots);
     const batch = allFiles.slice(0, capacity);
     if (batch.length === 0) {
-      updateState((previous) => ({ ...previous, errorMsg: ATTACHMENT_LIMIT }));
+      updateState((previous) => ({ ...previous, errorMsg: ATTACHMENT_COUNT_LIMIT }));
       return;
     }
 
@@ -172,7 +197,8 @@ export function useSessionState() {
         .reduce((bytes, file) => bytes + file.size, 0);
 
       const errors = new Set<string>(seedErrors);
-      if (batch.length < allFiles.length) errors.add(ATTACHMENT_LIMIT);
+      if (batch.length < allFiles.length) errors.add(ATTACHMENT_COUNT_LIMIT);
+      let totalImages = images.length + (previous.pendingSend?.images.length ?? 0);
       for (const result of results) {
         if (result.status === "rejected") {
           errors.add(result.reason instanceof Error ? result.reason.message : String(result.reason));
@@ -180,11 +206,16 @@ export function useSessionState() {
         }
         const item = result.value;
         if (item.kind === "image") {
-          if (totalImageBytes + item.value.data.length > MAX_ATTACHMENT_BYTES) {
-            errors.add(ATTACHMENT_LIMIT);
+          if (totalImages >= MAX_IMAGES_PER_MESSAGE) {
+            errors.add(IMAGE_COUNT_LIMIT);
+            continue;
+          }
+          if (totalImageBytes + item.value.data.length > MAX_TOTAL_IMAGE_ENCODED_BYTES) {
+            errors.add(IMAGE_TOTAL_LIMIT);
             continue;
           }
           images.push(item.value);
+          totalImages++;
           totalImageBytes += item.value.data.length;
         } else {
           if (totalTextBytes + item.value.size > MAX_TEXT_TOTAL_BYTES) {

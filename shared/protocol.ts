@@ -321,3 +321,15 @@ export type WebviewToHostMessage =
   | { type: "copy_text"; text: string; requestId?: string }
   | { type: "save_markdown"; text: string }
   | { type: "open_file"; href: string };
+
+// Strictest common image envelope across Anthropic (1568px, 5 MB base64),
+// OpenAI (2048px), Gemini (768px tiles), and pi's resizeImage early-return (2000px, < 4.5 MB base64).
+export const MAX_IMAGE_DIMENSION = 1568;
+export const MAX_IMAGE_INPUT_BYTES = 20 * 1024 * 1024;
+export const MAX_IMAGE_ENCODED_BYTES = 4 * 1024 * 1024;
+export const IMAGE_LOSSY_QUALITY = 0.8;
+export const MAX_IMAGES_PER_MESSAGE = 8;
+export const MAX_ATTACHMENTS = 10;
+export const MAX_TOTAL_IMAGE_ENCODED_BYTES = 10 * 1024 * 1024;
+export const MAX_MESSAGE_CHARS = 512_000;
+export const MAX_REQUEST_BYTES = MAX_TOTAL_IMAGE_ENCODED_BYTES + 2 * 1024 * 1024;

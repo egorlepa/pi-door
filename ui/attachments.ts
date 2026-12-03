@@ -1,9 +1,42 @@
 import { randomClientId } from "../shared/client-id";
+import { MAX_IMAGE_DIMENSION, MAX_IMAGE_INPUT_BYTES } from "../shared/protocol";
 import type { PendingFile } from "../shared/session-state";
 
-export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = MAX_IMAGE_INPUT_BYTES;
 export const MAX_TEXT_FILE_BYTES = 256 * 1024;
 export const MAX_TEXT_TOTAL_BYTES = 400 * 1024;
+export const SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+export function clampImageDimensions(
+  width: number,
+  height: number,
+  maxDimension = MAX_IMAGE_DIMENSION,
+): { width: number; height: number; resized: boolean } {
+  if (width <= 0 || height <= 0) throw new Error("Invalid image dimensions");
+  if (width <= maxDimension && height <= maxDimension) {
+    return { width, height, resized: false };
+  }
+  const scale = maxDimension / Math.max(width, height);
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+    resized: true,
+  };
+}
+
+export function targetCanvasMime(sourceMime: string): "image/jpeg" | "image/webp" | "image/png" {
+  if (sourceMime === "image/jpeg") return "image/jpeg";
+  if (sourceMime === "image/webp") return "image/webp";
+  return "image/png";
+}
+
+export function parseImageDataUrl(dataUrl: string): { mimeType: string; data: string } {
+  const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl);
+  if (!match || match[2].length === 0 || match[2].length % 4 !== 0) {
+    throw new Error("Invalid image data");
+  }
+  return { mimeType: match[1], data: match[2] };
+}
 
 const UNSUPPORTED_EXTENSIONS = new Set([
   "pdf",
