@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { isBackgroundStatus } from "../shared/protocol";
 import type {
-  AgentMessage, BackgroundTaskItem, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, PiModel,
+  AgentMessage, BackgroundTaskItem, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, ImageContent, PiModel,
   RpcSessionState, ServerEvent, SessionAction, SessionMeta, SessionNotification, SessionStats, SkillItem, SubagentItem,
 } from "../shared/protocol";
 import { parseAttachedFiles } from "../shared/attached-files";
@@ -16,7 +16,15 @@ import type { SessionRecord, SessionSummary } from "../shared/client";
 
 type RpcRecord = Record<string, unknown>;
 type Send = (message: ServerEvent) => void;
+export interface SubscribeOptions {
+  inlineImages?: boolean;
+}
+export interface StoredImage {
+  mimeType: string;
+  bytes: Buffer;
+}
 type Command = { name: string; source?: string; description?: string; sourceInfo?: { path?: string } };
+const SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/avif"]);
 const TOOL_EVENTS = new Set(["tool_execution_start", "tool_execution_update", "tool_execution_end"]);
 const UI_EVENTS = new Set([
   "agent_start", "agent_settled", "turn_start", "message_start", "message_update", "message_end",
@@ -42,7 +50,9 @@ function parseBackgroundTasks(raw: unknown): BackgroundTaskItem[] {
 
 export class WebSession {
   private readonly rpc: PiRpcClient;
-  private readonly subscribers = new Set<Send>();
+  private readonly subscribers = new Map<Send, Required<SubscribeOptions>>();
+  private readonly images = new Map<string, StoredImage>();
+  private readonly imageUrlPrefix: string;
   private readonly activeTools = new Map<string, RpcRecord>();
   private readonly statuses = new Map<string, ExtensionUiStatus>();
   private readonly widgets = new Map<string, ExtensionUiWidget>();
@@ -58,6 +68,8 @@ export class WebSession {
   private mcpProbe?: Promise<void>;
   private statsRefresh?: Promise<void>;
   private statsDirty = false;
+  private messagesSync?: Promise<void>;
+  private messagesSyncDirty = false;
   private title = "";
   private updatedAt: number;
   private queue: QueuedPrompt[] = [];
@@ -78,6 +90,7 @@ export class WebSession {
     private readonly onCatalogChange = () => {},
     private readonly onNotify?: (notification: SessionNotification) => void,
   ) {
+    this.imageUrlPrefix = `/api/sessions/${encodeURIComponent(record.id)}/images/`;
     this.updatedAt = record.updatedAt ?? record.createdAt;
     // Resolve executable and PATH entries before switching to the selected project folder.
     const binary = resolvePiBinary(piPath);
@@ -98,10 +111,202 @@ export class WebSession {
 
   get stopped(): boolean { return Boolean(this.exit); }
 
+  getImage(hash: string): StoredImage | undefined {
+    return this.images.get(hash);
+  }
+
+  private storeImage(image: ImageContent): ImageContent {
+    if (typeof image.data !== "string" || !image.data || typeof image.mimeType !== "string") return image;
+    const lowered = image.mimeType.toLowerCase();
+    if (!SAFE_IMAGE_MIMES.has(lowered)) return image;
+    const mimeType = lowered === "image/jpg" ? "image/jpeg" : lowered;
+    const bytes = Buffer.from(image.data, "base64");
+    const hash = createHash("sha256").update(mimeType).update("\0").update(bytes).digest("hex").slice(0, 32);
+    if (!this.images.has(hash)) this.images.set(hash, { mimeType, bytes });
+    return { type: "image", mimeType, data: "", url: `${this.imageUrlPrefix}${hash}` };
+  }
+
+  private sanitizeContentArray(content: unknown[]): unknown[] {
+    let changed = false;
+    const next = content.map((item) => {
+      if (!item || typeof item !== "object") return item;
+      const block = item as Record<string, unknown>;
+      if (block.type === "thinking" && "thinkingSignature" in block) {
+        changed = true;
+        const { thinkingSignature: _dropped, ...rest } = block;
+        return rest;
+      }
+      if (block.type === "image" && typeof block.data === "string" && block.data) {
+        const externalized = this.storeImage(block as unknown as ImageContent);
+        if (externalized !== item) changed = true;
+        return externalized;
+      }
+      return item;
+    });
+    return changed ? next : content;
+  }
+
+  private sanitizeMessage<T extends AgentMessage>(message: T): T {
+    if (!message || typeof message !== "object") return message;
+    const raw = message as unknown as { content?: unknown };
+    if (!Array.isArray(raw.content)) return message;
+    const content = this.sanitizeContentArray(raw.content);
+    return content === raw.content ? message : { ...message, content } as T;
+  }
+
+  private sanitizeResultContainer(value: unknown): unknown {
+    if (!value || typeof value !== "object") return value;
+    const container = value as { content?: unknown };
+    if (!Array.isArray(container.content)) return value;
+    const content = this.sanitizeContentArray(container.content);
+    return content === container.content ? value : { ...container, content };
+  }
+
+  private sanitizeRpcEvent(event: RpcRecord): RpcRecord {
+    let next = event;
+    const set = (key: string, value: unknown) => {
+      if (value === next[key]) return;
+      if (next === event) next = { ...event };
+      next[key] = value;
+    };
+    if (event.message && typeof event.message === "object") {
+      set("message", this.sanitizeMessage(event.message as AgentMessage));
+    }
+    if (event.assistantMessageEvent && typeof event.assistantMessageEvent === "object") {
+      const ame = event.assistantMessageEvent as RpcRecord;
+      let nextAme = ame;
+      if (ame.partial && typeof ame.partial === "object") {
+        const sanitized = this.sanitizeMessage(ame.partial as AgentMessage);
+        if (sanitized !== ame.partial) nextAme = { ...nextAme, partial: sanitized };
+      }
+      if (ame.message && typeof ame.message === "object") {
+        const sanitized = this.sanitizeMessage(ame.message as AgentMessage);
+        if (sanitized !== ame.message) nextAme = { ...nextAme, message: sanitized };
+      }
+      if (nextAme !== ame) set("assistantMessageEvent", nextAme);
+    }
+    if (event.partialResult && typeof event.partialResult === "object") {
+      set("partialResult", this.sanitizeResultContainer(event.partialResult));
+    }
+    if (event.result && typeof event.result === "object") {
+      set("result", this.sanitizeResultContainer(event.result));
+    }
+    return next;
+  }
+
+  private materializeImage(image: ImageContent): ImageContent {
+    if (image.data || !image.url || !image.url.startsWith(this.imageUrlPrefix)) return image;
+    const hash = image.url.slice(this.imageUrlPrefix.length);
+    const stored = this.images.get(hash);
+    if (!stored) return image;
+    return { type: "image", mimeType: stored.mimeType, data: stored.bytes.toString("base64") };
+  }
+
+  private materializeContentArray(content: unknown[]): unknown[] {
+    let changed = false;
+    const next = content.map((item) => {
+      if (!item || typeof item !== "object") return item;
+      const block = item as Record<string, unknown>;
+      if (block.type === "image" && typeof block.url === "string" && !block.data) {
+        const hydrated = this.materializeImage(block as unknown as ImageContent);
+        if (hydrated !== item) changed = true;
+        return hydrated;
+      }
+      return item;
+    });
+    return changed ? next : content;
+  }
+
+  private materializeMessage<T extends AgentMessage>(message: T): T {
+    if (!message || typeof message !== "object") return message;
+    const raw = message as unknown as { content?: unknown };
+    if (!Array.isArray(raw.content)) return message;
+    const content = this.materializeContentArray(raw.content);
+    return content === raw.content ? message : { ...message, content } as T;
+  }
+
+  private materializeResultContainer(value: unknown): unknown {
+    if (!value || typeof value !== "object") return value;
+    const container = value as { content?: unknown };
+    if (!Array.isArray(container.content)) return value;
+    const content = this.materializeContentArray(container.content);
+    return content === container.content ? value : { ...container, content };
+  }
+
+  private materializeEvent(message: ServerEvent): ServerEvent {
+    switch (message.type) {
+      case "init": {
+        let changed = false;
+        const messages = message.messages.map((item) => {
+          const hydrated = this.materializeMessage(item);
+          if (hydrated !== item) changed = true;
+          return hydrated;
+        });
+        return changed ? { ...message, messages } : message;
+      }
+      case "messages_replaced": {
+        let changed = false;
+        const messages = message.messages.map((item) => {
+          const hydrated = this.materializeMessage(item);
+          if (hydrated !== item) changed = true;
+          return hydrated;
+        });
+        return changed ? { ...message, messages } : message;
+      }
+      case "queue_state": {
+        let changed = false;
+        const items = message.items.map((item) => {
+          if (!item.images?.length) return item;
+          let imagesChanged = false;
+          const images = item.images.map((img) => {
+            const hydrated = this.materializeImage(img);
+            if (hydrated !== img) imagesChanged = true;
+            return hydrated;
+          });
+          if (!imagesChanged) return item;
+          changed = true;
+          return { ...item, images };
+        });
+        return changed ? { ...message, items } : message;
+      }
+      case "rpc_event": {
+        const event = message.event;
+        let next = event;
+        const set = (key: string, value: unknown) => {
+          if (value === next[key]) return;
+          if (next === event) next = { ...event };
+          next[key] = value;
+        };
+        if (event.message && typeof event.message === "object") {
+          set("message", this.materializeMessage(event.message as AgentMessage));
+        }
+        if (event.partialResult && typeof event.partialResult === "object") {
+          set("partialResult", this.materializeResultContainer(event.partialResult));
+        }
+        if (event.result && typeof event.result === "object") {
+          set("result", this.materializeResultContainer(event.result));
+        }
+        return next === event ? message : { ...message, event: next };
+      }
+      default:
+        return message;
+    }
+  }
+
+  private queuedPromptItems() {
+    return this.queue.map((item) => {
+      const queued = toQueuedPromptItem(item);
+      return queued.images?.length
+        ? { ...queued, images: queued.images.map((image) => this.storeImage(image)) }
+        : queued;
+    });
+  }
+
   private get isIdle(): boolean {
     if (this.stopped) return true;
     return !this.view.isStreaming
       && !this.view.isCompacting
+      && !this.messagesSync
       && !this.waitingForCompactionRetry
       && !this.flushScheduled
       && !this.aborting
@@ -159,7 +364,10 @@ export class WebSession {
     ];
     this.mcpAvailable = commands.commands.some((cmd) => cmd.source === "extension" && cmd.name === "mcp" && cmd.sourceInfo?.path === "builtin:mcp");
     this.view = reduceHostMessage(this.view, {
-      ...this.snapshot(), messages: history.messages.filter((message) => message.role !== "system"), models: filterModelsByPatterns(available.models, enabledModels, state.model).map(publicModel), thinkingLevels: thinking.levels,
+      ...this.snapshot(),
+      messages: history.messages.filter((message) => message.role !== "system").map((message) => this.sanitizeMessage(message)),
+      models: filterModelsByPatterns(available.models, enabledModels, state.model).map(publicModel),
+      thinkingLevels: thinking.levels,
     });
     await this.refreshStats();
     void this.refreshMcp();
@@ -196,19 +404,21 @@ export class WebSession {
     this.emit({ type: "session_meta", session: this.meta() });
   }
 
-  subscribe(send: Send): () => void {
-    send(this.snapshot());
-    send({ type: "session_meta", session: this.meta() });
+  subscribe(send: Send, options?: SubscribeOptions): () => void {
+    const inlineImages = options?.inlineImages === true;
+    const deliver = (message: ServerEvent) => send(inlineImages ? this.materializeEvent(message) : message);
+    deliver(this.snapshot());
+    deliver({ type: "session_meta", session: this.meta() });
     if (this.view.streamingMsg) {
-      send({ type: "rpc_event", event: { type: "message_start", message: this.view.streamingMsg } });
+      deliver({ type: "rpc_event", event: { type: "message_start", message: this.view.streamingMsg } });
     }
-    for (const event of this.activeTools.values()) send({ type: "rpc_event", event });
-    send({ type: "queue_state", items: this.queue.map(toQueuedPromptItem) });
-    for (const { dialog } of this.dialogs.values()) send({ type: "ui_dialog", dialog });
-    send({ type: "mcp_servers", servers: this.view.mcpServers });
-    if (this.view.errorMsg) send({ type: "error", message: this.view.errorMsg });
-    if (this.exit) send(this.exit);
-    this.subscribers.add(send);
+    for (const event of this.activeTools.values()) deliver({ type: "rpc_event", event });
+    deliver({ type: "queue_state", items: this.queuedPromptItems() });
+    for (const { dialog } of this.dialogs.values()) deliver({ type: "ui_dialog", dialog });
+    deliver({ type: "mcp_servers", servers: this.view.mcpServers });
+    if (this.view.errorMsg) deliver({ type: "error", message: this.view.errorMsg });
+    if (this.exit) deliver(this.exit);
+    this.subscribers.set(send, { inlineImages });
     this.syncIdleState();
     return () => { this.unsubscribe(send); };
   }
@@ -226,7 +436,15 @@ export class WebSession {
   private emit(message: ServerEvent): void {
     this.view = reduceHostMessage(this.view, message);
     this.syncIdleState();
-    for (const send of this.subscribers) send(message);
+    let materialized: ServerEvent | undefined;
+    for (const [send, { inlineImages }] of this.subscribers) {
+      if (inlineImages) {
+        materialized ??= this.materializeEvent(message);
+        send(materialized);
+      } else {
+        send(message);
+      }
+    }
   }
 
   private notify(kind: SessionNotification["kind"], body: string): void {
@@ -270,6 +488,7 @@ export class WebSession {
     }
     if (event.message && (event.message as AgentMessage).role === "system") return;
     if (type === "message_start" && (event.message as AgentMessage)?.role !== "assistant") return;
+    event = this.sanitizeRpcEvent(event);
     if (TOOL_EVENTS.has(type) && typeof event.toolCallId === "string") {
       const previous = this.activeTools.get(event.toolCallId);
       this.activeTools.set(event.toolCallId, { ...event, args: previous?.args ?? event.args });
@@ -303,6 +522,7 @@ export class WebSession {
     if (type === "agent_start" || type === "agent_settled" || type === "compaction_start" || type === "compaction_end") this.catalogChanged();
     if (type === "compaction_end") {
       const failed = event.aborted === true || Boolean(event.errorMessage);
+      if (!failed) void this.syncMessagesAfterCompaction();
       this.waitingForCompactionRetry = !failed && event.willRetry === true && !this.view.isStreaming;
       if (failed) this.discardCompactionQueue();
       else if (!this.waitingForCompactionRetry) this.scheduleCompactionFlush();
@@ -434,7 +654,7 @@ export class WebSession {
     this.dialogs.clear();
   }
 
-  private postQueue(): void { this.emit({ type: "queue_state", items: this.queue.map(toQueuedPromptItem) }); }
+  private postQueue(): void { this.emit({ type: "queue_state", items: this.queuedPromptItems() }); }
 
   private updateQueue(event: RpcRecord): void {
     const previous = [...this.queue];
@@ -611,6 +831,35 @@ export class WebSession {
       return run;
     };
     return run.then((result) => token.stopRequested ? undefined : result);
+  }
+
+  private syncMessagesAfterCompaction(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (this.messagesSync) {
+      this.messagesSyncDirty = true;
+      return this.messagesSync;
+    }
+    this.messagesSync = (async () => {
+      try {
+        do {
+          this.messagesSyncDirty = false;
+          const history = await this.rpc.request<{ messages: AgentMessage[] }>({ type: "get_messages" });
+          if (!this.stopped && Array.isArray(history?.messages)) {
+            const messages = history.messages
+              .filter((message) => message.role !== "system")
+              .map((message) => this.sanitizeMessage(message));
+            this.emit({ type: "messages_replaced", messages });
+          }
+        } while (this.messagesSyncDirty && !this.stopped);
+      } catch {
+      } finally {
+        this.messagesSync = undefined;
+        this.messagesSyncDirty = false;
+        this.syncIdleState();
+      }
+    })();
+    this.syncIdleState();
+    return this.messagesSync;
   }
 
   private refreshStats(): Promise<void> {

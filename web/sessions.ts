@@ -94,8 +94,10 @@ async function readSessionMeta(filePath: string, mtimeMs: number): Promise<Sessi
   let sessionName: string | undefined;
   let firstUserText: string | undefined;
   for (let i = 1; i < lines.length; i++) {
-    if (!lines[i].trim()) continue;
-    const entry = parseEntry(lines[i]);
+    const line = lines[i];
+    if (!line.trim()) continue;
+    if (firstUserText && !line.includes("\"session_info\"")) continue;
+    const entry = parseEntry(line);
     if (entry?.type === "session_info") {
       if (typeof entry.name === "string" && entry.name.trim()) sessionName = entry.name.trim();
     } else if (!firstUserText && entry?.type === "message") {

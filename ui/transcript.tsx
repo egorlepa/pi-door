@@ -12,7 +12,7 @@ import { TranscriptConnectors } from "./transcript-connectors";
 import { parseAttachedFiles, type AttachedFileBlock } from "../shared/attached-files";
 import { CloseIcon, FileIcon, PreviewableImage, type OpenImagePreview } from "./composer";
 import {
-  extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel,
+  extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel, imageSrc,
   summarizeCustomEvent, summarizeToolArgs, type ToolRuns, type WebviewSessionState,
 } from "../shared/session-state";
 
@@ -265,9 +265,10 @@ function MessageImages({ images, alt, onPreviewImage }: {
       {images.map((img, i) => (
         <PreviewableImage
           key={i}
-          src={`data:${img.mimeType};base64,${img.data}`}
+          src={imageSrc(img)}
           class="chat-image"
           alt={alt}
+          lazy
           onPreview={onPreviewImage}
         />
       ))}
@@ -556,9 +557,10 @@ function ToolOutput({ run, onPreviewImage }: {
             {images.map((img, i) => (
               <PreviewableImage
                 key={i}
-                src={`data:${img.mimeType};base64,${img.data}`}
+                src={imageSrc(img)}
                 class="chat-image"
                 alt="tool output image"
+                lazy
                 onPreview={onPreviewImage}
               />
             ))}

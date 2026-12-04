@@ -7,6 +7,7 @@ export interface ImageContent {
   type: "image";
   data: string;
   mimeType: string;
+  url?: string;
 }
 
 export interface ThinkingContent {
@@ -275,6 +276,7 @@ export type SessionUiMessage =
       skills: SkillItem[];
       stats?: SessionStats;
     }
+  | { type: "messages_replaced"; messages: AgentMessage[] }
   | { type: "queue_state"; items: QueuedPromptItem[] }
   | { type: "send_result"; clientId: string; ok: boolean; error?: string }
   | { type: "rpc_event"; event: Record<string, unknown> }

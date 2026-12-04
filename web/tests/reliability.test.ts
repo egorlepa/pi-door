@@ -757,3 +757,238 @@ test("stats_update refreshes mid-turn after assistant message_end and after set_
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
+
+test("SSE gzip, image externalization, thinkingSignature stripping, inlineImages, and live compaction sync", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-opt-"));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = mockModelServer();
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let browserStream: Awaited<ReturnType<typeof connect>> | undefined;
+  let vscodeStream: Awaited<ReturnType<typeof connect>> | undefined;
+  let freshStream: Awaited<ReturnType<typeof connect>> | undefined;
+
+  // Minimal valid 1x1 PNGs with distinct payloads.
+  const pngA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+  const pngB = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const signatureBlob = "SIG_" + "Z".repeat(2048);
+
+  try {
+    const project = join(temp, "project");
+    await mkdir(project, { recursive: true });
+    const agentDir = await setupAgentDir(temp, model.server.url);
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+
+    // Pre-seed a native JSONL session with images, thinkingSignature, multiple turns, and a later session_info entry.
+    const sessionId = "11111111-2222-4333-8444-555555555555";
+    const safePath = `--${project.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+    const sessionDir = join(agentDir, "sessions", safePath);
+    await mkdir(sessionDir, { recursive: true });
+    const sessionFile = join(sessionDir, `2026-12-04T12-00-00-000Z_${sessionId}.jsonl`);
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: "2026-12-04T12:00:00.000Z", cwd: project }),
+      JSON.stringify({
+        type: "message", id: "e1", parentId: null, timestamp: "2026-12-04T12:00:01.000Z",
+        message: {
+          role: "user", timestamp: 1001,
+          content: [
+            { type: "text", text: "OLD_TURN_ONE " + "a".repeat(500) },
+            { type: "image", mimeType: "image/png", data: pngA },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message", id: "e2", parentId: "e1", timestamp: "2026-12-04T12:00:02.000Z",
+        message: {
+          role: "assistant", timestamp: 1002, stopReason: "toolUse",
+          content: [
+            { type: "thinking", thinking: "pondering", thinkingSignature: signatureBlob },
+            { type: "toolCall", id: "call-img", name: "read", arguments: { path: "img.png" } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message", id: "e3", parentId: "e2", timestamp: "2026-12-04T12:00:03.000Z",
+        message: {
+          role: "toolResult", toolCallId: "call-img", toolName: "read", isError: false, timestamp: 1003,
+          content: [
+            { type: "text", text: "loaded image" },
+            { type: "image", mimeType: "image/png", data: pngB },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message", id: "e4", parentId: "e3", timestamp: "2026-12-04T12:00:04.000Z",
+        message: { role: "assistant", timestamp: 1004, stopReason: "stop", content: [{ type: "text", text: "OLD_REPLY_ONE " + "b".repeat(500) }] },
+      }),
+      JSON.stringify({
+        type: "message", id: "e5", parentId: "e4", timestamp: "2026-12-04T12:00:05.000Z",
+        message: { role: "user", timestamp: 1005, content: "OLD_TURN_TWO " + "c".repeat(500) },
+      }),
+      JSON.stringify({
+        type: "message", id: "e6", parentId: "e5", timestamp: "2026-12-04T12:00:06.000Z",
+        message: { role: "assistant", timestamp: 1006, stopReason: "stop", content: [{ type: "text", text: "OLD_REPLY_TWO " + "d".repeat(500) }] },
+      }),
+      JSON.stringify({ type: "session_info", id: "e7", parentId: "e6", timestamp: "2026-12-04T12:00:07.000Z", name: "Optimized Session Title" }),
+    ];
+    await writeFile(sessionFile, lines.join("\n") + "\n");
+
+    app = await startWeb({ stateDir: join(temp, "state"), port: 0 });
+
+    // 1. readSessionMeta fast-path still resolves late session_info title.
+    const listRes = await fetch(new URL("api/sessions", app.url));
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as { sessions: Array<{ id: string; title: string }> };
+    expect(listed.sessions.find((s) => s.id === sessionId)?.title).toBe("Optimized Session Title");
+
+    // 2. Default browser SSE with Accept-Encoding: gzip compresses the stream, strips thinkingSignature, and externalizes images.
+    const gzipRes = await fetch(new URL(`api/sessions/${sessionId}/events`, app.url), {
+      headers: { "Accept-Encoding": "gzip" },
+    });
+    expect(gzipRes.status).toBe(200);
+    expect(gzipRes.headers.get("content-encoding")).toBe("gzip");
+    expect(gzipRes.headers.get("vary")).toBe("Accept-Encoding");
+    const gzipReader = gzipRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let gzipBuf = "";
+    browserStream = {
+      async until(match: (message: ServerEvent) => boolean, timeoutMs = 9_000) {
+        const timeout = setTimeout(() => void gzipReader.cancel(), timeoutMs);
+        try {
+          for (;;) {
+            const end = gzipBuf.indexOf("\n\n");
+            if (end >= 0) {
+              const frame = gzipBuf.slice(0, end);
+              gzipBuf = gzipBuf.slice(end + 2);
+              if (!frame.startsWith("data: ")) continue;
+              const message = JSON.parse(frame.slice(6)) as ServerEvent;
+              if (match(message)) return message;
+              continue;
+            }
+            const next = await gzipReader.read();
+            if (next.done) throw new Error("Stream ended before the expected event arrived.");
+            gzipBuf += decoder.decode(next.value, { stream: true });
+          }
+        } finally {
+          clearTimeout(timeout);
+        }
+      },
+      close: () => gzipReader.cancel(),
+    };
+
+    const browserInit = await browserStream.until((m) => m.type === "init");
+    expect(browserInit.type).toBe("init");
+    if (browserInit.type !== "init") throw new Error("Expected init");
+    const browserInitJson = JSON.stringify(browserInit);
+    expect(browserInitJson).not.toContain("thinkingSignature");
+    expect(browserInitJson).not.toContain(signatureBlob);
+    expect(browserInitJson).not.toContain(pngA);
+    expect(browserInitJson).not.toContain(pngB);
+
+    const userMsg = browserInit.messages.find((m) => m.role === "user");
+    const userImg = userMsg && Array.isArray(userMsg.content)
+      ? userMsg.content.find((b) => b.type === "image")
+      : undefined;
+    expect(userImg && userImg.type === "image" ? userImg.data : null).toBe("");
+    expect(userImg && userImg.type === "image" ? userImg.url : "").toMatch(new RegExp(`^/api/sessions/${sessionId}/images/[0-9a-f]{32}$`));
+
+    const toolMsg = browserInit.messages.find((m) => m.role === "toolResult");
+    const toolImg = toolMsg && Array.isArray(toolMsg.content)
+      ? toolMsg.content.find((b) => b.type === "image")
+      : undefined;
+    expect(toolImg && toolImg.type === "image" ? toolImg.data : null).toBe("");
+    expect(toolImg && toolImg.type === "image" ? toolImg.url : "").toMatch(new RegExp(`^/api/sessions/${sessionId}/images/[0-9a-f]{32}$`));
+
+    // 3. Image endpoint returns exact PNG bytes with immutable cache headers and 404 for unknown hash.
+    const imgARes = await fetch(new URL(userImg!.type === "image" ? userImg!.url! : "", app.url));
+    expect(imgARes.status).toBe(200);
+    expect(imgARes.headers.get("content-type")).toBe("image/png");
+    expect(imgARes.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(imgARes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(Buffer.from(await imgARes.arrayBuffer()).toString("base64")).toBe(pngA);
+
+    const imgBRes = await fetch(new URL(toolImg!.type === "image" ? toolImg!.url! : "", app.url));
+    expect(imgBRes.status).toBe(200);
+    expect(Buffer.from(await imgBRes.arrayBuffer()).toString("base64")).toBe(pngB);
+
+    const missingImg = await fetch(new URL(`api/sessions/${sessionId}/images/${"0".repeat(32)}`, app.url));
+    expect(missingImg.status).toBe(404);
+
+    // 4. Explicit Accept-Encoding: identity returns uncompressed SSE.
+    const plainRes = await fetch(new URL(`api/sessions/${sessionId}/events`, app.url), {
+      headers: { "Accept-Encoding": "identity" },
+    });
+    expect(plainRes.status).toBe(200);
+    expect(plainRes.headers.get("content-encoding")).toBeNull();
+    await plainRes.body?.cancel();
+
+    // 5. ?inlineImages=1 (VS Code) receives inline base64 images and preserves the flag across /reload.
+    const vsRes = await fetch(new URL(`api/sessions/${sessionId}/events?inlineImages=1`, app.url));
+    expect(vsRes.status).toBe(200);
+    const vsReader = vsRes.body!.getReader();
+    let vsBuf = "";
+    vscodeStream = {
+      async until(match: (message: ServerEvent) => boolean, timeoutMs = 9_000) {
+        const timeout = setTimeout(() => void vsReader.cancel(), timeoutMs);
+        try {
+          for (;;) {
+            const end = vsBuf.indexOf("\n\n");
+            if (end >= 0) {
+              const frame = vsBuf.slice(0, end);
+              vsBuf = vsBuf.slice(end + 2);
+              if (!frame.startsWith("data: ")) continue;
+              const message = JSON.parse(frame.slice(6)) as ServerEvent;
+              if (match(message)) return message;
+              continue;
+            }
+            const next = await vsReader.read();
+            if (next.done) throw new Error("Stream ended before the expected event arrived.");
+            vsBuf += decoder.decode(next.value, { stream: true });
+          }
+        } finally {
+          clearTimeout(timeout);
+        }
+      },
+      close: () => vsReader.cancel(),
+    };
+    const vsInit = await vscodeStream.until((m) => m.type === "init");
+    expect(JSON.stringify(vsInit)).toContain(pngA);
+    expect(JSON.stringify(vsInit)).toContain(pngB);
+    expect(JSON.stringify(vsInit)).not.toContain("thinkingSignature");
+
+    const action = `api/sessions/${sessionId}/action`;
+    const reloadRes = await post(app.url, action, { type: "send", message: "/reload", clientId: "opt-reload" });
+    expect(reloadRes.status).toBe(200);
+    const vsAfterReload = await vscodeStream.until((m) => m.type === "init");
+    expect(JSON.stringify(vsAfterReload)).toContain(pngA);
+    expect(JSON.stringify(vsAfterReload)).not.toContain("/images/");
+    await browserStream.until((m) => m.type === "init");
+
+    // 6. Successful live compaction emits messages_replaced with pi post-compaction projection and trims snapshot for new clients.
+    const compactRes = await post(app.url, action, { type: "compact" });
+    expect(compactRes.status).toBe(200);
+    const replaced = await browserStream.until((m) => m.type === "messages_replaced");
+    expect(replaced.type).toBe("messages_replaced");
+    if (replaced.type !== "messages_replaced") throw new Error("Expected messages_replaced");
+    expect(replaced.messages.some((m) => m.role === "compactionSummary")).toBe(true);
+    expect(JSON.stringify(replaced.messages)).not.toContain("OLD_TURN_ONE");
+    expect(JSON.stringify(replaced.messages)).not.toContain("thinkingSignature");
+
+    const vsReplaced = await vscodeStream.until((m) => m.type === "messages_replaced");
+    expect(vsReplaced.type === "messages_replaced" && vsReplaced.messages.some((m) => m.role === "compactionSummary")).toBe(true);
+
+    // Fresh client connecting after live compaction receives the trimmed history in init.
+    freshStream = await connect(app.url, sessionId);
+    const freshInit = await freshStream.until((m) => m.type === "init");
+    expect(freshInit.type === "init" && freshInit.messages.some((m) => m.role === "compactionSummary")).toBe(true);
+    expect(JSON.stringify(freshInit)).not.toContain("OLD_TURN_ONE");
+  } finally {
+    await freshStream?.close();
+    await vscodeStream?.close();
+    await browserStream?.close();
+    await app?.close();
+    await model.server.stop(true);
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 25_000);

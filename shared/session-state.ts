@@ -37,7 +37,11 @@ export function extractTextOnly(content: string | (TextContent | ImageContent)[]
 
 export function extractImages(content: string | (TextContent | ImageContent)[] | undefined): ImageContent[] {
   if (!content || typeof content === "string") return [];
-  return content.filter((block): block is ImageContent => block.type === "image" && Boolean(block.data));
+  return content.filter((block): block is ImageContent => block.type === "image" && Boolean(block.data || block.url));
+}
+
+export function imageSrc(image: ImageContent): string {
+  return image.url || `data:${image.mimeType};base64,${image.data}`;
 }
 
 export function formatDuration(ms?: number): string {
@@ -681,6 +685,19 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
         loaded: true,
         editorFocusRequest: state.loaded ? state.editorFocusRequest : state.editorFocusRequest + 1,
       };
+    case "messages_replaced": {
+      const rebuilt = new Map(buildToolRunsFromMessages(msg.messages));
+      for (const [id, run] of state.toolRuns) {
+        if (run.status === "running" && !rebuilt.has(id)) {
+          rebuilt.set(id, run);
+        }
+      }
+      return {
+        ...state,
+        messages: msg.messages,
+        toolRuns: rebuilt,
+      };
+    }
     case "state_update":
       return applySessionSnapshot(state, msg.state, msg.thinkingLevels);
     case "statuses":

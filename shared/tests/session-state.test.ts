@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage } from "../protocol";
-import { buildToolRunsFromMessages, initialSessionState, reduceHostMessage, reduceHostState } from "../session-state";
+import { buildToolRunsFromMessages, extractImages, imageSrc, initialSessionState, reduceHostMessage, reduceHostState } from "../session-state";
 
 test("restore_draft prepends restored text and images to the current draft and focuses the editor", () => {
   const existingImg = { id: "img-cur", type: "image" as const, data: "cur", mimeType: "image/png", name: "cur.png" };
@@ -238,4 +238,56 @@ test("background_tasks updates active tasks, persists across init, and clears on
 
   state = reduceHostMessage(state, { type: "process_exit", code: 0, signal: null });
   expect(state.backgroundTasks).toEqual([]);
+});
+
+test("extractImages and imageSrc support both inline data and externalized image URLs", () => {
+  const inlineImg = { type: "image" as const, mimeType: "image/png", data: "AQID" };
+  const urlImg = { type: "image" as const, mimeType: "image/png", data: "", url: "/api/sessions/s1/images/0123456789abcdef0123456789abcdef" };
+  const emptyImg = { type: "image" as const, mimeType: "image/png", data: "" };
+
+  const extracted = extractImages([
+    { type: "text", text: "hi" },
+    inlineImg,
+    urlImg,
+    emptyImg,
+  ]);
+  expect(extracted).toEqual([inlineImg, urlImg]);
+  expect(imageSrc(inlineImg)).toBe("data:image/png;base64,AQID");
+  expect(imageSrc(urlImg)).toBe("/api/sessions/s1/images/0123456789abcdef0123456789abcdef");
+});
+
+test("messages_replaced swaps history to compacted projection while keeping streamingMsg, running toolRuns, and postCompactTokens", () => {
+  const streamingMsg = { role: "assistant" as const, content: [{ type: "text" as const, text: "continuing..." }], timestamp: 4 };
+  let state = reduceHostState(initialSessionState, {
+    type: "init",
+    state: { sessionId: "s1", isStreaming: true, isCompacting: false, thinkingLevel: "low", messageCount: 2, pendingMessageCount: 0 },
+    messages: [
+      { role: "user", content: "old turn", timestamp: 1 },
+      { role: "assistant", content: [{ type: "toolCall", id: "old-call", name: "bash", arguments: {} }], timestamp: 2 },
+      { role: "toolResult", toolCallId: "old-call", toolName: "bash", content: [{ type: "text", text: "old out" }], isError: false, timestamp: 3 },
+    ],
+    models: [],
+    thinkingLevels: ["low"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    skills: [],
+  });
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: { type: "compaction_end", result: { summary: "compacted", tokensBefore: 5000, estimatedTokensAfter: 900 } },
+  });
+  state = reduceHostState(state, { type: "rpc_event", event: { type: "message_start", message: streamingMsg } });
+  state = reduceHostState(state, { type: "rpc_event", event: { type: "tool_execution_start", toolCallId: "live-call", toolName: "bash", args: { command: "ls" } } });
+
+  const replaced: AgentMessage[] = [
+    { role: "compactionSummary", summary: "compacted", tokensBefore: 5000, timestamp: 10 },
+    { role: "user", content: "kept turn", timestamp: 11 },
+  ];
+  const next = reduceHostState(state, { type: "messages_replaced", messages: replaced });
+  expect(next.messages).toEqual(replaced);
+  expect(next.streamingMsg).toEqual(streamingMsg);
+  expect(next.postCompactTokens).toBe(900);
+  expect(next.toolRuns.has("old-call")).toBe(false);
+  expect(next.toolRuns.get("live-call")?.status).toBe("running");
 });

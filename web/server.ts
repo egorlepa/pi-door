@@ -4,11 +4,12 @@ import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createGzip, constants as zlibConstants } from "node:zlib";
 import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction, type SessionNotification } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
 import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "../shared/client";
 import { PushService, PushStorageError, type PushSender } from "./push";
-import { WebSession } from "./session";
+import { WebSession, type SubscribeOptions } from "./session";
 
 interface Options {
   stateDir?: string;
@@ -50,6 +51,20 @@ const STATIC_ASSETS = new Map<string, { file: ReturnType<typeof Bun.file>; heade
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;
 const LAN_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 32_000];
+function acceptsGzip(request: Request): boolean {
+  const header = request.headers.get("accept-encoding");
+  if (!header) return false;
+  for (const part of header.split(",")) {
+    const [encoding, ...params] = part.trim().toLowerCase().split(";");
+    if (encoding !== "gzip") continue;
+    const qParam = params.find((param) => param.trim().startsWith("q="));
+    if (!qParam) return true;
+    const q = Number(qParam.trim().slice(2));
+    if (Number.isFinite(q) && q > 0) return true;
+  }
+  return false;
+}
+
 const HEADERS = {
   "Cache-Control": "no-store",
   "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
@@ -200,7 +215,7 @@ export async function startWeb(options: Options) {
   const sessions = new Map<string, WebSession>();
   const starting = new Map<string, StartingWorker>();
   const evicting = new Map<string, Promise<void>>();
-  const sessionSubscribers = new Map<string, Set<(message: ServerEvent) => void>>();
+  const sessionSubscribers = new Map<string, Map<(message: ServerEvent) => void, SubscribeOptions>>();
   const reloadRequests = new Map<string, Promise<ServerEvent>>();
   const listeners = new Set<() => void>();
   const catalogChanged = () => { for (const listen of listeners) listen(); };
@@ -265,15 +280,20 @@ export async function startWeb(options: Options) {
     return spawnWorker(record, previous);
   };
 
-  const subscribeClient = (id: string, session: WebSession, send: (message: ServerEvent) => void): () => void => {
-    let set = sessionSubscribers.get(id);
-    if (!set) sessionSubscribers.set(id, set = new Set());
-    set.add(send);
+  const subscribeClient = (
+    id: string,
+    session: WebSession,
+    send: (message: ServerEvent) => void,
+    options: SubscribeOptions = {},
+  ): () => void => {
+    let map = sessionSubscribers.get(id);
+    if (!map) sessionSubscribers.set(id, map = new Map());
+    map.set(send, options);
     const active = sessions.get(id) ?? session;
-    active.subscribe(send);
+    active.subscribe(send, options);
     return () => {
-      set.delete(send);
-      if (set.size === 0) sessionSubscribers.delete(id);
+      map.delete(send);
+      if (map.size === 0) sessionSubscribers.delete(id);
       const current = sessions.get(id);
       current?.unsubscribe(send);
       if (current !== active) active.unsubscribe(send);
@@ -304,8 +324,8 @@ export async function startWeb(options: Options) {
     const ready = spawnWorker(record, previous, (session) => {
       const live = sessionSubscribers.get(record.id);
       if (!live) return;
-      for (const send of live) {
-        session.subscribe(send);
+      for (const [send, options] of live) {
+        session.subscribe(send, options);
         send({ type: "ui_notice", level: "info", message: "Session reloaded." });
       }
     });
@@ -315,7 +335,7 @@ export async function startWeb(options: Options) {
         const message = error instanceof Error ? error.message : String(error);
         const live = sessionSubscribers.get(record.id);
         if (live) {
-          for (const send of live) send({ type: "error", message: `Reload failed: ${message}` });
+          for (const send of live.keys()) send({ type: "error", message: `Reload failed: ${message}` });
         }
         return { type: "send_result", clientId, ok: false, error: message };
       },
@@ -342,41 +362,79 @@ export async function startWeb(options: Options) {
   const encoder = new TextEncoder();
   function events(request: Request, subscribe: (push: (data: unknown) => void) => () => void): Response {
     ensureOpen();
+    const useGzip = acceptsGzip(request);
     let cleanup: () => void;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         let closed = false;
+        let controllerClosed = false;
         let unsubscribe: (() => void) | undefined;
-        const finish = () => disconnect(true);
-        const disconnect = (close: boolean) => {
+        const gzip = useGzip ? createGzip({ flush: zlibConstants.Z_SYNC_FLUSH }) : undefined;
+        const closeController = () => {
+          if (controllerClosed) return;
+          controllerClosed = true;
+          try { controller.close(); } catch { /* stream already closed */ }
+        };
+        const finish = () => disconnect(true, false);
+        const abortDisconnect = () => disconnect(true, true);
+        const disconnect = (close: boolean, abrupt: boolean) => {
           if (closed) return;
           closed = true;
           clearInterval(heartbeat);
           unsubscribe?.();
           streams.delete(finish);
-          request.signal.removeEventListener("abort", finish);
-          if (close) controller.close();
+          request.signal.removeEventListener("abort", abortDisconnect);
+          if (gzip) {
+            if (close && !abrupt && !request.signal.aborted) {
+              gzip.end();
+              return;
+            }
+            gzip.destroy();
+          }
+          if (close) closeController();
         };
-        cleanup = () => disconnect(false);
+        cleanup = () => disconnect(false, true);
+        const enqueueChunk = (chunk: Uint8Array) => {
+          if (controllerClosed) return;
+          if ((controller.desiredSize ?? 0) <= 0) {
+            disconnect(true, true);
+            return;
+          }
+          controller.enqueue(chunk);
+        };
+        if (gzip) {
+          gzip.on("data", (chunk: Buffer) => enqueueChunk(new Uint8Array(chunk)));
+          gzip.on("end", closeController);
+          gzip.on("error", () => disconnect(true, true));
+        }
         const push = (data: string) => {
           if (closed) return;
           if ((controller.desiredSize ?? 0) <= 0) {
-            finish();
+            disconnect(true, true);
             return;
           }
-          controller.enqueue(encoder.encode(data));
+          if (gzip) gzip.write(data);
+          else enqueueChunk(encoder.encode(data));
         };
         const heartbeat = setInterval(() => push("event: ping\ndata: \n\n"), heartbeatIntervalMs);
-        request.signal.addEventListener("abort", finish, { once: true });
+        request.signal.addEventListener("abort", abortDisconnect, { once: true });
         streams.add(finish);
-        if (request.signal.aborted) { finish(); return; }
+        if (request.signal.aborted) { abortDisconnect(); return; }
         push(": connected\n\n");
         unsubscribe = subscribe((message) => push(`data: ${JSON.stringify(message)}\n\n`));
         if (closed) unsubscribe();
       },
       cancel() { cleanup(); },
     }, { highWaterMark: 64 * 1024 * 1024, size: (chunk) => chunk?.byteLength ?? 0 });
-    return new Response(stream, { headers: { ...HEADERS, "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" } });
+    return new Response(stream, {
+      headers: {
+        ...HEADERS,
+        "Content-Type": "text/event-stream",
+        "X-Accel-Buffering": "no",
+        "Vary": "Accept-Encoding",
+        ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
+      },
+    });
   }
 
   const fetch = async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
@@ -442,16 +500,29 @@ export async function startWeb(options: Options) {
           return () => { listeners.delete(listen); };
         });
       }
-      const match = /^\/api\/sessions\/([^/]+)\/(events|action)$/.exec(path);
+      const match = /^\/api\/sessions\/([^/]+)\/(?:(events|action)|images\/([0-9a-f]{32}))$/.exec(path);
       const id = match?.[1];
       if (!match || !isSessionId(id)) return json({ error: "Session or route not found." }, 404);
       const record = ((await starting.get(id)?.ready.catch(() => undefined)) ?? sessions.get(id))?.summary()
         ?? (await listSessions()).find((session) => session.id === id);
       if (!record) return json({ error: "Session or route not found." }, 404);
+      if (request.method === "GET" && match[3]) {
+        const session = await open(record, true);
+        const image = session.getImage(match[3]);
+        if (!image) return json({ error: "Image not found." }, 404);
+        return new Response(new Uint8Array(image.bytes), {
+          headers: {
+            ...HEADERS,
+            "Content-Type": image.mimeType,
+            "Cache-Control": "private, max-age=31536000, immutable",
+          },
+        });
+      }
       if (request.method === "GET" && match[2] === "events") {
         server.timeout(request, 0);
         const session = await open(record, true);
-        return events(request, (send) => subscribeClient(record.id, session, send));
+        const inlineImages = url.searchParams.get("inlineImages") === "1";
+        return events(request, (send) => subscribeClient(record.id, session, send, { inlineImages }));
       }
       if (request.method === "POST" && match[2] === "action") {
         const action = validateAction(await readBody(request));

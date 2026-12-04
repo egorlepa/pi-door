@@ -488,7 +488,7 @@ export class SessionTabs implements vscode.Disposable {
       let reported = false;
       while (!signal.aborted) {
         try {
-          const response = await fetch(new URL("events", base), { signal });
+          const response = await fetch(new URL("events?inlineImages=1", base), { signal });
           if (response.status === 404) {
             if (!initialized && restored) {
               cleanup();

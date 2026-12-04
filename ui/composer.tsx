@@ -417,10 +417,11 @@ export interface ImagePreview {
 
 export type OpenImagePreview = (src: string, trigger: HTMLElement) => void;
 
-export function PreviewableImage({ src, alt, class: className, onPreview }: {
+export function PreviewableImage({ src, alt, class: className, lazy, onPreview }: {
   src: string;
   alt: string;
   class?: string;
+  lazy?: boolean;
   onPreview: OpenImagePreview;
 }) {
   return (
@@ -428,6 +429,8 @@ export function PreviewableImage({ src, alt, class: className, onPreview }: {
       src={src}
       alt={alt}
       class={className}
+      loading={lazy ? "lazy" : undefined}
+      decoding={lazy ? "async" : undefined}
       role="button"
       tabIndex={0}
       onClick={(ev) => onPreview(src, ev.currentTarget)}
