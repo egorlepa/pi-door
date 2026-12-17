@@ -502,7 +502,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   onClosePreview: () => void;
 }) {
   const {
-    isStreaming, isCompacting, models, thinkingLevels, currentModel, thinkingLevel,
+    isStreaming, isCompacting, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
     statuses, widgets, subagents, mcpServers, mcpBusy, skills, stats, postCompactTokens, exited, editorFocusRequest,
     draft: { text: input, images: pendingImages, files: pendingFiles },
   } = state;
@@ -903,7 +903,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                   <ContextPopover
                     stats={stats}
                     postCompactTokens={postCompactTokens}
-                    isBusy={isStreaming || isCompacting || Boolean(exited)}
+                    isBusy={isStreaming || isCompacting || queuedPrompts.length > 0 || Boolean(exited)}
                     onCompact={() => {
                       closeMenu();
                       getHostBridge().send({ type: "compact" });

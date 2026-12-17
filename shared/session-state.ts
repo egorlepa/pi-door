@@ -566,7 +566,7 @@ function restoreSubmittedDraft(state: WebviewSessionState): Draft {
 function reduceRpcEvent(state: WebviewSessionState, ev: Record<string, unknown>): WebviewSessionState {
   switch (ev.type) {
     case "agent_start":
-      return { ...state, isStreaming: true, turnFinished: false };
+      return { ...state, isStreaming: true, turnFinished: false, errorMsg: null };
     case "turn_start":
       return { ...state, turnFinished: false };
     case "agent_settled":
@@ -636,18 +636,29 @@ function reduceRpcEvent(state: WebviewSessionState, ev: Record<string, unknown>)
     case "thinking_level_changed":
       return typeof ev.level === "string" ? { ...state, thinkingLevel: ev.level } : state;
     case "compaction_start":
-      return { ...state, isCompacting: true };
+      return { ...state, isCompacting: true, errorMsg: null };
     case "compaction_end": {
       const result = ev.result as { summary?: string; tokensBefore?: number; estimatedTokensAfter?: number } | undefined;
       const error = typeof ev.errorMessage === "string" && ev.errorMessage.length > 0 ? ev.errorMessage : null;
       const estimatedTokens = result?.estimatedTokensAfter;
       const succeeded = !ev.aborted && !ev.errorMessage;
+      const stats = succeeded && state.stats?.contextUsage
+        ? {
+          ...state.stats,
+          contextUsage: {
+            ...state.stats.contextUsage,
+            tokens: null,
+            percent: null,
+          },
+        }
+        : state.stats;
       return {
         ...state,
         isCompacting: false,
+        stats,
         postCompactTokens: succeeded && typeof estimatedTokens === "number" && estimatedTokens > 0
           ? estimatedTokens : null,
-        errorMsg: error ?? state.errorMsg,
+        errorMsg: succeeded ? null : (error ?? state.errorMsg),
         messages: succeeded && result?.summary
           ? [...state.messages, {
             role: "compactionSummary",

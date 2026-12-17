@@ -73,6 +73,8 @@ export class WebSession {
   private title = "";
   private updatedAt: number;
   private queue: QueuedPrompt[] = [];
+  private compactToken?: symbol;
+  private compactionEndCount = 0;
   private waitingForCompactionRetry = false;
   private flushScheduled = false;
   private aborting = false;
@@ -302,10 +304,14 @@ export class WebSession {
     });
   }
 
+  private get isCompactionPending(): boolean {
+    return Boolean(this.compactToken) || this.view.isCompacting;
+  }
+
   private get isIdle(): boolean {
     if (this.stopped) return true;
     return !this.view.isStreaming
-      && !this.view.isCompacting
+      && !this.isCompactionPending
       && !this.messagesSync
       && !this.waitingForCompactionRetry
       && !this.flushScheduled
@@ -342,7 +348,7 @@ export class WebSession {
       updatedAt: this.updatedAt,
       sessionFile: this.rpcState?.sessionFile ?? this.record.sessionFile,
       title: this.title || basename(this.record.cwd) || this.record.cwd,
-      status: this.stopped ? "stopped" : this.view.isStreaming || this.view.isCompacting ? "running" : "idle",
+      status: this.stopped ? "stopped" : this.view.isStreaming || this.isCompactionPending ? "running" : "idle",
     };
   }
 
@@ -521,6 +527,8 @@ export class WebSession {
     if (refreshStats) void this.refreshStats();
     if (type === "agent_start" || type === "agent_settled" || type === "compaction_start" || type === "compaction_end") this.catalogChanged();
     if (type === "compaction_end") {
+      this.compactionEndCount++;
+      this.compactToken = undefined;
       const failed = event.aborted === true || Boolean(event.errorMessage);
       if (!failed) void this.syncMessagesAfterCompaction();
       this.waitingForCompactionRetry = !failed && event.willRetry === true && !this.view.isStreaming;
@@ -708,7 +716,7 @@ export class WebSession {
     void this.mutate(async () => {
       try {
         this.flushScheduled = false;
-        while (!this.aborting && !this.view.isCompacting && !this.waitingForCompactionRetry) {
+        while (!this.aborting && !this.isCompactionPending && !this.waitingForCompactionRetry) {
           const item = this.queue.find(({ origin }) => origin === "compaction");
           if (!item) return;
           await this.sendPrompt(item);
@@ -717,6 +725,46 @@ export class WebSession {
         this.syncIdleState();
       }
     }).catch((error) => this.emit({ type: "error", message: String(error) }));
+  }
+
+  private async compactSession(): Promise<void> {
+    let token: symbol | undefined;
+    let endCountBefore = 0;
+    const claimed = await this.mutate(async () => {
+      if (
+        this.stopped
+        || this.aborting
+        || this.isCompactionPending
+        || this.view.isStreaming
+        || this.waitingForCompactionRetry
+        || this.flushScheduled
+        || this.queue.length > 0
+        || Boolean(this.messagesSync)
+      ) {
+        return false;
+      }
+      token = Symbol("compact");
+      this.compactToken = token;
+      endCountBefore = this.compactionEndCount;
+      this.syncIdleState();
+      return true;
+    });
+    if (!claimed) return;
+    try {
+      await this.rpc.request({ type: "compact" });
+    } catch (error) {
+      // Pi emits compaction_end with errorMessage/aborted before rejecting the RPC request.
+      // Only propagate failures when no compaction_end event was observed (e.g. transport failure).
+      if (this.compactionEndCount === endCountBefore) throw error;
+    } finally {
+      if (this.compactToken === token) {
+        this.compactToken = undefined;
+      }
+      this.syncIdleState();
+      if (!this.aborting && !this.isCompactionPending && !this.waitingForCompactionRetry) {
+        this.scheduleCompactionFlush();
+      }
+    }
   }
 
   private async abortRun(): Promise<ServerEvent | undefined> {
@@ -757,7 +805,7 @@ export class WebSession {
   }
 
   private async sendSteerNow(): Promise<ServerEvent | undefined> {
-    if (this.aborting || this.view.isCompacting || this.queue.length === 0) return;
+    if (this.aborting || this.isCompactionPending || this.queue.length === 0) return;
     this.aborting = true;
     let ownsAbort = true;
     const token = { stopRequested: false };
@@ -773,7 +821,7 @@ export class WebSession {
     const run = this.mutate(async (): Promise<ServerEvent | undefined> => {
       started = true;
       try {
-        if (!token.stopRequested && (this.view.isCompacting || this.queue.length === 0)) return;
+        if (!token.stopRequested && (this.isCompactionPending || this.queue.length === 0)) return;
         const previous = this.queue.map((item): QueuedPrompt => item.rpc ? item : { ...item, origin: "compaction" });
         let cleared: RpcQueue | undefined;
         try {
@@ -789,7 +837,7 @@ export class WebSession {
           ? { type: "restore_draft", text: draft.text, images: draft.images }
           : undefined;
         if (!restore && !token.stopRequested) return;
-        if (this.view.isCompacting && !token.stopRequested) return restore;
+        if (this.isCompactionPending && !token.stopRequested) return restore;
 
         const stop = this.rpc.request({ type: "abort" });
         this.cancelDialogs();
@@ -818,7 +866,7 @@ export class WebSession {
         return undefined;
       } finally {
         releaseAbort();
-        if (!this.aborting && !this.view.isCompacting && !this.waitingForCompactionRetry) {
+        if (!this.aborting && !this.isCompactionPending && !this.waitingForCompactionRetry) {
           this.scheduleCompactionFlush();
         }
       }
@@ -927,7 +975,7 @@ export class WebSession {
         try {
           if (!message.message.trim() && !images?.length) throw new Error("Enter a message or attach an image.");
           const item: QueuedPrompt = { id: randomUUID(), text: message.message, images, origin: "compaction" };
-          if (this.aborting || this.view.isCompacting || this.waitingForCompactionRetry || this.flushScheduled) {
+          if (this.aborting || this.isCompactionPending || this.waitingForCompactionRetry || this.flushScheduled) {
             this.queue.push(item);
             this.postQueue();
           } else await this.sendPrompt(item);
@@ -946,7 +994,7 @@ export class WebSession {
       case "send_steer_now":
         return this.sendSteerNow();
       case "compact":
-        await this.rpc.request({ type: "compact" });
+        await this.compactSession();
         break;
       case "set_model":
       case "set_thinking_level":

@@ -231,13 +231,39 @@ test("session actions: abort unblocks dialog, session_meta updates live, failed 
     await streamA.until((m) => rpcEvent(m, "compaction_start"));
     expect((await post(app.url, action, { type: "send", message: "MUST_NOT_FLUSH", clientId: "cmp-1" })).status).toBe(200);
     await streamA.until((m) => m.type === "queue_state" && m.items.some((i) => i.text === "MUST_NOT_FLUSH"));
-    // send_steer_now is ignored while compacting so it does not abort compaction.
+    // send_steer_now and duplicate compact are ignored while compacting so they do not abort compaction.
     expect((await post(app.url, action, { type: "send_steer_now" })).status).toBe(200);
+    expect((await post(app.url, action, { type: "compact" })).status).toBe(200);
     model.release();
-    await compactReq;
-    await streamA.until((m) => rpcEvent(m, "compaction_end"));
+    expect((await compactReq).status).toBe(200);
+    await streamA.until((m) => m.type === "rpc_event" && m.event.type === "compaction_end" && typeof m.event.errorMessage === "string");
     await Bun.sleep(250);
     expect(JSON.stringify(model.bodies)).not.toContain("MUST_NOT_FLUSH");
+
+    // 4b. Duplicate compact during compaction or post-compaction flush/stream is ignored, and next turn clears stale errorMsg for new SSE subscribers.
+    model.holdNext();
+    const compactOkReq = post(app.url, action, { type: "compact" });
+    await streamA.until((m) => rpcEvent(m, "compaction_start"));
+    expect((await post(app.url, action, { type: "send", message: "FLUSH_AFTER_COMPACT", clientId: "cmp-ok-1" })).status).toBe(200);
+    await streamA.until((m) => m.type === "queue_state" && m.items.some((i) => i.text === "FLUSH_AFTER_COMPACT"));
+    expect((await post(app.url, action, { type: "compact" })).status).toBe(200);
+    model.release();
+    await streamA.until((m) => m.type === "rpc_event" && m.event.type === "compaction_end" && !m.event.errorMessage && !m.event.aborted);
+    expect((await compactOkReq).status).toBe(200);
+    // Late compact arriving right after compaction_end while queued prompt flushes/streams must be ignored.
+    expect((await post(app.url, action, { type: "compact" })).status).toBe(200);
+    await streamA.until((m) => m.type === "rpc_event" && m.event.type === "agent_settled" && m.event.aborted !== true);
+    expect(JSON.stringify(model.bodies)).toContain("FLUSH_AFTER_COMPACT");
+    const streamC = await connect(app.url, created.id);
+    try {
+      const seen: ServerEvent[] = [];
+      await streamC.until((m) => { seen.push(m); return m.type === "mcp_servers"; });
+      expect((await post(app.url, action, { type: "set_thinking_level", level: "off" })).status).toBe(200);
+      await streamC.until((m) => { seen.push(m); return m.type === "state_update"; });
+      expect(seen.some((m) => m.type === "error")).toBe(false);
+    } finally {
+      await streamC.close();
+    }
 
     // 5. send_steer_now interrupts an active stream and immediately sends the entire queue together.
     const requestsBefore = model.requests;

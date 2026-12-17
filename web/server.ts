@@ -535,7 +535,7 @@ export async function startWeb(options: Options) {
           server.timeout(request, 0);
           return json({ message: await reload(record, clientId) });
         }
-        if (action.type === "mcp_action") server.timeout(request, 0);
+        if (action.type === "mcp_action" || action.type === "compact") server.timeout(request, 0);
         return json({ message: await (await open(record)).action(action) });
       }
       return json({ error: "Method not allowed." }, 405);

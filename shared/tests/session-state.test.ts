@@ -291,3 +291,43 @@ test("messages_replaced swaps history to compacted projection while keeping stre
   expect(next.toolRuns.has("old-call")).toBe(false);
   expect(next.toolRuns.get("live-call")?.status).toBe("running");
 });
+
+test("compaction_end clears stale contextUsage tokens on success and errorMsg clears on next run or compaction", () => {
+  let state = reduceHostState(initialSessionState, {
+    type: "stats_update",
+    stats: {
+      userMessages: 2,
+      assistantMessages: 2,
+      toolCalls: 0,
+      toolResults: 0,
+      totalMessages: 4,
+      tokens: { input: 1000, output: 200, cacheRead: 360000, cacheWrite: 0, total: 361200 },
+      cost: 0.1,
+      contextUsage: { tokens: 368287, contextWindow: 512000, percent: 71.9 },
+    },
+  });
+
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: { type: "compaction_end", aborted: false, errorMessage: "Compaction failed: Nothing to compact (session too small)" },
+  });
+  expect(state.errorMsg).toBe("Compaction failed: Nothing to compact (session too small)");
+  expect(state.stats?.contextUsage?.tokens).toBe(368287);
+
+  // Starting a new agent turn clears the stale error banner.
+  const afterRunStart = reduceHostState(state, { type: "rpc_event", event: { type: "agent_start" } });
+  expect(afterRunStart.errorMsg).toBeNull();
+
+  // Starting a new compaction clears the stale error banner too.
+  const afterCompactStart = reduceHostState(state, { type: "rpc_event", event: { type: "compaction_start" } });
+  expect(afterCompactStart.errorMsg).toBeNull();
+
+  // Successful compaction clears stale contextUsage tokens/percent until stats_update arrives.
+  const afterCompactSuccess = reduceHostState(state, {
+    type: "rpc_event",
+    event: { type: "compaction_end", aborted: false, result: { summary: "summary", tokensBefore: 368287, estimatedTokensAfter: 18000 } },
+  });
+  expect(afterCompactSuccess.errorMsg).toBeNull();
+  expect(afterCompactSuccess.postCompactTokens).toBe(18000);
+  expect(afterCompactSuccess.stats?.contextUsage).toEqual({ tokens: null, contextWindow: 512000, percent: null });
+});
