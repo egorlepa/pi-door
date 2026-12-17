@@ -228,6 +228,21 @@ export async function startWeb(options: Options) {
   if (!bundle.success || !bundle.outputs[0]) throw new Error(bundle.logs.map(String).join("\n") || "Browser build failed.");
   const javascript = bundle.outputs[0];
   const html = await HTML.text();
+  const staticAssets = new Map<string, { body: ArrayBuffer; headers: Record<string, string> }>(
+    await Promise.all(
+      Array.from(STATIC_ASSETS, async ([assetPath, asset]) => [
+        assetPath,
+        {
+          body: await asset.file.arrayBuffer(),
+          headers: {
+            ...HEADERS,
+            ...(asset.file.type ? { "Content-Type": asset.file.type } : {}),
+            ...asset.headers,
+          },
+        },
+      ] as const),
+    ),
+  );
 
   const spawnWorker = (
     record: SessionRecord,
@@ -465,8 +480,8 @@ export async function startWeb(options: Options) {
       if (request.method === "GET") {
         if (path === "/" || /^\/sessions\/[A-Za-z0-9_-]{1,128}$/.test(path)) return new Response(html, { headers: { ...HEADERS, "Content-Type": "text/html; charset=utf-8" } });
         if (path === "/browser.js") return new Response(javascript, { headers: { ...HEADERS, "Content-Type": "text/javascript; charset=utf-8" } });
-        const asset = STATIC_ASSETS.get(path);
-        if (asset) return new Response(asset.file, { headers: asset.headers ? { ...HEADERS, ...asset.headers } : HEADERS });
+        const asset = staticAssets.get(path);
+        if (asset) return new Response(asset.body, { headers: asset.headers });
         if (path === "/api/push/vapid-key") {
           try { return json({ publicKey: pushService.publicKey }); }
           catch (error) { throw new RequestError(error instanceof Error ? error.message : String(error), error instanceof PushStorageError ? 503 : 500); }

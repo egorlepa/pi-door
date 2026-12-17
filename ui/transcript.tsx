@@ -972,22 +972,47 @@ function AgentMessageCard({ details, from, text }: { details: Record<string, unk
   );
 }
 
-function MessageSkill({ skill }: { skill: SkillBlock | null }) {
+function UserMessageBody({
+  skill,
+  text,
+  textClass = "user-text",
+}: {
+  skill: SkillBlock | null;
+  text: string;
+  textClass?: string;
+}) {
   const [open, setOpen] = useState(false);
-  if (!skill) return null;
+
+  if (!skill) {
+    return text ? <div class={textClass}>{text}</div> : null;
+  }
+
   return (
-    <details class="user-skill-card" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary class="user-skill-summary" title={skill.location}>
-        <span class="user-skill-name">/{skill.name}</span>
-        <span class="user-skill-label">skill</span>
-        <span class="user-skill-chevron"><ChevronIcon open={open} /></span>
-      </summary>
+    <div class={`user-skill-message ${open ? "user-skill-open" : ""}`}>
+      <div class="user-skill-lead">
+        <button
+          type="button"
+          class="user-skill-chip"
+          title={skill.location}
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <span class="user-skill-name"><span class="user-skill-slash" aria-hidden="true">/</span>{skill.name}</span>
+          <span class="user-skill-chevron" aria-hidden="true">
+            <ChevronIcon open={open} />
+          </span>
+        </button>
+        {text && <span class={textClass}>{text}</span>}
+      </div>
       {open && (
-        <div class="user-skill-content">
-          <MarkdownBlock text={skill.content} />
+        <div class="user-skill-drawer">
+          <div class="user-skill-path" title={skill.location}>{skill.location}</div>
+          <div class="user-skill-content">
+            <MarkdownBlock text={skill.content} />
+          </div>
         </div>
       )}
-    </details>
+    </div>
   );
 }
 
@@ -1048,9 +1073,8 @@ function MessageItemView({
       <div class="msg msg-user">
         <div class="user-bubble">
           <MessageImages images={images} alt="attached image" onPreviewImage={onPreviewImage} />
-          <MessageSkill skill={parsed.skill} />
           <MessageFiles files={parsed.files} />
-          {parsed.text && <div class="user-text">{parsed.text}</div>}
+          <UserMessageBody skill={parsed.skill} text={parsed.text} />
         </div>
       </div>
     );
@@ -1335,9 +1359,8 @@ export function Transcript({
               <div class="user-bubble user-bubble-queued">
                 <div class="queued-body">
                   {item.images && <MessageImages images={item.images} alt="attached image" onPreviewImage={onPreviewImage} />}
-                  <MessageSkill skill={parsed.skill} />
                   <MessageFiles files={parsed.files} />
-                  {parsed.text && <div class="queued-text">{parsed.text}</div>}
+                  <UserMessageBody skill={parsed.skill} text={parsed.text} textClass="queued-text" />
                 </div>
                 <button
                   type="button"

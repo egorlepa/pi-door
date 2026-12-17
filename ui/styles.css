@@ -1751,63 +1751,113 @@ button.popover-item:hover,
   border-color: var(--pi-error-fg);
 }
 
-.user-skill-card {
-  border: 1px solid var(--pi-border);
-  border-radius: 5px;
-  background: var(--pi-bg);
+.user-skill-message {
   white-space: normal;
-  margin-bottom: 6px;
 }
 
-.user-skill-card:last-child {
-  margin-bottom: 0;
+.user-skill-lead {
+  line-height: 1.55;
+  word-break: break-word;
 }
 
-.user-skill-summary {
-  display: flex;
+.user-skill-chip {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 9px;
+  gap: 4px;
+  margin: 0;
+  padding: 1px 5px 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--pi-link-fg, #4daafc) 26%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--pi-link-fg, #4daafc) 12%, transparent);
+  color: var(--pi-link-fg, #4daafc);
+  font-family: var(--pi-font-mono);
+  font-size: 0.88em;
+  line-height: 1.4;
+  vertical-align: 0.03em;
   cursor: pointer;
-  font-size: 12.5px;
-  color: var(--pi-fg);
-  list-style: none;
+  user-select: none;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
-.user-skill-summary::-webkit-details-marker {
-  display: none;
+.user-bubble-queued .user-skill-chip {
+  opacity: 0.85;
 }
 
-.user-skill-summary:hover {
-  background: var(--pi-list-hover-bg);
+.user-skill-chip:not(:last-child) {
+  margin-inline-end: 7px;
+}
+
+.user-skill-chip:hover {
+  background: color-mix(in srgb, var(--pi-link-fg, #4daafc) 20%, transparent);
+  border-color: color-mix(in srgb, var(--pi-link-fg, #4daafc) 44%, transparent);
+}
+
+.user-skill-chip:focus-visible {
+  box-shadow: 0 0 0 1px var(--pi-focus-border, var(--pi-link-fg, #4daafc));
+}
+
+.user-skill-open .user-skill-chip {
+  background: color-mix(in srgb, var(--pi-link-fg, #4daafc) 18%, transparent);
+  border-color: color-mix(in srgb, var(--pi-link-fg, #4daafc) 42%, transparent);
+}
+
+.user-skill-slash {
+  opacity: 0.65;
 }
 
 .user-skill-name {
-  font-family: var(--pi-font-mono);
-  font-size: 12px;
   font-weight: 600;
 }
 
-.user-skill-label {
-  font-size: 11px;
-  color: var(--pi-fg-muted);
-}
-
 .user-skill-chevron {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
+  color: currentColor;
+}
+
+.user-skill-chevron .card-chevron {
+  width: 11px;
+  height: 11px;
+  color: currentColor;
+  opacity: 0.7;
+}
+
+.user-skill-chip:hover .card-chevron,
+.user-skill-open .user-skill-chevron .card-chevron {
+  opacity: 1;
+}
+
+.user-skill-drawer {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--pi-border) 75%, transparent);
+}
+
+.user-skill-path {
+  font-family: var(--pi-font-mono);
+  font-size: 11px;
+  line-height: 1.4;
   color: var(--pi-fg-muted);
+  opacity: 0.72;
+  margin-bottom: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .user-skill-content {
-  padding: 8px 10px;
-  border-top: 1px solid var(--pi-border);
   font-size: 12.5px;
-  line-height: 1.5;
+  line-height: 1.55;
+  color: var(--pi-fg);
   max-height: 360px;
   overflow: auto;
   overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .user-skill-chip {
+    transition: none;
+  }
 }
 
 .user-files {
