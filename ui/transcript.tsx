@@ -9,7 +9,7 @@ import type {
   AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock, BackgroundTaskItem, ImageContent, ToolCallBlock, ToolExecutionState,
 } from "../shared/protocol";
 import { TranscriptConnectors } from "./transcript-connectors";
-import { parseAttachedFiles, type AttachedFileBlock } from "../shared/attached-files";
+import { parseUserMessage, type AttachedFileBlock, type SkillBlock } from "../shared/attached-files";
 import { CloseIcon, FileIcon, PreviewableImage, type OpenImagePreview } from "./composer";
 import {
   extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel, imageSrc,
@@ -937,6 +937,25 @@ function AgentMessageCard({ details, from, text }: { details: Record<string, unk
   );
 }
 
+function MessageSkill({ skill }: { skill: SkillBlock | null }) {
+  const [open, setOpen] = useState(false);
+  if (!skill) return null;
+  return (
+    <details class="user-skill-card" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary class="user-skill-summary" title={skill.location}>
+        <span class="user-skill-name">/{skill.name}</span>
+        <span class="user-skill-label">skill</span>
+        <span class="user-skill-chevron"><ChevronIcon open={open} /></span>
+      </summary>
+      {open && (
+        <div class="user-skill-content">
+          <MarkdownBlock text={skill.content} />
+        </div>
+      )}
+    </details>
+  );
+}
+
 function MessageFiles({ files }: { files: readonly AttachedFileBlock[] }) {
   if (files.length === 0) return null;
   return (
@@ -970,12 +989,13 @@ function MessageItemView({
   }
 
   if (msg.role === "user") {
-    const parsed = parseAttachedFiles(extractTextOnly(msg.content));
+    const parsed = parseUserMessage(extractTextOnly(msg.content));
     const images = extractImages(msg.content);
     return (
       <div class="msg msg-user">
         <div class="user-bubble">
           <MessageImages images={images} alt="attached image" onPreviewImage={onPreviewImage} />
+          <MessageSkill skill={parsed.skill} />
           <MessageFiles files={parsed.files} />
           {parsed.text && <div class="user-text">{parsed.text}</div>}
         </div>
@@ -1159,12 +1179,13 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
       {queuedPrompts.length > 0 && (
         <div class="queued-group">
           {queuedPrompts.map((item) => {
-            const parsed = parseAttachedFiles(item.text);
+            const parsed = parseUserMessage(item.text);
             return (
             <div class="msg msg-user" key={item.id}>
               <div class="user-bubble user-bubble-queued">
                 <div class="queued-body">
                   {item.images && <MessageImages images={item.images} alt="attached image" onPreviewImage={onPreviewImage} />}
+                  <MessageSkill skill={parsed.skill} />
                   <MessageFiles files={parsed.files} />
                   {parsed.text && <div class="queued-text">{parsed.text}</div>}
                 </div>

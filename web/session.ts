@@ -5,7 +5,7 @@ import type {
   AgentMessage, BackgroundTaskItem, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, ImageContent, PiModel,
   RpcSessionState, ServerEvent, SessionAction, SessionMeta, SessionNotification, SessionStats, SkillItem, SubagentItem,
 } from "../shared/protocol";
-import { parseAttachedFiles } from "../shared/attached-files";
+import { parseUserMessage } from "../shared/attached-files";
 import { initialSessionState, reduceHostMessage } from "../shared/session-state";
 import { parseMcpStatusMessage } from "./mcp-status";
 import { filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
@@ -473,8 +473,10 @@ export class WebSession {
     const user = messages.find((message) => message.role === "user");
     const raw = typeof user?.content === "string" ? user.content : user?.content.find((block) => block.type === "text")?.text;
     if (!raw) return "";
-    const parsed = parseAttachedFiles(raw);
-    const label = parsed.text || parsed.files.map((file) => file.name).join(", ");
+    const parsed = parseUserMessage(raw);
+    const skillLabel = parsed.skill ? `/${parsed.skill.name}` : "";
+    const textLabel = [skillLabel, parsed.text].filter(Boolean).join(" ");
+    const label = textLabel || parsed.files.map((file) => file.name).join(", ");
     return label.replace(/\s+/g, " ").trim().slice(0, 100);
   }
 

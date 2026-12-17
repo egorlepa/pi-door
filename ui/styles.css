@@ -1636,6 +1636,65 @@ button.popover-item:hover,
   border-color: var(--pi-error-fg);
 }
 
+.user-skill-card {
+  border: 1px solid var(--pi-border);
+  border-radius: 5px;
+  background: var(--pi-bg);
+  white-space: normal;
+  margin-bottom: 6px;
+}
+
+.user-skill-card:last-child {
+  margin-bottom: 0;
+}
+
+.user-skill-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--pi-fg);
+  list-style: none;
+}
+
+.user-skill-summary::-webkit-details-marker {
+  display: none;
+}
+
+.user-skill-summary:hover {
+  background: var(--pi-list-hover-bg);
+}
+
+.user-skill-name {
+  font-family: var(--pi-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.user-skill-label {
+  font-size: 11px;
+  color: var(--pi-fg-muted);
+}
+
+.user-skill-chevron {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--pi-fg-muted);
+}
+
+.user-skill-content {
+  padding: 8px 10px;
+  border-top: 1px solid var(--pi-border);
+  font-size: 12.5px;
+  line-height: 1.5;
+  max-height: 360px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .user-files {
   display: flex;
   flex-direction: column;

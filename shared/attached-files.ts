@@ -3,9 +3,19 @@ export interface AttachedFileBlock {
   content: string;
 }
 
+export interface SkillBlock {
+  name: string;
+  location: string;
+  content: string;
+}
+
 export interface ParsedUserMessage {
   text: string;
   files: AttachedFileBlock[];
+}
+
+export interface ParsedUserContent extends ParsedUserMessage {
+  skill: SkillBlock | null;
 }
 
 function sanitizeAttr(value: string): string {
@@ -45,4 +55,26 @@ export function parseAttachedFiles(raw: string): ParsedUserMessage {
     text: remaining.replace(/\n{3,}/g, "\n\n").trim(),
     files,
   };
+}
+
+const SKILL_BLOCK_RE = /^<skill name="([^"]+)" location="([^"]+)">\r?\n([\s\S]*?)\r?\n<\/skill>(?:\r?\n\r?\n([\s\S]*)|\s*)?$/;
+
+export function parseSkillBlock(raw: string): { skill: SkillBlock | null; text: string } {
+  if (!raw.startsWith("<skill ")) return { skill: null, text: raw };
+  const match = SKILL_BLOCK_RE.exec(raw);
+  if (!match) return { skill: null, text: raw };
+  return {
+    skill: {
+      name: match[1],
+      location: match[2],
+      content: match[3],
+    },
+    text: match[4]?.trim() ?? "",
+  };
+}
+
+export function parseUserMessage(raw: string): ParsedUserContent {
+  const { skill, text } = parseSkillBlock(raw);
+  const { text: body, files } = parseAttachedFiles(text);
+  return { skill, text: body, files };
 }
