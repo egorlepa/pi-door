@@ -2,6 +2,8 @@ import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentMessage, ModelChangeAgentMessage, PiModel } from "../shared/protocol";
+import { normalizeModelChangeMessages, type ModelRef } from "../shared/session-state";
 
 export interface SessionInfo {
   id: string;
@@ -199,4 +201,166 @@ export function filterModelsByPatterns<T extends { provider: string; id: string 
     if (found) filtered.unshift(found);
   }
   return filtered.length > 0 ? filtered : models;
+}
+
+function entryTimestampMs(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function modelFromEntries(entries: readonly Record<string, unknown>[]): ModelRef | undefined {
+  let model: ModelRef | undefined;
+  for (const entry of entries) {
+    if (entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId) {
+      model = {
+        provider: typeof entry.provider === "string" && entry.provider ? entry.provider : undefined,
+        modelId: entry.modelId,
+      };
+    } else if (entry.type === "message") {
+      const msg = entry.message as { role?: unknown; provider?: unknown; model?: unknown } | undefined;
+      if (msg?.role === "assistant" && typeof msg.model === "string" && msg.model) {
+        model = {
+          provider: typeof msg.provider === "string" && msg.provider ? msg.provider : undefined,
+          modelId: msg.model,
+        };
+      }
+    }
+  }
+  return model;
+}
+
+export async function enrichSessionMessagesWithModelChanges(
+  sessionFile: string | undefined,
+  messages: AgentMessage[],
+  options: { models: readonly PiModel[]; currentModel?: PiModel },
+): Promise<AgentMessage[]> {
+  if (messages.length === 0) return messages;
+  if (!sessionFile) return normalizeModelChangeMessages(messages, options);
+
+  let raw: string;
+  try {
+    raw = await fs.readFile(sessionFile, "utf8");
+  } catch {
+    return normalizeModelChangeMessages(messages, options);
+  }
+
+  const entries: Record<string, unknown>[] = [];
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    const entry = parseEntry(line);
+    if (!entry || entry.type === "session" || typeof entry.id !== "string" || !entry.id) continue;
+    entries.push(entry);
+    byId.set(entry.id, entry);
+  }
+  if (entries.length === 0) return normalizeModelChangeMessages(messages, options);
+
+  const pathEntries: Record<string, unknown>[] = [];
+  const visited = new Set<string>();
+  let current: Record<string, unknown> | undefined = entries[entries.length - 1];
+  while (current) {
+    const id = current.id as string;
+    if (visited.has(id)) break;
+    visited.add(id);
+    pathEntries.push(current);
+    const parentId: string | undefined = typeof current.parentId === "string" ? current.parentId : undefined;
+    current = parentId ? byId.get(parentId) : undefined;
+  }
+  pathEntries.reverse();
+
+  let compactionIdx = -1;
+  for (let i = 0; i < pathEntries.length; i++) {
+    if (pathEntries[i].type === "compaction") compactionIdx = i;
+  }
+
+  let omittedPrefix: Record<string, unknown>[];
+  let contextEntries: Record<string, unknown>[];
+  if (compactionIdx < 0) {
+    omittedPrefix = [];
+    contextEntries = pathEntries;
+  } else {
+    const compaction = pathEntries[compactionIdx];
+    const firstKeptId = typeof compaction.firstKeptEntryId === "string" ? compaction.firstKeptEntryId : undefined;
+    const firstKeptIdx = firstKeptId
+      ? pathEntries.findIndex((entry, idx) => idx < compactionIdx && entry.id === firstKeptId)
+      : -1;
+    omittedPrefix = firstKeptIdx >= 0 ? pathEntries.slice(0, firstKeptIdx) : pathEntries.slice(0, compactionIdx);
+    contextEntries = [compaction];
+    if (firstKeptIdx >= 0) {
+      for (let i = firstKeptIdx; i < compactionIdx; i++) {
+        const entry = pathEntries[i];
+        const msg = entry.type === "message" ? (entry.message as { role?: unknown } | undefined) : undefined;
+        if (msg?.role === "system") continue;
+        contextEntries.push(entry);
+      }
+    }
+    for (let i = compactionIdx + 1; i < pathEntries.length; i++) {
+      contextEntries.push(pathEntries[i]);
+    }
+  }
+
+  const edits = new Map<string, Record<string, unknown>>();
+  for (const entry of pathEntries) {
+    if (entry.type === "context_edit" && typeof entry.targetId === "string") {
+      edits.set(entry.targetId, entry);
+    }
+  }
+
+  const slots: Array<{ role: string; timestamp: number }> = [];
+  const changesBeforeSlot = new Map<number, ModelChangeAgentMessage[]>();
+  for (let i = 0; i < contextEntries.length; i++) {
+    const entry = contextEntries[i];
+    if (entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId) {
+      const list = changesBeforeSlot.get(slots.length) ?? [];
+      list.push({
+        role: "modelChange",
+        ...(typeof entry.provider === "string" && entry.provider ? { provider: entry.provider } : {}),
+        modelId: entry.modelId,
+        timestamp: entryTimestampMs(entry.timestamp),
+      });
+      changesBeforeSlot.set(slots.length, list);
+      continue;
+    }
+
+    const edit = edits.get(entry.id as string);
+    if (edit && edit.replacement === null) continue;
+
+    if (entry.type === "message") {
+      const msg = entry.message as { role?: unknown; timestamp?: unknown } | undefined;
+      if (typeof msg?.role === "string" && msg.role !== "system") {
+        slots.push({ role: msg.role, timestamp: entryTimestampMs(msg.timestamp) });
+      }
+    } else if (entry.type === "custom_message") {
+      slots.push({ role: "custom", timestamp: entryTimestampMs(entry.timestamp) });
+    } else if (entry.type === "branch_summary" && entry.summary) {
+      slots.push({ role: "branchSummary", timestamp: entryTimestampMs(entry.timestamp) });
+    } else if (entry.type === "compaction" && i === 0) {
+      slots.push({ role: "compactionSummary", timestamp: entryTimestampMs(entry.timestamp) });
+    }
+  }
+
+  const aligned = slots.length === messages.length && slots.every(
+    (slot, index) => slot.role === messages[index].role && slot.timestamp === messages[index].timestamp,
+  );
+  if (!aligned) {
+    return normalizeModelChangeMessages(messages, options);
+  }
+
+  const combined: AgentMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const before = changesBeforeSlot.get(i);
+    if (before) combined.push(...before);
+    combined.push(messages[i]);
+  }
+  const trailing = changesBeforeSlot.get(messages.length);
+  if (trailing) combined.push(...trailing);
+
+  return normalizeModelChangeMessages(combined, {
+    ...options,
+    initialModel: modelFromEntries(omittedPrefix),
+  });
 }

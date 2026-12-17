@@ -6,13 +6,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { Marked, Renderer } from "marked";
 import hljs from "highlight.js/lib/common";
 import type {
-  AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock, BackgroundTaskItem, ImageContent, ToolCallBlock, ToolExecutionState,
+  AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock, BackgroundTaskItem, ImageContent, PiModel, ToolCallBlock, ToolExecutionState,
 } from "../shared/protocol";
 import { TranscriptConnectors } from "./transcript-connectors";
 import { parseUserMessage, type AttachedFileBlock, type SkillBlock } from "../shared/attached-files";
 import { CloseIcon, FileIcon, PreviewableImage, type OpenImagePreview } from "./composer";
 import {
-  extractImages, extractTextOnly, formatDuration, formatElapsed, formatTokens, getActivityLabel, imageSrc,
+  extractImages, extractTextOnly, formatDuration, formatElapsed, formatModelDisplayName, formatTokens, getActivityLabel, imageSrc,
   summarizeCustomEvent, summarizeToolArgs, type ToolRuns, type WebviewSessionState,
 } from "../shared/session-state";
 
@@ -975,17 +975,29 @@ function MessageFiles({ files }: { files: readonly AttachedFileBlock[] }) {
 
 function MessageItemView({
   msg,
+  models,
   toolRuns,
   activeBackgroundTasks,
   onPreviewImage,
 }: {
   msg: AgentMessage;
+  models: readonly PiModel[];
   toolRuns: ToolRuns;
   activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
 }) {
   if (msg.role === "system" || msg.role === "toolResult") {
     return null;
+  }
+
+  if (msg.role === "modelChange") {
+    const label = formatModelDisplayName(msg, models);
+    const fullId = msg.provider ? `${msg.provider}/${msg.modelId}` : msg.modelId;
+    return (
+      <div class="model-change-divider" role="separator" aria-label={`Model changed to ${label}`}>
+        <span class="model-change-label" title={fullId}>{label}</span>
+      </div>
+    );
   }
 
   if (msg.role === "user") {
@@ -1111,6 +1123,7 @@ function MessageItemView({
 
 const MessageItem = memo(MessageItemView, (prev, next) => {
   if (prev.msg !== next.msg || prev.onPreviewImage !== next.onPreviewImage) return false;
+  if (prev.msg.role === "modelChange") return prev.models === next.models;
   if (prev.msg.role !== "assistant") return true;
   if (prev.toolRuns === next.toolRuns && prev.activeBackgroundTasks === next.activeBackgroundTasks) return true;
   return prev.msg.content.every((block) => {
@@ -1123,8 +1136,9 @@ const MessageItem = memo(MessageItemView, (prev, next) => {
   });
 });
 
-const MessageHistory = memo(function MessageHistory({ messages, toolRuns, activeBackgroundTasks, onPreviewImage }: {
+const MessageHistory = memo(function MessageHistory({ messages, models, toolRuns, activeBackgroundTasks, onPreviewImage }: {
   messages: AgentMessage[];
+  models: readonly PiModel[];
   toolRuns: ToolRuns;
   activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
@@ -1133,6 +1147,7 @@ const MessageHistory = memo(function MessageHistory({ messages, toolRuns, active
     <MessageItem
       key={`${msg.timestamp}-${i}`}
       msg={msg}
+      models={models}
       toolRuns={toolRuns}
       activeBackgroundTasks={activeBackgroundTasks}
       onPreviewImage={onPreviewImage}
@@ -1145,7 +1160,7 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
   innerRef: RefObject<HTMLDivElement>;
   onPreviewImage: OpenImagePreview;
 }) {
-  const { loaded, messages, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
+  const { loaded, messages, models, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
   const activeBackgroundTasks = useMemo(
     () => new Map(backgroundTasks.map((task) => [task.id, task])),
     [backgroundTasks],
@@ -1160,6 +1175,7 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
       )}
       <MessageHistory
         messages={messages}
+        models={models}
         toolRuns={toolRuns}
         activeBackgroundTasks={activeBackgroundTasks}
         onPreviewImage={onPreviewImage}

@@ -12,6 +12,7 @@ import type {
   ServerEvent,
   ImageContent,
   McpServerItem,
+  ModelChangeAgentMessage,
   PiModel,
   QueuedPromptItem,
   RpcSessionState,
@@ -70,6 +71,185 @@ export function shortModelName(model?: string): string {
   if (!model) return "default";
   const parts = model.split("/");
   return parts[parts.length - 1] || model;
+}
+
+export interface ModelRef {
+  provider?: string;
+  modelId: string;
+}
+
+export function sameModelRef(
+  a?: { provider?: string; modelId?: string },
+  b?: { provider?: string; modelId?: string },
+): boolean {
+  if (!a?.modelId || !b?.modelId) return false;
+  if (a.modelId !== b.modelId) return false;
+  if (a.provider && b.provider) return a.provider === b.provider;
+  return true;
+}
+
+function resolveModelName(
+  model: { provider?: string; modelId: string; modelName?: string },
+  models: readonly PiModel[] = [],
+): string | undefined {
+  if (model.modelName) return model.modelName;
+  const exact = models.find((m) => m.id === model.modelId && (!model.provider || m.provider === model.provider));
+  if (exact?.name) return exact.name;
+  const byId = models.find((m) => m.id === model.modelId);
+  return byId?.name;
+}
+
+export function formatModelDisplayName(
+  model: { provider?: string; modelId: string; modelName?: string },
+  models: readonly PiModel[] = [],
+): string {
+  return resolveModelName(model, models) || shortModelName(model.modelId);
+}
+
+export function isVisibleTranscriptMessage(msg: AgentMessage): boolean {
+  if (msg.role === "system" || msg.role === "toolResult" || msg.role === "modelChange") return false;
+  if (msg.role === "custom" && msg.display === false) return false;
+  return true;
+}
+
+function lastEstablishedModel(messages: readonly AgentMessage[]): ModelRef | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.role === "modelChange") {
+      return { provider: msg.provider, modelId: msg.modelId };
+    }
+    if (msg.role === "assistant" && msg.model) {
+      return { provider: msg.provider, modelId: msg.model };
+    }
+  }
+  return undefined;
+}
+
+function makeModelChangeMessage(
+  model: { provider?: string; modelId: string; modelName?: string },
+  timestamp: number,
+  models: readonly PiModel[] = [],
+  previous?: ModelRef,
+): ModelChangeAgentMessage {
+  const modelName = resolveModelName(model, models);
+  return {
+    role: "modelChange",
+    ...(model.provider ? { provider: model.provider } : {}),
+    modelId: model.modelId,
+    ...(modelName ? { modelName } : {}),
+    ...(previous?.provider ? { previousProvider: previous.provider } : {}),
+    ...(previous?.modelId ? { previousModelId: previous.modelId } : {}),
+    timestamp,
+  };
+}
+
+function applyTrailingModelChange(
+  messages: AgentMessage[],
+  nextChange: ModelChangeAgentMessage,
+  fallbackModel?: PiModel,
+  models: readonly PiModel[] = [],
+): AgentMessage[] {
+  let end = messages.length;
+  let firstStripped: ModelChangeAgentMessage | undefined;
+  while (end > 0 && messages[end - 1].role === "modelChange") {
+    firstStripped = messages[end - 1] as ModelChangeAgentMessage;
+    end--;
+  }
+  const base = end === messages.length ? messages : messages.slice(0, end);
+  const established: ModelRef | undefined =
+    lastEstablishedModel(base)
+    ?? (firstStripped?.previousModelId
+      ? { provider: firstStripped.previousProvider, modelId: firstStripped.previousModelId }
+      : undefined)
+    ?? (fallbackModel?.id ? { provider: fallbackModel.provider, modelId: fallbackModel.id } : undefined);
+
+  if (established && sameModelRef(established, nextChange)) {
+    return base;
+  }
+  return [...base, makeModelChangeMessage(nextChange, nextChange.timestamp, models, established)];
+}
+
+export function normalizeModelChangeMessages(
+  messages: readonly AgentMessage[],
+  options?: {
+    initialModel?: ModelRef;
+    currentModel?: PiModel;
+    models?: readonly PiModel[];
+  },
+): AgentMessage[] {
+  const models = options?.models ?? [];
+  const out: AgentMessage[] = [];
+  let hasVisible = false;
+  let lastModel: ModelRef | undefined = options?.initialModel;
+  let pending: ModelChangeAgentMessage | undefined;
+
+  const flushPending = () => {
+    if (!pending) return;
+    if (hasVisible) {
+      if (!lastModel || !sameModelRef(lastModel, pending)) {
+        out.push(makeModelChangeMessage(pending, pending.timestamp, models, lastModel));
+        lastModel = { provider: pending.provider, modelId: pending.modelId };
+      }
+    } else {
+      lastModel = { provider: pending.provider, modelId: pending.modelId };
+    }
+    pending = undefined;
+  };
+
+  for (const msg of messages) {
+    if (msg.role === "modelChange") {
+      if (!hasVisible) {
+        lastModel = { provider: msg.provider, modelId: msg.modelId };
+        pending = undefined;
+      } else {
+        pending = msg;
+      }
+      continue;
+    }
+
+    if (!isVisibleTranscriptMessage(msg)) {
+      out.push(msg);
+      continue;
+    }
+
+    if (msg.role === "assistant") {
+      const msgModel = msg.model ? { provider: msg.provider, modelId: msg.model } : undefined;
+      if (pending && msgModel && lastModel && sameModelRef(lastModel, msgModel) && !sameModelRef(pending, msgModel)) {
+        // Model switch happened while this assistant turn was still streaming on the previous model.
+        out.push(msg);
+        hasVisible = true;
+        continue;
+      }
+      flushPending();
+      if (msgModel) {
+        if (hasVisible && lastModel && !sameModelRef(lastModel, msgModel)) {
+          out.push(makeModelChangeMessage(msgModel, msg.timestamp, models, lastModel));
+        }
+        lastModel = msgModel;
+      }
+      out.push(msg);
+      hasVisible = true;
+      continue;
+    }
+
+    flushPending();
+    out.push(msg);
+    hasVisible = true;
+  }
+
+  if (!pending && options?.currentModel && hasVisible && lastModel) {
+    const currentRef = { provider: options.currentModel.provider, modelId: options.currentModel.id };
+    if (!sameModelRef(lastModel, currentRef)) {
+      pending = makeModelChangeMessage(
+        { provider: options.currentModel.provider, modelId: options.currentModel.id, modelName: options.currentModel.name },
+        Date.now(),
+        models,
+        lastModel,
+      );
+    }
+  }
+  flushPending();
+  return out;
 }
 
 export function getContextTone(percent: number | null | undefined): "ok" | "warn" | "crit" {
@@ -443,15 +623,20 @@ function finishRun(state: WebviewSessionState, aborted = false): WebviewSessionS
       runsChanged = true;
     }
   }
+  let messages = streamingMsg?.content.some(Boolean)
+    ? [...state.messages, finishAssistantMessage(streamingMsg, streamingMsg)]
+    : state.messages;
+  if (state.pendingModelChange && messages.some(isVisibleTranscriptMessage)) {
+    messages = applyTrailingModelChange(messages, state.pendingModelChange, state.currentModel, state.models);
+  }
   return {
     ...state,
     isStreaming: false,
     turnFinished: false,
     streamingMsg: null,
+    pendingModelChange: null,
     toolRuns: runsChanged ? running : toolRuns,
-    messages: streamingMsg?.content.some(Boolean)
-      ? [...state.messages, finishAssistantMessage(streamingMsg, streamingMsg)]
-      : state.messages,
+    messages,
   };
 }
 
@@ -486,6 +671,7 @@ export interface WebviewSessionState {
   loaded: boolean;
   messages: AgentMessage[];
   streamingMsg: AssistantAgentMessage | null;
+  pendingModelChange: ModelChangeAgentMessage | null;
   toolRuns: ToolRuns;
   isStreaming: boolean;
   isCompacting: boolean;
@@ -516,6 +702,7 @@ export const initialSessionState: WebviewSessionState = {
   loaded: false,
   messages: [],
   streamingMsg: null,
+  pendingModelChange: null,
   toolRuns: new Map(),
   isStreaming: false,
   isCompacting: false,
@@ -614,10 +801,37 @@ function reduceRpcEvent(state: WebviewSessionState, ev: Record<string, unknown>)
           }
           if (updated) toolRuns = updated;
         }
+        let messages = state.messages;
+        const previousModel = lastEstablishedModel(messages);
+        const finalizedModel = finalized.model ? { provider: finalized.provider, modelId: finalized.model } : undefined;
+        if (finalizedModel && previousModel && messages.some(isVisibleTranscriptMessage) && !sameModelRef(previousModel, finalizedModel)) {
+          messages = [...messages, makeModelChangeMessage(finalizedModel, finalized.timestamp, state.models, previousModel)];
+        }
+        messages = [...messages, finalized];
+        if (state.pendingModelChange) {
+          const fallback = finalizedModel
+            ? { provider: finalizedModel.provider ?? "", id: finalizedModel.modelId }
+            : state.currentModel;
+          messages = applyTrailingModelChange(messages, state.pendingModelChange, fallback, state.models);
+        } else if (
+          state.currentModel
+          && finalizedModel
+          && !sameModelRef(finalizedModel, { provider: state.currentModel.provider, modelId: state.currentModel.id })
+          && (!previousModel || sameModelRef(previousModel, finalizedModel))
+        ) {
+          const currentChange = makeModelChangeMessage(
+            { provider: state.currentModel.provider, modelId: state.currentModel.id, modelName: state.currentModel.name },
+            Date.now(),
+            state.models,
+            finalizedModel,
+          );
+          messages = applyTrailingModelChange(messages, currentChange, undefined, state.models);
+        }
         return {
           ...state,
-          messages: [...state.messages, finalized],
+          messages,
           streamingMsg: null,
+          pendingModelChange: null,
           toolRuns,
           turnFinished: state.turnFinished || Boolean(
             message.stopReason && message.stopReason !== "toolUse" && state.queuedPrompts.length === 0,
@@ -682,6 +896,7 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
         ...applySessionSnapshot(state, msg.state, msg.thinkingLevels),
         messages: msg.messages,
         streamingMsg: null,
+        pendingModelChange: null,
         errorMsg: null,
         exited: null,
         toolRuns: buildToolRunsFromMessages(msg.messages),
@@ -706,11 +921,34 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
       return {
         ...state,
         messages: msg.messages,
+        pendingModelChange: null,
         toolRuns: rebuilt,
       };
     }
-    case "state_update":
-      return applySessionSnapshot(state, msg.state, msg.thinkingLevels);
+    case "state_update": {
+      const next = applySessionSnapshot(state, msg.state, msg.thinkingLevels);
+      const nextModel = msg.state.model;
+      if (!state.loaded || !nextModel) return next;
+      const prevRef = state.currentModel ? { provider: state.currentModel.provider, modelId: state.currentModel.id } : undefined;
+      const nextRef = { provider: nextModel.provider, modelId: nextModel.id };
+      if (sameModelRef(prevRef, nextRef)) return next;
+      const hasVisible = state.messages.some(isVisibleTranscriptMessage) || state.streamingMsg !== null;
+      if (!hasVisible) return { ...next, pendingModelChange: null };
+      const change = makeModelChangeMessage(
+        { provider: nextModel.provider, modelId: nextModel.id, modelName: nextModel.name },
+        Date.now(),
+        state.models,
+        prevRef,
+      );
+      if (state.streamingMsg) {
+        return { ...next, pendingModelChange: change };
+      }
+      return {
+        ...next,
+        messages: applyTrailingModelChange(state.messages, change, state.currentModel, state.models),
+        pendingModelChange: null,
+      };
+    }
     case "statuses":
       return { ...state, statuses: msg.statuses };
     case "widgets":

@@ -866,6 +866,35 @@ body,
   color: var(--pi-fg-muted);
 }
 
+.model-change-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  color: var(--pi-fg-muted);
+  font-size: 0.85em;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.model-change-divider::before,
+.model-change-divider::after {
+  content: "";
+  flex: 1 1 0;
+  min-width: 16px;
+  height: 1px;
+  background: var(--pi-border);
+  opacity: 0.75;
+}
+
+.model-change-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .activity-slot {
   min-height: 26px;
   display: flex;

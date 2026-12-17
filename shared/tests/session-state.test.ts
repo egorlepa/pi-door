@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage } from "../protocol";
-import { buildToolRunsFromMessages, extractImages, imageSrc, initialSessionState, reduceHostMessage, reduceHostState } from "../session-state";
+import { buildToolRunsFromMessages, extractImages, formatModelDisplayName, imageSrc, initialSessionState, normalizeModelChangeMessages, reduceHostMessage, reduceHostState } from "../session-state";
 
 test("restore_draft prepends restored text and images to the current draft and focuses the editor", () => {
   const existingImg = { id: "img-cur", type: "image" as const, data: "cur", mimeType: "image/png", name: "cur.png" };
@@ -330,4 +330,163 @@ test("compaction_end clears stale contextUsage tokens on success and errorMsg cl
   expect(afterCompactSuccess.errorMsg).toBeNull();
   expect(afterCompactSuccess.postCompactTokens).toBe(18000);
   expect(afterCompactSuccess.stats?.contextUsage).toEqual({ tokens: null, contextWindow: 512000, percent: null });
+});
+
+test("live state_update model switches insert, collapse, and revert dividers appropriately", () => {
+  const modelA = { provider: "acme", id: "vendor/model-alpha", name: "Model Alpha" };
+  const modelB = { provider: "acme", id: "vendor/model-beta", name: "Model Beta" };
+  const modelC = { provider: "acme", id: "vendor/model-gamma", name: "Model Gamma" };
+
+  // Empty session: picking another model before any message does not emit a divider.
+  let state = reduceHostState(initialSessionState, {
+    type: "init",
+    state: { sessionId: "s1", model: modelA, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 0, pendingMessageCount: 0 },
+    messages: [],
+    models: [modelA, modelB, modelC],
+    thinkingLevels: ["low", "high"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    skills: [],
+  });
+  state = reduceHostState(state, {
+    type: "state_update",
+    state: { sessionId: "s1", model: modelB, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 0, pendingMessageCount: 0 },
+  });
+  expect(state.messages).toEqual([]);
+
+  // After a conversation turn on model B, switching to model C appends a divider.
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: { type: "message_end", message: { role: "user", content: "hi", timestamp: 1 } },
+  });
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: { type: "message_end", message: { role: "assistant", provider: modelB.provider, model: modelB.id, content: [{ type: "text", text: "hello" }], timestamp: 2 } },
+  });
+  state = reduceHostState(state, {
+    type: "state_update",
+    state: { sessionId: "s1", model: modelC, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
+  });
+  expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "modelChange"]);
+  expect(state.messages[2]).toMatchObject({ role: "modelChange", modelId: modelC.id, modelName: "Model Gamma" });
+
+  // Switching again before sending replaces the trailing divider instead of stacking.
+  state = reduceHostState(state, {
+    type: "state_update",
+    state: { sessionId: "s1", model: modelA, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
+  });
+  expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "modelChange"]);
+  expect(state.messages[2]).toMatchObject({ role: "modelChange", modelId: modelA.id, modelName: "Model Alpha" });
+
+  // Switching back to the established model removes the trailing divider.
+  state = reduceHostState(state, {
+    type: "state_update",
+    state: { sessionId: "s1", model: modelB, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
+  });
+  expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+});
+
+test("model switch during streaming defers divider until the in-flight assistant message finishes", () => {
+  const modelA = { provider: "acme", id: "vendor/model-alpha", name: "Model Alpha" };
+  const modelB = { provider: "acme", id: "vendor/model-beta", name: "Model Beta" };
+
+  let state = reduceHostState(initialSessionState, {
+    type: "init",
+    state: { sessionId: "s1", model: modelA, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 1, pendingMessageCount: 0 },
+    messages: [{ role: "user", content: "hello", timestamp: 1 }],
+    models: [modelA, modelB],
+    thinkingLevels: ["high"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    skills: [],
+  });
+
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: { type: "message_start", message: { role: "assistant", provider: modelA.provider, model: modelA.id, content: [], timestamp: 2 } },
+  });
+  state = reduceHostState(state, {
+    type: "state_update",
+    state: { sessionId: "s1", model: modelB, thinkingLevel: "high", isStreaming: true, isCompacting: false, messageCount: 1, pendingMessageCount: 0 },
+  });
+  // Not inserted ahead of the currently streaming assistant message.
+  expect(state.messages.map((m) => m.role)).toEqual(["user"]);
+  expect(state.pendingModelChange?.modelId).toBe(modelB.id);
+
+  // When the streaming message finishes on model A, the divider appears right after it.
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: {
+      type: "message_end",
+      message: { role: "assistant", provider: modelA.provider, model: modelA.id, content: [{ type: "text", text: "from A" }], stopReason: "stop", timestamp: 2 },
+    },
+  });
+  expect(state.pendingModelChange).toBeNull();
+  expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "modelChange"]);
+  expect(state.messages[2]).toMatchObject({ role: "modelChange", modelId: modelB.id, modelName: "Model Beta" });
+});
+
+test("out-of-band model switch on message_end inserts divider once without duplicating on late state_update", () => {
+  const modelA = { provider: "acme", id: "vendor/model-alpha", name: "Model Alpha" };
+  const modelB = { provider: "acme", id: "vendor/model-beta", name: "Model Beta" };
+
+  let state = reduceHostState(initialSessionState, {
+    type: "init",
+    state: { sessionId: "s1", model: modelA, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
+    messages: [
+      { role: "user", content: "q1", timestamp: 1 },
+      { role: "assistant", provider: modelA.provider, model: modelA.id, content: [{ type: "text", text: "a1" }], timestamp: 2 },
+      { role: "user", content: "q2", timestamp: 3 },
+    ],
+    models: [modelA, modelB],
+    thinkingLevels: ["high"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    skills: [],
+  });
+
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: {
+      type: "message_end",
+      message: { role: "assistant", provider: modelB.provider, model: modelB.id, content: [{ type: "text", text: "a2" }], stopReason: "stop", timestamp: 4 },
+    },
+  });
+  expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "modelChange", "assistant"]);
+  expect(state.messages[3]).toMatchObject({ role: "modelChange", modelId: modelB.id, modelName: "Model Beta" });
+
+  // Late state_update syncing currentModel to model B must not append a duplicate divider.
+  state = reduceHostState(state, {
+    type: "state_update",
+    state: { sessionId: "s1", model: modelB, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 4, pendingMessageCount: 0 },
+  });
+  expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "modelChange", "assistant"]);
+});
+
+test("normalizeModelChangeMessages and formatModelDisplayName handle initial changes, mid-stream ordering, and name fallbacks", () => {
+  const models = [
+    { provider: "acme", id: "vendor/model-alpha", name: "Model Alpha" },
+    { provider: "acme", id: "vendor/model-beta", name: "Model Beta" },
+  ];
+  expect(formatModelDisplayName({ provider: "acme", modelId: "vendor/model-beta" }, models)).toBe("Model Beta");
+  expect(formatModelDisplayName({ provider: "acme", modelId: "vendor/removed/old-model-v1" }, models)).toBe("old-model-v1");
+
+  const normalized = normalizeModelChangeMessages(
+    [
+      { role: "modelChange", provider: "acme", modelId: "vendor/model-alpha", timestamp: 1 },
+      { role: "user", content: "hi", timestamp: 2 },
+      // Mid-stream switch recorded right before the previous model's assistant message landed.
+      { role: "modelChange", provider: "acme", modelId: "vendor/model-beta", timestamp: 3 },
+      { role: "assistant", provider: "acme", model: "vendor/model-alpha", content: [{ type: "text", text: "still alpha" }], timestamp: 4 },
+      { role: "user", content: "next", timestamp: 5 },
+      { role: "assistant", provider: "acme", model: "vendor/model-beta", content: [{ type: "text", text: "now beta" }], timestamp: 6 },
+    ],
+    { models },
+  );
+
+  expect(normalized.map((m) => m.role)).toEqual(["user", "assistant", "modelChange", "user", "assistant"]);
+  expect(normalized[2]).toMatchObject({ role: "modelChange", modelId: "vendor/model-beta", modelName: "Model Beta" });
 });

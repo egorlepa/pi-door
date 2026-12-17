@@ -8,7 +8,7 @@ import type {
 import { parseUserMessage } from "../shared/attached-files";
 import { initialSessionState, reduceHostMessage } from "../shared/session-state";
 import { parseMcpStatusMessage } from "./mcp-status";
-import { filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
+import { enrichSessionMessagesWithModelChanges, filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
 import { collectRestoredDraft, planClearedQueue, queueCandidates, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RpcQueue } from "./queue";
 import { PiRpcClient, resolvePiBinary } from "./rpc-client";
 
@@ -62,6 +62,7 @@ export class WebSession {
   private idleSince?: number;
   private view = initialSessionState;
   private rpcState?: RpcSessionState;
+  private availableModels: PiModel[] = [];
   private skills: SkillItem[] = [];
   private exit?: Extract<ServerEvent, { type: "process_exit" }>;
   private mcpAvailable = false;
@@ -362,6 +363,7 @@ export class WebSession {
       readEnabledModelPatterns(),
     ]);
     this.rpcState = { ...state, model: state.model && publicModel(state.model) };
+    this.availableModels = available.models.map(publicModel);
     this.title = state.sessionName || this.title || this.titleFrom(history.messages);
     this.skills = [
       ...commands.commands.filter((cmd) => cmd.source === "skill" && cmd.name.startsWith("skill:"))
@@ -369,9 +371,17 @@ export class WebSession {
       { name: "reload", command: "reload", description: "Reload configs, extensions, skills, and MCP servers" },
     ];
     this.mcpAvailable = commands.commands.some((cmd) => cmd.source === "extension" && cmd.name === "mcp" && cmd.sourceInfo?.path === "builtin:mcp");
+    const sanitizedMessages = history.messages
+      .filter((message) => message.role !== "system")
+      .map((message) => this.sanitizeMessage(message));
+    const enrichedMessages = await enrichSessionMessagesWithModelChanges(
+      this.rpcState.sessionFile ?? this.record.sessionFile,
+      sanitizedMessages,
+      { models: this.availableModels, currentModel: this.rpcState.model },
+    );
     this.view = reduceHostMessage(this.view, {
       ...this.snapshot(),
-      messages: history.messages.filter((message) => message.role !== "system").map((message) => this.sanitizeMessage(message)),
+      messages: enrichedMessages,
       models: filterModelsByPatterns(available.models, enabledModels, state.model).map(publicModel),
       thinkingLevels: thinking.levels,
     });
@@ -509,6 +519,14 @@ export class WebSession {
       if (message?.role === "assistant") {
         refreshStats = true;
         this.lastAssistantFailed = message.stopReason === "error";
+        if (
+          message.model
+          && this.rpcState?.model
+          && (message.model !== this.rpcState.model.id
+            || (message.provider && message.provider !== this.rpcState.model.provider))
+        ) {
+          void this.refreshState();
+        }
       }
       if (!this.title && message?.role === "user") {
         const nextTitle = this.titleFrom([message]);
@@ -895,10 +913,15 @@ export class WebSession {
           this.messagesSyncDirty = false;
           const history = await this.rpc.request<{ messages: AgentMessage[] }>({ type: "get_messages" });
           if (!this.stopped && Array.isArray(history?.messages)) {
-            const messages = history.messages
+            const sanitized = history.messages
               .filter((message) => message.role !== "system")
               .map((message) => this.sanitizeMessage(message));
-            this.emit({ type: "messages_replaced", messages });
+            const messages = await enrichSessionMessagesWithModelChanges(
+              this.rpcState?.sessionFile ?? this.record.sessionFile,
+              sanitized,
+              { models: this.availableModels.length > 0 ? this.availableModels : this.view.models, currentModel: this.rpcState?.model },
+            );
+            if (!this.stopped) this.emit({ type: "messages_replaced", messages });
           }
         } while (this.messagesSyncDirty && !this.stopped);
       } catch {

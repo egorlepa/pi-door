@@ -109,6 +109,16 @@ export interface CustomAgentMessage {
   timestamp: number;
 }
 
+export interface ModelChangeAgentMessage {
+  role: "modelChange";
+  provider?: string;
+  modelId: string;
+  modelName?: string;
+  previousProvider?: string;
+  previousModelId?: string;
+  timestamp: number;
+}
+
 export interface SystemAgentMessage {
   role: "system";
   content: string | TextContent[];
@@ -123,7 +133,8 @@ export type AgentMessage =
   | BashExecutionAgentMessage
   | CompactionSummaryAgentMessage
   | BranchSummaryAgentMessage
-  | CustomAgentMessage;
+  | CustomAgentMessage
+  | ModelChangeAgentMessage;
 
 export interface AgentListPeer {
   ref: string;
