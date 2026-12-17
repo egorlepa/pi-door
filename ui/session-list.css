@@ -147,7 +147,6 @@
 
 .session-archive-fold {
   margin-top: 4px;
-  border-top: 1px solid var(--pi-border);
 }
 
 .session-archive-summary {
@@ -155,13 +154,23 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 12px 6px;
+  padding: 6px 16px 6px 13px;
   font-size: 0.84em;
   font-weight: 500;
   color: var(--pi-fg-muted);
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
+}
+
+.session-archive-summary::after {
+  content: "";
+  flex: 1;
+  min-width: 12px;
+  height: 0;
+  margin-inline-start: 4px;
+  border-top: 1px solid var(--pi-border);
+  border-top-color: color-mix(in oklab, var(--pi-fg-muted) 22%, transparent);
 }
 
 .session-archive-summary::-webkit-details-marker {
@@ -177,13 +186,24 @@
   rotate: 0deg;
 }
 
-.session-archive-summary:hover {
+.session-archive-summary:hover,
+.session-archive-summary:focus-visible {
   color: var(--pi-fg, inherit);
+}
+
+.session-archive-summary:hover::after {
+  border-top-color: color-mix(in oklab, var(--pi-fg-muted) 36%, transparent);
 }
 
 .session-archive-count {
   font-size: 0.9em;
   opacity: 0.75;
+}
+
+@media (prefers-contrast: more) {
+  .session-archive-summary::after {
+    border-top-color: var(--pi-border);
+  }
 }
 
 .session-archive-fold::details-content {
