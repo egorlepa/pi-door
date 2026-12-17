@@ -182,10 +182,15 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
       expect(await browser.evaluate<string>('getComputedStyle(document.querySelector("textarea.prompt-input")).outlineStyle')).toBe("none");
     }
     const created = browser
-      ? (await (await fetch(new URL("api/sessions", url))).json()).sessions.find((item: { id: string }) => item.id !== legacyId && item.id !== nativeId)
+      ? {
+        id: await browser.evaluate<string>('location.pathname.split("/")[2]'),
+        cwd: new URL(await browser.evaluate<string>('document.getElementById("back-to-sessions").href')).searchParams.get("folder")!,
+      }
       : await (await post(url, "api/sessions", { cwd: alias })).json();
     const { id, cwd } = created;
     expect(cwd).toBe(workspace);
+    const beforeFirstMessage = await (await fetch(new URL("api/sessions", url))).json();
+    expect(beforeFirstMessage.sessions.some((item: { id: string }) => item.id === id)).toBe(false);
     expect(await stat(join(workspace, "extension-ran")).catch(() => undefined)).toBeUndefined();
     const initial = await connect(url, id);
     const init = await initial.until((message) => message.type === "init");

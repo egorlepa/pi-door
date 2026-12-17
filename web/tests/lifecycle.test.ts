@@ -411,3 +411,81 @@ test("/archive command archives cleanly and session_archive refuses active backg
     await rm(temp, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("empty sessions stay hidden from catalog until first message and evict quickly when abandoned", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-life-empty-"));
+  const config = join(temp, "agent");
+  const project = join(temp, "project");
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = scriptedModelServer([{ text: "First reply." }]);
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let streamA: Awaited<ReturnType<typeof connect>> | undefined;
+  let streamB: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    await mkdir(project, { recursive: true });
+    await setupAgentDir(config, model.server.url, false);
+    process.env.PI_CODING_AGENT_DIR = config;
+
+    // Even with normal idle eviction disabled (idleTimeoutMs: 0), abandoned empty sessions must still evict quickly.
+    app = await startWeb({ stateDir: join(temp, "state"), port: 0, idleTimeoutMs: 0, emptyIdleTimeoutMs: 250 });
+
+    const createdA = (await (await post(app.url, "api/sessions", { cwd: project })).json()) as SessionSummary;
+    const listAfterCreate = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
+    expect(listAfterCreate.sessions.some((s) => s.id === createdA.id)).toBe(false);
+
+    // Connecting keeps the empty session alive past emptyIdleTimeoutMs; /reload keeps it hidden from catalog.
+    streamA = await connect(app.url, createdA.id);
+    await streamA.until((m) => m.type === "init");
+    await Bun.sleep(350);
+    const reloadRes = await post(app.url, `api/sessions/${createdA.id}/action`, {
+      type: "send",
+      message: "/reload",
+      clientId: "empty-reload-1",
+    });
+    expect(reloadRes.status).toBe(200);
+    await streamA.until((m) => m.type === "ui_notice" && m.message === "Session reloaded.");
+    const listAfterReload = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
+    expect(listAfterReload.sessions.some((s) => s.id === createdA.id)).toBe(false);
+
+    // Reconnecting within emptyIdleTimeoutMs keeps the empty session alive.
+    await streamA.close();
+    streamA = undefined;
+    await Bun.sleep(80);
+    streamA = await connect(app.url, createdA.id);
+    await streamA.until((m) => m.type === "init");
+
+    // Closing the last subscriber evicts the abandoned empty session after emptyIdleTimeoutMs.
+    await streamA.close();
+    streamA = undefined;
+    await Bun.sleep(400);
+    const probe = await fetch(new URL(`api/sessions/${createdA.id}/events`, app.url));
+    expect(probe.status).toBe(404);
+
+    // Sending the first message promotes a new empty session into the active catalog.
+    const createdB = (await (await post(app.url, "api/sessions", { cwd: project })).json()) as SessionSummary;
+    streamB = await connect(app.url, createdB.id);
+    await streamB.until((m) => m.type === "init");
+    const listBeforeSend = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
+    expect(listBeforeSend.sessions.some((s) => s.id === createdB.id)).toBe(false);
+
+    expect((await post(app.url, `api/sessions/${createdB.id}/action`, {
+      type: "send",
+      message: "Hello active session",
+      clientId: "promote-1",
+    })).status).toBe(200);
+    await streamB.until((m) => m.type === "rpc_event" && m.event.type === "agent_settled");
+
+    const listAfterSend = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
+    const promoted = listAfterSend.sessions.find((s) => s.id === createdB.id);
+    expect(promoted?.lifecycle).toBe("active");
+    expect(promoted?.status).toBe("idle");
+  } finally {
+    await streamA?.close();
+    await streamB?.close();
+    await app?.close();
+    model.server.stop(true);
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 30_000);

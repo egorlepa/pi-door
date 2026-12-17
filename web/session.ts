@@ -60,6 +60,7 @@ export class WebSession {
   private readonly sendRequests = new Map<string, Promise<ServerEvent>>();
   private inFlightActions = 0;
   private idleSince?: number;
+  private hasActivity: boolean;
   private view = initialSessionState;
   private rpcState?: RpcSessionState;
   private availableModels: PiModel[] = [];
@@ -97,7 +98,9 @@ export class WebSession {
     private readonly onCatalogChange = () => {},
     private readonly onNotify?: (notification: SessionNotification) => void,
     private readonly onArchived?: (session: WebSession) => void,
+    private readonly onIdleChange?: (session: WebSession, idle: boolean) => void,
   ) {
+    this.hasActivity = Boolean(record.sessionFile);
     this.imageUrlPrefix = `/api/sessions/${encodeURIComponent(record.id)}/images/`;
     this.updatedAt = record.updatedAt ?? record.createdAt;
     // Resolve executable and PATH entries before switching to the selected project folder.
@@ -358,8 +361,21 @@ export class WebSession {
       && !this.view.subagents.some((agent) => agent.status === "starting" || agent.status === "running");
   }
 
+  get isEmpty(): boolean {
+    return !this.hasActivity
+      && !this.view.isStreaming
+      && !this.isCompactionPending
+      && this.view.messages.length === 0
+      && this.queue.length === 0
+      && this.activeTools.size === 0;
+  }
+
   private get canEvict(): boolean {
     return this.subscribers.size === 0 && this.inFlightActions === 0 && this.isIdle;
+  }
+
+  get isIdleEvictable(): boolean {
+    return this.canEvict;
   }
 
   get canReload(): boolean {
@@ -367,8 +383,11 @@ export class WebSession {
   }
 
   private syncIdleState(now = Date.now()): void {
+    const wasIdle = this.idleSince !== undefined;
     if (this.canEvict) this.idleSince ??= now;
     else this.idleSince = undefined;
+    const isIdle = this.idleSince !== undefined;
+    if (wasIdle !== isIdle) this.onIdleChange?.(this, isIdle);
   }
 
   idleDurationMs(now = Date.now()): number {
@@ -416,6 +435,7 @@ export class WebSession {
       sanitizedMessages,
       { models: this.availableModels, currentModel: this.rpcState.model },
     );
+    if (enrichedMessages.length > 0) this.hasActivity = true;
     this.view = reduceHostMessage(this.view, {
       ...this.snapshot(),
       messages: enrichedMessages,
@@ -556,6 +576,10 @@ export class WebSession {
       const previous = this.activeTools.get(event.toolCallId);
       this.activeTools.set(event.toolCallId, { ...event, args: previous?.args ?? event.args });
     }
+    const wasEmpty = this.isEmpty;
+    if (type === "agent_start" || type === "turn_start" || type === "message_start" || type === "message_end") {
+      this.hasActivity = true;
+    }
     let refreshStats = type === "agent_settled" || type === "compaction_end";
     if (type === "agent_start") this.lastAssistantFailed = false;
     if (type === "message_end") {
@@ -597,7 +621,7 @@ export class WebSession {
       }
     }
     if (refreshStats) void this.refreshStats();
-    if (type === "agent_start" || type === "agent_settled" || type === "compaction_start" || type === "compaction_end") this.catalogChanged();
+    if ((wasEmpty && !this.isEmpty) || type === "agent_start" || type === "agent_settled" || type === "compaction_start" || type === "compaction_end") this.catalogChanged();
     if (type === "compaction_end") {
       this.compactionEndCount++;
       this.compactToken = undefined;

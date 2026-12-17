@@ -19,6 +19,7 @@ interface Options {
   lanHost?: string;
   allowedHosts?: string[];
   idleTimeoutMs?: number;
+  emptyIdleTimeoutMs?: number;
   scavengeIntervalMs?: number;
   heartbeatIntervalMs?: number;
   tlsCert?: string;
@@ -50,6 +51,7 @@ const STATIC_ASSETS = new Map<string, { file: ReturnType<typeof Bun.file>; heade
   ["/icons/badge-96.png", { file: Bun.file(new URL("./icons/badge-96.png", import.meta.url)), headers: { "Content-Type": "image/png" } }],
 ]);
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_EMPTY_IDLE_TIMEOUT_MS = 15_000;
 const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;
 const LAN_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 32_000];
 function acceptsGzip(request: Request): boolean {
@@ -193,9 +195,11 @@ export async function startWeb(options: Options) {
     ? { cert: await Bun.file(tlsCertPath).text(), key: await Bun.file(tlsKeyPath).text() }
     : undefined;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const emptyIdleTimeoutMs = options.emptyIdleTimeoutMs ?? DEFAULT_EMPTY_IDLE_TIMEOUT_MS;
   const scavengeIntervalMs = options.scavengeIntervalMs ?? DEFAULT_SCAVENGE_INTERVAL_MS;
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
   if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) throw new Error("Invalid idleTimeoutMs.");
+  if (!Number.isFinite(emptyIdleTimeoutMs) || emptyIdleTimeoutMs < 0) throw new Error("Invalid emptyIdleTimeoutMs.");
   if (!Number.isFinite(scavengeIntervalMs) || scavengeIntervalMs <= 0) throw new Error("Invalid scavengeIntervalMs.");
   if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) throw new Error("Invalid heartbeatIntervalMs.");
   const pushService = new PushService({
@@ -216,6 +220,7 @@ export async function startWeb(options: Options) {
   const sessions = new Map<string, WebSession>();
   const starting = new Map<string, StartingWorker>();
   const evicting = new Map<string, Promise<void>>();
+  const emptyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const sessionSubscribers = new Map<string, Map<(message: ServerEvent) => void, SubscribeOptions>>();
   const reloadRequests = new Map<string, Promise<ServerEvent>>();
   const listeners = new Set<() => void>();
@@ -245,6 +250,40 @@ export async function startWeb(options: Options) {
     ),
   );
 
+  const clearEmptyTimer = (id: string) => {
+    const timer = emptyTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      emptyTimers.delete(id);
+    }
+  };
+  let evictSession: (id: string, session: WebSession) => void;
+  const scheduleEmptyTimer = (id: string, session: WebSession, delayMs: number) => {
+    clearEmptyTimer(id);
+    if (closing || emptyIdleTimeoutMs <= 0 || !session.isEmpty || !session.isIdleEvictable) return;
+    const timer = setTimeout(() => {
+      emptyTimers.delete(id);
+      if (closing || starting.has(id) || evicting.has(id) || sessions.get(id) !== session) return;
+      if (!session.isEmpty || !session.isIdleEvictable) return;
+      const remaining = emptyIdleTimeoutMs - session.idleDurationMs();
+      if (remaining > 0) {
+        scheduleEmptyTimer(id, session, remaining);
+        return;
+      }
+      evictSession(id, session);
+    }, Math.max(1, delayMs));
+    emptyTimers.set(id, timer);
+  };
+  const syncEmptyTimer = (session: WebSession, idle: boolean) => {
+    const id = session.record.id;
+    if (!idle || !session.isEmpty) {
+      clearEmptyTimer(id);
+      return;
+    }
+    if (sessions.get(id) !== session) return;
+    scheduleEmptyTimer(id, session, Math.max(0, emptyIdleTimeoutMs - session.idleDurationMs()));
+  };
+
   const spawnWorker = (
     record: SessionRecord,
     previous?: WebSession,
@@ -257,36 +296,47 @@ export async function startWeb(options: Options) {
           const closingPrevious = evicting.get(record.id);
           if (closingPrevious) await closingPrevious;
           if (previous) {
+            clearEmptyTimer(record.id);
             previous.detachSubscribers();
             if (sessions.get(record.id) === previous) sessions.delete(record.id);
             await previous.close();
           }
           const cwd = await canonicalDirectory(record.cwd);
           const sessionFile = record.sessionFile;
-          const canResume = sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile();
-          const sessionArgs = canResume ? ["--session", sessionFile] : ["--session-id", record.id];
+          const canResume = Boolean(sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile());
+          const sessionArgs = canResume ? ["--session", sessionFile!] : ["--session-id", record.id];
           ensureOpen();
           const onSessionArchived = (archivedSession: WebSession) => {
+            clearEmptyTimer(archivedSession.record.id);
             if (sessions.get(archivedSession.record.id) === archivedSession) {
               archivedSession.detachSubscribers();
               sessions.delete(archivedSession.record.id);
             }
             catalogChanged();
           };
-          const session = new WebSession({ ...record, cwd }, sessionArgs, options.piPath, catalogChanged, notifySession, onSessionArchived);
+          const session = new WebSession(
+            { ...record, cwd, sessionFile: canResume ? sessionFile : undefined },
+            sessionArgs,
+            options.piPath,
+            catalogChanged,
+            notifySession,
+            onSessionArchived,
+            syncEmptyTimer,
+          );
           let stopped: Promise<void> | undefined;
           worker.stop = () => stopped ??= session.close();
           await session.ready;
           ensureOpen();
           sessions.set(record.id, session);
           onReady?.(session);
+          syncEmptyTimer(session, session.isIdleEvictable);
           return session;
         } catch (error) {
           await worker.stop?.();
           throw error;
         } finally {
           starting.delete(record.id);
-          catalogChanged();
+          if (sessions.get(record.id)?.isEmpty !== true) catalogChanged();
         }
       }),
     };
@@ -358,6 +408,7 @@ export async function startWeb(options: Options) {
         return { conflict: true, error: "Session has active work running." };
       }
       const summary = live.summary();
+      clearEmptyTimer(id);
       live.markArchivedByServer(normalizedReason);
       live.detachSubscribers();
       sessions.delete(id);
@@ -474,7 +525,10 @@ export async function startWeb(options: Options) {
   let listing: Promise<SessionSummary[]> | undefined;
   const listSessions = (): Promise<SessionSummary[]> => listing ??= (async () => {
     const saved = await listSavedSessions(prototypeDirectory);
-    for (const [id, session] of sessions) saved.set(id, session.summary());
+    for (const [id, session] of sessions) {
+      if (session.isEmpty && !saved.has(id)) continue;
+      saved.set(id, session.summary());
+    }
     return [...saved.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   })().finally(() => { listing = undefined; });
 
@@ -753,19 +807,21 @@ export async function startWeb(options: Options) {
       }
     }
   }
-  const evictSession = (id: string, session: WebSession): void => {
+  evictSession = (id: string, session: WebSession): void => {
     if (closing || starting.has(id) || sessions.get(id) !== session) return;
+    clearEmptyTimer(id);
     const summary = session.summary();
     const wasActive = session.currentLifecycle === "active";
+    const wasEmpty = session.isEmpty;
     sessions.delete(id);
-    catalogChanged();
+    if (!wasEmpty) catalogChanged();
     const cleanup = session.close().catch(() => {}).then(async () => {
       if (wasActive && summary.sessionFile && (await stat(summary.sessionFile).catch(() => undefined))?.isFile()) {
         await appendSessionLifecycle(summary.sessionFile, { state: "active", by: "system" }).catch(() => {});
       }
     }).finally(() => {
       if (evicting.get(id) === cleanup) evicting.delete(id);
-      catalogChanged();
+      if (!wasEmpty) catalogChanged();
     });
     evicting.set(id, cleanup);
   };
@@ -786,6 +842,8 @@ export async function startWeb(options: Options) {
       return closing ??= Promise.resolve().then(async () => {
         clearTimeout(lanRetry);
         clearInterval(scavenger);
+        for (const timer of emptyTimers.values()) clearTimeout(timer);
+        emptyTimers.clear();
         for (const dispose of streams) dispose();
         await Promise.all([
           server.stop(true),
