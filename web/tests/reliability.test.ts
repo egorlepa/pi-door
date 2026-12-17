@@ -855,6 +855,7 @@ test("SSE gzip, image externalization, thinkingSignature stripping, inlineImages
         message: { role: "assistant", timestamp: 1006, stopReason: "stop", content: [{ type: "text", text: "OLD_REPLY_TWO " + "d".repeat(500) }] },
       }),
       JSON.stringify({ type: "session_info", id: "e7", parentId: "e6", timestamp: "2026-12-04T12:00:07.000Z", name: "Optimized Session Title" }),
+      JSON.stringify({ type: "custom", customType: "pi-door:lifecycle", data: { state: "active", by: "system", at: 1007 }, id: "e8", parentId: "e7", timestamp: "2026-12-04T12:00:08.000Z" }),
     ];
     await writeFile(sessionFile, lines.join("\n") + "\n");
 

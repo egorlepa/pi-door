@@ -1,9 +1,12 @@
+import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentMessage, CompactionPointAgentMessage, ModelChangeAgentMessage, PiModel } from "../shared/protocol";
+import type { AgentMessage, CompactionPointAgentMessage, ModelChangeAgentMessage, PiModel, RpcSessionState, SessionLifecycle } from "../shared/protocol";
 import { isVisibleTranscriptMessage, normalizeModelChangeMessages, type ModelRef } from "../shared/session-state";
+
+export const LIFECYCLE_ENTRY_TYPE = "pi-door:lifecycle";
 
 export interface SessionInfo {
   id: string;
@@ -11,6 +14,8 @@ export interface SessionInfo {
   title: string;
   mtimeMs: number;
   timestamp?: string;
+  lifecycle: SessionLifecycle;
+  archiveReason?: string;
 }
 
 export function getAgentDir(): string {
@@ -95,13 +100,23 @@ async function readSessionMeta(filePath: string, mtimeMs: number): Promise<Sessi
 
   let sessionName: string | undefined;
   let firstUserText: string | undefined;
+  let lifecycle: SessionLifecycle = "archived";
+  let archiveReason: string | undefined;
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i];
     if (!line.trim()) continue;
-    if (firstUserText && !line.includes("\"session_info\"")) continue;
+    if (firstUserText && !line.includes("\"session_info\"") && !line.includes(LIFECYCLE_ENTRY_TYPE)) continue;
     const entry = parseEntry(line);
     if (entry?.type === "session_info") {
       if (typeof entry.name === "string" && entry.name.trim()) sessionName = entry.name.trim();
+    } else if (entry?.type === "custom" && entry.customType === LIFECYCLE_ENTRY_TYPE) {
+      const data = entry.data as { state?: unknown; reason?: unknown } | undefined;
+      if (data?.state === "active" || data?.state === "archived") {
+        lifecycle = data.state;
+        archiveReason = data.state === "archived" && typeof data.reason === "string" && data.reason.trim()
+          ? data.reason.trim()
+          : undefined;
+      }
     } else if (!firstUserText && entry?.type === "message") {
       const msg = entry.message as Record<string, unknown> | undefined;
       if (msg?.role === "user") firstUserText = extractText(msg.content).trim();
@@ -116,6 +131,8 @@ async function readSessionMeta(filePath: string, mtimeMs: number): Promise<Sessi
       title: shortenTitle(sessionName || firstUserText || "Untitled session"),
       mtimeMs,
       timestamp: typeof header.timestamp === "string" ? header.timestamp : undefined,
+      lifecycle,
+      ...(archiveReason ? { archiveReason } : {}),
     },
   };
 }
@@ -393,4 +410,343 @@ export async function enrichSessionMessages(
     ...options,
     initialModel: modelFromEntries(omittedPrefix),
   });
+}
+
+export interface ArchivedSessionSnapshot {
+  state: RpcSessionState;
+  messages: AgentMessage[];
+  title: string;
+  lifecycle: SessionLifecycle;
+  archiveReason?: string;
+}
+
+export async function readArchivedSessionSnapshot(
+  sessionFile: string | undefined,
+  fallback: { id: string; title: string; archiveReason?: string },
+): Promise<ArchivedSessionSnapshot> {
+  const emptyState: RpcSessionState = {
+    thinkingLevel: "",
+    isStreaming: false,
+    isCompacting: false,
+    sessionFile,
+    sessionId: fallback.id,
+    sessionName: fallback.title,
+    messageCount: 0,
+    pendingMessageCount: 0,
+  };
+  if (!sessionFile) {
+    return {
+      state: emptyState,
+      messages: [],
+      title: fallback.title,
+      lifecycle: "archived",
+      ...(fallback.archiveReason ? { archiveReason: fallback.archiveReason } : {}),
+    };
+  }
+
+  let raw: string;
+  try {
+    raw = await fs.readFile(sessionFile, "utf8");
+  } catch {
+    return {
+      state: emptyState,
+      messages: [],
+      title: fallback.title,
+      lifecycle: "archived",
+      ...(fallback.archiveReason ? { archiveReason: fallback.archiveReason } : {}),
+    };
+  }
+
+  const entries: Record<string, unknown>[] = [];
+  const byId = new Map<string, Record<string, unknown>>();
+  let sessionName: string | undefined;
+  let firstUserText: string | undefined;
+  let lifecycle: SessionLifecycle = "archived";
+  let archiveReason: string | undefined = fallback.archiveReason;
+
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    const entry = parseEntry(line);
+    if (!entry) continue;
+    if (entry.type === "session") continue;
+    if (entry.type === "session_info" && typeof entry.name === "string" && entry.name.trim()) {
+      sessionName = entry.name.trim();
+    } else if (entry.type === "custom" && entry.customType === LIFECYCLE_ENTRY_TYPE) {
+      const data = entry.data as { state?: unknown; reason?: unknown } | undefined;
+      if (data?.state === "active" || data?.state === "archived") {
+        lifecycle = data.state;
+        archiveReason = data.state === "archived" && typeof data.reason === "string" && data.reason.trim()
+          ? data.reason.trim()
+          : undefined;
+      }
+    } else if (!firstUserText && entry.type === "message") {
+      const msg = entry.message as Record<string, unknown> | undefined;
+      if (msg?.role === "user") firstUserText = extractText(msg.content).trim();
+    }
+    if (typeof entry.id === "string" && entry.id) {
+      entries.push(entry);
+      byId.set(entry.id, entry);
+    }
+  }
+
+  const title = shortenTitle(sessionName || firstUserText || fallback.title || "Untitled session");
+  if (entries.length === 0) {
+    return {
+      state: { ...emptyState, sessionName: title },
+      messages: [],
+      title,
+      lifecycle,
+      ...(archiveReason ? { archiveReason } : {}),
+    };
+  }
+
+  const pathEntries: Record<string, unknown>[] = [];
+  const visited = new Set<string>();
+  let current: Record<string, unknown> | undefined = entries[entries.length - 1];
+  while (current) {
+    const id = current.id as string;
+    if (visited.has(id)) break;
+    visited.add(id);
+    pathEntries.push(current);
+    const parentId: string | undefined = typeof current.parentId === "string" ? current.parentId : undefined;
+    current = parentId ? byId.get(parentId) : undefined;
+  }
+  pathEntries.reverse();
+
+  let thinkingLevel = "";
+  for (const entry of pathEntries) {
+    if (entry.type === "thinking_level_change" && typeof entry.thinkingLevel === "string") {
+      thinkingLevel = entry.thinkingLevel;
+    }
+  }
+
+  let compactionIdx = -1;
+  for (let i = 0; i < pathEntries.length; i++) {
+    if (pathEntries[i].type === "compaction") compactionIdx = i;
+  }
+
+  let omittedPrefix: Record<string, unknown>[];
+  let contextEntries: Record<string, unknown>[];
+  let compactionBoundaryInContext = -1;
+  let compactionPoint: CompactionPointAgentMessage | undefined;
+  if (compactionIdx < 0) {
+    omittedPrefix = [];
+    contextEntries = pathEntries;
+  } else {
+    const compaction = pathEntries[compactionIdx];
+    const firstKeptId = typeof compaction.firstKeptEntryId === "string" ? compaction.firstKeptEntryId : undefined;
+    const firstKeptIdx = firstKeptId
+      ? pathEntries.findIndex((entry, idx) => idx < compactionIdx && entry.id === firstKeptId)
+      : -1;
+    omittedPrefix = firstKeptIdx >= 0 ? pathEntries.slice(0, firstKeptIdx) : pathEntries.slice(0, compactionIdx);
+    contextEntries = [compaction];
+    if (firstKeptIdx >= 0) {
+      for (let i = firstKeptIdx; i < compactionIdx; i++) {
+        const entry = pathEntries[i];
+        const msg = entry.type === "message" ? (entry.message as { role?: unknown } | undefined) : undefined;
+        if (msg?.role === "system") continue;
+        contextEntries.push(entry);
+      }
+    }
+    compactionBoundaryInContext = contextEntries.length;
+    compactionPoint = {
+      role: "compactionPoint",
+      tokensBefore: typeof compaction.tokensBefore === "number" ? compaction.tokensBefore : 0,
+      timestamp: entryTimestampMs(compaction.timestamp),
+    };
+    for (let i = compactionIdx + 1; i < pathEntries.length; i++) {
+      contextEntries.push(pathEntries[i]);
+    }
+  }
+
+  const edits = new Map<string, Record<string, unknown>>();
+  for (const entry of pathEntries) {
+    if (entry.type === "context_edit" && typeof entry.targetId === "string") {
+      edits.set(entry.targetId, entry);
+    }
+  }
+
+  const rawMessages: AgentMessage[] = [];
+  const pendingMarkers = new Map<number, (ModelChangeAgentMessage | CompactionPointAgentMessage)[]>();
+  let compactionPointSlot = -1;
+  const pushMarker = (slot: number, marker: ModelChangeAgentMessage | CompactionPointAgentMessage) => {
+    const list = pendingMarkers.get(slot) ?? [];
+    list.push(marker);
+    pendingMarkers.set(slot, list);
+  };
+
+  for (let i = 0; i < contextEntries.length; i++) {
+    if (i === compactionBoundaryInContext && compactionPoint) {
+      compactionPointSlot = rawMessages.length;
+      pushMarker(compactionPointSlot, compactionPoint);
+    }
+    const entry = contextEntries[i];
+    if (entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId) {
+      pushMarker(rawMessages.length, {
+        role: "modelChange",
+        ...(typeof entry.provider === "string" && entry.provider ? { provider: entry.provider } : {}),
+        modelId: entry.modelId,
+        timestamp: entryTimestampMs(entry.timestamp),
+      });
+      continue;
+    }
+
+    const edit = edits.get(entry.id as string);
+    if (edit && edit.replacement === null) continue;
+    const replacement = edit && edit.replacement && typeof edit.replacement === "object"
+      ? (edit.replacement as Record<string, unknown>)
+      : undefined;
+
+    if (entry.type === "message") {
+      const msg = entry.message as Record<string, unknown> | undefined;
+      if (typeof msg?.role === "string" && msg.role !== "system") {
+        const merged = replacement ? { ...msg, ...replacement } : msg;
+        const content = merged.role === "assistant" && Array.isArray(merged.content)
+          ? merged.content.map((block) => {
+              if (block && typeof block === "object" && (block as { type?: unknown }).type === "thinking" && "thinkingSignature" in block) {
+                const { thinkingSignature: _, ...rest } = block as Record<string, unknown>;
+                return rest;
+              }
+              return block;
+            })
+          : merged.content;
+        rawMessages.push({
+          ...merged,
+          content,
+          timestamp: entryTimestampMs(merged.timestamp ?? entry.timestamp),
+        } as unknown as AgentMessage);
+      }
+    } else if (entry.type === "custom_message") {
+      const content = replacement && "content" in replacement ? replacement.content : entry.content;
+      rawMessages.push({
+        role: "custom",
+        customType: typeof entry.customType === "string" ? entry.customType : "custom",
+        content: (typeof content === "string" || Array.isArray(content) ? content : "") as AgentMessage extends { role: "custom"; content: infer C } ? C : never,
+        ...(entry.details && typeof entry.details === "object" ? { details: entry.details as Record<string, unknown> } : {}),
+        ...(typeof entry.display === "boolean" ? { display: entry.display } : {}),
+        timestamp: entryTimestampMs(entry.timestamp),
+      });
+    } else if (entry.type === "branch_summary" && typeof entry.summary === "string" && entry.summary) {
+      rawMessages.push({
+        role: "branchSummary",
+        summary: entry.summary,
+        timestamp: entryTimestampMs(entry.timestamp),
+      });
+    } else if (entry.type === "compaction" && i === 0) {
+      rawMessages.push({
+        role: "compactionSummary",
+        summary: typeof entry.summary === "string" ? entry.summary : "",
+        tokensBefore: typeof entry.tokensBefore === "number" ? entry.tokensBefore : 0,
+        timestamp: entryTimestampMs(entry.timestamp),
+      });
+    }
+  }
+  if (compactionBoundaryInContext === contextEntries.length && compactionPoint) {
+    compactionPointSlot = rawMessages.length;
+    pushMarker(compactionPointSlot, compactionPoint);
+  }
+
+  const includeCompactionPoint = compactionPointSlot > 1
+    && rawMessages.slice(1, compactionPointSlot).some(isVisibleTranscriptMessage);
+
+  const combined: AgentMessage[] = [];
+  const appendMarkers = (slot: number) => {
+    const markers = pendingMarkers.get(slot);
+    if (!markers) return;
+    for (const marker of markers) {
+      if (marker.role === "compactionPoint" && !includeCompactionPoint) continue;
+      combined.push(marker);
+    }
+  };
+  for (let i = 0; i < rawMessages.length; i++) {
+    appendMarkers(i);
+    combined.push(rawMessages[i]);
+  }
+  appendMarkers(rawMessages.length);
+
+  const lastModelRef = modelFromEntries(pathEntries);
+  const currentModel: PiModel | undefined = lastModelRef
+    ? { provider: lastModelRef.provider ?? "", id: lastModelRef.modelId }
+    : undefined;
+  const messages = normalizeModelChangeMessages(combined, {
+    models: [],
+    currentModel,
+    initialModel: modelFromEntries(omittedPrefix),
+  });
+
+  return {
+    state: {
+      model: currentModel,
+      thinkingLevel,
+      isStreaming: false,
+      isCompacting: false,
+      sessionFile,
+      sessionId: fallback.id,
+      sessionName: title,
+      messageCount: rawMessages.length,
+      pendingMessageCount: 0,
+    },
+    messages,
+    title,
+    lifecycle,
+    ...(archiveReason ? { archiveReason } : {}),
+  };
+}
+
+export async function appendSessionLifecycle(
+  sessionFile: string,
+  input: { state: SessionLifecycle; by: "user" | "agent" | "system"; reason?: string; at?: number },
+): Promise<boolean> {
+  const raw = await fs.readFile(sessionFile, "utf8");
+  const ids = new Set<string>();
+  let lastId: string | null = null;
+  let latestState: SessionLifecycle | undefined;
+  let latestReason: string | undefined;
+
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    const entry = parseEntry(line);
+    if (!entry || entry.type === "session") continue;
+    if (typeof entry.id === "string" && entry.id) {
+      ids.add(entry.id);
+      lastId = entry.id;
+    }
+    if (entry.type === "custom" && entry.customType === LIFECYCLE_ENTRY_TYPE) {
+      const data = entry.data as { state?: unknown; reason?: unknown } | undefined;
+      if (data?.state === "active" || data?.state === "archived") {
+        latestState = data.state;
+        latestReason = data.state === "archived" && typeof data.reason === "string" && data.reason.trim()
+          ? data.reason.trim()
+          : undefined;
+      }
+    }
+  }
+
+  const normalizedReason = input.state === "archived" && input.reason?.trim()
+    ? input.reason.replace(/\s+/g, " ").trim().slice(0, 240)
+    : undefined;
+  if (latestState === input.state && (input.state === "active" || (!normalizedReason && latestState === "archived") || latestReason === normalizedReason)) {
+    return false;
+  }
+
+  let id = randomBytes(4).toString("hex");
+  while (ids.has(id)) id = randomBytes(4).toString("hex");
+  const at = input.at ?? Date.now();
+  const entry = {
+    type: "custom",
+    customType: LIFECYCLE_ENTRY_TYPE,
+    data: {
+      state: input.state,
+      by: input.by,
+      ...(normalizedReason ? { reason: normalizedReason } : {}),
+      at,
+    },
+    id,
+    parentId: lastId,
+    timestamp: new Date(at).toISOString(),
+  };
+  const prefix = raw.length > 0 && !raw.endsWith("\n") ? "\n" : "";
+  await fs.appendFile(sessionFile, `${prefix}${JSON.stringify(entry)}\n`, "utf8");
+  metadataCache.delete(sessionFile);
+  return true;
 }

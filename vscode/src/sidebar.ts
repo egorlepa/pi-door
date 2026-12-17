@@ -32,6 +32,7 @@ export class SessionsWebviewProvider implements vscode.WebviewViewProvider {
     private readonly extensionUri: vscode.Uri,
     private readonly getCwd: () => string | undefined,
     private readonly openSession: (session: SessionSummary) => void,
+    private readonly archiveSession: (session: SessionSummary) => void,
     private readonly refreshCatalogue: () => void,
   ) {}
 
@@ -45,6 +46,10 @@ export class SessionsWebviewProvider implements vscode.WebviewViewProvider {
       if (message.type === "open" && message.id) {
         const session = this.sessions.get(message.id);
         if (session) this.openSession(session);
+      }
+      if (message.type === "archive" && message.id) {
+        const session = this.sessions.get(message.id);
+        if (session) this.archiveSession(session);
       }
     });
     view.onDidDispose(() => { if (this.view === view) this.view = undefined; });

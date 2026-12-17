@@ -1,4 +1,4 @@
-import type { ServerEvent } from "./protocol";
+import type { ServerEvent, SessionLifecycle } from "./protocol";
 export interface SessionRecord {
   id: string;
   cwd: string;
@@ -15,6 +15,8 @@ export interface SessionSummary extends SessionRecord {
   title: string;
   updatedAt: number;
   status: "saved" | "idle" | "running" | "stopped";
+  lifecycle?: SessionLifecycle;
+  archiveReason?: string;
 }
 
 export interface FolderEntry {
@@ -27,6 +29,16 @@ export interface FolderListing {
   ancestors: FolderEntry[];
   directories: FolderEntry[];
   truncated: boolean;
+}
+
+export class WebApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly data?: Record<string, unknown>,
+  ) {
+    super(message);
+  }
 }
 
 export async function webApi<T>(url: URL | string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -58,8 +70,10 @@ export async function webApi<T>(url: URL | string, body?: unknown, signal?: Abor
   }
   if (!response.ok) {
     const message = typeof data?.error === "string" && data.error ? data.error : undefined;
-    if (response.status === 413) throw new Error(message || "Message is too large to send.");
-    throw new Error(message || `Request failed (${response.status}).`);
+    const textMessage = response.status === 413
+      ? (message || "Message is too large to send.")
+      : (message || `Request failed (${response.status}).`);
+    throw new WebApiError(textMessage, response.status, data);
   }
   if (data === undefined) throw new Error("Unexpected response from the Pi Door service.");
   return data as T;

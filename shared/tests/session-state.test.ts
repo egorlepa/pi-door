@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage } from "../protocol";
-import { buildToolRunsFromMessages, extractImages, formatModelDisplayName, imageSrc, initialSessionState, normalizeModelChangeMessages, reduceHostMessage, reduceHostState } from "../session-state";
+import { buildToolRunsFromMessages, canSubmit, extractImages, formatModelDisplayName, imageSrc, initialSessionState, normalizeModelChangeMessages, reduceHostMessage, reduceHostState } from "../session-state";
 
 test("restore_draft prepends restored text and images to the current draft and focuses the editor", () => {
   const existingImg = { id: "img-cur", type: "image" as const, data: "cur", mimeType: "image/png", name: "cur.png" };
@@ -528,4 +528,67 @@ test("compaction_end appends compactionPoint for non-empty transcripts and trail
     state: { sessionId: "s1", model: modelA, thinkingLevel: "low", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
   });
   expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "compactionPoint"]);
+});
+
+test("session_lifecycle transitions disable submission on archive without setting exited, and restore on reopen", () => {
+  let state = reduceHostMessage(initialSessionState, {
+    type: "init",
+    state: {
+      thinkingLevel: "high",
+      isStreaming: false,
+      isCompacting: false,
+      sessionId: "s-life",
+      messageCount: 1,
+      pendingMessageCount: 0,
+    },
+    messages: [{ role: "user", content: "hi", timestamp: 1 }],
+    models: [],
+    thinkingLevels: ["low", "high"],
+    statuses: [],
+    widgets: [],
+    subagents: [{ ref: "a1", name: "worker", status: "running", turns: 1, tokens: 10, startedAt: 1, activeMs: 0 }],
+    backgroundTasks: [{ id: "bg1", startedAt: 1 }],
+    skills: [],
+    lifecycle: "active",
+  });
+  state = { ...state, draft: { ...state.draft, text: "next prompt" } };
+  expect(state.lifecycle).toBe("active");
+  expect(canSubmit(state)).toBe(true);
+
+  const archived = reduceHostMessage(state, {
+    type: "session_lifecycle",
+    lifecycle: "archived",
+    reason: "PR merged",
+  });
+  expect(archived.lifecycle).toBe("archived");
+  expect(archived.archiveReason).toBe("PR merged");
+  expect(archived.exited).toBeNull();
+  expect(archived.isStreaming).toBe(false);
+  expect(archived.subagents).toEqual([]);
+  expect(archived.backgroundTasks).toEqual([]);
+  expect(canSubmit(archived)).toBe(false);
+
+  const reopened = reduceHostMessage(archived, {
+    type: "init",
+    state: {
+      thinkingLevel: "high",
+      isStreaming: false,
+      isCompacting: false,
+      sessionId: "s-life",
+      messageCount: 1,
+      pendingMessageCount: 0,
+    },
+    messages: [{ role: "user", content: "hi", timestamp: 1 }],
+    models: [],
+    thinkingLevels: ["low", "high"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    backgroundTasks: [],
+    skills: [],
+    lifecycle: "active",
+  });
+  expect(reopened.lifecycle).toBe("active");
+  expect(reopened.archiveReason).toBeUndefined();
+  expect(canSubmit(reopened)).toBe(true);
 });

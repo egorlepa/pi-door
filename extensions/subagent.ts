@@ -1874,6 +1874,16 @@ export default function subagentExtension(pi: ExtensionAPI) {
     }
   });
 
+  pi.events.on("pi-door:list-active-work", (data) => {
+    if (disposed) return;
+    const report = data as (item: { kind: "subagent" | "background"; label: string }) => void;
+    for (const child of children.values()) {
+      if (child.status === "starting" || child.status === "running") {
+        report({ kind: "subagent", label: `${child.name} (${child.ref}, ${child.status})` });
+      }
+    }
+  });
+
   pi.registerTool({
     name: "agent_spawn",
     label: "agent_spawn",

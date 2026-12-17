@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import * as vscode from "vscode";
-import { readWebEvents, type SessionSummary } from "../../shared/client";
+import { readWebEvents, WebApiError, webApi, type SessionSummary } from "../../shared/client";
 import { getServiceUrl, listSessions, SessionTabs } from "./shared-web";
 import { SessionsWebviewProvider } from "./sidebar";
 
@@ -26,7 +26,37 @@ export function activate(context: vscode.ExtensionContext): void {
       if (id === listing && !signal.aborted) sidebar.update(latest, "Pi Door service unavailable");
     }
   };
-  const sidebar = new SessionsWebviewProvider(context.extensionUri, getWorkspaceCwd, (session) => tabs.open(session), () => void refresh());
+  const archiveFromSidebar = async (session: SessionSummary) => {
+    const endpoint = new URL(`api/sessions/${encodeURIComponent(session.id)}/archive`, getServiceUrl());
+    try {
+      await webApi(endpoint, {}, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+      void refresh();
+    } catch (error) {
+      if (error instanceof WebApiError && error.status === 409 && error.data?.activeWork === true) {
+        const answer = await vscode.window.showWarningMessage(
+          `Session "${session.title}" still has active work running. Stop it and archive?`,
+          { modal: true },
+          "Archive & stop",
+        );
+        if (answer !== "Archive & stop") return;
+        try {
+          await webApi(endpoint, { force: true }, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+          void refresh();
+        } catch (forceError) {
+          void vscode.window.showErrorMessage(`Pi Door: ${forceError instanceof Error ? forceError.message : String(forceError)}`);
+        }
+        return;
+      }
+      void vscode.window.showErrorMessage(`Pi Door: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const sidebar = new SessionsWebviewProvider(
+    context.extensionUri,
+    getWorkspaceCwd,
+    (session) => tabs.open(session),
+    (session) => void archiveFromSidebar(session),
+    () => void refresh(),
+  );
   tabs.register(context, () => getWorkspaceCwd() ?? os.homedir());
   context.subscriptions.push(
     output,

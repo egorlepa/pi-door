@@ -16,6 +16,7 @@ import type {
   PiModel,
   QueuedPromptItem,
   RpcSessionState,
+  SessionLifecycle,
   SessionStats,
   SkillItem,
   SubagentItem,
@@ -699,6 +700,8 @@ export interface WebviewSessionState {
   postCompactTokens: number | null;
   errorMsg: string | null;
   exited: string | null;
+  lifecycle: SessionLifecycle;
+  archiveReason?: string;
   draft: Draft;
   pendingSend: SubmittedDraft | null;
   editorFocusRequest: number;
@@ -729,6 +732,8 @@ export const initialSessionState: WebviewSessionState = {
   postCompactTokens: null,
   errorMsg: null,
   exited: null,
+  lifecycle: "active",
+  archiveReason: undefined,
   draft: { text: "", images: [], files: [], decodingCount: 0, generation: 0 },
   pendingSend: null,
   editorFocusRequest: 0,
@@ -904,7 +909,7 @@ function reduceRpcEvent(state: WebviewSessionState, ev: Record<string, unknown>)
 }
 
 export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | HostToWebviewMessage): WebviewSessionState {
-  if (state.exited && msg.type !== "restore_draft") return state;
+  if (state.exited && msg.type !== "restore_draft" && msg.type !== "init" && msg.type !== "session_lifecycle") return state;
   switch (msg.type) {
     case "init":
       return {
@@ -914,6 +919,8 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
         pendingModelChange: null,
         errorMsg: null,
         exited: null,
+        lifecycle: msg.lifecycle ?? "active",
+        archiveReason: msg.archiveReason,
         toolRuns: buildToolRunsFromMessages(msg.messages),
         models: msg.models,
         statuses: msg.statuses,
@@ -1026,6 +1033,28 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
         : { ...state, pendingSend: null, draft: restoreSubmittedDraft(state), errorMsg: msg.error || "Failed to send message." };
     case "error":
       return { ...state, errorMsg: msg.message };
+    case "session_lifecycle":
+      if (msg.lifecycle === "archived") {
+        return {
+          ...finishRun(state),
+          isCompacting: false,
+          queuedPrompts: [],
+          subagents: [],
+          backgroundTasks: [],
+          mcpServers: [],
+          mcpBusy: new Set(),
+          exited: null,
+          lifecycle: "archived",
+          archiveReason: msg.reason,
+          pendingSend: null,
+        };
+      }
+      return {
+        ...state,
+        exited: null,
+        lifecycle: "active",
+        archiveReason: undefined,
+      };
     case "process_exit": {
       const now = Date.now();
       return {
@@ -1076,7 +1105,7 @@ export function getActivityLabel(state: WebviewSessionState): string | null {
 }
 
 export function canSubmit(state: WebviewSessionState): boolean {
-  const { loaded, exited, pendingSend, draft } = state;
-  return loaded && !exited && !pendingSend && draft.decodingCount === 0 &&
+  const { loaded, exited, lifecycle, pendingSend, draft } = state;
+  return loaded && !exited && lifecycle !== "archived" && !pendingSend && draft.decodingCount === 0 &&
     (draft.text.trim().length > 0 || draft.images.length > 0 || draft.files.length > 0);
 }

@@ -83,7 +83,10 @@ function openChat(id: string): void {
         }
         if (message.type === "init") {
           dialogs.reset();
-          connection.textContent = "";
+          connection.textContent = message.lifecycle === "archived" ? "Archived" : "";
+        } else if (message.type === "session_lifecycle") {
+          dialogs.reset();
+          connection.textContent = message.lifecycle === "archived" ? "Archived" : "";
         } else if (message.type === "process_exit") {
           dialogs.reset();
           connection.textContent = "Pi stopped";
@@ -138,6 +141,23 @@ function openChat(id: string): void {
       }
       case "open_file":
         respond({ type: "error", message: `This link refers to a file on the Pi host: ${message.href}` });
+        return;
+      case "archive":
+        try {
+          await webApi(`${base}/archive`, {
+            ...(message.reason ? { reason: message.reason } : {}),
+            ...(message.force ? { force: true } : {}),
+          });
+        } catch (error) {
+          respond({ type: "error", message: describe(error) });
+        }
+        return;
+      case "reopen":
+        try {
+          await webApi(`${base}/reopen`, {});
+        } catch (error) {
+          respond({ type: "error", message: describe(error) });
+        }
         return;
     }
     await sendAction(message);

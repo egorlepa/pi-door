@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { isBackgroundStatus } from "../shared/protocol";
 import type {
   AgentMessage, BackgroundTaskItem, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, ImageContent, PiModel,
-  RpcSessionState, ServerEvent, SessionAction, SessionMeta, SessionNotification, SessionStats, SkillItem, SubagentItem,
+  RpcSessionState, ServerEvent, SessionAction, SessionLifecycle, SessionMeta, SessionNotification, SessionStats, SkillItem, SubagentItem,
 } from "../shared/protocol";
 import { parseUserMessage } from "../shared/attached-files";
 import { initialSessionState, reduceHostMessage } from "../shared/session-state";
@@ -65,6 +65,10 @@ export class WebSession {
   private availableModels: PiModel[] = [];
   private skills: SkillItem[] = [];
   private exit?: Extract<ServerEvent, { type: "process_exit" }>;
+  private lifecycle: SessionLifecycle = "active";
+  private archiveReason?: string;
+  private pendingArchive?: { by: "agent" | "user"; reason?: string };
+  private archivedByServer = false;
   private mcpAvailable = false;
   private mcpProbe?: Promise<void>;
   private statsRefresh?: Promise<void>;
@@ -92,6 +96,7 @@ export class WebSession {
     piPath?: string,
     private readonly onCatalogChange = () => {},
     private readonly onNotify?: (notification: SessionNotification) => void,
+    private readonly onArchived?: (session: WebSession) => void,
   ) {
     this.imageUrlPrefix = `/api/sessions/${encodeURIComponent(record.id)}/images/`;
     this.updatedAt = record.updatedAt ?? record.createdAt;
@@ -105,6 +110,16 @@ export class WebSession {
       this.exit = { type: "process_exit", code, signal };
       this.backgroundStatuses.clear();
       this.clearDialogs();
+      if (this.archivedByServer) return;
+      if (this.lifecycle === "archived" || this.pendingArchive) {
+        this.lifecycle = "archived";
+        const reason = this.archiveReason ?? this.pendingArchive?.reason;
+        this.archiveReason = reason;
+        this.emit({ type: "session_lifecycle", lifecycle: "archived", ...(reason ? { reason } : {}) });
+        this.onArchived?.(this);
+        this.catalogChanged();
+        return;
+      }
       this.emit(this.exit);
       this.catalogChanged();
     });
@@ -113,6 +128,24 @@ export class WebSession {
   }
 
   get stopped(): boolean { return Boolean(this.exit); }
+
+  get currentLifecycle(): SessionLifecycle { return this.lifecycle; }
+
+  get hasActiveWork(): boolean {
+    if (this.stopped) return false;
+    return this.view.isStreaming
+      || this.isCompactionPending
+      || this.activeTools.size > 0
+      || this.backgroundStatuses.size > 0
+      || this.view.backgroundTasks.length > 0
+      || this.view.subagents.some((agent) => agent.status === "starting" || agent.status === "running");
+  }
+
+  markArchivedByServer(reason?: string): void {
+    this.archivedByServer = true;
+    this.lifecycle = "archived";
+    this.archiveReason = reason;
+  }
 
   getImage(hash: string): StoredImage | undefined {
     return this.images.get(hash);
@@ -350,6 +383,8 @@ export class WebSession {
       sessionFile: this.rpcState?.sessionFile ?? this.record.sessionFile,
       title: this.title || basename(this.record.cwd) || this.record.cwd,
       status: this.stopped ? "stopped" : this.view.isStreaming || this.isCompactionPending ? "running" : "idle",
+      lifecycle: this.lifecycle,
+      ...(this.archiveReason ? { archiveReason: this.archiveReason } : {}),
     };
   }
 
@@ -365,9 +400,11 @@ export class WebSession {
     this.rpcState = { ...state, model: state.model && publicModel(state.model) };
     this.availableModels = available.models.map(publicModel);
     this.title = state.sessionName || this.title || this.titleFrom(history.messages);
+    const hasArchiveCommand = commands.commands.some((cmd) => cmd.source === "extension" && cmd.name === "archive");
     this.skills = [
       ...commands.commands.filter((cmd) => cmd.source === "skill" && cmd.name.startsWith("skill:"))
         .map((cmd) => ({ name: cmd.name.slice(6), command: cmd.name, description: cmd.description })),
+      ...(hasArchiveCommand ? [{ name: "archive", command: "archive", description: "Archive this session and stop its pi process" }] : []),
       { name: "reload", command: "reload", description: "Reload configs, extensions, skills, and MCP servers" },
     ];
     this.mcpAvailable = commands.commands.some((cmd) => cmd.source === "extension" && cmd.name === "mcp" && cmd.sourceInfo?.path === "builtin:mcp");
@@ -404,6 +441,8 @@ export class WebSession {
       backgroundTasks: this.view.backgroundTasks,
       skills: this.skills,
       stats: this.view.stats ?? undefined,
+      lifecycle: this.lifecycle,
+      ...(this.archiveReason ? { archiveReason: this.archiveReason } : {}),
     };
   }
 
@@ -413,6 +452,8 @@ export class WebSession {
       cwd: this.record.cwd,
       title: this.title || basename(this.record.cwd) || this.record.cwd,
       sessionFile: this.rpcState?.sessionFile ?? this.record.sessionFile,
+      lifecycle: this.lifecycle,
+      ...(this.archiveReason ? { archiveReason: this.archiveReason } : {}),
     };
   }
 
@@ -437,6 +478,10 @@ export class WebSession {
     this.subscribers.set(send, { inlineImages });
     this.syncIdleState();
     return () => { this.unsubscribe(send); };
+  }
+
+  hasSubscriber(send: Send): boolean {
+    return this.subscribers.has(send);
   }
 
   unsubscribe(send: Send): void {
@@ -539,10 +584,17 @@ export class WebSession {
     }
     this.emit({ type: "rpc_event", event });
     if (type === "agent_settled" && event.aborted !== true) {
-      this.notify(
-        this.lastAssistantFailed ? "error" : "done",
-        this.lastAssistantFailed ? "Response failed" : "Response ready",
-      );
+      if (this.pendingArchive && !this.lastAssistantFailed) {
+        this.notify(
+          "done",
+          this.pendingArchive.reason ? `Archived: ${this.pendingArchive.reason}` : "Session archived",
+        );
+      } else {
+        this.notify(
+          this.lastAssistantFailed ? "error" : "done",
+          this.lastAssistantFailed ? "Response failed" : "Response ready",
+        );
+      }
     }
     if (refreshStats) void this.refreshStats();
     if (type === "agent_start" || type === "agent_settled" || type === "compaction_start" || type === "compaction_end") this.catalogChanged();
@@ -605,6 +657,25 @@ export class WebSession {
             } catch { /* An invalid extension status is ignored. */ }
           }
           this.emit({ type: "subagents", agents });
+          break;
+        }
+        if (key === "lifecycle_data") {
+          if (typeof text === "string") {
+            try {
+              const parsed = JSON.parse(text) as { state?: unknown; by?: unknown; reason?: unknown };
+              if (parsed.state === "archived") {
+                const reason = typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason.trim() : undefined;
+                const by = parsed.by === "user" ? "user" : "agent";
+                this.pendingArchive = { by, reason };
+                this.lifecycle = "archived";
+                this.archiveReason = reason;
+              } else if (parsed.state === "active") {
+                this.pendingArchive = undefined;
+                this.lifecycle = "active";
+                this.archiveReason = undefined;
+              }
+            } catch { /* An invalid extension status is ignored. */ }
+          }
           break;
         }
         if (typeof text === "string" && text) this.statuses.set(key, { key, text });

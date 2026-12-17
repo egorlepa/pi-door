@@ -317,7 +317,10 @@ export class SessionTabs implements vscode.Disposable {
           return;
         }
         const picked = await vscode.window.showQuickPick(sessions.map((session) => ({
-          label: session.title, description: session.status, detail: session.cwd, session,
+          label: session.title,
+          description: session.lifecycle === "archived" ? "archived" : session.status,
+          detail: session.cwd,
+          session,
         })), { title: "Open Pi Session", matchOnDetail: true });
         if (picked) this.attach(url, picked.session);
       })),
@@ -516,7 +519,7 @@ export class SessionTabs implements vscode.Disposable {
               else void vscode.window.showInformationMessage(message.message);
               continue;
             }
-            if (message.type === "init") resetDialogs();
+            if (message.type === "init" || message.type === "session_lifecycle") resetDialogs();
             await post(message);
             if (message.type === "init") {
               initialized = true;
@@ -570,6 +573,15 @@ export class SessionTabs implements vscode.Disposable {
             if (target) await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(message.text));
             return;
           }
+          case "archive":
+            await webApi(new URL("archive", base), {
+              ...(message.reason ? { reason: message.reason } : {}),
+              ...(message.force ? { force: true } : {}),
+            }, signal);
+            return;
+          case "reopen":
+            await webApi(new URL("reopen", base), {}, signal);
+            return;
         }
         const answer = await webApi<{ message?: HostToWebviewMessage }>(new URL("action", base), message, signal);
         if (answer.message) await post(answer.message);

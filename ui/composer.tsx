@@ -46,6 +46,16 @@ function StopIcon() {
   );
 }
 
+function ArchiveIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="2" y="2.5" width="12" height="3" rx="0.75" stroke="currentColor" stroke-width="1.35" />
+      <path d="M3 5.5v7.25a.75.75 0 0 0 .75.75h8.5a.75.75 0 0 0 .75-.75V5.5" stroke="currentColor" stroke-width="1.35" />
+      <path d="M6.25 8.5h3.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+    </svg>
+  );
+}
+
 function PlusIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -502,13 +512,22 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   onClosePreview: () => void;
 }) {
   const {
-    isStreaming, isCompacting, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
-    statuses, widgets, subagents, mcpServers, mcpBusy, skills, stats, postCompactTokens, exited, editorFocusRequest,
+    loaded, isStreaming, isCompacting, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
+    statuses, widgets, subagents, backgroundTasks, mcpServers, mcpBusy, skills, stats, postCompactTokens,
+    exited, errorMsg, lifecycle, archiveReason, editorFocusRequest,
     draft: { text: input, images: pendingImages, files: pendingFiles },
   } = state;
   const [isDragOver, setIsDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<Menu | null>(null);
   const [composing, setComposing] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [reopening, setReopening] = useState(false);
+  const confirmDialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    setArchiving(false);
+    setReopening(false);
+  }, [lifecycle, errorMsg, exited]);
   const touch = matchMedia("(pointer: coarse)").matches;
   const [compactPlaceholder, setCompactPlaceholder] = useState(() => matchMedia("(max-width: 600px)").matches);
   useEffect(() => {
@@ -741,6 +760,55 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
 
   const aboveWidgets = widgets.filter((w) => w.placement !== "belowEditor");
   const belowWidgets = widgets.filter((w) => w.placement === "belowEditor");
+  const hasActiveWork = isStreaming
+    || isCompacting
+    || backgroundTasks.length > 0
+    || subagents.some((a) => a.status === "starting" || a.status === "running");
+
+  const handleArchiveClick = () => {
+    if (archiving || exited || !loaded) return;
+    if (hasActiveWork) {
+      confirmDialogRef.current?.showModal();
+      return;
+    }
+    setArchiving(true);
+    getHostBridge().send({ type: "archive" });
+  };
+
+  const handleReopenClick = () => {
+    if (reopening) return;
+    setReopening(true);
+    getHostBridge().send({ type: "reopen" });
+  };
+
+  if (lifecycle === "archived") {
+    return (
+      <>
+        <div class="composer-wrap">
+          <div class="composer-card archived-card" role="status">
+            <div class="archived-banner">
+              <div class="archived-banner-info">
+                <span class="archived-banner-icon"><ArchiveIcon size={15} /></span>
+                <div class="archived-banner-text">
+                  <span class="archived-banner-title">Session archived</span>
+                  {archiveReason && <span class="archived-banner-reason">{archiveReason}</span>}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="archived-reopen-btn"
+                disabled={reopening}
+                onClick={handleReopenClick}
+              >
+                {reopening ? "Reopening…" : "Reopen"}
+              </button>
+            </div>
+          </div>
+        </div>
+        {previewImage && <ImageLightbox preview={previewImage} onClose={onClosePreview} fallbackFocus={inputRef} />}
+      </>
+    );
+  }
 
   return (
     <>
@@ -1058,6 +1126,17 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                 </span>
               ))}
 
+              <button
+                type="button"
+                class="archive-btn"
+                title="Archive session"
+                aria-label="Archive session"
+                disabled={archiving || Boolean(exited) || !loaded}
+                onClick={handleArchiveClick}
+              >
+                <ArchiveIcon size={14} />
+              </button>
+
               {(isStreaming || isCompacting) && !canSubmit(state) ? (
                 <button
                   type="button"
@@ -1105,6 +1184,31 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
         </div>
       </div>
 
+      <dialog
+        ref={confirmDialogRef}
+        class="confirm-dialog"
+        aria-labelledby="archive-confirm-title"
+        onClose={(ev) => {
+          const dialog = ev.currentTarget as HTMLDialogElement;
+          const result = dialog.returnValue;
+          dialog.returnValue = "";
+          if (result === "confirm") {
+            setArchiving(true);
+            getHostBridge().send({ type: "archive", force: true });
+          }
+        }}
+      >
+        <form method="dialog" class="confirm-dialog-form">
+          <h2 id="archive-confirm-title" class="confirm-dialog-title">Archive active session?</h2>
+          <p class="confirm-dialog-body">
+            This session still has active work running. Archiving will stop the Pi process and any active subagents or background tasks.
+          </p>
+          <div class="confirm-dialog-actions">
+            <button type="submit" value="cancel" class="confirm-dialog-btn" autoFocus>Cancel</button>
+            <button type="submit" value="confirm" class="confirm-dialog-btn confirm-dialog-btn-danger">Archive &amp; stop</button>
+          </div>
+        </form>
+      </dialog>
       {previewImage && <ImageLightbox preview={previewImage} onClose={onClosePreview} fallbackFocus={inputRef} />}
     </>
   );

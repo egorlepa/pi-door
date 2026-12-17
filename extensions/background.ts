@@ -1995,6 +1995,15 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     }
   });
 
+  pi.events.on("pi-door:list-active-work", (data) => {
+    const report = data as (item: { kind: "subagent" | "background"; label: string }) => void;
+    for (const task of activeTasks.values()) {
+      if (task.ended) continue;
+      const summary = task.description || task.command.slice(0, 80);
+      report({ kind: "background", label: `${task.kind} ${task.id}: ${summary}` });
+    }
+  });
+
   pi.on("session_shutdown", async () => {
     const closingController = shutdownController;
     clearTimeout(compactFlushTimer);

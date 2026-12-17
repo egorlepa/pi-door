@@ -266,11 +266,15 @@ export interface SessionDialog {
 
 export type DialogResponse = { cancelled: true } | { confirmed: boolean } | { value: string };
 
+export type SessionLifecycle = "active" | "archived";
+
 export interface SessionMeta {
   id: string;
   cwd: string;
   title: string;
   sessionFile?: string;
+  lifecycle?: SessionLifecycle;
+  archiveReason?: string;
 }
 
 export interface SessionNotification {
@@ -293,6 +297,8 @@ export type SessionUiMessage =
       backgroundTasks?: BackgroundTaskItem[];
       skills: SkillItem[];
       stats?: SessionStats;
+      lifecycle?: SessionLifecycle;
+      archiveReason?: string;
     }
   | { type: "messages_replaced"; messages: AgentMessage[] }
   | { type: "queue_state"; items: QueuedPromptItem[] }
@@ -309,6 +315,7 @@ export type SessionUiMessage =
   | { type: "set_editor_text"; text: string }
   | { type: "restore_draft"; text: string; images?: ImageContent[] }
   | { type: "error"; message: string }
+  | { type: "session_lifecycle"; lifecycle: SessionLifecycle; reason?: string }
   | { type: "process_exit"; code: number | null; signal: string | null };
 
 export type ServerEvent =
@@ -340,7 +347,9 @@ export type WebviewToHostMessage =
   | { type: "ready" }
   | { type: "copy_text"; text: string; requestId?: string }
   | { type: "save_markdown"; text: string }
-  | { type: "open_file"; href: string };
+  | { type: "open_file"; href: string }
+  | { type: "archive"; reason?: string; force?: boolean }
+  | { type: "reopen" };
 
 // Strictest common image envelope across Anthropic (1568px, 5 MB base64),
 // OpenAI (2048px), Gemini (768px tiles), and pi's resizeImage early-return (2000px, < 4.5 MB base64).

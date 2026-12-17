@@ -20,11 +20,19 @@
   padding: 6px;
 }
 
+.session-list-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
 .session-list-row {
   box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 1;
+  min-width: 0;
   width: 100%;
   padding: 8px 10px;
   border: 0;
@@ -37,6 +45,7 @@
   cursor: pointer;
 }
 
+.session-list-item:hover .session-list-row,
 .session-list-row:hover {
   background: var(--pi-list-hover-bg);
 }
@@ -46,6 +55,39 @@
   color: var(--pi-list-active-fg, inherit);
 }
 
+.session-list-archive-btn {
+  display: none;
+  position: absolute;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  align-items: center;
+  justify-content: center;
+  background: var(--pi-list-hover-bg, rgba(128, 128, 128, 0.25));
+  color: var(--pi-fg-muted);
+  cursor: pointer;
+}
+
+.session-list-archive-btn:hover {
+  color: var(--pi-fg, inherit);
+  background: var(--pi-toolbar-hover-bg, rgba(128, 128, 128, 0.35));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .session-list-item:hover .session-list-archive-btn,
+  .session-list-item:focus-within .session-list-archive-btn {
+    display: inline-flex;
+  }
+
+  .session-list-item:hover .session-list-meta,
+  .session-list-item:focus-within .session-list-meta {
+    opacity: 0;
+  }
+}
+
 .session-list-dot {
   box-sizing: border-box;
   width: 7px;
@@ -53,7 +95,7 @@
   border: 1px solid var(--pi-fg-muted);
   border-radius: 50%;
   flex-shrink: 0;
-  opacity: 0.55;
+  opacity: 0.65;
 }
 
 .session-list-dot-open,
@@ -61,6 +103,12 @@
   background: var(--pi-success-fg, #4ec9b0);
   border: 0;
   opacity: 1;
+}
+
+.session-list-dot-unloaded {
+  background: transparent;
+  border: 1.5px solid var(--pi-fg-muted);
+  opacity: 0.6;
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -82,13 +130,85 @@
 }
 
 .session-list-item-saved .session-list-title,
-.session-list-item-stopped .session-list-title { opacity: 0.85; }
+.session-list-item-stopped .session-list-title {
+  opacity: 0.88;
+}
+
+.session-list-item-archived .session-list-title {
+  opacity: 0.68;
+}
 
 .session-list-meta {
   flex-shrink: 0;
   font-size: 0.82em;
   color: var(--pi-fg-muted);
   white-space: nowrap;
+}
+
+.session-archive-fold {
+  margin-top: 4px;
+  border-top: 1px solid var(--pi-border);
+}
+
+.session-archive-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px 6px;
+  font-size: 0.84em;
+  font-weight: 500;
+  color: var(--pi-fg-muted);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.session-archive-summary::-webkit-details-marker {
+  display: none;
+}
+
+.session-archive-chevron {
+  flex-shrink: 0;
+  rotate: -90deg;
+}
+
+.session-archive-fold[open] > .session-archive-summary > .session-archive-chevron {
+  rotate: 0deg;
+}
+
+.session-archive-summary:hover {
+  color: var(--pi-fg, inherit);
+}
+
+.session-archive-count {
+  font-size: 0.9em;
+  opacity: 0.75;
+}
+
+.session-archive-fold::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.session-archive-fold:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .session-archive-chevron {
+    transition: rotate 0.16s ease;
+  }
+
+  .session-archive-fold::details-content {
+    transition: block-size 0.2s ease, content-visibility 0.2s ease allow-discrete;
+    transition-behavior: allow-discrete;
+  }
+}
+
+.session-list-archived {
+  padding-top: 2px;
 }
 
 .session-list-message {

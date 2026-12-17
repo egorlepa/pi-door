@@ -2157,3 +2157,172 @@ button.popover-item:hover,
   opacity: 0.4;
   cursor: default;
 }
+
+
+/* Session archive controls, read-only banner & confirmation dialog */
+.archive-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--pi-fg-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.archive-btn:hover:not(:disabled) {
+  background: var(--pi-toolbar-hover-bg, rgba(255, 255, 255, 0.08));
+  color: var(--pi-fg);
+}
+
+.archive-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.archived-card {
+  background: var(--pi-bg-subtle, var(--pi-input-bg));
+}
+
+.archived-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.archived-banner-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.archived-banner-icon {
+  display: inline-flex;
+  color: var(--pi-fg-muted);
+  flex-shrink: 0;
+}
+
+.archived-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.archived-banner-title {
+  font-weight: 500;
+  color: var(--pi-fg);
+}
+
+.archived-banner-reason {
+  font-size: 0.9em;
+  color: var(--pi-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archived-reopen-btn {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 0;
+  background: var(--pi-btn-bg, #0e639c);
+  color: var(--pi-btn-fg, #ffffff);
+  font-family: var(--pi-font-family);
+  font-size: 0.9em;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.archived-reopen-btn:hover:not(:disabled) {
+  background: var(--pi-btn-hover-bg, #1177bb);
+}
+
+.archived-reopen-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.confirm-dialog {
+  max-width: min(400px, calc(100vw - 32px));
+  padding: 0;
+  border: 1px solid var(--pi-border);
+  border-radius: 10px;
+  background: var(--pi-bg);
+  color: var(--pi-fg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+.confirm-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.confirm-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.confirm-dialog-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+}
+
+.confirm-dialog-title {
+  margin: 0;
+  font-size: 1.05em;
+  font-weight: 600;
+}
+
+.confirm-dialog-body {
+  margin: 0;
+  font-size: 0.92em;
+  line-height: 1.45;
+  color: var(--pi-fg-muted);
+}
+
+.confirm-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.confirm-dialog-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--pi-border);
+  background: transparent;
+  color: var(--pi-fg);
+  font-family: var(--pi-font-family);
+  font-size: 0.9em;
+  cursor: pointer;
+}
+
+.confirm-dialog-btn:hover {
+  background: var(--pi-toolbar-hover-bg, rgba(255, 255, 255, 0.08));
+}
+
+.confirm-dialog-btn-danger {
+  border-color: transparent;
+  background: var(--pi-error-fg, #f14c4c);
+  color: #ffffff;
+}
+
+.confirm-dialog-btn-danger:hover {
+  filter: brightness(1.08);
+  background: var(--pi-error-fg, #f14c4c);
+}

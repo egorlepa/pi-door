@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createGzip, constants as zlibConstants } from "node:zlib";
 import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction, type SessionNotification } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
+import { appendSessionLifecycle, readArchivedSessionSnapshot } from "./sessions";
 import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "../shared/client";
 import { PushService, PushStorageError, type PushSender } from "./push";
 import { WebSession, type SubscribeOptions } from "./session";
@@ -265,7 +266,14 @@ export async function startWeb(options: Options) {
           const canResume = sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile();
           const sessionArgs = canResume ? ["--session", sessionFile] : ["--session-id", record.id];
           ensureOpen();
-          const session = new WebSession({ ...record, cwd }, sessionArgs, options.piPath, catalogChanged, notifySession);
+          const onSessionArchived = (archivedSession: WebSession) => {
+            if (sessions.get(archivedSession.record.id) === archivedSession) {
+              archivedSession.detachSubscribers();
+              sessions.delete(archivedSession.record.id);
+            }
+            catalogChanged();
+          };
+          const session = new WebSession({ ...record, cwd }, sessionArgs, options.piPath, catalogChanged, notifySession, onSessionArchived);
           let stopped: Promise<void> | undefined;
           worker.stop = () => stopped ??= session.close();
           await session.ready;
@@ -313,6 +321,110 @@ export async function startWeb(options: Options) {
       current?.unsubscribe(send);
       if (current !== active) active.unsubscribe(send);
     };
+  };
+
+  const subscribeArchivedClient = (
+    id: string,
+    send: (message: ServerEvent) => void,
+    options: SubscribeOptions,
+    initialEvents: ServerEvent[],
+  ): () => void => {
+    let map = sessionSubscribers.get(id);
+    if (!map) sessionSubscribers.set(id, map = new Map());
+    map.set(send, options);
+    for (const event of initialEvents) send(event);
+    return () => {
+      map.delete(send);
+      if (map.size === 0) sessionSubscribers.delete(id);
+      sessions.get(id)?.unsubscribe(send);
+    };
+  };
+
+  const archiveSession = async (
+    record: SessionSummary,
+    reason?: string,
+    force = false,
+  ): Promise<{ ok: true; discarded: boolean } | { conflict: true; error: string }> => {
+    ensureOpen();
+    const id = record.id;
+    const normalizedReason = typeof reason === "string" && reason.trim()
+      ? reason.replace(/\s+/g, " ").trim().slice(0, 240)
+      : undefined;
+    const pendingStart = starting.get(id);
+    if (pendingStart) await pendingStart.ready.catch(() => undefined);
+    const live = sessions.get(id);
+    if (live && !live.stopped) {
+      if (live.hasActiveWork && !force) {
+        return { conflict: true, error: "Session has active work running." };
+      }
+      const summary = live.summary();
+      live.markArchivedByServer(normalizedReason);
+      live.detachSubscribers();
+      sessions.delete(id);
+      const cleanup = live.close().catch(() => {}).finally(() => {
+        if (evicting.get(id) === cleanup) evicting.delete(id);
+      });
+      evicting.set(id, cleanup);
+      await cleanup;
+      const sessionFile = summary.sessionFile;
+      const hasFile = Boolean(sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile());
+      if (hasFile && sessionFile) {
+        await appendSessionLifecycle(sessionFile, { state: "archived", by: "user", reason: normalizedReason });
+      }
+      const event: ServerEvent = {
+        type: "session_lifecycle",
+        lifecycle: "archived",
+        ...(normalizedReason ? { reason: normalizedReason } : {}),
+      };
+      const subscribers = sessionSubscribers.get(id);
+      if (subscribers) {
+        for (const send of subscribers.keys()) send(event);
+      }
+      catalogChanged();
+      return { ok: true, discarded: !hasFile };
+    }
+    const closingPrevious = evicting.get(id);
+    if (closingPrevious) await closingPrevious;
+    const sessionFile = record.sessionFile;
+    const hasFile = Boolean(sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile());
+    if (hasFile && sessionFile) {
+      await appendSessionLifecycle(sessionFile, { state: "archived", by: "user", reason: normalizedReason });
+    }
+    const event: ServerEvent = {
+      type: "session_lifecycle",
+      lifecycle: "archived",
+      ...(normalizedReason ? { reason: normalizedReason } : {}),
+    };
+    const subscribers = sessionSubscribers.get(id);
+    if (subscribers) {
+      for (const send of subscribers.keys()) send(event);
+    }
+    catalogChanged();
+    return { ok: true, discarded: !hasFile };
+  };
+
+  const reopenSession = async (record: SessionSummary): Promise<SessionSummary> => {
+    ensureOpen();
+    const id = record.id;
+    const closingPrevious = evicting.get(id);
+    if (closingPrevious) await closingPrevious;
+    const existing = sessions.get(id);
+    if (existing && !existing.stopped && existing.currentLifecycle === "active") {
+      return existing.summary();
+    }
+    const sessionFile = record.sessionFile;
+    if (sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile()) {
+      await appendSessionLifecycle(sessionFile, { state: "active", by: "user" });
+    }
+    const session = await open({ ...record, sessionFile }, true);
+    const subscribers = sessionSubscribers.get(id);
+    if (subscribers) {
+      for (const [send, subOptions] of subscribers) {
+        if (!session.hasSubscriber(send)) session.subscribe(send, subOptions);
+      }
+    }
+    catalogChanged();
+    return session.summary();
   };
 
   const reload = (record: SessionRecord, clientId: string): Promise<ServerEvent> => {
@@ -515,9 +627,11 @@ export async function startWeb(options: Options) {
           return () => { listeners.delete(listen); };
         });
       }
-      const match = /^\/api\/sessions\/([^/]+)\/(?:(events|action)|images\/([0-9a-f]{32}))$/.exec(path);
+      const match = /^\/api\/sessions\/([^/]+)\/(?:(events|action|archive|reopen)|images\/([0-9a-f]{32}))$/.exec(path);
       const id = match?.[1];
       if (!match || !isSessionId(id)) return json({ error: "Session or route not found." }, 404);
+      const pendingEvict = evicting.get(id);
+      if (pendingEvict) await pendingEvict;
       const record = ((await starting.get(id)?.ready.catch(() => undefined)) ?? sessions.get(id))?.summary()
         ?? (await listSessions()).find((session) => session.id === id);
       if (!record) return json({ error: "Session or route not found." }, 404);
@@ -535,11 +649,70 @@ export async function startWeb(options: Options) {
       }
       if (request.method === "GET" && match[2] === "events") {
         server.timeout(request, 0);
-        const session = await open(record, true);
         const inlineImages = url.searchParams.get("inlineImages") === "1";
+        const live = sessions.get(record.id);
+        const isLive = Boolean(starting.has(record.id) || (live && !live.stopped));
+        if (!isLive && record.lifecycle === "archived") {
+          const snapshot = await readArchivedSessionSnapshot(record.sessionFile, {
+            id: record.id,
+            title: record.title,
+            archiveReason: record.archiveReason,
+          });
+          const initialEvents: ServerEvent[] = [
+            {
+              type: "init",
+              state: snapshot.state,
+              messages: snapshot.messages,
+              models: [],
+              thinkingLevels: [],
+              statuses: [],
+              widgets: [],
+              subagents: [],
+              backgroundTasks: [],
+              skills: [],
+              lifecycle: "archived",
+              ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
+            },
+            {
+              type: "session_meta",
+              session: {
+                id: record.id,
+                cwd: record.cwd,
+                title: snapshot.title,
+                sessionFile: record.sessionFile,
+                lifecycle: "archived",
+                ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
+              },
+            },
+          ];
+          return events(request, (send) => subscribeArchivedClient(record.id, send, { inlineImages }, initialEvents));
+        }
+        const session = await open(record, true);
         return events(request, (send) => subscribeClient(record.id, session, send, { inlineImages }));
       }
+      if (request.method === "POST" && match[2] === "archive") {
+        const body = await readBody(request);
+        if (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 500)) {
+          throw new RequestError("Invalid reason.");
+        }
+        if (body.force !== undefined && typeof body.force !== "boolean") {
+          throw new RequestError("Invalid force flag.");
+        }
+        server.timeout(request, 0);
+        const result = await archiveSession(record, body.reason as string | undefined, body.force === true);
+        if ("conflict" in result) return json({ error: result.error, activeWork: true }, 409);
+        return json(result);
+      }
+      if (request.method === "POST" && match[2] === "reopen") {
+        server.timeout(request, 0);
+        return json({ session: await reopenSession(record) });
+      }
       if (request.method === "POST" && match[2] === "action") {
+        const live = sessions.get(record.id);
+        const isLive = Boolean(starting.has(record.id) || (live && !live.stopped));
+        if (!isLive && record.lifecycle === "archived") {
+          return json({ error: "Session is archived. Reopen it before sending actions." }, 409);
+        }
         const action = validateAction(await readBody(request));
         if (action.type === "send" && action.message.trim() === "/reload") {
           const clientId = action.clientId;
@@ -582,9 +755,15 @@ export async function startWeb(options: Options) {
   }
   const evictSession = (id: string, session: WebSession): void => {
     if (closing || starting.has(id) || sessions.get(id) !== session) return;
+    const summary = session.summary();
+    const wasActive = session.currentLifecycle === "active";
     sessions.delete(id);
     catalogChanged();
-    const cleanup = session.close().catch(() => {}).finally(() => {
+    const cleanup = session.close().catch(() => {}).then(async () => {
+      if (wasActive && summary.sessionFile && (await stat(summary.sessionFile).catch(() => undefined))?.isFile()) {
+        await appendSessionLifecycle(summary.sessionFile, { state: "active", by: "system" }).catch(() => {});
+      }
+    }).finally(() => {
       if (evicting.get(id) === cleanup) evicting.delete(id);
       catalogChanged();
     });

@@ -6,6 +6,8 @@ import { isSessionId, type SessionSummary } from "../shared/client";
 function saved({ cwd, info }: SessionMetadata): SessionSummary {
   return {
     id: info.id, cwd, sessionFile: info.filePath, title: info.title, status: "saved",
+    lifecycle: info.lifecycle,
+    ...(info.archiveReason ? { archiveReason: info.archiveReason } : {}),
     createdAt: Date.parse(info.timestamp ?? "") || info.mtimeMs, updatedAt: info.mtimeMs,
   };
 }
@@ -22,7 +24,7 @@ async function readPrototypeSession(dir: string, id: string): Promise<SessionSum
     }
     if (!histories.length) {
       const canonical = await realpath(cwd).catch(() => cwd);
-      return { id, cwd: canonical, createdAt, updatedAt: createdAt, title: basename(canonical) || canonical, status: "saved" };
+      return { id, cwd: canonical, createdAt, updatedAt: createdAt, title: basename(canonical) || canonical, status: "saved", lifecycle: "archived" };
     }
   } catch { /* Ignore missing or incomplete prototype metadata. */ }
 }

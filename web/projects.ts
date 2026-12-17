@@ -1,5 +1,5 @@
 import { mountSessionList } from "../ui/session-list";
-import { webApi, type SessionSummary } from "../shared/client";
+import { WebApiError, webApi, type SessionSummary } from "../shared/client";
 import { createFolderPicker, folderName } from "./folder-picker";
 import { openResilientEventSource } from "./sse";
 
@@ -30,6 +30,55 @@ function inProject(cwd: string, project: string): boolean {
 function projectLink(project?: string, sessionId?: string): string {
   const path = sessionId ? `/sessions/${sessionId}` : "/";
   return project ? `${path}?${new URLSearchParams({ folder: project })}` : path;
+}
+
+function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "confirm-dialog";
+    const headingId = "list-archive-confirm-title";
+    dialog.setAttribute("aria-labelledby", headingId);
+
+    const form = document.createElement("form");
+    form.method = "dialog";
+    form.className = "confirm-dialog-form";
+
+    const heading = document.createElement("h2");
+    heading.id = headingId;
+    heading.className = "confirm-dialog-title";
+    heading.textContent = "Archive active session?";
+
+    const body = document.createElement("p");
+    body.className = "confirm-dialog-body";
+    body.textContent = `"${sessionTitle}" still has active work running. Archiving will stop the Pi process and any active subagents or background tasks.`;
+
+    const actions = document.createElement("div");
+    actions.className = "confirm-dialog-actions";
+
+    const cancel = document.createElement("button");
+    cancel.type = "submit";
+    cancel.value = "cancel";
+    cancel.className = "confirm-dialog-btn";
+    cancel.textContent = "Cancel";
+    cancel.autofocus = true;
+
+    const confirmBtn = document.createElement("button");
+    confirmBtn.type = "submit";
+    confirmBtn.value = "confirm";
+    confirmBtn.className = "confirm-dialog-btn confirm-dialog-btn-danger";
+    confirmBtn.textContent = "Archive & stop";
+
+    actions.append(cancel, confirmBtn);
+    form.append(heading, body, actions);
+    dialog.append(form);
+    dialog.addEventListener("close", () => {
+      const ok = dialog.returnValue === "confirm";
+      dialog.remove();
+      resolve(ok);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+  });
 }
 
 export function mountProjects(sessionId?: string) {
@@ -85,9 +134,33 @@ export function mountProjects(sessionId?: string) {
     const scope = project;
     const items = scope ? sessions.filter((session) => inProject(session.cwd, scope)) : [];
     mountSessionList(list, {
-      items, selectedId: sessionId, href: (item) => projectLink(project, item.id),
+      items,
+      selectedId: sessionId,
+      href: (item) => projectLink(project, item.id),
+      archive: (item) => { void archiveFromList(item); },
       emptyText: error ?? (project && !items.length ? loaded ? "No sessions in this project" : "Loading sessions…" : undefined),
     });
+  }
+
+  async function archiveFromList(item: SessionSummary): Promise<void> {
+    actionStatus.textContent = "";
+    try {
+      await webApi(`/api/sessions/${encodeURIComponent(item.id)}/archive`, {});
+      void refresh();
+    } catch (cause) {
+      if (cause instanceof WebApiError && cause.status === 409 && cause.data?.activeWork === true) {
+        const confirmed = await confirmArchiveActive(item.title);
+        if (!confirmed) return;
+        try {
+          await webApi(`/api/sessions/${encodeURIComponent(item.id)}/archive`, { force: true });
+          void refresh();
+        } catch (forceCause) {
+          actionStatus.textContent = forceCause instanceof Error ? forceCause.message : String(forceCause);
+        }
+        return;
+      }
+      actionStatus.textContent = cause instanceof Error ? cause.message : String(cause);
+    }
   }
 
   newButton.addEventListener("click", async () => {
