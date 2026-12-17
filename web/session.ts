@@ -8,7 +8,7 @@ import type {
 import { parseUserMessage } from "../shared/attached-files";
 import { initialSessionState, reduceHostMessage } from "../shared/session-state";
 import { parseMcpStatusMessage } from "./mcp-status";
-import { enrichSessionMessagesWithModelChanges, filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
+import { enrichSessionMessages, filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
 import { collectRestoredDraft, planClearedQueue, queueCandidates, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RpcQueue } from "./queue";
 import { PiRpcClient, resolvePiBinary } from "./rpc-client";
 
@@ -374,7 +374,7 @@ export class WebSession {
     const sanitizedMessages = history.messages
       .filter((message) => message.role !== "system")
       .map((message) => this.sanitizeMessage(message));
-    const enrichedMessages = await enrichSessionMessagesWithModelChanges(
+    const enrichedMessages = await enrichSessionMessages(
       this.rpcState.sessionFile ?? this.record.sessionFile,
       sanitizedMessages,
       { models: this.availableModels, currentModel: this.rpcState.model },
@@ -916,7 +916,7 @@ export class WebSession {
             const sanitized = history.messages
               .filter((message) => message.role !== "system")
               .map((message) => this.sanitizeMessage(message));
-            const messages = await enrichSessionMessagesWithModelChanges(
+            const messages = await enrichSessionMessages(
               this.rpcState?.sessionFile ?? this.record.sessionFile,
               sanitized,
               { models: this.availableModels.length > 0 ? this.availableModels : this.view.models, currentModel: this.rpcState?.model },

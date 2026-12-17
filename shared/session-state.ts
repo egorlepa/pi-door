@@ -107,7 +107,7 @@ export function formatModelDisplayName(
 }
 
 export function isVisibleTranscriptMessage(msg: AgentMessage): boolean {
-  if (msg.role === "system" || msg.role === "toolResult" || msg.role === "modelChange") return false;
+  if (msg.role === "system" || msg.role === "toolResult" || msg.role === "modelChange" || msg.role === "compactionPoint") return false;
   if (msg.role === "custom" && msg.display === false) return false;
   return true;
 }
@@ -204,6 +204,12 @@ export function normalizeModelChangeMessages(
       } else {
         pending = msg;
       }
+      continue;
+    }
+
+    if (msg.role === "compactionPoint") {
+      flushPending();
+      out.push(msg);
       continue;
     }
 
@@ -874,12 +880,21 @@ function reduceRpcEvent(state: WebviewSessionState, ev: Record<string, unknown>)
           ? estimatedTokens : null,
         errorMsg: succeeded ? null : (error ?? state.errorMsg),
         messages: succeeded && result?.summary
-          ? [...state.messages, {
-            role: "compactionSummary",
-            summary: result.summary,
-            tokensBefore: result.tokensBefore ?? 0,
-            timestamp: Date.now(),
-          }]
+          ? [
+            ...state.messages,
+            state.messages.some(isVisibleTranscriptMessage)
+              ? {
+                role: "compactionPoint",
+                tokensBefore: result.tokensBefore ?? 0,
+                timestamp: Date.now(),
+              }
+              : {
+                role: "compactionSummary",
+                summary: result.summary,
+                tokensBefore: result.tokensBefore ?? 0,
+                timestamp: Date.now(),
+              },
+          ]
           : state.messages,
       };
     }

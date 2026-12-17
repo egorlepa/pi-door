@@ -94,6 +94,12 @@ export interface CompactionSummaryAgentMessage {
   timestamp: number;
 }
 
+export interface CompactionPointAgentMessage {
+  role: "compactionPoint";
+  tokensBefore: number;
+  timestamp: number;
+}
+
 export interface BranchSummaryAgentMessage {
   role: "branchSummary";
   summary: string;
@@ -132,6 +138,7 @@ export type AgentMessage =
   | ToolResultAgentMessage
   | BashExecutionAgentMessage
   | CompactionSummaryAgentMessage
+  | CompactionPointAgentMessage
   | BranchSummaryAgentMessage
   | CustomAgentMessage
   | ModelChangeAgentMessage;

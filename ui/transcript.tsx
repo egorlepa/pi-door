@@ -2,7 +2,7 @@ import { getHostBridge } from "./host";
 import { randomClientId } from "../shared/client-id";
 import type { ComponentChildren, RefObject } from "preact";
 import { memo } from "preact/compat";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Marked, Renderer } from "marked";
 import hljs from "highlight.js/lib/common";
 import type {
@@ -297,22 +297,57 @@ function ChevronIcon({ open }: { open: boolean }) {
   );
 }
 
+function scrollIntoViewAsync(
+  target: HTMLElement,
+  options: ScrollIntoViewOptions,
+  scroller: HTMLElement | null,
+): Promise<void> {
+  const result = target.scrollIntoView(options) as unknown;
+  if (result instanceof Promise) {
+    return result as Promise<void>;
+  }
+  const container: EventTarget = scroller ?? window;
+  return new Promise<void>((resolve) => {
+    let timeoutId: number;
+    const finish = () => {
+      window.clearTimeout(timeoutId);
+      container.removeEventListener("scrollend", finish);
+      container.removeEventListener("scroll", onScroll);
+      resolve();
+    };
+    const onScroll = () => {
+      window.clearTimeout(timeoutId);
+      timeoutId = window.setTimeout(finish, 100);
+    };
+    container.addEventListener("scrollend", finish, { once: true });
+    container.addEventListener("scroll", onScroll, { passive: true });
+    timeoutId = window.setTimeout(finish, 100);
+  });
+}
+
 function CollapsibleCard({
+  id,
   className,
   headerClassName,
   header,
   meta,
+  openSignal,
   children,
 }: {
+  id?: string;
   className: string;
   headerClassName: string;
   header: ComponentChildren;
   meta?: ComponentChildren;
+  openSignal?: number;
   children: ComponentChildren;
 }) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (openSignal && openSignal > 0) setOpen(true);
+  }, [openSignal]);
   return (
-    <div class={`${className} ${open ? "card-open" : ""}`}>
+    <div id={id} class={`${className} ${open ? "card-open" : ""}`}>
       <button
         type="button"
         class={`card-toggle ${headerClassName}`}
@@ -979,12 +1014,18 @@ function MessageItemView({
   toolRuns,
   activeBackgroundTasks,
   onPreviewImage,
+  summaryRevealNonce,
+  hasCompactionSummary,
+  onJumpToSummary,
 }: {
   msg: AgentMessage;
   models: readonly PiModel[];
   toolRuns: ToolRuns;
   activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
+  summaryRevealNonce: number;
+  hasCompactionSummary: boolean;
+  onJumpToSummary: () => void;
 }) {
   if (msg.role === "system" || msg.role === "toolResult") {
     return null;
@@ -1020,16 +1061,46 @@ function MessageItemView({
   }
 
   if (msg.role === "compactionSummary") {
+    const tokensMeta = msg.tokensBefore > 0 ? `${formatTokens(msg.tokensBefore)} tokens` : undefined;
     return (
       <CollapsibleCard
+        id="pi-compaction-summary"
         className="compaction-divider"
         headerClassName="compaction-summary"
-        header={`Compacted (${Math.round((msg.tokensBefore ?? 0) / 1000)}k tokens)`}
+        header="Compaction summary"
+        meta={tokensMeta}
+        openSignal={summaryRevealNonce}
       >
         <div class="compaction-body">
           <MarkdownBlock text={msg.summary} />
         </div>
       </CollapsibleCard>
+    );
+  }
+
+  if (msg.role === "compactionPoint") {
+    const label = msg.tokensBefore > 0
+      ? `Context compacted (${formatTokens(msg.tokensBefore)} tokens)`
+      : "Context compacted";
+    return (
+      <div class="compaction-point-divider" role="separator" aria-label={label}>
+        {hasCompactionSummary ? (
+          <a
+            href="#pi-compaction-summary"
+            class="compaction-point-link"
+            title="Jump to compaction summary"
+            onClick={(ev) => {
+              ev.preventDefault();
+              onJumpToSummary();
+            }}
+          >
+            <span class="compaction-point-label">{label}</span>
+            <span class="compaction-point-jump" aria-hidden="true">Summary ↑</span>
+          </a>
+        ) : (
+          <span class="compaction-point-label">{label}</span>
+        )}
+      </div>
     );
   }
 
@@ -1124,6 +1195,10 @@ function MessageItemView({
 const MessageItem = memo(MessageItemView, (prev, next) => {
   if (prev.msg !== next.msg || prev.onPreviewImage !== next.onPreviewImage) return false;
   if (prev.msg.role === "modelChange") return prev.models === next.models;
+  if (prev.msg.role === "compactionSummary") return prev.summaryRevealNonce === next.summaryRevealNonce;
+  if (prev.msg.role === "compactionPoint") {
+    return prev.hasCompactionSummary === next.hasCompactionSummary && prev.onJumpToSummary === next.onJumpToSummary;
+  }
   if (prev.msg.role !== "assistant") return true;
   if (prev.toolRuns === next.toolRuns && prev.activeBackgroundTasks === next.activeBackgroundTasks) return true;
   return prev.msg.content.every((block) => {
@@ -1136,12 +1211,24 @@ const MessageItem = memo(MessageItemView, (prev, next) => {
   });
 });
 
-const MessageHistory = memo(function MessageHistory({ messages, models, toolRuns, activeBackgroundTasks, onPreviewImage }: {
+const MessageHistory = memo(function MessageHistory({
+  messages,
+  models,
+  toolRuns,
+  activeBackgroundTasks,
+  onPreviewImage,
+  summaryRevealNonce,
+  hasCompactionSummary,
+  onJumpToSummary,
+}: {
   messages: AgentMessage[];
   models: readonly PiModel[];
   toolRuns: ToolRuns;
   activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
+  summaryRevealNonce: number;
+  hasCompactionSummary: boolean;
+  onJumpToSummary: () => void;
 }) {
   return <>{messages.map((msg, i) => (
     <MessageItem
@@ -1151,13 +1238,24 @@ const MessageHistory = memo(function MessageHistory({ messages, models, toolRuns
       toolRuns={toolRuns}
       activeBackgroundTasks={activeBackgroundTasks}
       onPreviewImage={onPreviewImage}
+      summaryRevealNonce={summaryRevealNonce}
+      hasCompactionSummary={hasCompactionSummary}
+      onJumpToSummary={onJumpToSummary}
     />
   ))}</>;
 });
 
-export function Transcript({ state, innerRef, onPreviewImage }: {
+export function Transcript({
+  state,
+  innerRef,
+  scrollContainerRef,
+  onBeforeProgrammaticScroll,
+  onPreviewImage,
+}: {
   state: WebviewSessionState;
   innerRef: RefObject<HTMLDivElement>;
+  scrollContainerRef?: RefObject<HTMLDivElement>;
+  onBeforeProgrammaticScroll?: () => void;
   onPreviewImage: OpenImagePreview;
 }) {
   const { loaded, messages, models, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
@@ -1165,6 +1263,39 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
     () => new Map(backgroundTasks.map((task) => [task.id, task])),
     [backgroundTasks],
   );
+  const hasCompactionSummary = useMemo(
+    () => messages.some((msg) => msg.role === "compactionSummary"),
+    [messages],
+  );
+  const [summaryRevealNonce, setSummaryRevealNonce] = useState(0);
+  const summaryScrollId = useRef(0);
+  const handleJumpToSummary = useCallback(() => {
+    onBeforeProgrammaticScroll?.();
+    setSummaryRevealNonce((n) => n + 1);
+    const scrollId = ++summaryScrollId.current;
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+
+    requestAnimationFrame(() => {
+      if (scrollId !== summaryScrollId.current) return;
+      const target = innerRef.current?.querySelector<HTMLElement>("#pi-compaction-summary");
+      if (!target) return;
+      void scrollIntoViewAsync(
+        target,
+        { behavior: reducedMotion ? "auto" : "smooth", block: "start" },
+        scrollContainerRef?.current ?? null,
+      ).then(() => {
+        if (scrollId !== summaryScrollId.current || !target.isConnected) return;
+        const toggle = target.querySelector<HTMLButtonElement>("button.card-toggle");
+        toggle?.focus({ preventScroll: true });
+        if (!reducedMotion) {
+          target.classList.remove("is-highlighted");
+          void target.offsetWidth;
+          target.classList.add("is-highlighted");
+          target.addEventListener("animationend", () => target.classList.remove("is-highlighted"), { once: true });
+        }
+      });
+    });
+  }, [innerRef, onBeforeProgrammaticScroll, scrollContainerRef]);
   const activityLabel = getActivityLabel(state);
   return (
     <div class="messages-inner" ref={innerRef}>
@@ -1179,6 +1310,9 @@ export function Transcript({ state, innerRef, onPreviewImage }: {
         toolRuns={toolRuns}
         activeBackgroundTasks={activeBackgroundTasks}
         onPreviewImage={onPreviewImage}
+        summaryRevealNonce={summaryRevealNonce}
+        hasCompactionSummary={hasCompactionSummary}
+        onJumpToSummary={handleJumpToSummary}
       />
       {streamingMsg && (
         <AssistantMessageView

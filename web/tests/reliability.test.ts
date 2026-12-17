@@ -995,17 +995,20 @@ test("SSE gzip, image externalization, thinkingSignature stripping, inlineImages
     const replaced = await browserStream.until((m) => m.type === "messages_replaced");
     expect(replaced.type).toBe("messages_replaced");
     if (replaced.type !== "messages_replaced") throw new Error("Expected messages_replaced");
-    expect(replaced.messages.some((m) => m.role === "compactionSummary")).toBe(true);
+    expect(replaced.messages[0]?.role).toBe("compactionSummary");
+    expect(replaced.messages.at(-1)?.role).toBe("compactionPoint");
     expect(JSON.stringify(replaced.messages)).not.toContain("OLD_TURN_ONE");
     expect(JSON.stringify(replaced.messages)).not.toContain("thinkingSignature");
 
     const vsReplaced = await vscodeStream.until((m) => m.type === "messages_replaced");
-    expect(vsReplaced.type === "messages_replaced" && vsReplaced.messages.some((m) => m.role === "compactionSummary")).toBe(true);
+    expect(vsReplaced.type === "messages_replaced" && vsReplaced.messages[0]?.role === "compactionSummary").toBe(true);
+    expect(vsReplaced.type === "messages_replaced" && vsReplaced.messages.at(-1)?.role === "compactionPoint").toBe(true);
 
     // Fresh client connecting after live compaction receives the trimmed history in init.
     freshStream = await connect(app.url, sessionId);
     const freshInit = await freshStream.until((m) => m.type === "init");
-    expect(freshInit.type === "init" && freshInit.messages.some((m) => m.role === "compactionSummary")).toBe(true);
+    expect(freshInit.type === "init" && freshInit.messages[0]?.role === "compactionSummary").toBe(true);
+    expect(freshInit.type === "init" && freshInit.messages.at(-1)?.role === "compactionPoint").toBe(true);
     expect(JSON.stringify(freshInit)).not.toContain("OLD_TURN_ONE");
   } finally {
     await freshStream?.close();

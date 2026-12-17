@@ -65,6 +65,10 @@ function App() {
     return () => observer.disconnect();
   }, []);
 
+  const detachFromBottom = useCallback(() => {
+    stickToBottom.current = false;
+  }, []);
+
   const jumpToBottom = () => {
     stickToBottom.current = true;
     pinToBottom();
@@ -80,7 +84,13 @@ function App() {
       <div class="transcript-pane">
         <div class="messages" ref={listRef} onScroll={handleScroll} onWheel={handleWheel}
           role="region" aria-label="Conversation" tabIndex={-1}>
-          <Transcript state={state} innerRef={innerRef} onPreviewImage={openPreview} />
+          <Transcript
+            state={state}
+            innerRef={innerRef}
+            scrollContainerRef={listRef}
+            onBeforeProgrammaticScroll={detachFromBottom}
+            onPreviewImage={openPreview}
+          />
         </div>
         {showJump && (
           <button

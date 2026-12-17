@@ -2,8 +2,8 @@ import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentMessage, ModelChangeAgentMessage, PiModel } from "../shared/protocol";
-import { normalizeModelChangeMessages, type ModelRef } from "../shared/session-state";
+import type { AgentMessage, CompactionPointAgentMessage, ModelChangeAgentMessage, PiModel } from "../shared/protocol";
+import { isVisibleTranscriptMessage, normalizeModelChangeMessages, type ModelRef } from "../shared/session-state";
 
 export interface SessionInfo {
   id: string;
@@ -233,7 +233,7 @@ function modelFromEntries(entries: readonly Record<string, unknown>[]): ModelRef
   return model;
 }
 
-export async function enrichSessionMessagesWithModelChanges(
+export async function enrichSessionMessages(
   sessionFile: string | undefined,
   messages: AgentMessage[],
   options: { models: readonly PiModel[]; currentModel?: PiModel },
@@ -279,6 +279,8 @@ export async function enrichSessionMessagesWithModelChanges(
 
   let omittedPrefix: Record<string, unknown>[];
   let contextEntries: Record<string, unknown>[];
+  let compactionBoundaryInContext = -1;
+  let compactionPoint: CompactionPointAgentMessage | undefined;
   if (compactionIdx < 0) {
     omittedPrefix = [];
     contextEntries = pathEntries;
@@ -298,6 +300,12 @@ export async function enrichSessionMessagesWithModelChanges(
         contextEntries.push(entry);
       }
     }
+    compactionBoundaryInContext = contextEntries.length;
+    compactionPoint = {
+      role: "compactionPoint",
+      tokensBefore: typeof compaction.tokensBefore === "number" ? compaction.tokensBefore : 0,
+      timestamp: entryTimestampMs(compaction.timestamp),
+    };
     for (let i = compactionIdx + 1; i < pathEntries.length; i++) {
       contextEntries.push(pathEntries[i]);
     }
@@ -311,18 +319,27 @@ export async function enrichSessionMessagesWithModelChanges(
   }
 
   const slots: Array<{ role: string; timestamp: number }> = [];
-  const changesBeforeSlot = new Map<number, ModelChangeAgentMessage[]>();
+  const markersBeforeSlot = new Map<number, (ModelChangeAgentMessage | CompactionPointAgentMessage)[]>();
+  let compactionPointSlot = -1;
+  const pushMarker = (slotIndex: number, marker: ModelChangeAgentMessage | CompactionPointAgentMessage) => {
+    const list = markersBeforeSlot.get(slotIndex) ?? [];
+    list.push(marker);
+    markersBeforeSlot.set(slotIndex, list);
+  };
+
   for (let i = 0; i < contextEntries.length; i++) {
+    if (i === compactionBoundaryInContext && compactionPoint) {
+      compactionPointSlot = slots.length;
+      pushMarker(compactionPointSlot, compactionPoint);
+    }
     const entry = contextEntries[i];
     if (entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId) {
-      const list = changesBeforeSlot.get(slots.length) ?? [];
-      list.push({
+      pushMarker(slots.length, {
         role: "modelChange",
         ...(typeof entry.provider === "string" && entry.provider ? { provider: entry.provider } : {}),
         modelId: entry.modelId,
         timestamp: entryTimestampMs(entry.timestamp),
       });
-      changesBeforeSlot.set(slots.length, list);
       continue;
     }
 
@@ -342,6 +359,10 @@ export async function enrichSessionMessagesWithModelChanges(
       slots.push({ role: "compactionSummary", timestamp: entryTimestampMs(entry.timestamp) });
     }
   }
+  if (compactionBoundaryInContext === contextEntries.length && compactionPoint) {
+    compactionPointSlot = slots.length;
+    pushMarker(compactionPointSlot, compactionPoint);
+  }
 
   const aligned = slots.length === messages.length && slots.every(
     (slot, index) => slot.role === messages[index].role && slot.timestamp === messages[index].timestamp,
@@ -350,14 +371,23 @@ export async function enrichSessionMessagesWithModelChanges(
     return normalizeModelChangeMessages(messages, options);
   }
 
+  const includeCompactionPoint = compactionPointSlot > 1
+    && messages.slice(1, compactionPointSlot).some(isVisibleTranscriptMessage);
+
   const combined: AgentMessage[] = [];
+  const appendMarkers = (slotIndex: number) => {
+    const markers = markersBeforeSlot.get(slotIndex);
+    if (!markers) return;
+    for (const marker of markers) {
+      if (marker.role === "compactionPoint" && !includeCompactionPoint) continue;
+      combined.push(marker);
+    }
+  };
   for (let i = 0; i < messages.length; i++) {
-    const before = changesBeforeSlot.get(i);
-    if (before) combined.push(...before);
+    appendMarkers(i);
     combined.push(messages[i]);
   }
-  const trailing = changesBeforeSlot.get(messages.length);
-  if (trailing) combined.push(...trailing);
+  appendMarkers(messages.length);
 
   return normalizeModelChangeMessages(combined, {
     ...options,

@@ -490,3 +490,42 @@ test("normalizeModelChangeMessages and formatModelDisplayName handle initial cha
   expect(normalized.map((m) => m.role)).toEqual(["user", "assistant", "modelChange", "user", "assistant"]);
   expect(normalized[2]).toMatchObject({ role: "modelChange", modelId: "vendor/model-beta", modelName: "Model Beta" });
 });
+
+test("compaction_end appends compactionPoint for non-empty transcripts and trailing model switches stay after it", () => {
+  const modelA = { provider: "acme", id: "vendor/model-alpha", name: "Model Alpha" };
+  const modelB = { provider: "acme", id: "vendor/model-beta", name: "Model Beta" };
+  let state = reduceHostState(initialSessionState, {
+    type: "init",
+    state: { sessionId: "s1", model: modelA, thinkingLevel: "low", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
+    messages: [
+      { role: "user", content: "hello", timestamp: 1 },
+      { role: "assistant", provider: modelA.provider, model: modelA.id, content: [{ type: "text", text: "hi" }], timestamp: 2 },
+    ],
+    models: [modelA, modelB],
+    thinkingLevels: ["low"],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    skills: [],
+  });
+
+  state = reduceHostState(state, {
+    type: "rpc_event",
+    event: { type: "compaction_end", aborted: false, result: { summary: "sum", tokensBefore: 42000, estimatedTokensAfter: 5000 } },
+  });
+  expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "compactionPoint"]);
+  expect(state.messages[2]).toMatchObject({ role: "compactionPoint", tokensBefore: 42000 });
+
+  // Switching models after compaction appends a modelChange after compactionPoint and reverts cleanly.
+  state = reduceHostState(state, {
+    type: "state_update",
+    state: { sessionId: "s1", model: modelB, thinkingLevel: "low", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
+  });
+  expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "compactionPoint", "modelChange"]);
+
+  state = reduceHostState(state, {
+    type: "state_update",
+    state: { sessionId: "s1", model: modelA, thinkingLevel: "low", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
+  });
+  expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "compactionPoint"]);
+});
