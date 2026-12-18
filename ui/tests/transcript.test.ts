@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AssistantBlock } from "../../shared/protocol";
-import { groupAssistantBlocks, renderMarkdown } from "../transcript";
+import { startFirefox } from "../../web/tests/firefox";
+import { DOMPURIFY_CONFIG, groupAssistantBlocks, renderMarkdown } from "../transcript";
 
 test("groupAssistantBlocks merges adjacent thinking blocks while preserving interleaved blocks", () => {
   const content: AssistantBlock[] = [
@@ -131,7 +135,6 @@ test("renderMarkdown only applies strikethrough to double tildes", () => {
   expect(table).toContain("(~7.6 ГБ) + (~20 ГБ)");
 });
 
-
 test("renderMarkdown renders file and external links without href to suppress browser status popups", () => {
   const rendered = renderMarkdown(
     '[transcript.tsx](ui/transcript.tsx#L10) and [Docs](https://example.com/docs "API docs") and [bad](javascript:alert(1))',
@@ -145,3 +148,75 @@ test("renderMarkdown renders file and external links without href to suppress br
   expect([...rendered.fileLinks.values()]).toEqual(["ui/transcript.tsx#L10"]);
   expect([...rendered.externalLinks.values()]).toEqual(["https://example.com/docs"]);
 });
+
+test("DOMPurify config preserves interactive markdown attributes and copy SVG while stripping XSS", async () => {
+  const rendered = renderMarkdown(
+    "[transcript.tsx](ui/transcript.tsx#L10) [Docs](https://example.com/docs \"API docs\")\n\n```ts\nconst x = 1;\n```",
+  );
+  const hostile = `${rendered.html}<script>window.__xss = 1;</script><img src="x" onerror="window.__xss = 2"><div onclick="window.__xss = 3" data-evil="1">bad</div>`;
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-sanitize-"));
+  const browser = await startFirefox(temp);
+  const purifyScript = await Bun.file(join(import.meta.dir, "../../node_modules/dompurify/dist/purify.js")).text();
+  try {
+    const tab = await browser.tab({ width: 640, height: 480 });
+    await tab.evaluate(purifyScript);
+    const result = JSON.parse(await tab.evaluate<string>(`JSON.stringify((() => {
+      const clean = window.DOMPurify.sanitize(${JSON.stringify(hostile)}, ${JSON.stringify(DOMPURIFY_CONFIG)});
+      const box = document.createElement("div");
+      box.innerHTML = clean;
+      document.body.appendChild(box);
+      const fileLink = box.querySelector("a.file-link");
+      const extLink = box.querySelector("a.external-link");
+      const copyBtn = box.querySelector("button.code-copy-btn");
+      return {
+        fileId: fileLink?.getAttribute("data-pi-file-id") ?? null,
+        extId: extLink?.getAttribute("data-pi-ext-id") ?? null,
+        copyId: copyBtn?.getAttribute("data-pi-copy-id") ?? null,
+        ariaLabel: copyBtn?.getAttribute("aria-label") ?? null,
+        fileTitle: fileLink?.getAttribute("title") ?? null,
+        hasSvg: Boolean(copyBtn?.querySelector("svg.code-copy-icon-copy")),
+        hasRect: Boolean(copyBtn?.querySelector("svg.code-copy-icon-copy rect")),
+        hasPath: Boolean(copyBtn?.querySelector("svg.code-copy-icon-copy path")),
+        hasScript: Boolean(box.querySelector("script")),
+        hasImg: Boolean(box.querySelector("img")),
+        hasOnerror: clean.includes("onerror"),
+        hasOnclick: clean.includes("onclick"),
+        hasDataEvil: clean.includes("data-evil"),
+        xssTriggered: Boolean(window.__xss),
+      };
+    })())`)) as {
+      fileId: string | null;
+      extId: string | null;
+      copyId: string | null;
+      ariaLabel: string | null;
+      fileTitle: string | null;
+      hasSvg: boolean;
+      hasRect: boolean;
+      hasPath: boolean;
+      hasScript: boolean;
+      hasImg: boolean;
+      hasOnerror: boolean;
+      hasOnclick: boolean;
+      hasDataEvil: boolean;
+      xssTriggered: boolean;
+    };
+    expect(result.fileId).toBeTruthy();
+    expect(result.extId).toBeTruthy();
+    expect(result.copyId).toBeTruthy();
+    expect(result.ariaLabel).toBe("Copy ts code");
+    expect(result.fileTitle).toBe("ui/transcript.tsx#L10");
+    expect(result.hasSvg).toBe(true);
+    expect(result.hasRect).toBe(true);
+    expect(result.hasPath).toBe(true);
+    expect(result.hasScript).toBe(false);
+    expect(result.hasImg).toBe(false);
+    expect(result.hasOnerror).toBe(false);
+    expect(result.hasOnclick).toBe(false);
+    expect(result.hasDataEvil).toBe(false);
+    expect(result.xssTriggered).toBe(false);
+    await tab.close();
+  } finally {
+    await browser.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 20_000);

@@ -6,6 +6,20 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+function safeSameOriginPath(raw) {
+  if (typeof raw !== "string") return "/";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/\\")) return "/";
+  if (trimmed.startsWith("/") && trimmed.includes("\\")) return "/";
+  try {
+    const parsed = new URL(trimmed, self.location.origin);
+    if (parsed.origin !== self.location.origin) return "/";
+    return parsed.pathname + parsed.search + parsed.hash;
+  } catch {
+    return "/";
+  }
+}
+
 async function playNotificationSound(clients) {
   if (!clients.length || typeof MessageChannel === "undefined") return false;
   const ordered = [...clients].sort((a, b) =>
@@ -47,7 +61,7 @@ self.addEventListener("push", (event) => {
       if (parsed && typeof parsed === "object") {
         if (typeof parsed.title === "string" && parsed.title.trim()) data.title = parsed.title;
         if (typeof parsed.body === "string" && parsed.body.trim()) data.body = parsed.body;
-        if (typeof parsed.url === "string" && parsed.url.startsWith("/") && !parsed.url.startsWith("//")) data.url = parsed.url;
+        if (typeof parsed.url === "string") data.url = safeSameOriginPath(parsed.url);
         if (typeof parsed.tag === "string" && parsed.tag.trim()) data.tag = parsed.tag;
       }
     } catch {
@@ -76,8 +90,10 @@ self.addEventListener("notificationclick", (event) => {
   const rawUrl = event.notification.data && typeof event.notification.data.url === "string"
     ? event.notification.data.url
     : "/";
-  const targetPath = rawUrl.startsWith("/") && !rawUrl.startsWith("//") ? rawUrl : "/";
-  const targetUrl = new URL(targetPath, self.location.origin).href;
+  const targetPath = safeSameOriginPath(rawUrl);
+  const targetUrlObj = new URL(targetPath, self.location.origin);
+  const targetCompare = targetUrlObj.pathname + targetUrlObj.search;
+  const targetUrl = targetUrlObj.href;
 
   event.waitUntil((async () => {
     const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
@@ -86,7 +102,8 @@ self.addEventListener("notificationclick", (event) => {
     );
     for (const client of ordered) {
       try {
-        if (new URL(client.url).pathname === targetPath && "focus" in client) {
+        const url = new URL(client.url);
+        if (url.origin === self.location.origin && url.pathname + url.search === targetCompare && "focus" in client) {
           await client.focus();
           return;
         }

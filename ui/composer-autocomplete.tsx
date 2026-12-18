@@ -2,8 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { SkillItem } from "../shared/protocol";
 import { findSkillTrigger, insertCompletion, matchSkills } from "./autocomplete";
 
-const LIST_ID = "composer-suggestions";
-const optionId = (index: number) => `${LIST_ID}-${index}`;
+const optionId = (listId: string, index: number) => `${listId}-${index}`;
 
 interface Suggestion {
   label: string;
@@ -11,7 +10,7 @@ interface Suggestion {
   description?: string;
 }
 
-export function useComposerAutocomplete(input: string, skills: SkillItem[], blocked: boolean) {
+export function useComposerAutocomplete(input: string, skills: SkillItem[], blocked: boolean, listId: string) {
   const [position, setPosition] = useState<{ text: string; caret: number } | null>(null);
   const [active, setActive] = useState(0);
   const trigger = !blocked && skills.length > 0 && position?.text === input
@@ -53,13 +52,14 @@ export function useComposerAutocomplete(input: string, skills: SkillItem[], bloc
 
   return {
     open,
-    listId: open ? LIST_ID : undefined,
-    activeId: open && activeIndex >= 0 ? optionId(activeIndex) : undefined,
+    listId: open ? listId : undefined,
+    activeId: open && activeIndex >= 0 ? optionId(listId, activeIndex) : undefined,
     options, activeIndex, setActive, close, updatePosition, move, select,
   };
 }
 
-export function AutocompletePopup({ options, activeIndex, onActivate, onSelect }: {
+export function AutocompletePopup({ listId, options, activeIndex, onActivate, onSelect }: {
+  listId: string;
   options: Suggestion[];
   activeIndex: number;
   onActivate: (index: number) => void;
@@ -72,11 +72,11 @@ export function AutocompletePopup({ options, activeIndex, onActivate, onSelect }
 
   return (
     <div class="popover-menu composer-autocomplete">
-      <div class="autocomplete-list" id={LIST_ID} role="listbox" aria-label="Skills">
+      <div class="autocomplete-list" id={listId} role="listbox" aria-label="Skills">
         {options.map(({ label, value, description }, index) => (
           <div
             key={value}
-            id={optionId(index)}
+            id={optionId(listId, index)}
             ref={index === activeIndex ? activeRef : undefined}
             role="option"
             aria-selected={index === activeIndex}

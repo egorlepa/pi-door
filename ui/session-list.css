@@ -122,13 +122,6 @@
   outline-offset: 2px;
 }
 
-@media (pointer: coarse) {
-  .session-list-archive-btn {
-    min-inline-size: 36px;
-    min-block-size: 36px;
-  }
-}
-
 @media (hover: hover) and (pointer: fine) {
   .session-list-item:hover .session-list-archive-btn,
   .session-list-item:focus-within .session-list-archive-btn {
@@ -321,7 +314,7 @@
   }
 
   .session-archive-fold::details-content {
-    transition: block-size 0.2s ease, content-visibility 0.2s ease allow-discrete;
+    transition: block-size 0.2s ease, content-visibility 0.2s ease;
     transition-behavior: allow-discrete;
   }
 }

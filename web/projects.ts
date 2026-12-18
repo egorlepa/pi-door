@@ -3,7 +3,9 @@ import { mountSessionList } from "../ui/session-list";
 import type { HostToWebviewMessage, ImageContent, WebviewToHostMessage } from "../shared/protocol";
 import {
   clampThinkingLevel,
+  normalizeComparePath,
   sessionScopeDisplay,
+  shortenPath,
   WebApiError,
   webApi,
   type DraftModelOption,
@@ -31,19 +33,6 @@ function readStoredString(key: string): string | undefined {
     const value = localStorage.getItem(key)?.trim();
     return value || undefined;
   } catch { return undefined; }
-}
-
-function trimTrailingSlash(value: string): string {
-  if (/^[A-Za-z]:[\\/]+$/.test(value)) return `${value.slice(0, 2)}/`;
-  return value.length > 1 ? value.replace(/[\\/]+$/, "") || "/" : value;
-}
-
-function shortenPath(fullPath: string, home?: string): string {
-  if (!home) return fullPath;
-  const cleanHome = trimTrailingSlash(home);
-  if (fullPath === cleanHome) return "~";
-  if (fullPath.startsWith(`${cleanHome}/`)) return `~${fullPath.slice(cleanHome.length)}`;
-  return fullPath;
 }
 
 function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
@@ -130,6 +119,7 @@ export function mountProjects(
   bootstrap: WebBootstrapData | undefined,
   navigate: NavigateFn,
   onSessionsUpdated?: (sessions: readonly SessionSummary[]) => void,
+  onEvictSession?: (id: string) => void,
 ): ProjectsController {
   const shell = document.querySelector<HTMLElement>("#workspace")!;
   const title = document.querySelector<HTMLElement>("#session-title")!;
@@ -163,7 +153,7 @@ export function mountProjects(
   let userPickedThinking = false;
   let remembered = readStoredList(RECENT_KEY);
   let selectedScopePath = initialQueryFolder
-    ? trimTrailingSlash(bootstrap?.queryFolder ?? initialQueryFolder)
+    ? normalizeComparePath(bootstrap?.queryFolder ?? initialQueryFolder)
     : (readStoredString(LAST_SCOPE_KEY) ?? scopesCatalog.presets[0]?.path ?? (scopesCatalog.home || undefined));
   let loaded = Boolean(bootstrap);
   let draftMounted = false;
@@ -173,6 +163,7 @@ export function mountProjects(
   let requestId = 0;
   let error: string | undefined;
   let detachFallbackListeners: (() => void) | undefined;
+  let lastCatalogRevision: number | undefined = bootstrap?.sessionsRevision;
 
   const hasNativePopover = typeof scopeMenu.showPopover === "function";
   const draftListeners = new Set<(message: HostToWebviewMessage) => void>();
@@ -236,7 +227,7 @@ export function mountProjects(
   }
 
   function remember(path: string): void {
-    const clean = trimTrailingSlash(path);
+    const clean = normalizeComparePath(path);
     try { localStorage.setItem(LAST_SCOPE_KEY, clean); } catch { /* Storage can be blocked. */ }
     if (remembered[0] === clean) return;
     remembered = [clean, ...remembered.filter((item) => item !== clean)].slice(0, 8);
@@ -251,7 +242,7 @@ export function mountProjects(
   }
 
   function labelForPath(path: string): string {
-    const clean = trimTrailingSlash(path);
+    const clean = normalizeComparePath(path);
     const preset = scopesCatalog.scopes.find((item) => item.path === clean)
       ?? scopesCatalog.presets.find((item) => item.path === clean);
     if (preset) return preset.label;
@@ -264,7 +255,7 @@ export function mountProjects(
     const seen = new Set<string>();
     const result: string[] = [];
     const add = (p: string) => {
-      const clean = trimTrailingSlash(p);
+      const clean = normalizeComparePath(p);
       if (!clean || seen.has(clean)) return;
       seen.add(clean);
       result.push(clean);
@@ -277,13 +268,19 @@ export function mountProjects(
   function stopFallbackPositioning(): void {
     detachFallbackListeners?.();
     detachFallbackListeners = undefined;
+    scopeMenu.style.position = "";
+    scopeMenu.style.top = "";
+    scopeMenu.style.bottom = "";
+    scopeMenu.style.left = "";
+    scopeMenu.style.right = "";
+    scopeMenu.style.maxHeight = "";
     scopeMenu.style.margin = "";
   }
 
   function startFallbackPositioning(): void {
     if (supportsAnchorPositioning()) return;
-    positionScopeMenuFallback();
     stopFallbackPositioning();
+    positionScopeMenuFallback();
     const onMove = () => positionScopeMenuFallback();
     window.addEventListener("resize", onMove, { passive: true });
     draftStage?.addEventListener("scroll", onMove, { passive: true });
@@ -339,7 +336,7 @@ export function mountProjects(
   }
 
   function selectScope(path: string, focusPrompt = false): void {
-    selectedScopePath = trimTrailingSlash(path);
+    selectedScopePath = normalizeComparePath(path);
     remember(selectedScopePath);
     draftError.textContent = "";
     renderDraftControls();
@@ -361,7 +358,7 @@ export function mountProjects(
   }
 
   function renderScopeMenu(): void {
-    const current = trimTrailingSlash(effectiveScopePath());
+    const current = normalizeComparePath(effectiveScopePath());
     const presetPaths = new Set(scopesCatalog.presets.map((item) => item.path));
     const recentExtra = allRecentFolders().filter((p) => !presetPaths.has(p)).slice(0, 5);
     const nodes: HTMLElement[] = [];
@@ -378,7 +375,7 @@ export function mountProjects(
         btn.type = "button";
         btn.className = "scope-menu-item";
         btn.setAttribute("role", "menuitemradio");
-        btn.setAttribute("aria-checked", trimTrailingSlash(item.path) === current ? "true" : "false");
+        btn.setAttribute("aria-checked", normalizeComparePath(item.path) === current ? "true" : "false");
         const name = document.createElement("span");
         name.className = "scope-menu-label";
         name.textContent = item.label;
@@ -420,6 +417,7 @@ export function mountProjects(
 
     const divider = document.createElement("div");
     divider.className = "scope-menu-divider";
+    divider.setAttribute("role", "separator");
     nodes.push(divider);
 
     const browse = document.createElement("button");
@@ -458,6 +456,7 @@ export function mountProjects(
       sessionScopeEl.textContent = scopeText;
       sessionScopeEl.title = activeSession.cwd;
       sessionScopeEl.hidden = false;
+      document.title = `${activeSession.title} - Pi Door`;
     }
 
     const attentionCount = sessions.filter((item) => item.lifecycle !== "archived" && Boolean(item.attention)).length;
@@ -496,11 +495,18 @@ export function mountProjects(
   async function archiveFromList(item: SessionSummary): Promise<void> {
     actionStatus.textContent = "";
     const archiveUrl = `/api/sessions/${encodeURIComponent(item.id)}/archive`;
-    try {
-      await webApi(archiveUrl, {});
+    const finishArchive = () => {
+      onEvictSession?.(item.id);
+      sessions = sessions.filter((entry) => entry.id !== item.id);
       if (item.id === sessionId) {
         navigate("/", { replace: true });
+      } else {
+        render();
       }
+    };
+    try {
+      await webApi(archiveUrl, {});
+      finishArchive();
       await refresh();
     } catch (cause) {
       if (cause instanceof WebApiError && cause.status === 409 && cause.data?.activeWork === true) {
@@ -508,9 +514,7 @@ export function mountProjects(
         if (!confirmed) return;
         try {
           await webApi(archiveUrl, { force: true });
-          if (item.id === sessionId) {
-            navigate("/", { replace: true });
-          }
+          finishArchive();
           await refresh();
         } catch (forceCause) {
           actionStatus.textContent = forceCause instanceof Error ? forceCause.message : String(forceCause);
@@ -553,9 +557,10 @@ export function mountProjects(
       if (options.clientId) {
         emitDraft({ type: "send_result", clientId: options.clientId, ok: true });
       }
+      const fromNewDraft = !sessionId && new URLSearchParams(location.search).get("new") === "1";
       sessions = [session, ...sessions.filter((item) => item.id !== session.id)];
       renderDraftControls();
-      navigate(`/sessions/${session.id}`);
+      navigate(`/sessions/${session.id}`, fromNewDraft ? { replace: true } : undefined);
       void refresh();
     } catch (cause) {
       creating = false;
@@ -694,12 +699,12 @@ export function mountProjects(
     if (creating) return;
     const isMobile = window.matchMedia("(max-width: 900px)").matches;
     if (sessionId) {
-      navigate(isMobile ? "/?new=1" : "/", isMobile ? { state: { draft: true } } : undefined);
+      navigate(isMobile ? "/?new=1" : "/");
       focusDraftEditor();
       return;
     }
     if (!mobileDraftOpen && isMobile) {
-      navigate("/?new=1", { state: { draft: true } });
+      navigate("/?new=1", { state: { draftFromInbox: true } });
       focusDraftEditor();
       return;
     }
@@ -713,7 +718,7 @@ export function mountProjects(
   });
 
   backToInbox.addEventListener("click", () => {
-    if ((history.state as { draft?: boolean } | null)?.draft) {
+    if ((history.state as { draftFromInbox?: boolean } | null)?.draftFromInbox === true) {
       history.back();
       return;
     }
@@ -732,6 +737,7 @@ export function mountProjects(
       onSessionsUpdated?.(sessions);
     } catch (cause) {
       if (request !== requestId) return;
+      lastCatalogRevision = undefined;
       error = cause instanceof Error ? cause.message : String(cause);
     }
     render();
@@ -765,7 +771,7 @@ export function mountProjects(
   }
 
   function resolveQueryFolder(folder: string): void {
-    const requested = trimTrailingSlash(folder);
+    const requested = normalizeComparePath(folder);
     void webApi<{ path: string }>(`/api/folders?${new URLSearchParams({ path: folder, select: "1" })}`)
       .then(({ path }) => {
         if (selectedScopePath && requested === selectedScopePath && path !== selectedScopePath) {
@@ -775,7 +781,7 @@ export function mountProjects(
       }, () => {});
   }
 
-  if (initialQueryFolder && !bootstrap?.queryFolder) {
+  if (initialQueryFolder && !bootstrap) {
     resolveQueryFolder(initialQueryFolder);
   }
 
@@ -784,7 +790,18 @@ export function mountProjects(
 
   openResilientEventSource({
     url: "/api/sessions/events",
-    onMessage: () => { void refresh(); },
+    onMessage: (event) => {
+      let revision: number | undefined;
+      try {
+        const payload = JSON.parse(event.data) as { revision?: unknown };
+        if (typeof payload?.revision === "number") revision = payload.revision;
+      } catch {
+        // Non-JSON or malformed payload still triggers a refresh.
+      }
+      if (revision !== undefined && revision === lastCatalogRevision) return;
+      lastCatalogRevision = revision;
+      void refresh();
+    },
     onError: () => { if (!loaded) void refresh(); },
   });
 
@@ -795,7 +812,7 @@ export function mountProjects(
       sessionId = route.sessionId;
       mobileDraftOpen = !sessionId && route.newDraft;
       if (route.folder) {
-        selectedScopePath = trimTrailingSlash(route.folder);
+        selectedScopePath = normalizeComparePath(route.folder);
         resolveQueryFolder(route.folder);
       }
       if (!sessionId) ensureDraftReady();

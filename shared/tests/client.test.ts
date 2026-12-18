@@ -36,7 +36,7 @@ test("webApi preserves AbortError without rewriting it", async () => {
   await expect(webApi("http://localhost/test")).rejects.toThrow(abortError);
 });
 
-import { pathBasename, sessionScopeDisplay, sortInboxSessions, type SessionSummary } from "../client";
+import { isAllowedExternalUrl, pathBasename, sessionScopeDisplay, shortenPath, sortInboxSessions, type SessionSummary } from "../client";
 
 function makeSession(overrides: Partial<SessionSummary> & { id: string }): SessionSummary {
   return {
@@ -79,7 +79,32 @@ test("sessionScopeDisplay formats general, exact scope, nested repo, and unscope
   expect(sessionScopeDisplay({ cwd: "/home/u", scopeRoot: "/home/u", scopeLabel: "General" })).toBe("General");
   expect(sessionScopeDisplay({ cwd: "/home/u/work", scopeRoot: "/home/u/work", scopeLabel: "work" })).toBe("work");
   expect(sessionScopeDisplay({ cwd: "/home/u/work/api-service", scopeRoot: "/home/u/work", scopeLabel: "work" })).toBe("work / api-service");
+  expect(sessionScopeDisplay({ cwd: "/home/u/work/work", scopeRoot: "/home/u/work", scopeLabel: "work" })).toBe("work / work");
   expect(sessionScopeDisplay({ cwd: "/home/u/my_projects/pi-door", scopeRoot: "/home/u/my_projects/pi-door", scopeLabel: "pi-door" })).toBe("pi-door");
   expect(sessionScopeDisplay({ cwd: "/home/u/misc" })).toBe("misc");
+  expect(sessionScopeDisplay({ cwd: "/home/u/misc", scopeLabel: "General" })).toBe("General");
   expect(sessionScopeDisplay({ cwd: "/home/u/proj/", scopeRoot: "/home/u/proj", scopeLabel: "Proj" })).toBe("Proj");
+});
+
+test("shortenPath replaces exact home directory prefixes without matching sibling names", () => {
+  expect(shortenPath("/home/u", "/home/u")).toBe("~");
+  expect(shortenPath("/home/u/", "/home/u")).toBe("~");
+  expect(shortenPath("/home/u/projects/pi-door", "/home/u")).toBe("~/projects/pi-door");
+  expect(shortenPath("/home/u/projects/pi-door", "/home/u/")).toBe("~/projects/pi-door");
+  expect(shortenPath("/home/user/projects", "/home/u")).toBe("/home/user/projects");
+  expect(shortenPath("/tmp/project", "/home/u")).toBe("/tmp/project");
+  expect(shortenPath("/tmp/project", "/")).toBe("/tmp/project");
+  expect(shortenPath("/tmp/project")).toBe("/tmp/project");
+  expect(shortenPath("C:\\Users\\u\\repo", "C:\\Users\\u\\")).toBe("~\\repo");
+});
+
+test("isAllowedExternalUrl allows only http, https, and mailto URLs", () => {
+  expect(isAllowedExternalUrl("https://example.com/path?a=1")).toBe(true);
+  expect(isAllowedExternalUrl("http://localhost:3000")).toBe(true);
+  expect(isAllowedExternalUrl("  mailto:test@example.com  ")).toBe(true);
+  expect(isAllowedExternalUrl("javascript:alert(1)")).toBe(false);
+  expect(isAllowedExternalUrl("data:text/html,<script>alert(1)</script>")).toBe(false);
+  expect(isAllowedExternalUrl("file:///etc/passwd")).toBe(false);
+  expect(isAllowedExternalUrl("#section")).toBe(false);
+  expect(isAllowedExternalUrl("not a url")).toBe(false);
 });

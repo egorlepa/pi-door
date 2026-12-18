@@ -32,9 +32,6 @@ export interface ScopePreset {
   path: string;
   label: string;
   isGeneral?: boolean;
-  hasSkills?: boolean;
-  hasMcp?: boolean;
-  hasAgents?: boolean;
 }
 
 export interface ScopesResponse {
@@ -69,16 +66,41 @@ export function sortInboxSessions(items: readonly SessionSummary[]): SessionSumm
   });
 }
 
-function normalizeComparePath(value: string): string {
+export function normalizeComparePath(value: string): string {
   if (/^[A-Za-z]:[\\/]+$/.test(value)) return `${value.slice(0, 2)}/`;
   return value.length > 1 ? value.replace(/[\\/]+$/, "") || "/" : value;
+}
+
+export function shortenPath(fullPath: string, homeDir?: string): string {
+  if (!homeDir) return fullPath;
+  const home = normalizeComparePath(homeDir);
+  if (home === "/" || /^[A-Za-z]:\/$/.test(home)) return fullPath;
+  const trimmedPath = fullPath.length > 1 ? fullPath.replace(/[\\/]+$/, "") || "/" : fullPath;
+  if (trimmedPath === home || normalizeComparePath(fullPath) === home) return "~";
+  if (fullPath.startsWith(home) && (fullPath[home.length] === "/" || fullPath[home.length] === "\\")) {
+    return `~${fullPath.slice(home.length)}`;
+  }
+  return fullPath;
+}
+
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
+export function isAllowedExternalUrl(raw: string): boolean {
+  if (typeof raw !== "string") return false;
+  try {
+    const url = new URL(raw.trim());
+    return ALLOWED_EXTERNAL_PROTOCOLS.has(url.protocol);
+  } catch {
+    return false;
+  }
 }
 
 export function sessionScopeDisplay(item: Pick<SessionSummary, "cwd" | "scopeLabel" | "scopeRoot">): string {
   const folder = pathBasename(item.cwd);
   const label = item.scopeLabel?.trim();
   if (!label) return folder;
-  if (!item.scopeRoot || normalizeComparePath(item.scopeRoot) === normalizeComparePath(item.cwd) || label === folder) return label;
+  if (!item.scopeRoot) return label;
+  if (normalizeComparePath(item.scopeRoot) === normalizeComparePath(item.cwd)) return label;
   return `${label} / ${folder}`;
 }
 
@@ -97,6 +119,7 @@ export interface DraftModelsResponse {
 export interface WebBootstrapData {
   sessions: SessionSummary[];
   scopes: ScopesResponse;
+  sessionsRevision?: number;
   models?: DraftModelsResponse;
   queryFolder?: string;
   sessionEvents?: ServerEvent[];

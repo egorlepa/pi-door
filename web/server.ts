@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createGzip, gzipSync, constants as zlibConstants } from "node:zlib";
 import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction, type SessionNotification } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
-import { appendSessionLifecycle, readArchivedSessionSnapshot } from "./sessions";
+import { appendSessionLifecycle, readArchivedSessionSnapshot, type ArchivedSessionSnapshot } from "./sessions";
 import {
   clampThinkingLevel,
   isSessionId,
@@ -20,7 +20,7 @@ import {
   type SessionSummary,
   type WebBootstrapData,
 } from "../shared/client";
-import { loadDraftModels } from "./models";
+import { loadDraftModels, supportedThinkingLevels } from "./models";
 import { loadScopesCatalog, resolveSessionScope } from "./scopes";
 import { PushService, PushStorageError, type PushSender } from "./push";
 import { WebSession, type SubscribeOptions } from "./session";
@@ -97,7 +97,6 @@ function serializeBootstrapJson(data: WebBootstrapData): string {
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_EMPTY_IDLE_TIMEOUT_MS = 15_000;
 const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;
-const DEFAULT_NOTIFICATION_SOUND = "/usr/share/sounds/freedesktop/stereo/complete.oga";
 const MAX_NOTIFICATION_SOUND_BYTES = 1024 * 1024;
 const NOTIFICATION_SOUND_MIME: Record<string, string> = {
   ".oga": "audio/ogg",
@@ -116,7 +115,7 @@ function acceptsGzip(request: Request): boolean {
   if (!header) return false;
   for (const part of header.split(",")) {
     const [encoding, ...params] = part.trim().toLowerCase().split(";");
-    if (encoding !== "gzip") continue;
+    if (encoding?.trim() !== "gzip") continue;
     const qParam = params.find((param) => param.trim().startsWith("q="));
     if (!qParam) return true;
     const q = Number(qParam.trim().slice(2));
@@ -143,24 +142,14 @@ async function loadNotificationSoundAsset(
   configuredPath: string | undefined,
 ): Promise<{ body: ArrayBuffer; headers: Record<string, string> } | undefined> {
   const trimmed = configuredPath?.trim();
-  if (trimmed && /^(?:off|none)$/i.test(trimmed)) return undefined;
-  const explicit = Boolean(trimmed);
-  const candidate = trimmed
-    ? (trimmed === "~" ? homedir() : trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(2)) : resolve(trimmed))
-    : DEFAULT_NOTIFICATION_SOUND;
+  if (!trimmed || /^(?:off|none)$/i.test(trimmed)) return undefined;
+  const candidate = trimmed === "~" ? homedir() : trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(2)) : resolve(trimmed);
   const mime = NOTIFICATION_SOUND_MIME[extname(candidate).toLowerCase()];
-  if (!mime) {
-    if (explicit) throw new Error("Unsupported PI_DOOR_WEB_NOTIFICATION_SOUND audio format.");
-    return undefined;
-  }
+  if (!mime) throw new Error("Unsupported PI_DOOR_WEB_NOTIFICATION_SOUND audio format.");
   const info = await stat(candidate).catch(() => undefined);
-  if (!info?.isFile()) {
-    if (explicit) throw new Error(`PI_DOOR_WEB_NOTIFICATION_SOUND does not exist: ${candidate}`);
-    return undefined;
-  }
+  if (!info?.isFile()) throw new Error(`PI_DOOR_WEB_NOTIFICATION_SOUND does not exist: ${candidate}`);
   if (info.size === 0 || info.size > MAX_NOTIFICATION_SOUND_BYTES) {
-    if (explicit) throw new Error("PI_DOOR_WEB_NOTIFICATION_SOUND must be non-empty and at most 1 MiB.");
-    return undefined;
+    throw new Error("PI_DOOR_WEB_NOTIFICATION_SOUND must be non-empty and at most 1 MiB.");
   }
   const body = await Bun.file(candidate).arrayBuffer();
   return {
@@ -343,11 +332,16 @@ export async function startWeb(options: Options) {
   };
   const starting = new Map<string, StartingWorker>();
   const evicting = new Map<string, Promise<void>>();
+  const evictingActive = new Set<string>();
   const emptyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const sessionSubscribers = new Map<string, Map<(message: ServerEvent) => void, SubscribeOptions>>();
   const reloadRequests = new Map<string, Promise<ServerEvent>>();
   const listeners = new Set<() => void>();
-  const catalogChanged = () => { for (const listen of listeners) listen(); };
+  let catalogRevision = 0;
+  const catalogChanged = () => {
+    catalogRevision++;
+    for (const listen of listeners) listen();
+  };
   let closing: Promise<void> | undefined;
   const ensureOpen = () => {
     if (closing) throw new RequestError("The service is shutting down.", 503);
@@ -581,26 +575,29 @@ export async function startWeb(options: Options) {
       live.markArchivedByServer(normalizedReason);
       live.detachSubscribers();
       sessions.delete(id);
-      const cleanup = live.close().catch(() => {}).finally(() => {
+      let hasFile = false;
+      const cleanup = (async () => {
+        await live.close().catch(() => {});
+        const sessionFile = summary.sessionFile;
+        hasFile = Boolean(sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile());
+        if (hasFile && sessionFile) {
+          await appendSessionLifecycle(sessionFile, { state: "archived", by: "user", reason: normalizedReason });
+        }
+        const event: ServerEvent = {
+          type: "session_lifecycle",
+          lifecycle: "archived",
+          ...(normalizedReason ? { reason: normalizedReason } : {}),
+        };
+        const subscribers = sessionSubscribers.get(id);
+        if (subscribers) {
+          for (const send of subscribers.keys()) send(event);
+        }
+        catalogChanged();
+      })().finally(() => {
         if (evicting.get(id) === cleanup) evicting.delete(id);
       });
       evicting.set(id, cleanup);
       await cleanup;
-      const sessionFile = summary.sessionFile;
-      const hasFile = Boolean(sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile());
-      if (hasFile && sessionFile) {
-        await appendSessionLifecycle(sessionFile, { state: "archived", by: "user", reason: normalizedReason });
-      }
-      const event: ServerEvent = {
-        type: "session_lifecycle",
-        lifecycle: "archived",
-        ...(normalizedReason ? { reason: normalizedReason } : {}),
-      };
-      const subscribers = sessionSubscribers.get(id);
-      if (subscribers) {
-        for (const send of subscribers.keys()) send(event);
-      }
-      catalogChanged();
       return { ok: true, discarded: !hasFile };
     }
     const closingPrevious = evicting.get(id);
@@ -704,9 +701,11 @@ export async function startWeb(options: Options) {
     for (const item of saved.values()) {
       const scope = resolveSessionScope(item.cwd, scopesCatalog);
       const live = sessions.has(item.id);
-      const remembered = !live && item.lifecycle !== "archived" ? rememberedAttention.get(item.id) : undefined;
+      const lifecycle = !live && evictingActive.has(item.id) ? "active" : item.lifecycle;
+      const remembered = !live && lifecycle !== "archived" ? rememberedAttention.get(item.id) : undefined;
       enriched.push({
         ...item,
+        lifecycle,
         ...scope,
         ...(remembered && !item.attention ? remembered : {}),
       });
@@ -734,9 +733,14 @@ export async function startWeb(options: Options) {
     }
     let sendAction: SessionAction | undefined;
     if (body.prompt !== undefined || body.images !== undefined) {
+      const rawPrompt = body.prompt ?? "";
+      const hasImages = Array.isArray(body.images) && body.images.length > 0;
+      if (typeof rawPrompt !== "string" || (!rawPrompt.trim() && !hasImages)) {
+        throw new RequestError("Enter a message or attach an image.", 400);
+      }
       sendAction = validateAction({
         type: "send",
-        message: body.prompt ?? "",
+        message: rawPrompt,
         ...(body.images !== undefined ? { images: body.images } : {}),
         clientId: typeof body.clientId === "string" && body.clientId.trim() ? body.clientId.trim() : randomUUID(),
       });
@@ -749,14 +753,24 @@ export async function startWeb(options: Options) {
         && modelAction.type === "set_model"
         && (session.currentModel?.provider !== modelAction.provider || session.currentModel?.id !== modelAction.modelId)
       ) {
-        await session.action(modelAction);
+        try {
+          await session.action(modelAction);
+        } catch (error) {
+          if (error instanceof RequestError) throw error;
+          throw new RequestError(error instanceof Error ? error.message : String(error), 400);
+        }
       }
       if (
         thinkingAction
         && thinkingAction.type === "set_thinking_level"
         && session.currentThinkingLevel !== thinkingAction.level
       ) {
-        await session.action(thinkingAction);
+        try {
+          await session.action(thinkingAction);
+        } catch (error) {
+          if (error instanceof RequestError) throw error;
+          throw new RequestError(error instanceof Error ? error.message : String(error), 400);
+        }
       }
       if (sendAction) {
         const result = await session.action(sendAction);
@@ -766,8 +780,15 @@ export async function startWeb(options: Options) {
       }
     } catch (error) {
       clearEmptyTimer(id);
+      const wasNonEmpty = !session.isEmpty;
+      session.detachSubscribers();
       if (sessions.get(id) === session) sessions.delete(id);
-      await session.close().catch(() => {});
+      const cleanup = session.close().catch(() => {}).finally(() => {
+        if (evicting.get(id) === cleanup) evicting.delete(id);
+      });
+      evicting.set(id, cleanup);
+      await cleanup;
+      if (wasNonEmpty) catalogChanged();
       throw error;
     }
     const summary = session.summary();
@@ -858,17 +879,64 @@ export async function startWeb(options: Options) {
     if (catalog.models.length > 0) return catalog;
     for (const live of sessions.values()) {
       if (live.visibleModels.length > 0) {
-        return {
-          ...catalog,
-          models: live.visibleModels.map((m) => ({
-            ...m,
-            thinkingLevels: m.reasoning ? ["off", "minimal", "low", "medium", "high"] : ["off"],
-          })),
-        };
+        const models = live.visibleModels.map((m) => {
+          const isCurrent = Boolean(
+            live.currentModel
+            && live.currentModel.provider === m.provider
+            && live.currentModel.id === m.id,
+          );
+          const thinkingLevels = isCurrent && live.visibleThinkingLevels.length > 0
+            ? [...live.visibleThinkingLevels]
+            : supportedThinkingLevels(m as unknown as Record<string, unknown>);
+          return { ...m, thinkingLevels };
+        });
+        const defaultOption = (catalog.defaultModel
+          ? models.find((m) => m.provider === catalog.defaultModel!.provider && m.id === catalog.defaultModel!.id)
+          : undefined)
+          ?? (live.currentModel
+            ? models.find((m) => m.provider === live.currentModel!.provider && m.id === live.currentModel!.id)
+            : undefined);
+        const defaultThinkingLevel = defaultOption
+          ? clampThinkingLevel(defaultOption.thinkingLevels, catalog.defaultThinkingLevel)
+          : catalog.defaultThinkingLevel;
+        return { ...catalog, models, defaultThinkingLevel };
       }
     }
     return catalog;
   };
+
+  const archivedEventsFromSnapshot = (
+    record: Pick<SessionSummary, "id" | "cwd" | "sessionFile">,
+    snapshot: ArchivedSessionSnapshot,
+    scopesCatalog: ScopesResponse,
+  ): ServerEvent[] => [
+    {
+      type: "init",
+      state: snapshot.state,
+      messages: snapshot.messages,
+      models: [],
+      thinkingLevels: [],
+      statuses: [],
+      widgets: [],
+      subagents: [],
+      backgroundTasks: [],
+      skills: [],
+      lifecycle: "archived",
+      ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
+    },
+    {
+      type: "session_meta",
+      session: {
+        id: record.id,
+        cwd: record.cwd,
+        title: snapshot.title,
+        sessionFile: record.sessionFile,
+        lifecycle: "archived",
+        ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
+        ...resolveSessionScope(record.cwd, scopesCatalog),
+      },
+    },
+  ];
 
   const buildArchivedSessionEvents = async (
     record: Pick<SessionSummary, "id" | "cwd" | "title" | "sessionFile" | "archiveReason">,
@@ -878,35 +946,9 @@ export async function startWeb(options: Options) {
       id: record.id,
       title: record.title,
       archiveReason: record.archiveReason,
+      lifecycle: "archived",
     });
-    return [
-      {
-        type: "init",
-        state: snapshot.state,
-        messages: snapshot.messages,
-        models: [],
-        thinkingLevels: [],
-        statuses: [],
-        widgets: [],
-        subagents: [],
-        backgroundTasks: [],
-        skills: [],
-        lifecycle: "archived",
-        ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
-      },
-      {
-        type: "session_meta",
-        session: {
-          id: record.id,
-          cwd: record.cwd,
-          title: snapshot.title,
-          sessionFile: record.sessionFile,
-          lifecycle: "archived",
-          ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
-          ...resolveSessionScope(record.cwd, scopesCatalog),
-        },
-      },
-    ];
+    return archivedEventsFromSnapshot(record, snapshot, scopesCatalog);
   };
 
   const buildBootstrapSessionEvents = async (
@@ -923,14 +965,20 @@ export async function startWeb(options: Options) {
       const info = await stat(record.sessionFile).catch(() => undefined);
       if (info && info.size > MAX_BOOTSTRAP_SNAPSHOT_FILE_BYTES) return undefined;
     }
-    if (record.lifecycle === "archived") {
-      return buildArchivedSessionEvents(record, scopesCatalog);
+    if (!record.sessionFile) {
+      return record.lifecycle === "archived"
+        ? buildArchivedSessionEvents(record, scopesCatalog)
+        : undefined;
     }
-    if (!record.sessionFile) return undefined;
     const snapshot = await readArchivedSessionSnapshot(record.sessionFile, {
       id: record.id,
       title: record.title,
+      archiveReason: record.archiveReason,
+      lifecycle: record.lifecycle,
     });
+    if (snapshot.lifecycle === "archived") {
+      return archivedEventsFromSnapshot(record, snapshot, scopesCatalog);
+    }
     const draftCatalog = loadDraftModelsWithFallback();
     const savedModel = snapshot.state.model;
     const matchedModel = savedModel
@@ -1002,34 +1050,45 @@ export async function startWeb(options: Options) {
       if (request.method === "GET") {
         if (path === "/" || /^\/sessions\/[A-Za-z0-9_-]{1,128}$/.test(path)) {
           const pageSessionId = path.startsWith("/sessions/") ? path.slice("/sessions/".length) : undefined;
+          if (pageSessionId) {
+            const pendingEvict = evicting.get(pageSessionId);
+            if (pendingEvict) await pendingEvict;
+          }
           const scopes = loadScopesCatalog();
+          const sessionsRevision = catalogRevision;
           const allSessions = await listSessions();
-          const bootstrap: WebBootstrapData = { sessions: allSessions, scopes };
+          const bootstrap: WebBootstrapData = { sessions: allSessions, scopes, sessionsRevision };
           let workspaceClass = "";
           let showConversation = false;
           let pageTitle = "Pi Door";
+          let status = 200;
           if (pageSessionId) {
             workspaceClass = "workspace-chat";
             showConversation = true;
             const live = sessions.get(pageSessionId);
             const record = live?.summary() ?? allSessions.find((item) => item.id === pageSessionId);
-            if (record) pageTitle = `${record.title} - Pi Door`;
-            const sessionEvents = await buildBootstrapSessionEvents(pageSessionId, record, scopes);
-            if (sessionEvents?.length) bootstrap.sessionEvents = sessionEvents;
+            if (record) {
+              pageTitle = `${record.title} - Pi Door`;
+              const sessionEvents = await buildBootstrapSessionEvents(pageSessionId, record, scopes);
+              if (sessionEvents?.length) bootstrap.sessionEvents = sessionEvents;
+            } else {
+              status = 404;
+            }
           } else {
             bootstrap.models = loadDraftModelsWithFallback();
             const queryFolder = url.searchParams.get("folder")?.trim();
             if (queryFolder) {
-              bootstrap.queryFolder = await canonicalDirectory(queryFolder).catch(() => undefined);
+              const resolvedFolder = await canonicalDirectory(queryFolder).catch(() => undefined);
+              if (resolvedFolder) bootstrap.queryFolder = resolvedFolder;
             }
-            if (url.searchParams.get("new") === "1" || Boolean(queryFolder)) {
+            if (url.searchParams.get("new") === "1" || Boolean(bootstrap.queryFolder)) {
               workspaceClass = "workspace-draft";
             }
             const attentionCount = allSessions.filter((item) => item.lifecycle !== "archived" && Boolean(item.attention)).length;
             if (attentionCount > 0) pageTitle = `(${attentionCount}) Pi Door`;
           }
           let serialized = serializeBootstrapJson(bootstrap);
-          if (serialized.length > MAX_BOOTSTRAP_JSON_BYTES && bootstrap.sessionEvents) {
+          if (Buffer.byteLength(serialized, "utf8") > MAX_BOOTSTRAP_JSON_BYTES && bootstrap.sessionEvents) {
             delete bootstrap.sessionEvents;
             serialized = serializeBootstrapJson(bootstrap);
           }
@@ -1054,9 +1113,9 @@ export async function startWeb(options: Options) {
           };
           if (acceptsGzip(request)) {
             htmlHeaders["Content-Encoding"] = "gzip";
-            return new Response(new Uint8Array(gzipSync(Buffer.from(pageHtml, "utf8"))), { headers: htmlHeaders });
+            return new Response(new Uint8Array(gzipSync(Buffer.from(pageHtml, "utf8"))), { status, headers: htmlHeaders });
           }
-          return new Response(pageHtml, { headers: htmlHeaders });
+          return new Response(pageHtml, { status, headers: htmlHeaders });
         }
         if (path === "/browser.js") return servePreparedAsset(request, url, javascriptAsset);
         const asset = staticAssets.get(path);
@@ -1094,7 +1153,7 @@ export async function startWeb(options: Options) {
       if (request.method === "GET" && path === "/api/sessions/events") {
         server.timeout(request, 0);
         return events(request, (push) => {
-          const listen = () => push({ changed: true });
+          const listen = () => push({ changed: true, revision: catalogRevision });
           listeners.add(listen);
           listen();
           return () => { listeners.delete(listen); };
@@ -1111,6 +1170,22 @@ export async function startWeb(options: Options) {
         if (!snapshotRecord) return json({ error: "Session or route not found." }, 404);
         const sessionEvents = await buildBootstrapSessionEvents(id, snapshotRecord, loadScopesCatalog());
         return json({ events: sessionEvents ?? [] });
+      }
+      if (request.method === "POST" && match[2] === "seen") {
+        const hadRemembered = rememberedAttention.delete(id);
+        const live = sessions.get(id);
+        if (live) {
+          live.markSeen();
+          return json({ ok: true });
+        }
+        if (hadRemembered) {
+          catalogChanged();
+          return json({ ok: true });
+        }
+        if (starting.has(id) || (await listSessions()).some((session) => session.id === id)) {
+          return json({ ok: true });
+        }
+        return json({ error: "Session or route not found." }, 404);
       }
       const record = ((await starting.get(id)?.ready.catch(() => undefined)) ?? sessions.get(id))?.summary()
         ?? (await listSessions()).find((session) => session.id === id);
@@ -1156,13 +1231,6 @@ export async function startWeb(options: Options) {
         server.timeout(request, 0);
         return json({ session: await reopenSession(record) });
       }
-      if (request.method === "POST" && match[2] === "seen") {
-        const hadRemembered = rememberedAttention.delete(record.id);
-        const live = sessions.get(record.id);
-        if (live) live.markSeen();
-        else if (hadRemembered) catalogChanged();
-        return json({ ok: true });
-      }
       if (request.method === "POST" && match[2] === "action") {
         const live = sessions.get(record.id);
         const isLive = Boolean(starting.has(record.id) || (live && !live.stopped));
@@ -1180,9 +1248,12 @@ export async function startWeb(options: Options) {
           return json({ message: await reload(record, clientId) });
         }
         if (action.type === "mcp_action" || action.type === "compact") server.timeout(request, 0);
+        const previousAttention = action.type === "send" ? rememberedAttention.get(record.id) : undefined;
         const message = await (await open(record)).action(action);
         if (action.type === "send" && (!message || message.type !== "send_result" || message.ok)) {
-          rememberedAttention.delete(record.id);
+          if (previousAttention && rememberedAttention.get(record.id) === previousAttention) {
+            rememberedAttention.delete(record.id);
+          }
         }
         return json({ message });
       }
@@ -1225,12 +1296,13 @@ export async function startWeb(options: Options) {
       rememberedAttention.delete(id);
     }
     sessions.delete(id);
-    if (!wasEmpty) catalogChanged();
+    if (wasActive) evictingActive.add(id);
     const cleanup = session.close().catch(() => {}).then(async () => {
       if (wasActive && summary.sessionFile && (await stat(summary.sessionFile).catch(() => undefined))?.isFile()) {
         await appendSessionLifecycle(summary.sessionFile, { state: "active", by: "system" }).catch(() => {});
       }
     }).finally(() => {
+      evictingActive.delete(id);
       if (evicting.get(id) === cleanup) evicting.delete(id);
       if (!wasEmpty) catalogChanged();
     });

@@ -560,7 +560,15 @@ test("browser closes active session on composer archive and model self-archive, 
       () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessionB.id}" && Boolean(document.querySelector(".archived-card"))`).then((ok) => ok || undefined),
       "archived session read-only banner",
     );
-    await Bun.sleep(200);
+    await waitFor(
+      () => tab.evaluate<boolean>(`
+        location.pathname === "/sessions/${sessionB.id}"
+        && Boolean(document.querySelector(".archived-card"))
+        && document.getElementById("connection")?.textContent?.trim() === "Archived"
+      `).then((ok) => ok || undefined),
+      "archived session connection settled",
+    );
+    await tab.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
     expect(await tab.evaluate<string>(`location.pathname`)).toBe(`/sessions/${sessionB.id}`);
     await tab.close();
   } finally {

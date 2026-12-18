@@ -1,5 +1,6 @@
 import type { RefObject } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useViewActive } from "./host";
 
 interface Connector {
   id: string;
@@ -57,6 +58,7 @@ function connectorAtHeader(target: EventTarget | null): string | undefined {
 }
 
 export function TranscriptConnectors({ innerRef }: { innerRef: RefObject<HTMLDivElement> }) {
+  const viewActive = useViewActive();
   const overlayRef = useRef<HTMLDivElement>(null);
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [hoveredConnector, setHoveredConnector] = useState<string>();
@@ -64,6 +66,7 @@ export function TranscriptConnectors({ innerRef }: { innerRef: RefObject<HTMLDiv
   const highlightedConnector = hoveredConnector ?? focusedConnector;
 
   useLayoutEffect(() => {
+    if (!viewActive) return;
     const transcript = innerRef.current;
     const overlay = overlayRef.current;
     if (!transcript || !overlay) return;
@@ -122,7 +125,7 @@ export function TranscriptConnectors({ innerRef }: { innerRef: RefObject<HTMLDiv
       mutations.disconnect();
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [innerRef]);
+  }, [innerRef, viewActive]);
 
   const laneCount = connectors.reduce((count, { lane }) => Math.max(count, lane + 1), 1);
   const laneWidthPercent = 100 / laneCount;

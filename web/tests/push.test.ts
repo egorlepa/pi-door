@@ -742,9 +742,14 @@ test("web server serves optional /notification-sound asset and allows media-src 
   const sampleBytes = Buffer.from("OggS-test-audio");
   await writeFile(soundPath, sampleBytes);
 
-  const withSound = await startWeb({ stateDir: dir, port: 0, notificationSound: soundPath });
-  const withoutSound = await startWeb({ stateDir: dir, port: 0, notificationSound: "off" });
+  let withSound: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let withoutSound: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let defaultSound: Awaited<ReturnType<typeof startWeb>> | undefined;
   try {
+    withSound = await startWeb({ stateDir: join(dir, "with"), port: 0, notificationSound: soundPath });
+    withoutSound = await startWeb({ stateDir: join(dir, "without"), port: 0, notificationSound: "off" });
+    defaultSound = await startWeb({ stateDir: join(dir, "default"), port: 0 });
+
     const htmlRes = await fetch(withSound.url);
     expect(htmlRes.headers.get("content-security-policy") ?? "").toContain("media-src 'self' blob:");
 
@@ -756,61 +761,78 @@ test("web server serves optional /notification-sound asset and allows media-src 
     const disabledRes = await fetch(new URL("/notification-sound", withoutSound.url));
     expect(disabledRes.status).toBe(404);
 
-    await expect(startWeb({ stateDir: dir, port: 0, notificationSound: join(dir, "missing.oga") }))
+    const defaultRes = await fetch(new URL("/notification-sound", defaultSound.url));
+    expect(defaultRes.status).toBe(404);
+
+    await expect(startWeb({ stateDir: join(dir, "missing"), port: 0, notificationSound: join(dir, "missing.oga") }))
       .rejects.toThrow("PI_DOOR_WEB_NOTIFICATION_SOUND does not exist");
   } finally {
-    await Promise.all([withSound.close(), withoutSound.close()]);
+    await Promise.all([withSound?.close(), withoutSound?.close(), defaultSound?.close()]);
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("service worker always shows push notifications and coordinates sound with open tabs", async () => {
+interface MockSwClient {
+  url: string;
+  visibilityState: "visible" | "hidden";
+  focused?: boolean;
+  focusedCount?: number;
+  messages?: unknown[];
+  focus?: () => Promise<void>;
+  postMessage: (data: unknown, transfer?: Transferable[]) => void;
+}
+
+async function createSwHarness(clients: MockSwClient[]) {
   const swSource = await readFile(new URL("../sw.js", import.meta.url), "utf8");
-
-  interface MockClient {
-    url: string;
-    visibilityState: "visible" | "hidden";
-    focused: boolean;
-    postMessage: (data: unknown, transfer?: Transferable[]) => void;
-  }
-
-  function loadSw(clients: MockClient[]) {
-    const listeners = new Map<string, (event: unknown) => void>();
-    const notifications: Array<{ title: string; options: Record<string, unknown> }> = [];
-    const scope = {
-      location: { origin: "https://pi-door.test" },
-      skipWaiting: () => {},
-      addEventListener: (name: string, fn: (event: unknown) => void) => { listeners.set(name, fn); },
-      clients: {
-        claim: async () => {},
-        matchAll: async () => clients,
-        openWindow: async () => {},
+  const listeners = new Map<string, (event: unknown) => void>();
+  const notifications: Array<{ title: string; options: Record<string, unknown> }> = [];
+  const openedUrls: string[] = [];
+  const scope = {
+    location: { origin: "https://pi-door.test" },
+    skipWaiting: () => {},
+    addEventListener: (name: string, fn: (event: unknown) => void) => { listeners.set(name, fn); },
+    clients: {
+      claim: async () => {},
+      matchAll: async () => clients,
+      openWindow: async (url: string) => { openedUrls.push(url); },
+    },
+    registration: {
+      showNotification: async (title: string, options: Record<string, unknown>) => {
+        notifications.push({ title, options });
       },
-      registration: {
-        showNotification: async (title: string, options: Record<string, unknown>) => {
-          notifications.push({ title, options });
-        },
-      },
-    };
-    new Function("self", swSource)(scope);
-    return {
-      notifications,
-      async dispatchPush(payload: Record<string, unknown>) {
-        const handler = listeners.get("push");
-        expect(handler).toBeDefined();
-        let pending: Promise<unknown> | undefined;
-        handler!({
-          data: { json: () => payload, text: () => JSON.stringify(payload) },
-          waitUntil: (promise: Promise<unknown>) => { pending = promise; },
-        });
-        await pending;
-      },
-    };
-  }
+    },
+  };
+  new Function("self", swSource)(scope);
+  return {
+    notifications,
+    openedUrls,
+    async dispatchPush(payload: Record<string, unknown>) {
+      const handler = listeners.get("push");
+      expect(handler).toBeDefined();
+      let pending: Promise<unknown> | undefined;
+      handler!({
+        data: { json: () => payload, text: () => JSON.stringify(payload) },
+        waitUntil: (promise: Promise<unknown>) => { pending = promise; },
+      });
+      await pending;
+    },
+    async dispatchClick(targetUrl: string) {
+      const handler = listeners.get("notificationclick");
+      expect(handler).toBeDefined();
+      let pending: Promise<unknown> | undefined;
+      handler!({
+        notification: { data: { url: targetUrl }, close: () => {} },
+        waitUntil: (promise: Promise<unknown>) => { pending = promise; },
+      });
+      await pending;
+    },
+  };
+}
 
+test("service worker always shows push notifications and coordinates sound with open tabs", async () => {
   // 1. Focused visible client on the same session still notifies and plays custom sound (matches VS Code).
   const playedMessages: unknown[] = [];
-  const focusedSw = loadSw([{
+  const focusedSw = await createSwHarness([{
     url: "https://pi-door.test/sessions/s1",
     visibilityState: "visible",
     focused: true,
@@ -826,7 +848,7 @@ test("service worker always shows push notifications and coordinates sound with 
 
   // 2. Unfocused visible client on the same session also shows silent notification when tab plays custom sound.
   const unfocusedMessages: unknown[] = [];
-  const unfocusedSw = loadSw([{
+  const unfocusedSw = await createSwHarness([{
     url: "https://pi-door.test/sessions/s1",
     visibilityState: "visible",
     focused: false,
@@ -841,7 +863,7 @@ test("service worker always shows push notifications and coordinates sound with 
   expect(unfocusedSw.notifications[0]?.options.silent).toBe(true);
 
   // 3. When tab cannot play sound (autoplay blocked / missing file), fall back to OS sound (silent: false).
-  const blockedSw = loadSw([{
+  const blockedSw = await createSwHarness([{
     url: "https://pi-door.test/",
     visibilityState: "hidden",
     focused: false,
@@ -853,75 +875,73 @@ test("service worker always shows push notifications and coordinates sound with 
   expect(blockedSw.notifications).toHaveLength(1);
   expect(blockedSw.notifications[0]?.options.silent).toBe(false);
 
-  // 4. With no open tabs, fall back immediately to OS sound (silent: false).
-  const noClientSw = loadSw([]);
+  // 4. Slow / unresponsive client times out and falls back to OS sound (silent: false).
+  const slowSw = await createSwHarness([{
+    url: "https://pi-door.test/",
+    visibilityState: "hidden",
+    focused: false,
+    postMessage: () => {
+      // Intentionally never reply on MessagePort to exercise the timeout fallback.
+    },
+  }]);
+  await slowSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
+  expect(slowSw.notifications).toHaveLength(1);
+  expect(slowSw.notifications[0]?.options.silent).toBe(false);
+
+  // 5. With no open tabs, fall back immediately to OS sound (silent: false).
+  const noClientSw = await createSwHarness([]);
   await noClientSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
   expect(noClientSw.notifications).toHaveLength(1);
   expect(noClientSw.notifications[0]?.options.silent).toBe(false);
 });
 
 test("service worker notificationclick navigates existing open tab in-place instead of opening a new window", async () => {
-  const swSource = await readFile(new URL("../sw.js", import.meta.url), "utf8");
-
-  interface MockNavClient {
-    url: string;
-    visibilityState: "visible" | "hidden";
-    focusedCount: number;
-    messages: unknown[];
-    focus: () => Promise<void>;
-    postMessage: (data: unknown) => void;
-  }
-
-  function makeClient(url: string, visibilityState: "visible" | "hidden"): MockNavClient {
-    const client: MockNavClient = {
+  function makeClient(url: string, visibilityState: "visible" | "hidden"): Required<Pick<MockSwClient, "url" | "visibilityState" | "focusedCount" | "messages" | "focus" | "postMessage">> {
+    const client = {
       url,
       visibilityState,
       focusedCount: 0,
-      messages: [],
+      messages: [] as unknown[],
       focus: async () => { client.focusedCount++; },
-      postMessage: (data) => { client.messages.push(data); },
+      postMessage: (data: unknown) => { client.messages.push(data); },
     };
     return client;
   }
 
-  async function clickNotification(clients: MockNavClient[], targetUrl: string) {
-    const listeners = new Map<string, (event: unknown) => void>();
-    const openedUrls: string[] = [];
-    const scope = {
-      location: { origin: "https://pi-door.test" },
-      skipWaiting: () => {},
-      addEventListener: (name: string, fn: (event: unknown) => void) => { listeners.set(name, fn); },
-      clients: {
-        claim: async () => {},
-        matchAll: async () => clients,
-        openWindow: async (url: string) => { openedUrls.push(url); },
-      },
-      registration: { showNotification: async () => {} },
-    };
-    new Function("self", swSource)(scope);
-    const handler = listeners.get("notificationclick");
-    expect(handler).toBeDefined();
-    let pending: Promise<unknown> | undefined;
-    handler!({
-      notification: { data: { url: targetUrl }, close: () => {} },
-      waitUntil: (promise: Promise<unknown>) => { pending = promise; },
-    });
-    await pending;
-    return openedUrls;
-  }
-
   // 1. Open tab on another route gets focused + sent a SPA navigate message; no new window opened.
   const otherTab = makeClient("https://pi-door.test/sessions/s1", "visible");
-  expect(await clickNotification([otherTab], "/sessions/s2")).toEqual([]);
+  const otherSw = await createSwHarness([otherTab]);
+  await otherSw.dispatchClick("/sessions/s2");
+  expect(otherSw.openedUrls).toEqual([]);
   expect(otherTab.focusedCount).toBe(1);
   expect(otherTab.messages).toEqual([{ type: "navigate", url: "/sessions/s2" }]);
 
   // 2. Open tab already on the target route is focused directly without extra navigate message.
   const sameTab = makeClient("https://pi-door.test/sessions/s2", "hidden");
-  expect(await clickNotification([sameTab], "/sessions/s2")).toEqual([]);
+  const sameSw = await createSwHarness([sameTab]);
+  await sameSw.dispatchClick("/sessions/s2");
+  expect(sameSw.openedUrls).toEqual([]);
   expect(sameTab.focusedCount).toBe(1);
   expect(sameTab.messages).toEqual([]);
 
-  // 3. No open tabs falls back to openWindow.
-  expect(await clickNotification([], "/sessions/s2")).toEqual(["https://pi-door.test/sessions/s2"]);
+  // 3. Query-string target URL matches client with the same pathname + search.
+  const queryTab = makeClient("https://pi-door.test/sessions/s2?from=push", "hidden");
+  const querySw = await createSwHarness([queryTab]);
+  await querySw.dispatchClick("/sessions/s2?from=push");
+  expect(querySw.openedUrls).toEqual([]);
+  expect(queryTab.focusedCount).toBe(1);
+  expect(queryTab.messages).toEqual([]);
+
+  // 4. Cross-origin client with matching path is ignored; opens a new same-origin window instead.
+  const foreignTab = makeClient("https://evil.example/sessions/s2", "visible");
+  const foreignSw = await createSwHarness([foreignTab]);
+  await foreignSw.dispatchClick("/sessions/s2");
+  expect(foreignTab.focusedCount).toBe(0);
+  expect(foreignTab.messages).toEqual([]);
+  expect(foreignSw.openedUrls).toEqual(["https://pi-door.test/sessions/s2"]);
+
+  // 5. No open tabs falls back to openWindow.
+  const emptySw = await createSwHarness([]);
+  await emptySw.dispatchClick("/sessions/s2");
+  expect(emptySw.openedUrls).toEqual(["https://pi-door.test/sessions/s2"]);
 });

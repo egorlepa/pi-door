@@ -17,7 +17,12 @@ bun install --frozen-lockfile
 bun web/server.ts
 ```
 
-Open `http://127.0.0.1:3737` on the host. In the browser, use **Open folder** to pick a recent project, browse directories, or complete an absolute path or a path starting with `~/`. The right sidebar lists sessions in that project and its subfolders. Click **+** to start a session in the selected folder. On a phone, **Sessions** opens the project list. In VS Code, use the sidebar **+** or **Pi Door: New Session in Folder…**. The folder is on the computer running Pi.
+Open `http://127.0.0.1:3737` on the host. The browser app is a single-page application (SPA) with server-side bootstrap data and a warm DOM cache for switching sessions without full reloads:
+
+- **Unified Inbox**: lists sessions across all folders, ordered by attention state (`dialog`, `error`, `done`), active work, recency, and archived status. Opening a session clears its `done`/`error` attention mark via `/api/sessions/:id/seen`.
+- **Scopes**: optional `~/.pi/agent/scopes.json` groups session labels and composer presets (with a built-in `General` preset for the home directory).
+- **Draft Composer**: opens at `/` (or `/?new=1` / `/?folder=<path>`) to pick a folder, model, and thinking level before starting a session on the first send. Use the folder picker to browse directories, pick a recent path, or complete an absolute/`~/` path.
+- **VS Code**: use the sidebar **+** or **Pi Door: New Session in Folder...**. The folder is on the computer running Pi.
 
 ## Start automatically on Linux
 
@@ -44,7 +49,7 @@ To enable HTTPS on the LAN listener (required for full PWA installation and Web 
 
 ## Session lifetime and history
 
-Closing a page or an editor window detaches that client. The session process continues running with the service. Connecting again restores the transcript and the latest partial reply. A scavenger runs once a minute and stops detached sessions that have been idle for `PI_DOOR_WEB_IDLE_MINUTES` (default `10`; set `0` to disable) with no connected clients, active streaming/compaction, queued prompts, pending dialogs, running subagents, or background tasks/monitors. A service restart interrupts current operations. Reopening a saved session starts a new Pi from its history file. Sending `/reload` in an idle session restarts its Pi worker in place on the same history file to pick up updated configs, extensions, skills, and MCP servers without restarting the service.
+Closing a page or an editor window detaches that client. The session process continues running with the service. Connecting again restores the transcript and the latest partial reply. A scavenger runs once a minute and stops detached sessions that have been idle for `PI_DOOR_WEB_IDLE_MINUTES` (default `10`; set `0` to disable) with no connected clients, active streaming/compaction, queued prompts, pending dialogs, running subagents, or background tasks/monitors. Archived sessions can be viewed read-only and reopened via `/api/sessions/:id/reopen`. A service restart interrupts current operations. Reopening a saved session starts a new Pi from its history file. Sending `/reload` in an idle session restarts its Pi worker in place on the same history file to pick up updated configs, extensions, skills, and MCP servers without restarting the service.
 
 Pi writes new histories in its native session directory. The catalogue also opens histories from the previous web prototype at their existing paths. Saved histories from the standard Pi session directory are available in both clients. An empty new chat becomes persistent when Pi writes its first history file.
 
@@ -56,7 +61,7 @@ Pi writes new histories in its native session directory. The catalogue also open
 | `PI_DOOR_WEB_ALLOWED_HOSTS` | Optional comma-separated Host/Origin aliases accepted on the LAN listener (for example, a VPN NAT alias). |
 | `PI_DOOR_WEB_TLS_CERT` | Optional PEM certificate file enabling HTTPS on the LAN listener (requires `PI_DOOR_WEB_LAN_HOST` and `PI_DOOR_WEB_TLS_KEY`). |
 | `PI_DOOR_WEB_TLS_KEY` | Optional PEM private key file for the LAN HTTPS listener. |
-| `PI_DOOR_WEB_NOTIFICATION_SOUND` | Optional audio file served at `/notification-sound` for browser push notifications (defaults to `/usr/share/sounds/freedesktop/stereo/complete.oga` when present; set `off` to disable). |
+| `PI_DOOR_WEB_NOTIFICATION_SOUND` | Optional audio file served at `/notification-sound` for browser push notifications (disabled when unset, or set `off`/`none`). |
 | `PI_DOOR_WEB_PI` | Optional explicit path to the Pi executable. |
 | `PI_DOOR_WEB_STATE_DIR` | Previous web prototype directory for reading existing histories and storing `push.json`. Defaults to `$XDG_STATE_HOME/pi-door-web` or `~/.local/state/pi-door-web`. |
 | `PI_DOOR_WEB_IDLE_MINUTES` | Minutes before the scavenger unloads a detached idle session process. Defaults to `10`; set `0` to disable. |

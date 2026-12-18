@@ -32,10 +32,11 @@ const absoluteTimeFormatter = new Intl.DateTimeFormat(undefined, {
 });
 
 function formatAbsoluteTime(mtimeMs: number): string {
-  return absoluteTimeFormatter.format(mtimeMs);
+  return Number.isFinite(mtimeMs) ? absoluteTimeFormatter.format(mtimeMs) : "";
 }
 
 function formatRelativeTime(mtimeMs: number): string {
+  if (!Number.isFinite(mtimeMs)) return "";
   const minutes = Math.max(0, Math.floor((Date.now() - mtimeMs) / 60_000));
   if (minutes < 1) return "now";
   if (minutes < 60) return `${minutes}m`;
@@ -50,24 +51,19 @@ function visibleAttention(item: SessionSummary, showAttention: boolean): Session
   return showAttention ? item.attention : undefined;
 }
 
-function activeDotClass(item: SessionSummary, showAttention: boolean): string {
+function describeRowState(
+  item: SessionSummary,
+  archived: boolean,
+  showAttention: boolean,
+): { dotClass: string; text: string; tone?: string } {
+  if (archived) return { dotClass: "session-list-dot-unloaded", text: formatRelativeTime(item.updatedAt) };
   const attention = visibleAttention(item, showAttention);
-  if (attention === "dialog") return "session-list-dot-dialog";
-  if (attention === "error") return "session-list-dot-error";
-  if (attention === "done") return "session-list-dot-unread";
-  if (item.status === "running" || item.activeWork) return "session-list-dot-running";
-  if (item.status === "idle") return "session-list-dot-open";
-  return "session-list-dot-unloaded";
-}
-
-function formatMeta(item: SessionSummary, archived: boolean, showAttention: boolean): { text: string; tone?: string } {
-  if (archived) return { text: formatRelativeTime(item.updatedAt) };
-  const attention = visibleAttention(item, showAttention);
-  if (attention === "dialog") return { text: "action", tone: "dialog" };
-  if (attention === "error") return { text: "error", tone: "error" };
-  if (item.status === "running" || item.activeWork) return { text: "running", tone: "running" };
-  if (attention === "done") return { text: "ready", tone: "done" };
-  return { text: formatRelativeTime(item.updatedAt) };
+  if (attention === "dialog") return { dotClass: "session-list-dot-dialog", text: "action", tone: "dialog" };
+  if (attention === "error") return { dotClass: "session-list-dot-error", text: "error", tone: "error" };
+  if (attention === "done") return { dotClass: "session-list-dot-unread", text: "ready", tone: "done" };
+  if (item.status === "running" || item.activeWork) return { dotClass: "session-list-dot-running", text: "running", tone: "running" };
+  const dotClass = item.status === "idle" ? "session-list-dot-open" : "session-list-dot-unloaded";
+  return { dotClass, text: formatRelativeTime(item.updatedAt) };
 }
 
 function renderRow(
@@ -85,11 +81,12 @@ function renderRow(
   const titleParts = [item.title, item.cwd];
   if (archived && item.archiveReason) titleParts.push(`Archived: ${item.archiveReason}`);
   const title = titleParts.join("\n");
-  const meta = formatMeta(item, archived, showAttention);
+  const meta = describeRowState(item, archived, showAttention);
   const scopeText = showScope ? sessionScopeDisplay(item) : undefined;
+  const hasValidTime = Number.isFinite(item.updatedAt);
   const metaNode = meta.tone ? (
     <span class={`session-list-meta session-list-meta-${meta.tone}`}>{meta.text}</span>
-  ) : (
+  ) : hasValidTime ? (
     <time
       class="session-list-meta"
       dateTime={new Date(item.updatedAt).toISOString()}
@@ -97,11 +94,13 @@ function renderRow(
     >
       {meta.text}
     </time>
+  ) : (
+    <span class="session-list-meta">{meta.text}</span>
   );
 
   const content = showScope ? (
     <>
-      {!archived && <span class={`session-list-dot ${activeDotClass(item, showAttention)}`} aria-hidden="true" />}
+      {!archived && <span class={`session-list-dot ${meta.dotClass}`} aria-hidden="true" />}
       <span class="session-list-body">
         <span class="session-list-primary">
           <span class="session-list-title">{item.title}</span>
@@ -112,7 +111,7 @@ function renderRow(
     </>
   ) : (
     <>
-      {!archived && <span class={`session-list-dot ${activeDotClass(item, showAttention)}`} aria-hidden="true" />}
+      {!archived && <span class={`session-list-dot ${meta.dotClass}`} aria-hidden="true" />}
       <span class="session-list-title">{item.title}</span>
       {metaNode}
     </>

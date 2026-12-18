@@ -422,8 +422,9 @@ export interface ArchivedSessionSnapshot {
 
 export async function readArchivedSessionSnapshot(
   sessionFile: string | undefined,
-  fallback: { id: string; title: string; archiveReason?: string },
+  fallback: { id: string; title: string; archiveReason?: string; lifecycle?: SessionLifecycle },
 ): Promise<ArchivedSessionSnapshot> {
+  const fallbackLifecycle: SessionLifecycle = fallback.lifecycle ?? "archived";
   const emptyState: RpcSessionState = {
     thinkingLevel: "",
     isStreaming: false,
@@ -439,20 +440,34 @@ export async function readArchivedSessionSnapshot(
       state: emptyState,
       messages: [],
       title: fallback.title,
-      lifecycle: "archived",
+      lifecycle: fallbackLifecycle,
       ...(fallback.archiveReason ? { archiveReason: fallback.archiveReason } : {}),
     };
   }
 
   let raw: string;
   try {
-    raw = await fs.readFile(sessionFile, "utf8");
+    const file = await fs.open(sessionFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!(await file.stat()).isFile()) {
+        return {
+          state: emptyState,
+          messages: [],
+          title: fallback.title,
+          lifecycle: fallbackLifecycle,
+          ...(fallback.archiveReason ? { archiveReason: fallback.archiveReason } : {}),
+        };
+      }
+      raw = await file.readFile("utf8");
+    } finally {
+      await file.close();
+    }
   } catch {
     return {
       state: emptyState,
       messages: [],
       title: fallback.title,
-      lifecycle: "archived",
+      lifecycle: fallbackLifecycle,
       ...(fallback.archiveReason ? { archiveReason: fallback.archiveReason } : {}),
     };
   }
@@ -461,7 +476,7 @@ export async function readArchivedSessionSnapshot(
   const byId = new Map<string, Record<string, unknown>>();
   let sessionName: string | undefined;
   let firstUserText: string | undefined;
-  let lifecycle: SessionLifecycle = "archived";
+  let lifecycle: SessionLifecycle = fallbackLifecycle;
   let archiveReason: string | undefined = fallback.archiveReason;
 
   for (const line of raw.split("\n")) {

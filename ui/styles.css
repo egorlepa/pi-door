@@ -1217,19 +1217,21 @@ body,
 @supports not (field-sizing: content) {
   .prompt-input-grow {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .prompt-input-grow::after {
     content: attr(data-replicated-value) " ";
     white-space: pre-wrap;
+    overflow-wrap: break-word;
     visibility: hidden;
     overflow: hidden;
     grid-area: 1 / 1 / 2 / 2;
     min-height: 1lh;
-    max-height: 160px;
+    max-height: var(--pi-input-max-height, 160px);
     padding: 0;
     font-family: var(--pi-font-family);
-    font-size: var(--pi-font-size);
+    font-size: var(--pi-input-font-size, var(--pi-font-size));
     line-height: 1.45;
   }
 
@@ -1244,7 +1246,7 @@ body,
   display: block;
   field-sizing: content;
   min-height: 1lh;
-  max-height: 160px;
+  max-height: var(--pi-input-max-height, 160px);
   resize: none;
   overflow-y: auto;
   padding: 0;
@@ -1252,7 +1254,7 @@ body,
   background: transparent;
   color: var(--pi-input-fg);
   font-family: var(--pi-font-family);
-  font-size: var(--pi-font-size);
+  font-size: var(--pi-input-font-size, var(--pi-font-size));
   line-height: 1.45;
   outline: none;
   user-select: text;
@@ -1381,12 +1383,20 @@ dialog.popover-menu[popover]:is(:popover-open, .\:popover-open) {
   gap: 1px;
 }
 
+dialog.popover-menu.is-open-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  position: fixed;
+  z-index: 1000;
+}
+
 @supports (position-area: block-start) {
   dialog.popover-menu[popover] {
     position: fixed;
     inset: auto;
     margin: 0;
-    margin-block-end: 6px;
+    margin-block: 6px;
     position-area: block-start span-inline-end;
     position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
   }
@@ -1434,8 +1444,8 @@ button.popover-item:hover,
 .model-popover {
   min-width: min(270px, calc(100dvw - 80px));
   max-width: min(340px, calc(100dvw - 80px));
-  max-height: min(380px, calc(100dvh - 120px));
-  overflow: hidden;
+  max-height: min(380px, calc(var(--chat-viewport-height, 100dvh) - 120px));
+  overflow-y: auto;
 }
 
 .model-popover-header {
@@ -2634,7 +2644,8 @@ dialog.lightbox::backdrop {
     overflow: hidden;
     block-size: 0;
     opacity: 0;
-    transition: block-size 0.18s ease, opacity 0.18s ease, content-visibility 0.18s allow-discrete;
+    transition: block-size 0.18s ease, opacity 0.18s ease, content-visibility 0.18s;
+    transition-behavior: allow-discrete;
   }
 
   .user-file-card[open]::details-content {
@@ -2648,13 +2659,14 @@ dialog.lightbox::backdrop {
   dialog.popover-menu[popover] {
     opacity: 0;
     scale: 0.98;
-    transition: opacity 0.14s ease, scale 0.14s ease, overlay 0.14s allow-discrete, display 0.14s allow-discrete;
+    transition: opacity 0.14s ease, scale 0.14s ease, overlay 0.14s, display 0.14s;
+    transition-behavior: allow-discrete;
   }
 
   .tool-value-dialog[open],
   .confirm-dialog[open],
   dialog.lightbox[open],
-  dialog.popover-menu[popover]:popover-open {
+  dialog.popover-menu[popover]:is(:popover-open, .\:popover-open, .is-open-fallback) {
     opacity: 1;
     scale: 1;
 
@@ -2667,12 +2679,23 @@ dialog.lightbox::backdrop {
   .tool-value-dialog::backdrop,
   .confirm-dialog::backdrop,
   dialog.lightbox::backdrop {
-    transition: background-color 0.14s ease, overlay 0.14s allow-discrete, display 0.14s allow-discrete;
+    background-color: transparent;
+    transition: background-color 0.14s ease, overlay 0.14s, display 0.14s;
+    transition-behavior: allow-discrete;
   }
 
   .tool-value-dialog[open]::backdrop,
-  .confirm-dialog[open]::backdrop,
+  .confirm-dialog[open]::backdrop {
+    background-color: rgba(0, 0, 0, 0.5);
+
+    @starting-style {
+      background-color: transparent;
+    }
+  }
+
   dialog.lightbox[open]::backdrop {
+    background-color: rgba(0, 0, 0, 0.78);
+
     @starting-style {
       background-color: transparent;
     }

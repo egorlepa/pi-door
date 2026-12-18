@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { DraftModelOption, DraftModelsResponse } from "../shared/client";
+import { clampThinkingLevel, type DraftModelOption, type DraftModelsResponse } from "../shared/client";
 import { filterModelsByPatterns, getAgentDir } from "./sessions";
 
 const EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -8,6 +8,7 @@ const EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xh
 interface FileStamp {
   filePath: string;
   exists: boolean;
+  ino: number;
   mtimeMs: number;
   size: number;
 }
@@ -23,15 +24,15 @@ let cache: CachedModels | undefined;
 function statFile(filePath: string): FileStamp {
   try {
     const st = fs.statSync(filePath);
-    if (st.isFile()) return { filePath, exists: true, mtimeMs: st.mtimeMs, size: st.size };
+    if (st.isFile()) return { filePath, exists: true, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
   } catch {
     // Missing file is fine.
   }
-  return { filePath, exists: false, mtimeMs: 0, size: 0 };
+  return { filePath, exists: false, ino: 0, mtimeMs: 0, size: 0 };
 }
 
 function sameStamp(a: FileStamp, b: FileStamp): boolean {
-  return a.filePath === b.filePath && a.exists === b.exists && a.mtimeMs === b.mtimeMs && a.size === b.size;
+  return a.filePath === b.filePath && a.exists === b.exists && a.ino === b.ino && a.mtimeMs === b.mtimeMs && a.size === b.size;
 }
 
 function readJsonObject(filePath: string): Record<string, unknown> | undefined {
@@ -46,7 +47,7 @@ function readJsonObject(filePath: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function supportedThinkingLevels(raw: Record<string, unknown>): string[] {
+export function supportedThinkingLevels(raw: Record<string, unknown>): string[] {
   if (raw.reasoning !== true) return ["off"];
   const map = raw.thinkingLevelMap && typeof raw.thinkingLevelMap === "object" && !Array.isArray(raw.thinkingLevelMap)
     ? (raw.thinkingLevelMap as Record<string, unknown>)
@@ -69,8 +70,6 @@ function perModelThinkingLevel(
   const record = table as Record<string, unknown>;
   const full = record[`${provider}/${id}`];
   if (typeof full === "string" && full.trim()) return full.trim();
-  const byId = record[id];
-  if (typeof byId === "string" && byId.trim()) return byId.trim();
   return undefined;
 }
 
@@ -92,7 +91,7 @@ export function loadDraftModels(): DraftModelsResponse {
   const defaultModelId = typeof settings?.defaultModel === "string" && settings.defaultModel.trim()
     ? settings.defaultModel.trim()
     : undefined;
-  const defaultThinkingLevel = typeof settings?.defaultThinkingLevel === "string" && settings.defaultThinkingLevel.trim()
+  const rawDefaultThinkingLevel = typeof settings?.defaultThinkingLevel === "string" && settings.defaultThinkingLevel.trim()
     ? settings.defaultThinkingLevel.trim()
     : "off";
   const enabledModels = Array.isArray(settings?.enabledModels)
@@ -119,7 +118,9 @@ export function loadDraftModels(): DraftModelsResponse {
         const maxTokens = typeof raw.maxTokens === "number" && Number.isFinite(raw.maxTokens)
           ? raw.maxTokens
           : undefined;
-        const perModel = perModelThinkingLevel(settings, provider, id);
+        const thinkingLevels = supportedThinkingLevels(raw);
+        const rawPerModel = perModelThinkingLevel(settings, provider, id);
+        const perModel = rawPerModel ? clampThinkingLevel(thinkingLevels, rawPerModel) : undefined;
         all.push({
           provider,
           id,
@@ -127,7 +128,7 @@ export function loadDraftModels(): DraftModelsResponse {
           reasoning,
           ...(contextWindow !== undefined ? { contextWindow } : {}),
           ...(maxTokens !== undefined ? { maxTokens } : {}),
-          thinkingLevels: supportedThinkingLevels(raw),
+          thinkingLevels,
           ...(perModel ? { defaultThinkingLevel: perModel } : {}),
         });
       }
@@ -138,6 +139,13 @@ export function loadDraftModels(): DraftModelsResponse {
     ? { provider: defaultProvider, id: defaultModelId }
     : undefined;
   const filtered = filterModelsByPatterns(all, enabledModels.length > 0 ? enabledModels : null, defaultModel);
+  const defaultOption = defaultModel
+    ? filtered.find((m) => m.provider === defaultModel.provider && m.id === defaultModel.id)
+    : undefined;
+  const defaultThinkingLevel = clampThinkingLevel(
+    defaultOption ? defaultOption.thinkingLevels : EXTENDED_THINKING_LEVELS,
+    rawDefaultThinkingLevel,
+  );
 
   const response: DraftModelsResponse = {
     models: filtered,

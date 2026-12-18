@@ -1,8 +1,16 @@
-import { webApi, type FolderEntry, type FolderListing, type ScopePreset } from "../shared/client";
+import {
+  normalizeComparePath,
+  pathBasename,
+  shortenPath,
+  webApi,
+  type FolderEntry,
+  type FolderListing,
+  type ScopePreset,
+} from "../shared/client";
+import { attachLightDismissFallback } from "../ui/dialog";
 
 export function folderName(path: string): string {
-  const separator = /^[A-Za-z]:[\\/]|^\\\\/.test(path) ? /[\\/]/ : "/";
-  return path.split(separator).filter(Boolean).at(-1) || path;
+  return pathBasename(path);
 }
 
 export interface FolderPickerOpenOptions {
@@ -65,19 +73,6 @@ function isAbsoluteInput(value: string): boolean {
     || trimmed.startsWith("\\\\");
 }
 
-function trimSlash(value: string): string {
-  if (/^[A-Za-z]:[\\/]+$/.test(value)) return `${value.slice(0, 2)}/`;
-  return value.length > 1 ? value.replace(/[\\/]+$/, "") || "/" : value;
-}
-
-function displayShortPath(fullPath: string, home?: string): string {
-  if (!home) return fullPath;
-  const cleanHome = trimSlash(home);
-  if (fullPath === cleanHome) return "~";
-  if (fullPath.startsWith(`${cleanHome}/`)) return `~${fullPath.slice(cleanHome.length)}`;
-  return fullPath;
-}
-
 interface TreeNodeState {
   entry: FolderEntry;
   children?: FolderEntry[];
@@ -104,6 +99,7 @@ export function createFolderPicker(onChoose: (path: string) => void) {
 
   let request: AbortController | undefined;
   let debounce: ReturnType<typeof setTimeout> | undefined;
+  let openGeneration = 0;
   let homeDir: string | undefined;
   let currentRootPath = "";
   let selectedPath = "";
@@ -112,16 +108,23 @@ export function createFolderPicker(onChoose: (path: string) => void) {
   let rootTruncated = false;
   const nodeStates = new Map<string, TreeNodeState>();
   const childrenCache = new Map<string, { entries: FolderEntry[]; truncated: boolean }>();
+  const expandControllers = new Map<string, AbortController>();
+
+  function abortExpandRequests(): void {
+    for (const controller of expandControllers.values()) controller.abort();
+    expandControllers.clear();
+  }
 
   function resetRequest(): void {
     clearTimeout(debounce);
     request?.abort();
+    request = undefined;
   }
 
   function updateSelected(path: string, syncInput = true): void {
-    selectedPath = trimSlash(path);
+    selectedPath = normalizeComparePath(path);
     if (syncInput) input.value = selectedPath;
-    preview.textContent = displayShortPath(selectedPath, homeDir);
+    preview.textContent = shortenPath(selectedPath, homeDir);
     preview.title = selectedPath;
     updateSelectionHighlight();
   }
@@ -166,6 +169,9 @@ export function createFolderPicker(onChoose: (path: string) => void) {
     const state = ensureNodeState(entry);
     const nextExpanded = forceExpand ?? !state.expanded;
     if (!nextExpanded) {
+      expandControllers.get(entry.path)?.abort();
+      expandControllers.delete(entry.path);
+      state.loading = false;
       state.expanded = false;
       renderTree();
       return;
@@ -176,17 +182,30 @@ export function createFolderPicker(onChoose: (path: string) => void) {
       renderTree();
       return;
     }
+    if (expandControllers.has(entry.path)) {
+      renderTree();
+      return;
+    }
+    const controller = new AbortController();
+    expandControllers.set(entry.path, controller);
+    const gen = openGeneration;
     state.loading = true;
     renderTree();
     try {
-      const listing = await webApi<FolderListing>(`/api/folders?${new URLSearchParams({ path: entry.path })}`);
+      const listing = await webApi<FolderListing>(`/api/folders?${new URLSearchParams({ path: entry.path })}`, undefined, controller.signal);
+      if (controller.signal.aborted || gen !== openGeneration) return;
       childrenCache.set(entry.path, { entries: listing.directories, truncated: listing.truncated });
       state.children = listing.directories;
       state.truncated = listing.truncated;
       state.error = undefined;
     } catch (err) {
+      if (controller.signal.aborted || gen !== openGeneration) return;
       state.error = err instanceof Error ? err.message : String(err);
     } finally {
+      if (expandControllers.get(entry.path) === controller) {
+        expandControllers.delete(entry.path);
+      }
+      if (controller.signal.aborted || gen !== openGeneration) return;
       state.loading = false;
       renderTree();
     }
@@ -321,11 +340,13 @@ export function createFolderPicker(onChoose: (path: string) => void) {
     }
   }
 
-  function show(listing: FolderListing): void {
+  function show(listing: FolderListing, isComplete = false): void {
     currentRootPath = listing.path;
     rootChildren = listing.directories;
     rootTruncated = listing.truncated;
-    childrenCache.set(listing.path, { entries: listing.directories, truncated: listing.truncated });
+    if (!isComplete) {
+      childrenCache.set(listing.path, { entries: listing.directories, truncated: listing.truncated });
+    }
 
     const crumbNodes: HTMLElement[] = [];
     listing.ancestors.forEach((entry, index) => {
@@ -352,32 +373,35 @@ export function createFolderPicker(onChoose: (path: string) => void) {
 
   async function load(path: string, mode: "browse" | "complete" | "choose"): Promise<void> {
     resetRequest();
-    const current = request = new AbortController();
-    const params = new URLSearchParams({ path });
-    if (mode === "complete") params.set("complete", "1");
     if (mode === "browse") {
+      openGeneration++;
+      abortExpandRequests();
       filterQuery = "";
       updateSelected(path, true);
     }
+    const gen = openGeneration;
+    const current = request = new AbortController();
+    const params = new URLSearchParams({ path });
+    if (mode === "complete") params.set("complete", "1");
     choose.disabled = mode === "choose";
     status.textContent = "Loading folders…";
     try {
       if (mode === "choose") {
         params.set("select", "1");
         const selection = await webApi<Pick<FolderListing, "path">>(`/api/folders?${params}`, undefined, current.signal);
-        if (current.signal.aborted) return;
+        if (current.signal.aborted || gen !== openGeneration) return;
         dialog.close();
         onChoose(selection.path);
         return;
       }
       const listing = await webApi<FolderListing>(`/api/folders?${params}`, undefined, current.signal);
-      if (current.signal.aborted) return;
+      if (current.signal.aborted || gen !== openGeneration) return;
       if (mode === "browse") {
         updateSelected(listing.path, true);
       }
-      show(listing);
+      show(listing, mode === "complete");
     } catch (error) {
-      if (current.signal.aborted) return;
+      if (current.signal.aborted || gen !== openGeneration) return;
       crumbs.replaceChildren();
       rootChildren = [];
       treeRoot.replaceChildren();
@@ -393,15 +417,15 @@ export function createFolderPicker(onChoose: (path: string) => void) {
   }
 
   function renderShortcuts(presets: ScopePreset[], recent: string[]): void {
-    const presetPaths = new Set(presets.map((p) => trimSlash(p.path)));
-    const extraRecent = recent.map(trimSlash).filter((p) => p && !presetPaths.has(p)).slice(0, 6);
+    const presetPaths = new Set(presets.map((p) => normalizeComparePath(p.path)));
+    const extraRecent = recent.map(normalizeComparePath).filter((p) => p && !presetPaths.has(p)).slice(0, 6);
 
     const makeShortcut = (label: string, path: string, isHome = false): HTMLLIElement => {
       const li = document.createElement("li");
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "shortcut-btn";
-      btn.dataset.path = trimSlash(path);
+      btn.dataset.path = normalizeComparePath(path);
       btn.title = path;
       btn.append(isHome ? homeSvg() : folderSvg(false));
       const text = document.createElement("span");
@@ -494,46 +518,34 @@ export function createFolderPicker(onChoose: (path: string) => void) {
     void load(target, "choose");
   });
 
-  dialog.addEventListener("close", resetRequest);
+  dialog.addEventListener("close", () => {
+    openGeneration++;
+    abortExpandRequests();
+    resetRequest();
+  });
 
-  // Light-dismiss fallback for browsers without native <dialog closedby="any"> support (e.g. Safari).
-  if (!("closedBy" in HTMLDialogElement.prototype)) {
-    let pointerDownOutside = false;
-    const isOutsideDialog = (event: PointerEvent) => {
-      if (event.target !== dialog) return false;
-      const rect = dialog.getBoundingClientRect();
-      return event.clientY < rect.top || event.clientY > rect.bottom
-        || event.clientX < rect.left || event.clientX > rect.right;
-    };
-    dialog.addEventListener("pointerdown", (event) => {
-      pointerDownOutside = isOutsideDialog(event);
-    });
-    dialog.addEventListener("pointerup", (event) => {
-      if (pointerDownOutside && isOutsideDialog(event)) dialog.close();
-      pointerDownOutside = false;
-    });
-    dialog.addEventListener("pointercancel", () => {
-      pointerDownOutside = false;
-    });
-  }
+  attachLightDismissFallback(dialog);
 
   return {
     close() {
+      openGeneration++;
+      abortExpandRequests();
+      resetRequest();
       if (dialog.open) dialog.close();
     },
-    open(options: FolderPickerOpenOptions | string | undefined, legacyRecent?: string[]) {
-      const resolved: FolderPickerOpenOptions = typeof options === "object" && options !== null
-        ? options
-        : { project: options, recent: legacyRecent ?? [] };
-      homeDir = resolved.home;
+    open(options: FolderPickerOpenOptions) {
+      openGeneration++;
+      abortExpandRequests();
+      resetRequest();
+      homeDir = options.home;
       filterQuery = "";
       nodeStates.clear();
       childrenCache.clear();
-      renderShortcuts(resolved.presets ?? [], resolved.recent);
+      renderShortcuts(options.presets ?? [], options.recent);
       crumbs.replaceChildren();
       treeRoot.replaceChildren();
       dialog.showModal();
-      void load(resolved.project ?? resolved.home ?? "~", "browse");
+      void load(options.project ?? options.home ?? "~", "browse");
     },
   };
 }

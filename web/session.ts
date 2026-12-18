@@ -71,6 +71,7 @@ export class WebSession {
   private archiveReason?: string;
   private pendingArchive?: { by: "agent" | "user"; reason?: string };
   private archivedByServer = false;
+  private closingByServer = false;
   private mcpAvailable = false;
   private mcpProbe?: Promise<void>;
   private statsRefresh?: Promise<void>;
@@ -118,7 +119,7 @@ export class WebSession {
       this.exit = { type: "process_exit", code, signal };
       this.backgroundStatuses.clear();
       this.clearDialogs();
-      if (this.archivedByServer) return;
+      if (this.archivedByServer || this.closingByServer) return;
       if (this.lifecycle === "archived" || this.pendingArchive) {
         this.lifecycle = "archived";
         const reason = this.archiveReason ?? this.pendingArchive?.reason;
@@ -149,6 +150,8 @@ export class WebSession {
 
   get visibleModels(): readonly PiModel[] { return this.view.models; }
 
+  get visibleThinkingLevels(): readonly string[] { return this.view.thinkingLevels; }
+
   get hasActiveWork(): boolean {
     if (this.stopped) return false;
     return this.view.isStreaming
@@ -161,6 +164,7 @@ export class WebSession {
 
   markArchivedByServer(reason?: string): void {
     this.archivedByServer = true;
+    this.closingByServer = true;
     this.lifecycle = "archived";
     this.archiveReason = reason;
     this.attentionState = undefined;
@@ -668,11 +672,13 @@ export class WebSession {
     }
     this.emit({ type: "rpc_event", event });
     if (type === "agent_settled" && event.aborted !== true) {
-      if (this.pendingArchive && !this.lastAssistantFailed) {
-        this.notify(
-          "done",
-          this.pendingArchive.reason ? `Archived: ${this.pendingArchive.reason}` : "Session archived",
-        );
+      if (this.pendingArchive) {
+        if (!this.lastAssistantFailed) {
+          this.notify(
+            "done",
+            this.pendingArchive.reason ? `Archived: ${this.pendingArchive.reason}` : "Session archived",
+          );
+        }
       } else {
         this.attentionState = this.lastAssistantFailed ? "error" : "done";
         this.attentionAt = Date.now();
@@ -1232,5 +1238,5 @@ export class WebSession {
     }
   }
 
-  close(): Promise<void> { this.clearDialogs(); return this.rpc.disposeAsync(); }
+  close(): Promise<void> { this.closingByServer = true; this.clearDialogs(); return this.rpc.disposeAsync(); }
 }

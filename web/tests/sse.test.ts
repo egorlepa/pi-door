@@ -190,7 +190,7 @@ test("server emits named ping heartbeats that readWebEvents skips without disrup
     }
     rawController.abort();
     await reader.cancel().catch(() => {});
-    expect(raw).toContain("data: {\"changed\":true}\n\n");
+    expect(raw).toMatch(/data: \{"changed":true,"revision":\d+\}\n\n/);
     expect(raw).toContain("event: ping\ndata: \n\n");
 
     const synthetic = new Response(

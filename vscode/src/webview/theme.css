@@ -16,6 +16,7 @@
   --pi-input-border: var(--vscode-input-border);
   --pi-input-placeholder: var(--vscode-input-placeholderForeground);
   --pi-error-bg: var(--vscode-inputValidation-errorBackground);
+  --pi-danger-bg: var(--vscode-statusBarItem-errorBackground, #a82424);
   --pi-widget-bg: var(--vscode-editorWidget-background);
   --pi-widget-fg: var(--vscode-editorWidget-foreground);
   --pi-widget-border: var(--vscode-editorWidget-border);

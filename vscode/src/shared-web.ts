@@ -330,8 +330,16 @@ export class SessionTabs implements vscode.Disposable {
   open(session: SessionSummary): void { this.attach(getServiceUrl(), session); }
 
   close(sessionId: string): void {
-    const key = `${getServiceUrl().origin}/${sessionId}`;
-    this.panels.get(key)?.dispose();
+    const directKey = `${getServiceUrl().origin}/${sessionId}`;
+    const direct = this.panels.get(directKey);
+    if (direct) {
+      direct.dispose();
+      return;
+    }
+    const suffix = `/${sessionId}`;
+    for (const [key, panel] of [...this.panels.entries()]) {
+      if (key.endsWith(suffix)) panel.dispose();
+    }
   }
 
   private create(url: URL, cwd: string, signal?: AbortSignal): Promise<SessionSummary> {

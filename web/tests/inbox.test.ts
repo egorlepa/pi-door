@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-
-const REPO_ROOT = resolve(import.meta.dir, "../..");
 import type { ScopesResponse, SessionSummary } from "../../shared/client";
 import type { ServerEvent } from "../../shared/protocol";
 import { loadScopesCatalog, resolveSessionScope } from "../scopes";
 import { startWeb } from "../server";
 import { startFirefox, waitFor } from "./firefox";
+
+const REPO_ROOT = resolve(import.meta.dir, "../..");
 
 const post = (url: URL, path: string, body: object = {}) => fetch(new URL(path, url), {
   method: "POST",
@@ -154,8 +154,6 @@ test("loadScopesCatalog parses labels, ignores / by default, handles preset:fals
     expect(catalog.presets.map((p) => p.label)).toEqual(["General", "Work"]);
     expect(catalog.presets.find((p) => p.label === "Work")).toMatchObject({
       path: realWork,
-      hasSkills: true,
-      hasMcp: true,
     });
     expect(catalog.scopes.map((s) => s.label)).toEqual(["General", "Work", "Internal"]);
 
@@ -204,8 +202,8 @@ test("POST /api/sessions supports initial prompt, default cwd, attention persist
     app = await startWeb({
       stateDir: join(temp, "state"),
       port: 0,
-      idleTimeoutMs: 400,
-      scavengeIntervalMs: 80,
+      idleTimeoutMs: 600,
+      scavengeIntervalMs: 100,
     });
 
     const scopesRes = await fetch(new URL("api/scopes", app.url));
@@ -570,8 +568,8 @@ test("warm cached session views evict automatically when server idles them to sa
     app = await startWeb({
       stateDir: join(temp, "state"),
       port: 0,
-      idleTimeoutMs: 400,
-      scavengeIntervalMs: 50,
+      idleTimeoutMs: 600,
+      scavengeIntervalMs: 100,
     });
     browser = await startFirefox(temp);
 
@@ -606,6 +604,13 @@ test("warm cached session views evict automatically when server idles them to sa
 
     // Session B (still active with live SSE) remains mounted in #app.
     expect(await tab.evaluate<boolean>(`document.querySelector('#app .chat-view[data-session-id="${sessB.id}"]') !== null`)).toBe(true);
+
+    // Reopening session A after server eviction reloads cleanly without errors.
+    await tab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessA.id}"]').click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessA.id}" && document.getElementById("app").textContent.includes("Prompt A") && document.querySelector("#app .error-banner") === null`).then((ok) => ok || undefined),
+      "session A reopened cleanly after eviction",
+    );
     await tab.close();
   } finally {
     await browser?.close();

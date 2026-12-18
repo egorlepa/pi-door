@@ -14,6 +14,7 @@ export interface HostBridge {
 }
 
 export const HostBridgeContext = createContext<HostBridge | undefined>(undefined);
+export const ViewActiveContext = createContext(true);
 
 let bridge: HostBridge | undefined;
 
@@ -28,4 +29,8 @@ export function getHostBridge(): HostBridge {
 
 export function useHostBridge(): HostBridge {
   return useContext(HostBridgeContext) ?? getHostBridge();
+}
+
+export function useViewActive(): boolean {
+  return useContext(ViewActiveContext);
 }

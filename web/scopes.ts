@@ -20,13 +20,16 @@ interface RawScopesFile {
 interface CachedScopes {
   filePath: string;
   exists: boolean;
+  ino: number;
   mtimeMs: number;
   size: number;
   catalog: ScopesResponse;
 }
 
+const CANONICAL_CACHE_TTL_MS = 5_000;
+
 let cache: CachedScopes | undefined;
-const canonicalCache = new Map<string, string>();
+const canonicalCache = new Map<string, { value: string; expiresAt: number }>();
 
 function expandHome(value: string): string {
   if (value === "~") return os.homedir();
@@ -38,22 +41,26 @@ function expandHome(value: string): string {
 
 function canonicalPath(value: string, useMemo = false): string {
   const resolved = path.resolve(value);
+  const now = Date.now();
   if (useMemo) {
     const hit = canonicalCache.get(resolved);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined) {
+      if (hit.expiresAt > now) return hit.value;
+      canonicalCache.delete(resolved);
+    }
   }
   let result: string;
   try {
     result = fs.realpathSync(resolved);
   } catch {
-    result = resolved;
+    return resolved;
   }
   if (useMemo) {
     if (canonicalCache.size >= 512) {
       const oldest = canonicalCache.keys().next().value;
       if (oldest !== undefined) canonicalCache.delete(oldest);
     }
-    canonicalCache.set(resolved, result);
+    canonicalCache.set(resolved, { value: result, expiresAt: now + CANONICAL_CACHE_TTL_MS });
   }
   return result;
 }
@@ -62,13 +69,9 @@ function isFilesystemRoot(p: string): boolean {
   return path.parse(p).root === p;
 }
 
-export function isPathInsideOrEqual(target: string, root: string): boolean {
+function isPathInsideOrEqual(target: string, root: string): boolean {
   const rel = path.relative(root, target);
   return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-}
-
-function hasItems(value: unknown): boolean {
-  return Array.isArray(value) && value.some((item) => typeof item === "string" && item.trim().length > 0);
 }
 
 function defaultLabelFor(canonical: string, home: string): string {
@@ -97,9 +100,6 @@ function buildCatalog(agentDir: string, rawFile: RawScopesFile | undefined): Sco
       path: canonical,
       label: explicitLabel ?? prev?.preset.label ?? defaultLabelFor(canonical, home),
       ...(canonical === home ? { isGeneral: true } : {}),
-      ...(hasItems(raw.skills) || prev?.preset.hasSkills ? { hasSkills: true } : {}),
-      ...(hasItems(raw.mcpFiles) || prev?.preset.hasMcp ? { hasMcp: true } : {}),
-      ...(hasItems(raw.agents) || prev?.preset.hasAgents ? { hasAgents: true } : {}),
     };
     byPath.set(canonical, {
       preset: next,
@@ -133,12 +133,14 @@ export function loadScopesCatalog(): ScopesResponse {
   const agentDir = getAgentDir();
   const filePath = path.join(agentDir, "scopes.json");
   let exists = false;
+  let ino = 0;
   let mtimeMs = 0;
   let size = 0;
   try {
     const stat = fs.statSync(filePath);
     if (stat.isFile()) {
       exists = true;
+      ino = stat.ino;
       mtimeMs = stat.mtimeMs;
       size = stat.size;
     }
@@ -146,9 +148,17 @@ export function loadScopesCatalog(): ScopesResponse {
     // Missing scopes.json is normal; General preset still applies.
   }
 
-  if (cache && cache.filePath === filePath && cache.exists === exists && cache.mtimeMs === mtimeMs && cache.size === size) {
+  if (
+    cache
+    && cache.filePath === filePath
+    && cache.exists === exists
+    && cache.ino === ino
+    && cache.mtimeMs === mtimeMs
+    && cache.size === size
+  ) {
     return cache.catalog;
   }
+  canonicalCache.clear();
 
   let parsed: RawScopesFile | undefined;
   if (exists) {
@@ -163,7 +173,7 @@ export function loadScopesCatalog(): ScopesResponse {
   }
 
   const catalog = buildCatalog(agentDir, parsed);
-  cache = { filePath, exists, mtimeMs, size, catalog };
+  cache = { filePath, exists, ino, mtimeMs, size, catalog };
   return catalog;
 }
 

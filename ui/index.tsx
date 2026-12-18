@@ -2,7 +2,14 @@ import { render } from "preact";
 import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { HostToWebviewMessage } from "../shared/protocol";
 import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
-import { configureHostBridge, HostBridgeContext, type HostBridge } from "./host";
+import { HostBridgeContext, ViewActiveContext, useViewActive, type HostBridge } from "./host";
+
+export { ViewActiveContext, useViewActive } from "./host";
+
+export interface MountedChat {
+  unmount(): void;
+  setActive(active: boolean): void;
+}
 import { useSessionState } from "./session-state";
 import { Transcript } from "./transcript";
 
@@ -12,6 +19,9 @@ function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMess
   const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
   const closePreview = useCallback(() => setPreviewImage(null), []);
 
+  const active = useViewActive();
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const listRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -38,6 +48,7 @@ function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMess
   };
 
   const handleScroll = () => {
+    if (!activeRef.current) return;
     const list = listRef.current;
     if (!list) return;
     const previous = lastScroll.current;
@@ -55,19 +66,26 @@ function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMess
   };
 
   useLayoutEffect(() => {
+    if (!active) return;
     const list = listRef.current;
     const inner = innerRef.current;
     if (!list || !inner) return;
-    if (stickToBottom.current) pinToBottom();
+    if (stickToBottom.current) {
+      pinToBottom();
+    } else if (lastScroll.current.height > 0 && list.scrollTop === 0 && lastScroll.current.top > 0) {
+      list.scrollTop = lastScroll.current.top;
+      lastScroll.current = { top: list.scrollTop, height: list.scrollHeight, viewportHeight: list.clientHeight };
+      setShowJump(list.scrollHeight - list.scrollTop - list.clientHeight > 2);
+    }
     const observer = new ResizeObserver(() => {
-      if (!list.clientHeight) return;
+      if (!activeRef.current || !list.clientHeight) return;
       if (stickToBottom.current) pinToBottom();
       else handleScroll();
     });
     observer.observe(inner);
     observer.observe(list);
     return () => observer.disconnect();
-  }, []);
+  }, [active]);
 
   const detachFromBottom = useCallback(() => {
     stickToBottom.current = false;
@@ -165,15 +183,29 @@ export function mountChat(
   host: HostBridge,
   initialMessages?: readonly HostToWebviewMessage[],
   sessionKey?: string,
-): () => void {
-  configureHostBridge(host);
-  render(
-    <HostBridgeContext.Provider key={sessionKey} value={host}>
-      <App initialMessages={initialMessages} />
-    </HostBridgeContext.Provider>,
-    root,
-  );
-  return () => render(null, root);
+): MountedChat {
+  let currentActive = true;
+  const renderMounted = (active: boolean) => {
+    render(
+      <HostBridgeContext.Provider key={sessionKey} value={host}>
+        <ViewActiveContext.Provider value={active}>
+          <App initialMessages={initialMessages} />
+        </ViewActiveContext.Provider>
+      </HostBridgeContext.Provider>,
+      root,
+    );
+  };
+  renderMounted(currentActive);
+  return {
+    unmount() {
+      render(null, root);
+    },
+    setActive(next: boolean) {
+      if (next === currentActive) return;
+      currentActive = next;
+      renderMounted(currentActive);
+    },
+  };
 }
 
 export function mountDraftComposer(

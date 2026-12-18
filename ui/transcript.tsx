@@ -1,4 +1,7 @@
-import { useHostBridge } from "./host";
+import DOMPurify from "dompurify";
+import { isAllowedExternalUrl } from "../shared/client";
+import { attachLightDismissFallback } from "./dialog";
+import { useHostBridge, useViewActive } from "./host";
 import { randomClientId } from "../shared/client-id";
 import type { ComponentChildren, RefObject } from "preact";
 import { memo } from "preact/compat";
@@ -106,28 +109,21 @@ type SanitizerElement = Element & {
   setHTML?: (input: string, options?: { sanitizer?: unknown }) => void;
 };
 
-let domPurifyPromise: Promise<typeof import("dompurify").default> | undefined;
+export const DOMPURIFY_CONFIG = {
+  ALLOWED_TAGS: [...HTML_ALLOWED_ELEMENTS, ...SVG_ALLOWED_ELEMENTS, "#text"],
+  ALLOWED_ATTR: [...SANITIZER_ATTRIBUTES],
+  ADD_URI_SAFE_ATTR: ["aria-label", "data-pi-copy-id", "data-pi-file-id", "data-pi-ext-id"],
+  ALLOW_ARIA_ATTR: false,
+  ALLOW_DATA_ATTR: false,
+  KEEP_CONTENT: false,
+};
 
-function loadDOMPurify() {
-  domPurifyPromise ??= import("dompurify").then((mod) => mod.default ?? (mod as unknown as typeof import("dompurify").default));
-  return domPurifyPromise;
-}
-
-async function safeSetHTML(el: HTMLElement, html: string, isCancelled?: () => boolean): Promise<void> {
+export function safeSetHTML(el: HTMLElement, html: string): void {
   if ("setHTML" in Element.prototype && typeof (el as SanitizerElement).setHTML === "function") {
     (el as SanitizerElement).setHTML!(html, { sanitizer: NATIVE_SANITIZER_CONFIG });
     return;
   }
-  const DOMPurify = await loadDOMPurify();
-  if (isCancelled?.()) return;
-  el.innerHTML = DOMPurify.sanitize(html, {
-    ALLOWED_TAGS: [...HTML_ALLOWED_ELEMENTS, ...SVG_ALLOWED_ELEMENTS, "#text"],
-    ALLOWED_ATTR: [...SANITIZER_ATTRIBUTES],
-    ADD_URI_SAFE_ATTR: ["aria-label", "data-pi-copy-id", "data-pi-file-id", "data-pi-ext-id"],
-    ALLOW_ARIA_ATTR: false,
-    ALLOW_DATA_ATTR: false,
-    KEEP_CONTENT: false,
-  });
+  el.innerHTML = DOMPurify.sanitize(html, DOMPURIFY_CONFIG);
 }
 
 const DOUBLE_TILDE_DEL_RE = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
@@ -153,8 +149,6 @@ const marked = new Marked({
     if (token.type === "text" && "escaped" in token) token.escaped = false;
   },
 });
-const LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
-
 type ClassifiedLink =
   | { kind: "external"; href: string }
   | { kind: "file"; href: string };
@@ -169,12 +163,8 @@ export function classifyMarkdownLink(rawHref: string): ClassifiedLink | undefine
   if (schemeMatch) {
     const scheme = schemeMatch[1].toLowerCase();
     if (scheme === "http" || scheme === "https" || scheme === "mailto") {
-      try {
-        const url = new URL(href);
-        return LINK_PROTOCOLS.has(url.protocol) ? { kind: "external", href: url.href } : undefined;
-      } catch {
-        return undefined;
-      }
+      if (!isAllowedExternalUrl(href)) return undefined;
+      return { kind: "external", href: new URL(href).href };
     }
     if (scheme === "file") {
       try {
@@ -268,11 +258,7 @@ function MarkdownBlock({ text }: { text: string }) {
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    let cancelled = false;
-    void safeSetHTML(el, rendered.html, () => cancelled);
-    return () => {
-      cancelled = true;
-    };
+    safeSetHTML(el, rendered.html);
   }, [rendered]);
 
   useLayoutEffect(() => () => {
@@ -376,7 +362,7 @@ function MarkdownBlock({ text }: { text: string }) {
   };
 
   const handleKeyDown = (ev: KeyboardEvent) => {
-    if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
     const linkAction = resolveLink(ev.target);
     if (!linkAction) return;
     const activates = linkAction.type === "open_file"
@@ -401,13 +387,15 @@ function MarkdownBlock({ text }: { text: string }) {
 }
 
 function useLiveElapsed(active: boolean, startedAt: number | undefined): number {
+  const viewActive = useViewActive();
+  const running = active && viewActive;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    if (!active || startedAt === undefined) return;
+    if (!running || startedAt === undefined) return;
     setNow(Date.now());
     const interval = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(interval);
-  }, [active, startedAt]);
+  }, [running, startedAt]);
   return startedAt === undefined ? 0 : Math.max(0, now - startedAt);
 }
 
@@ -615,31 +603,8 @@ function LongToolArgument({ text }: { text: string }) {
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog || typeof HTMLDialogElement === "undefined" || "closedBy" in HTMLDialogElement.prototype) return;
-    let downOutside = false;
-    const isOutside = (ev: PointerEvent): boolean => {
-      const rect = dialog.getBoundingClientRect();
-      return (
-        ev.clientX < rect.left ||
-        ev.clientX > rect.right ||
-        ev.clientY < rect.top ||
-        ev.clientY > rect.bottom
-      );
-    };
-    const onPointerDown = (ev: PointerEvent) => {
-      downOutside = ev.target === dialog && isOutside(ev);
-    };
-    const onPointerUp = (ev: PointerEvent) => {
-      const shouldClose = downOutside && ev.target === dialog && isOutside(ev);
-      downOutside = false;
-      if (shouldClose) dialog.close();
-    };
-    dialog.addEventListener("pointerdown", onPointerDown);
-    dialog.addEventListener("pointerup", onPointerUp);
-    return () => {
-      dialog.removeEventListener("pointerdown", onPointerDown);
-      dialog.removeEventListener("pointerup", onPointerUp);
-    };
+    if (!dialog) return;
+    return attachLightDismissFallback(dialog);
   }, []);
 
   return (
@@ -1252,6 +1217,7 @@ function MessageItemView({
   activeBackgroundTasks,
   onPreviewImage,
   summaryRevealNonce,
+  compactionSummaryId,
   hasCompactionSummary,
   onJumpToSummary,
 }: {
@@ -1261,6 +1227,7 @@ function MessageItemView({
   activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
   summaryRevealNonce: number;
+  compactionSummaryId: string;
   hasCompactionSummary: boolean;
   onJumpToSummary: () => void;
 }) {
@@ -1300,7 +1267,7 @@ function MessageItemView({
     const tokensMeta = msg.tokensBefore > 0 ? `${formatTokens(msg.tokensBefore)} tokens` : undefined;
     return (
       <CollapsibleCard
-        id="pi-compaction-summary"
+        id={compactionSummaryId}
         className="compaction-divider"
         headerClassName="compaction-summary"
         header="Compaction summary"
@@ -1428,7 +1395,9 @@ function MessageItemView({
 const MessageItem = memo(MessageItemView, (prev, next) => {
   if (prev.msg !== next.msg || prev.onPreviewImage !== next.onPreviewImage) return false;
   if (prev.msg.role === "modelChange") return prev.models === next.models;
-  if (prev.msg.role === "compactionSummary") return prev.summaryRevealNonce === next.summaryRevealNonce;
+  if (prev.msg.role === "compactionSummary") {
+    return prev.summaryRevealNonce === next.summaryRevealNonce && prev.compactionSummaryId === next.compactionSummaryId;
+  }
   if (prev.msg.role === "compactionPoint") {
     return prev.hasCompactionSummary === next.hasCompactionSummary && prev.onJumpToSummary === next.onJumpToSummary;
   }
@@ -1451,6 +1420,7 @@ const MessageHistory = memo(function MessageHistory({
   activeBackgroundTasks,
   onPreviewImage,
   summaryRevealNonce,
+  compactionSummaryId,
   hasCompactionSummary,
   onJumpToSummary,
 }: {
@@ -1460,6 +1430,7 @@ const MessageHistory = memo(function MessageHistory({
   activeBackgroundTasks: ActiveBackgroundTasks;
   onPreviewImage: OpenImagePreview;
   summaryRevealNonce: number;
+  compactionSummaryId: string;
   hasCompactionSummary: boolean;
   onJumpToSummary: () => void;
 }) {
@@ -1472,6 +1443,7 @@ const MessageHistory = memo(function MessageHistory({
       activeBackgroundTasks={activeBackgroundTasks}
       onPreviewImage={onPreviewImage}
       summaryRevealNonce={summaryRevealNonce}
+      compactionSummaryId={compactionSummaryId}
       hasCompactionSummary={hasCompactionSummary}
       onJumpToSummary={onJumpToSummary}
     />
@@ -1497,6 +1469,7 @@ export function Transcript({
     () => new Map(backgroundTasks.map((task) => [task.id, task])),
     [backgroundTasks],
   );
+  const compactionSummaryId = `pi-compaction-summary-${useId()}`;
   const hasCompactionSummary = useMemo(
     () => messages.some((msg) => msg.role === "compactionSummary"),
     [messages],
@@ -1511,7 +1484,10 @@ export function Transcript({
 
     requestAnimationFrame(() => {
       if (scrollId !== summaryScrollId.current) return;
-      const target = innerRef.current?.querySelector<HTMLElement>("#pi-compaction-summary");
+      const escapedId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(compactionSummaryId)
+        : compactionSummaryId;
+      const target = innerRef.current?.querySelector<HTMLElement>(`#${escapedId}`);
       if (!target) return;
       void scrollIntoViewAsync(
         target,
@@ -1529,7 +1505,7 @@ export function Transcript({
         }
       });
     });
-  }, [innerRef, onBeforeProgrammaticScroll, scrollContainerRef]);
+  }, [compactionSummaryId, innerRef, onBeforeProgrammaticScroll, scrollContainerRef]);
   const activityLabel = getActivityLabel(state);
   return (
     <div class="messages-inner" ref={innerRef}>
@@ -1545,6 +1521,7 @@ export function Transcript({
         activeBackgroundTasks={activeBackgroundTasks}
         onPreviewImage={onPreviewImage}
         summaryRevealNonce={summaryRevealNonce}
+        compactionSummaryId={compactionSummaryId}
         hasCompactionSummary={hasCompactionSummary}
         onJumpToSummary={handleJumpToSummary}
       />

@@ -1,8 +1,18 @@
 import type { DialogResponse, SessionDialog } from "../shared/protocol";
 
-export function browserDialogs(send: (id: string, response: DialogResponse) => void) {
+export function browserDialogs(send: (id: string, response: DialogResponse) => void | Promise<unknown>) {
   const pending = new Map<string, SessionDialog>();
   let active: { id: string; element: HTMLDialogElement } | undefined;
+
+  function clearActive(id: string): void {
+    pending.delete(id);
+    if (active?.id === id) {
+      const { element } = active;
+      active = undefined;
+      element.remove();
+    }
+    show();
+  }
 
   function show(): void {
     if (active) return;
@@ -22,13 +32,33 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
       message.textContent = dialog.message;
       form.append(message);
     }
-    const dismiss = () => send(dialog.id, { cancelled: true });
+
+    let settled = false;
+    const controls: HTMLButtonElement[] = [];
+    const respond = (response: DialogResponse) => {
+      if (settled) return;
+      settled = true;
+      for (const control of controls) control.disabled = true;
+      try {
+        const result = send(dialog.id, response);
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          void Promise.resolve(result).catch(() => {
+            clearActive(dialog.id);
+          });
+        }
+      } catch {
+        clearActive(dialog.id);
+      }
+    };
+
+    const dismiss = () => respond({ cancelled: true });
     const buttons = document.createElement("footer");
     function button(label: string, action: () => void): HTMLButtonElement {
       const control = document.createElement("button");
       control.type = "button";
       control.textContent = label;
       control.addEventListener("click", action);
+      controls.push(control);
       buttons.append(control);
       return control;
     }
@@ -36,7 +66,12 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
     if (dialog.method === "confirm") cancelBtn.autofocus = true;
     element.addEventListener("cancel", (event) => { event.preventDefault(); dismiss(); });
     element.addEventListener("close", () => {
-      if (active?.id === dialog.id) dismiss();
+      if (active?.id === dialog.id) {
+        active = undefined;
+        element.remove();
+        if (!settled) dismiss();
+        show();
+      }
     });
     let accept: (() => void) | undefined;
     form.addEventListener("submit", (event) => {
@@ -44,8 +79,8 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
       accept?.();
     });
     if (dialog.method === "confirm") {
-      button("No", () => send(dialog.id, { confirmed: false }));
-      button("Yes", () => send(dialog.id, { confirmed: true }));
+      button("No", () => respond({ confirmed: false }));
+      button("Yes", () => respond({ confirmed: true }));
     } else {
       let field: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
       if (dialog.method === "select") {
@@ -61,7 +96,7 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
       field.autofocus = true;
       field.setAttribute("aria-label", dialog.title);
       form.append(field);
-      accept = () => send(dialog.id, { value: field.value });
+      accept = () => respond({ value: field.value });
       button("OK", accept);
     }
     form.append(buttons);
@@ -74,13 +109,7 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
   return {
     open(dialog: SessionDialog) { pending.set(dialog.id, dialog); show(); },
     close(id: string) {
-      pending.delete(id);
-      if (active?.id === id) {
-        const { element } = active;
-        active = undefined;
-        element.remove();
-      }
-      show();
+      clearActive(id);
     },
     reset() {
       pending.clear();

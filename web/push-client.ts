@@ -1,18 +1,28 @@
 import { webApi } from "../shared/client";
 
+const SOUND_RETRY_COOLDOWN_MS = 60_000;
+const PUSH_STATE_KEY = "pi-door.push-subscribed";
+const PUSH_FINGERPRINT_KEY = "pi-door.push-fingerprint";
+
 let notificationSoundUrl: string | null | undefined;
 let notificationSoundLoad: Promise<string | null> | undefined;
+let notificationSoundRetryAfter = 0;
 let notificationAudio: HTMLAudioElement | undefined;
+let playAttempt = 0;
 
 function loadNotificationSound(): Promise<string | null> {
   if (notificationSoundUrl !== undefined) return Promise.resolve(notificationSoundUrl);
+  if (Date.now() < notificationSoundRetryAfter) return Promise.resolve(null);
   notificationSoundLoad ??= fetch("/notification-sound", { cache: "no-store" })
     .then(async (response) => {
       if (response.status === 404) {
         notificationSoundUrl = null;
         return null;
       }
-      if (!response.ok) return null;
+      if (!response.ok) {
+        notificationSoundRetryAfter = Date.now() + SOUND_RETRY_COOLDOWN_MS;
+        return null;
+      }
       const blob = await response.blob();
       if (!blob.size) {
         notificationSoundUrl = null;
@@ -21,7 +31,10 @@ function loadNotificationSound(): Promise<string | null> {
       notificationSoundUrl = URL.createObjectURL(blob);
       return notificationSoundUrl;
     })
-    .catch(() => null)
+    .catch(() => {
+      notificationSoundRetryAfter = Date.now() + SOUND_RETRY_COOLDOWN_MS;
+      return null;
+    })
     .finally(() => {
       if (notificationSoundUrl === undefined) notificationSoundLoad = undefined;
     });
@@ -29,21 +42,46 @@ function loadNotificationSound(): Promise<string | null> {
 }
 
 async function playNotificationSound(): Promise<boolean> {
-  const url = await loadNotificationSound();
+  if (notificationSoundUrl === undefined) {
+    void loadNotificationSound();
+    return false;
+  }
+  const url = notificationSoundUrl;
   if (!url || typeof Audio === "undefined") return false;
-  notificationAudio ??= new Audio(url);
-  notificationAudio.pause();
-  notificationAudio.currentTime = 0;
+  const audio = notificationAudio ??= new Audio(url);
+  const attempt = ++playAttempt;
+  audio.pause();
+  audio.currentTime = 0;
+  let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let playPromise: Promise<void> | undefined;
   try {
+    playPromise = audio.play();
     await Promise.race([
-      notificationAudio.play(),
+      playPromise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("timeout")), 250);
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error("timeout"));
+        }, 250);
       }),
     ]);
     return true;
   } catch {
+    if (timedOut) {
+      if (attempt === playAttempt) {
+        audio.pause();
+        audio.currentTime = 0;
+      }
+      if (playPromise) {
+        void playPromise.then(() => {
+          if (attempt === playAttempt) {
+            audio.pause();
+            audio.currentTime = 0;
+          }
+        }, () => {});
+      }
+    }
     return false;
   } finally {
     clearTimeout(timer);
@@ -66,6 +104,10 @@ function sameBytes(a: ArrayBuffer | null | undefined, b: Uint8Array): boolean {
     if (view[i] !== b[i]) return false;
   }
   return true;
+}
+
+function subscriptionFingerprint(sub: PushSubscriptionJSON, publicKey: string): string {
+  return `${publicKey}|${sub.endpoint ?? ""}|${sub.keys?.p256dh ?? ""}|${sub.keys?.auth ?? ""}`;
 }
 
 export function initPushNotifications(): void {
@@ -91,7 +133,6 @@ export function initPushNotifications(): void {
   const statusEl = document.getElementById("project-action-status");
   if (!button || !("PushManager" in window) || !("Notification" in window)) return;
 
-  const PUSH_STATE_KEY = "pi-door.push-subscribed";
   const readStoredPush = (): boolean => {
     try { return localStorage.getItem(PUSH_STATE_KEY) === "1"; }
     catch { return false; }
@@ -100,8 +141,21 @@ export function initPushNotifications(): void {
     try { localStorage.setItem(PUSH_STATE_KEY, value ? "1" : "0"); }
     catch { /* ignore storage errors */ }
   };
+  const readStoredFingerprint = (): string | undefined => {
+    try { return localStorage.getItem(PUSH_FINGERPRINT_KEY) || undefined; }
+    catch { return undefined; }
+  };
+  const writeStoredFingerprint = (value: string | undefined) => {
+    try {
+      if (value) localStorage.setItem(PUSH_FINGERPRINT_KEY, value);
+      else localStorage.removeItem(PUSH_FINGERPRINT_KEY);
+    } catch { /* ignore storage errors */ }
+  };
 
   let subscribed = Notification.permission === "granted" && readStoredPush();
+  if (subscribed) {
+    void loadNotificationSound();
+  }
   let busy = false;
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -142,10 +196,21 @@ export function initPushNotifications(): void {
       if (existing && Notification.permission === "granted") {
         const { publicKey } = await webApi<{ publicKey: string }>("/api/push/vapid-key");
         if (sameBytes(existing.options?.applicationServerKey, base64UrlToBytes(publicKey))) {
-          await webApi("/api/push/subscribe", existing.toJSON());
+          const subJson = existing.toJSON();
+          const fp = subscriptionFingerprint(subJson, publicKey);
+          if (readStoredFingerprint() !== fp) {
+            await webApi("/api/push/subscribe", subJson);
+            writeStoredFingerprint(fp);
+          }
           nextSubscribed = true;
           void loadNotificationSound();
+        } else {
+          await webApi("/api/push/unsubscribe", { endpoint: existing.endpoint }).catch(() => {});
+          await existing.unsubscribe().catch(() => {});
+          writeStoredFingerprint(undefined);
         }
+      } else {
+        writeStoredFingerprint(undefined);
       }
     } catch (error) {
       nextSubscribed = false;
@@ -175,6 +240,7 @@ export function initPushNotifications(): void {
         }
         subscribed = false;
         writeStoredPush(false);
+        writeStoredFingerprint(undefined);
         showStatus("Notifications disabled.");
         return;
       }
@@ -195,15 +261,18 @@ export function initPushNotifications(): void {
       if (current?.options?.applicationServerKey && !sameBytes(current.options.applicationServerKey, keyBytes)) {
         await webApi("/api/push/unsubscribe", { endpoint: current.endpoint }).catch(() => {});
         await current.unsubscribe().catch(() => {});
+        writeStoredFingerprint(undefined);
         current = null;
       }
       current ??= await reg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: keyBytes,
       });
-      await webApi("/api/push/subscribe", current.toJSON());
+      const subJson = current.toJSON();
+      await webApi("/api/push/subscribe", subJson);
       subscribed = true;
       writeStoredPush(true);
+      writeStoredFingerprint(subscriptionFingerprint(subJson, publicKey));
       void loadNotificationSound();
       showStatus("Notifications enabled.");
     } catch (error) {

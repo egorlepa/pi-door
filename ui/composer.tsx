@@ -1,4 +1,5 @@
-import { useHostBridge, type ResolvedHostFiles } from "./host";
+import { attachLightDismissFallback } from "./dialog";
+import { useHostBridge, useViewActive, type ResolvedHostFiles } from "./host";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { McpAction, McpServerItem, PiModel, SessionStats, SubagentItem } from "../shared/protocol";
@@ -133,6 +134,10 @@ function ContextRingIcon({ percent }: { percent: number | null | undefined }) {
 const supportsFieldSizing =
   typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
 
+function supportsPopover(): boolean {
+  return typeof HTMLElement !== "undefined" && "showPopover" in HTMLElement.prototype;
+}
+
 function supportsAnchorPositioning(): boolean {
   return typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("position-area", "block-start");
 }
@@ -145,10 +150,11 @@ function clearPopoverFallbackStyles(popoverEl: HTMLElement): void {
   popoverEl.style.removeProperty("top");
   popoverEl.style.removeProperty("bottom");
   popoverEl.style.removeProperty("margin");
+  popoverEl.style.removeProperty("max-height");
 }
 
 function positionPopoverFallback(triggerEl: HTMLElement | null, popoverEl: HTMLElement): void {
-  if (supportsAnchorPositioning() || !triggerEl) return;
+  if ((supportsAnchorPositioning() && supportsPopover()) || !triggerEl) return;
   const margin = 8;
   const gap = 6;
   const rect = triggerEl.getBoundingClientRect();
@@ -161,45 +167,29 @@ function positionPopoverFallback(triggerEl: HTMLElement | null, popoverEl: HTMLE
   const left = Math.max(margin, Math.min(rect.left, maxLeft));
   const spaceAbove = rect.top - gap - margin;
   const spaceBelow = window.innerHeight - rect.bottom - gap - margin;
+  const clampMaxHeight = (available: number) => `${Math.max(120, Math.min(380, Math.floor(available)))}px`;
   if (spaceAbove < 120 && spaceBelow > spaceAbove) {
     popoverEl.style.top = `${Math.max(margin, Math.min(window.innerHeight - margin - 40, rect.bottom + gap))}px`;
     popoverEl.style.bottom = "auto";
+    popoverEl.style.maxHeight = clampMaxHeight(spaceBelow);
   } else {
     popoverEl.style.top = "auto";
     popoverEl.style.bottom = `${Math.max(margin, window.innerHeight - rect.top + gap)}px`;
+    popoverEl.style.maxHeight = clampMaxHeight(spaceAbove);
   }
   popoverEl.style.left = `${left}px`;
   popoverEl.style.right = "auto";
 }
 
-function attachLightDismissFallback(dialog: HTMLDialogElement): () => void {
-  if (typeof HTMLDialogElement === "undefined" || "closedBy" in HTMLDialogElement.prototype) {
-    return () => {};
-  }
-  let downOutside = false;
-  const isOutside = (ev: PointerEvent): boolean => {
-    const rect = dialog.getBoundingClientRect();
-    return (
-      ev.clientX < rect.left ||
-      ev.clientX > rect.right ||
-      ev.clientY < rect.top ||
-      ev.clientY > rect.bottom
-    );
-  };
-  const onPointerDown = (ev: PointerEvent) => {
-    downOutside = ev.target === dialog && isOutside(ev);
-  };
-  const onPointerUp = (ev: PointerEvent) => {
-    const shouldClose = downOutside && ev.target === dialog && isOutside(ev);
-    downOutside = false;
-    if (shouldClose) dialog.close();
-  };
-  dialog.addEventListener("pointerdown", onPointerDown);
-  dialog.addEventListener("pointerup", onPointerUp);
-  return () => {
-    dialog.removeEventListener("pointerdown", onPointerDown);
-    dialog.removeEventListener("pointerup", onPointerUp);
-  };
+function computeContextUsage(stats: SessionStats | null, postCompactTokens: number | null) {
+  const cu = stats?.contextUsage;
+  const windowSize = cu?.contextWindow ?? 0;
+  const realTokens = cu?.tokens ?? null;
+  const isEstimated = realTokens === null && postCompactTokens !== null && windowSize > 0;
+  const tokensUsed = realTokens ?? (isEstimated ? postCompactTokens : null);
+  const percent = cu?.percent ?? (isEstimated && windowSize > 0 ? (postCompactTokens / windowSize) * 100 : null);
+  const approxPrefix = isEstimated ? "~" : "";
+  return { windowSize, realTokens, isEstimated, tokensUsed, percent, approxPrefix };
 }
 
 function ContextPopover({
@@ -221,19 +211,12 @@ function ContextPopover({
   onCompact: () => void;
   onClose: () => void;
 }) {
-  const cu = stats?.contextUsage;
-  const windowSize = cu?.contextWindow ?? 0;
-  const realTokens = cu?.tokens ?? null;
-  const isEstimated = realTokens === null && postCompactTokens !== null && windowSize > 0;
-  const tokensUsed = realTokens ?? (isEstimated ? postCompactTokens : null);
-  const percent =
-    cu?.percent ?? (isEstimated && windowSize > 0 ? (postCompactTokens / windowSize) * 100 : null);
+  const { windowSize, realTokens, tokensUsed, percent, approxPrefix } = computeContextUsage(stats, postCompactTokens);
   const clamped = percent === null ? 0 : Math.max(0, Math.min(100, percent));
   const tone = getContextTone(percent);
   const remaining =
     tokensUsed !== null && windowSize > 0 ? Math.max(0, windowSize - tokensUsed) : null;
   const isFreshEmpty = tokensUsed === null && (stats?.totalMessages ?? 0) === 0;
-  const approxPrefix = isEstimated ? "~" : "";
 
   const t = stats?.tokens;
   const totalInput = t ? t.input + t.cacheRead + t.cacheWrite : 0;
@@ -352,23 +335,28 @@ function AgentsPopover({
   id,
   dialogRef,
   anchorName,
+  open,
   agents,
   onClose,
 }: {
   id: string;
   dialogRef: RefObject<HTMLDialogElement>;
   anchorName: string;
+  open: boolean;
   agents: SubagentItem[];
   onClose: () => void;
 }) {
+  const viewActive = useViewActive();
   const hasRunning = agents.some((a) => a.status === "running" || a.status === "starting");
+  const ticking = open && viewActive && hasRunning;
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!hasRunning) return;
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [hasRunning]);
+    if (!ticking) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [ticking]);
 
   const runningCount = agents.filter((a) => a.status === "running" || a.status === "starting").length;
   const idleCount = agents.filter((a) => a.status === "idle").length;
@@ -622,6 +610,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   const [reopening, setReopening] = useState(false);
   const [uid] = useState(() => `pi-c${++nextComposerUid}`);
   const inputId = `${uid}-input`;
+  const suggestionsId = `${uid}-suggestions`;
   const thinkingId = `${uid}-thinking`;
   const archiveTitleId = `${uid}-archive-title`;
   const contextMenuId = `${uid}-context-menu`;
@@ -649,6 +638,9 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
     setArchiving(false);
     setReopening(false);
   }, [lifecycle, errorMsg, exited]);
+  useLayoutEffect(() => {
+    if (lifecycle === "archived") setOpenMenu(null);
+  }, [lifecycle]);
   const touch = matchMedia("(pointer: coarse)").matches;
   const [compactPlaceholder, setCompactPlaceholder] = useState(() => matchMedia("(max-width: 600px)").matches);
   useEffect(() => {
@@ -658,7 +650,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
     query.addEventListener("change", update);
     return () => query.removeEventListener("change", update);
   }, []);
-  const autocomplete = useComposerAutocomplete(input, skills, Boolean(openMenu || previewImage || composing || exited));
+  const autocomplete = useComposerAutocomplete(input, skills, Boolean(openMenu || previewImage || composing || exited || lifecycle === "archived"), suggestionsId);
   const completionCaret = useRef<number | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -682,11 +674,27 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
 
   const hidePopoverSafe = (popover: HTMLDialogElement | null) => {
     if (!popover) return;
+    if (!supportsPopover()) {
+      popover.classList.remove("is-open-fallback");
+      clearPopoverFallbackStyles(popover);
+      return;
+    }
     try {
       if (popover.matches(":popover-open")) popover.hidePopover();
     } catch {
       // Ignore environments without :popover-open support.
     }
+  };
+
+  const handleFallbackTriggerClick = (menu: Menu) => {
+    if (supportsPopover()) return;
+    if (openMenu === menu) {
+      closeMenu(true);
+      return;
+    }
+    closeAutocompleteRef.current();
+    if (menu === "mcp") refreshMcpRef.current();
+    setOpenMenu(menu);
   };
 
   const closeMenu = (restoreFocus = true) => {
@@ -711,6 +719,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   const hasAgentsMenu = subagents.length > 0 && lifecycle !== "archived";
 
   useEffect(() => {
+    if (!supportsPopover()) return;
     const entries: Array<{ menu: Menu; popover: HTMLDialogElement | null; trigger: HTMLButtonElement | null }> = [
       { menu: "context", popover: contextPopoverRef.current, trigger: contextTriggerRef.current },
       { menu: "model", popover: modelPopoverRef.current, trigger: modelTriggerRef.current },
@@ -751,23 +760,62 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   }, [hasContextMenu, hasModelMenu, hasMcpMenu, hasAgentsMenu]);
 
   useLayoutEffect(() => {
+    const nativePopover = supportsPopover();
+    if (!nativePopover) {
+      const entries: Array<{ menu: Menu; popover: HTMLDialogElement | null }> = [
+        { menu: "context", popover: contextPopoverRef.current },
+        { menu: "model", popover: modelPopoverRef.current },
+        { menu: "mcp", popover: mcpPopoverRef.current },
+        { menu: "agents", popover: agentsPopoverRef.current },
+      ];
+      for (const { menu, popover } of entries) {
+        if (!popover) continue;
+        const isOpen = openMenu === menu && lifecycle !== "archived";
+        popover.classList.toggle("is-open-fallback", isOpen);
+        if (!isOpen) clearPopoverFallbackStyles(popover);
+      }
+    }
     if (!openMenu) return;
     if (
       previewImage
+      || lifecycle === "archived"
       || (openMenu === "agents" && subagents.length === 0)
       || (openMenu === "mcp" && mcpServers.length === 0)
     ) {
-      closeMenu(!previewImage);
+      closeMenu(!previewImage && lifecycle !== "archived");
       return;
     }
-    if (supportsAnchorPositioning()) return;
     const { popover, trigger } = getMenuElements(openMenu);
     if (!popover || !trigger) return;
-    positionPopoverFallback(trigger, popover);
-    const onResize = () => positionPopoverFallback(trigger, popover);
-    window.addEventListener("resize", onResize, { passive: true });
-    return () => window.removeEventListener("resize", onResize);
-  }, [openMenu, previewImage, subagents.length, mcpServers.length]);
+    const needsPositionFallback = !nativePopover || !supportsAnchorPositioning();
+    if (needsPositionFallback) positionPopoverFallback(trigger, popover);
+    const onResize = needsPositionFallback ? () => positionPopoverFallback(trigger, popover) : null;
+    if (onResize) window.addEventListener("resize", onResize, { passive: true });
+    if (nativePopover) {
+      return () => {
+        if (onResize) window.removeEventListener("resize", onResize);
+      };
+    }
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target;
+      if (!(target instanceof Node)) return;
+      if (popover.contains(target) || trigger.contains(target)) return;
+      closeMenu(false);
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeMenu(true);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      if (onResize) window.removeEventListener("resize", onResize);
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenu, previewImage, lifecycle, subagents.length, mcpServers.length, hasContextMenu, hasModelMenu, hasMcpMenu, hasAgentsMenu]);
 
   useLayoutEffect(() => {
     const el = inputRef.current;
@@ -999,6 +1047,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
         >
           {autocomplete.open && (
             <AutocompletePopup
+              listId={suggestionsId}
               options={autocomplete.options}
               activeIndex={autocomplete.activeIndex}
               onActivate={autocomplete.setActive}
@@ -1126,21 +1175,15 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
 
               {!draftMode && <div class="picker-anchor">
                 {(() => {
-                  const cu = stats?.contextUsage;
-                  const win = cu?.contextWindow ?? 0;
-                  const realTok = cu?.tokens ?? null;
-                  const est = realTok === null && postCompactTokens !== null && win > 0;
-                  const effTok = realTok ?? (est ? postCompactTokens : null);
-                  const effPct =
-                    cu?.percent ?? (est && win > 0 ? (postCompactTokens / win) * 100 : null);
+                  const { windowSize: win, tokensUsed: effTok, percent: effPct, approxPrefix } = computeContextUsage(stats, postCompactTokens);
                   const title =
                     effTok !== null
-                      ? `Context: ${est ? "~" : ""}${formatTokens(effTok)} / ${formatTokens(win)} (${est ? "~" : ""}${Math.round(effPct ?? 0)}%)`
+                      ? `Context: ${approxPrefix}${formatTokens(effTok)} / ${formatTokens(win)} (${approxPrefix}${Math.round(effPct ?? 0)}%)`
                       : win > 0
                         ? `Context: ${(stats?.totalMessages ?? 0) === 0 ? "0" : "?"} / ${formatTokens(win)}`
                         : "Context usage";
                   const ariaLabel = effPct !== null
-                    ? `Context usage: ${est ? "~" : ""}${Math.round(effPct)}%`
+                    ? `Context usage: ${approxPrefix}${Math.round(effPct)}%`
                     : "Context usage";
                   return (
                     <button
@@ -1154,6 +1197,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                       aria-expanded={openMenu === "context"}
                       style={{ anchorName: contextAnchor } as Record<string, string>}
                       {...({ popovertarget: contextMenuId } as Record<string, unknown>)}
+                      onClick={() => handleFallbackTriggerClick("context")}
                     >
                       <ContextRingIcon percent={effPct} />
                     </button>
@@ -1185,6 +1229,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                   aria-expanded={openMenu === "model"}
                   style={{ anchorName: modelAnchor } as Record<string, string>}
                   {...({ popovertarget: modelMenuId } as Record<string, unknown>)}
+                  onClick={() => handleFallbackTriggerClick("model")}
                 >
                   <span class="pill-main">{currentModel?.name || currentModel?.id || "No model"}</span>
                   {thinkingLevels.length > 0 && (
@@ -1215,6 +1260,11 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                     </button>
                   </div>
                   <div class="model-list" role="group" aria-label="Available models">
+                    {models.length === 0 && (
+                      <div class="popover-item context-muted" role="status">
+                        {loaded ? "No models available" : "Loading models..."}
+                      </div>
+                    )}
                     {models.map((m) => {
                       const selected = currentModel?.provider === m.provider && currentModel?.id === m.id;
                       return (
@@ -1280,6 +1330,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                     aria-expanded={openMenu === "mcp"}
                     style={{ anchorName: mcpAnchor } as Record<string, string>}
                     {...({ popovertarget: mcpMenuId } as Record<string, unknown>)}
+                    onClick={() => handleFallbackTriggerClick("mcp")}
                   >
                     <span class={`pill-dot ${mcpDot}`} aria-hidden="true" />
                     <svg class="pill-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true">
@@ -1314,6 +1365,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                     aria-expanded={openMenu === "agents"}
                     style={{ anchorName: agentsAnchor } as Record<string, string>}
                     {...({ popovertarget: agentsMenuId } as Record<string, unknown>)}
+                    onClick={() => handleFallbackTriggerClick("agents")}
                   >
                     <span
                       class={`pill-dot ${
@@ -1335,6 +1387,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                     id={agentsMenuId}
                     dialogRef={agentsPopoverRef}
                     anchorName={agentsAnchor}
+                    open={openMenu === "agents"}
                     agents={subagents}
                     onClose={() => closeMenu()}
                   />
@@ -1409,32 +1462,34 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
         </div>
       </div>
 
-      <dialog
-        ref={confirmDialogRef}
-        class="confirm-dialog"
-        aria-labelledby={archiveTitleId}
-        {...({ closedby: "closerequest" } as Record<string, unknown>)}
-        onClose={(ev) => {
-          const dialog = ev.currentTarget as HTMLDialogElement;
-          const result = dialog.returnValue;
-          dialog.returnValue = "";
-          if (result === "confirm") {
-            setArchiving(true);
-            host.send({ type: "archive", force: true });
-          }
-        }}
-      >
-        <form method="dialog" class="confirm-dialog-form">
-          <h1 id={archiveTitleId} class="confirm-dialog-title">Archive active session?</h1>
-          <p class="confirm-dialog-body">
-            This session still has active work running. Archiving will stop the Pi process and any active subagents or background tasks.
-          </p>
-          <div class="confirm-dialog-actions">
-            <button ref={cancelArchiveRef} type="submit" value="cancel" class="confirm-dialog-btn" autoFocus>Cancel</button>
-            <button type="submit" value="confirm" class="confirm-dialog-btn confirm-dialog-btn-danger">Archive &amp; stop</button>
-          </div>
-        </form>
-      </dialog>
+      {!draftMode && (
+        <dialog
+          ref={confirmDialogRef}
+          class="confirm-dialog"
+          aria-labelledby={archiveTitleId}
+          {...({ closedby: "closerequest" } as Record<string, unknown>)}
+          onClose={(ev) => {
+            const dialog = ev.currentTarget as HTMLDialogElement;
+            const result = dialog.returnValue;
+            dialog.returnValue = "";
+            if (result === "confirm") {
+              setArchiving(true);
+              host.send({ type: "archive", force: true });
+            }
+          }}
+        >
+          <form method="dialog" class="confirm-dialog-form">
+            <h1 id={archiveTitleId} class="confirm-dialog-title">Archive active session?</h1>
+            <p class="confirm-dialog-body">
+              This session still has active work running. Archiving will stop the Pi process and any active subagents or background tasks.
+            </p>
+            <div class="confirm-dialog-actions">
+              <button ref={cancelArchiveRef} type="submit" value="cancel" class="confirm-dialog-btn" autoFocus>Cancel</button>
+              <button type="submit" value="confirm" class="confirm-dialog-btn confirm-dialog-btn-danger">Archive &amp; stop</button>
+            </div>
+          </form>
+        </dialog>
+      )}
       {previewImage && <ImageLightbox preview={previewImage} onClose={onClosePreview} fallbackFocus={inputRef} />}
     </>
   );
