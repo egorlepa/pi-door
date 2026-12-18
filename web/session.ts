@@ -528,20 +528,29 @@ export class WebSession {
     this.emit({ type: "session_meta", session: this.meta() });
   }
 
+  initialEvents(options?: SubscribeOptions): ServerEvent[] {
+    const inlineImages = options?.inlineImages === true;
+    const events: ServerEvent[] = [];
+    const push = (message: ServerEvent) => {
+      events.push(inlineImages ? this.materializeEvent(message) : message);
+    };
+    push(this.snapshot());
+    push({ type: "session_meta", session: this.meta() });
+    if (this.view.streamingMsg) {
+      push({ type: "rpc_event", event: { type: "message_start", message: this.view.streamingMsg } });
+    }
+    for (const event of this.activeTools.values()) push({ type: "rpc_event", event });
+    push({ type: "queue_state", items: this.queuedPromptItems() });
+    for (const { dialog } of this.dialogs.values()) push({ type: "ui_dialog", dialog });
+    push({ type: "mcp_servers", servers: this.view.mcpServers });
+    if (this.view.errorMsg) push({ type: "error", message: this.view.errorMsg });
+    if (this.exit) push(this.exit);
+    return events;
+  }
+
   subscribe(send: Send, options?: SubscribeOptions): () => void {
     const inlineImages = options?.inlineImages === true;
-    const deliver = (message: ServerEvent) => send(inlineImages ? this.materializeEvent(message) : message);
-    deliver(this.snapshot());
-    deliver({ type: "session_meta", session: this.meta() });
-    if (this.view.streamingMsg) {
-      deliver({ type: "rpc_event", event: { type: "message_start", message: this.view.streamingMsg } });
-    }
-    for (const event of this.activeTools.values()) deliver({ type: "rpc_event", event });
-    deliver({ type: "queue_state", items: this.queuedPromptItems() });
-    for (const { dialog } of this.dialogs.values()) deliver({ type: "ui_dialog", dialog });
-    deliver({ type: "mcp_servers", servers: this.view.mcpServers });
-    if (this.view.errorMsg) deliver({ type: "error", message: this.view.errorMsg });
-    if (this.exit) deliver(this.exit);
+    for (const event of this.initialEvents(options)) send(event);
     this.subscribers.set(send, { inlineImages });
     this.syncIdleState();
     return () => { this.unsubscribe(send); };

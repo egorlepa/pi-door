@@ -94,6 +94,14 @@ export interface DraftModelsResponse {
   defaultThinkingLevel: string;
 }
 
+export interface WebBootstrapData {
+  sessions: SessionSummary[];
+  scopes: ScopesResponse;
+  models?: DraftModelsResponse;
+  queryFolder?: string;
+  sessionEvents?: ServerEvent[];
+}
+
 const THINKING_LEVEL_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export function clampThinkingLevel(levels: readonly string[], requested: string | undefined): string {

@@ -1,14 +1,25 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createGzip, constants as zlibConstants } from "node:zlib";
+import { createGzip, gzipSync, constants as zlibConstants } from "node:zlib";
 import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction, type SessionNotification } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
 import { appendSessionLifecycle, readArchivedSessionSnapshot } from "./sessions";
-import { isSessionId, type FolderEntry, type FolderListing, type SessionAttention, type SessionRecord, type SessionSummary } from "../shared/client";
+import {
+  clampThinkingLevel,
+  isSessionId,
+  type DraftModelsResponse,
+  type FolderEntry,
+  type FolderListing,
+  type ScopesResponse,
+  type SessionAttention,
+  type SessionRecord,
+  type SessionSummary,
+  type WebBootstrapData,
+} from "../shared/client";
 import { loadDraftModels } from "./models";
 import { loadScopesCatalog, resolveSessionScope } from "./scopes";
 import { PushService, PushStorageError, type PushSender } from "./push";
@@ -53,6 +64,36 @@ const STATIC_ASSETS = new Map<string, { file: ReturnType<typeof Bun.file>; heade
   ["/icons/icon-maskable-512.png", { file: Bun.file(new URL("./icons/icon-maskable-512.png", import.meta.url)), headers: { "Content-Type": "image/png" } }],
   ["/icons/badge-96.png", { file: Bun.file(new URL("./icons/badge-96.png", import.meta.url)), headers: { "Content-Type": "image/png" } }],
 ]);
+const MAX_BOOTSTRAP_SNAPSHOT_FILE_BYTES = 512 * 1024;
+const MAX_BOOTSTRAP_JSON_BYTES = 1024 * 1024;
+const COMPRESSIBLE_ASSET_PATHS = new Set(["/theme.css", "/session-list.css", "/chat.css", "/manifest.json", "/sw.js", "/icons/icon.svg"]);
+
+interface PreparedAsset {
+  body: Uint8Array;
+  gzip?: Uint8Array;
+  hash?: string;
+  headers: Record<string, string>;
+}
+
+function contentHash(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex").slice(0, 12);
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function serializeBootstrapJson(data: WebBootstrapData): string {
+  return JSON.stringify(data)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_EMPTY_IDLE_TIMEOUT_MS = 15_000;
 const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;
@@ -312,27 +353,69 @@ export async function startWeb(options: Options) {
     if (closing) throw new RequestError("The service is shutting down.", 503);
   };
 
-  const bundle = await Bun.build({ entrypoints: [fileURLToPath(new URL("./browser.ts", import.meta.url))], target: "browser" });
+  const bundle = await Bun.build({
+    entrypoints: [fileURLToPath(new URL("./browser.ts", import.meta.url))],
+    target: "browser",
+    minify: true,
+  });
   if (!bundle.success || !bundle.outputs[0]) throw new Error(bundle.logs.map(String).join("\n") || "Browser build failed.");
-  const javascript = bundle.outputs[0];
-  const html = await HTML.text();
-  const staticAssets = new Map<string, { body: ArrayBuffer; headers: Record<string, string> }>(
+  const javascriptBytes = new Uint8Array(await bundle.outputs[0].arrayBuffer());
+  const javascriptAsset: PreparedAsset = {
+    body: javascriptBytes,
+    gzip: new Uint8Array(gzipSync(javascriptBytes)),
+    hash: contentHash(javascriptBytes),
+    headers: { ...HEADERS, "Content-Type": "text/javascript; charset=utf-8" },
+  };
+  const staticAssets = new Map<string, PreparedAsset>(
     await Promise.all(
-      Array.from(STATIC_ASSETS, async ([assetPath, asset]) => [
-        assetPath,
-        {
-          body: await asset.file.arrayBuffer(),
-          headers: {
-            ...HEADERS,
-            ...(asset.file.type ? { "Content-Type": asset.file.type } : {}),
-            ...asset.headers,
+      Array.from(STATIC_ASSETS, async ([assetPath, asset]) => {
+        const body = new Uint8Array(await asset.file.arrayBuffer());
+        const compressible = COMPRESSIBLE_ASSET_PATHS.has(assetPath);
+        return [
+          assetPath,
+          {
+            body,
+            ...(compressible ? { gzip: new Uint8Array(gzipSync(body)) } : {}),
+            hash: contentHash(body),
+            headers: {
+              ...HEADERS,
+              ...(asset.file.type ? { "Content-Type": asset.file.type } : {}),
+              ...asset.headers,
+            },
           },
-        },
-      ] as const),
+        ] as const;
+      }),
     ),
   );
   const notificationSound = await loadNotificationSoundAsset(options.notificationSound);
-  if (notificationSound) staticAssets.set("/notification-sound", notificationSound);
+  if (notificationSound) {
+    staticAssets.set("/notification-sound", {
+      body: new Uint8Array(notificationSound.body),
+      headers: notificationSound.headers,
+    });
+  }
+  const versionedAssetUrl = (assetPath: string, asset: PreparedAsset | undefined): string =>
+    asset?.hash ? `${assetPath}?v=${asset.hash}` : assetPath;
+  const htmlTemplate = (await HTML.text())
+    .replace(`href="/chat.css"`, `href="${versionedAssetUrl("/chat.css", staticAssets.get("/chat.css"))}"`)
+    .replace(`href="/session-list.css"`, `href="${versionedAssetUrl("/session-list.css", staticAssets.get("/session-list.css"))}"`)
+    .replace(`href="/theme.css"`, `href="${versionedAssetUrl("/theme.css", staticAssets.get("/theme.css"))}"`)
+    .replace(`src="/browser.js"`, `src="${versionedAssetUrl("/browser.js", javascriptAsset)}"`);
+
+  const servePreparedAsset = (request: Request, url: URL, asset: PreparedAsset): Response => {
+    const versioned = Boolean(asset.hash && url.searchParams.get("v") === asset.hash);
+    const headers: Record<string, string> = {
+      ...asset.headers,
+      ...(versioned ? { "Cache-Control": "private, max-age=31536000, immutable" } : {}),
+    };
+    if (asset.gzip && acceptsGzip(request)) {
+      headers["Content-Encoding"] = "gzip";
+      headers["Vary"] = "Accept-Encoding";
+      return new Response(new Uint8Array(asset.gzip), { headers });
+    }
+    if (asset.gzip) headers["Vary"] = "Accept-Encoding";
+    return new Response(new Uint8Array(asset.body), { headers });
+  };
 
   const clearEmptyTimer = (id: string) => {
     const timer = emptyTimers.get(id);
@@ -770,6 +853,127 @@ export async function startWeb(options: Options) {
     });
   }
 
+  const loadDraftModelsWithFallback = (): DraftModelsResponse => {
+    const catalog = loadDraftModels();
+    if (catalog.models.length > 0) return catalog;
+    for (const live of sessions.values()) {
+      if (live.visibleModels.length > 0) {
+        return {
+          ...catalog,
+          models: live.visibleModels.map((m) => ({
+            ...m,
+            thinkingLevels: m.reasoning ? ["off", "minimal", "low", "medium", "high"] : ["off"],
+          })),
+        };
+      }
+    }
+    return catalog;
+  };
+
+  const buildArchivedSessionEvents = async (
+    record: Pick<SessionSummary, "id" | "cwd" | "title" | "sessionFile" | "archiveReason">,
+    scopesCatalog: ScopesResponse,
+  ): Promise<ServerEvent[]> => {
+    const snapshot = await readArchivedSessionSnapshot(record.sessionFile, {
+      id: record.id,
+      title: record.title,
+      archiveReason: record.archiveReason,
+    });
+    return [
+      {
+        type: "init",
+        state: snapshot.state,
+        messages: snapshot.messages,
+        models: [],
+        thinkingLevels: [],
+        statuses: [],
+        widgets: [],
+        subagents: [],
+        backgroundTasks: [],
+        skills: [],
+        lifecycle: "archived",
+        ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
+      },
+      {
+        type: "session_meta",
+        session: {
+          id: record.id,
+          cwd: record.cwd,
+          title: snapshot.title,
+          sessionFile: record.sessionFile,
+          lifecycle: "archived",
+          ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
+          ...resolveSessionScope(record.cwd, scopesCatalog),
+        },
+      },
+    ];
+  };
+
+  const buildBootstrapSessionEvents = async (
+    sessionId: string,
+    record: SessionSummary | undefined,
+    scopesCatalog: ScopesResponse,
+  ): Promise<ServerEvent[] | undefined> => {
+    const live = sessions.get(sessionId);
+    if (live && !live.stopped) {
+      return live.initialEvents().filter((event) => event.type !== "ui_dialog");
+    }
+    if (!record) return undefined;
+    if (record.sessionFile) {
+      const info = await stat(record.sessionFile).catch(() => undefined);
+      if (info && info.size > MAX_BOOTSTRAP_SNAPSHOT_FILE_BYTES) return undefined;
+    }
+    if (record.lifecycle === "archived") {
+      return buildArchivedSessionEvents(record, scopesCatalog);
+    }
+    if (!record.sessionFile) return undefined;
+    const snapshot = await readArchivedSessionSnapshot(record.sessionFile, {
+      id: record.id,
+      title: record.title,
+    });
+    const draftCatalog = loadDraftModelsWithFallback();
+    const savedModel = snapshot.state.model;
+    const matchedModel = savedModel
+      ? draftCatalog.models.find((m) =>
+        (savedModel.provider ? m.provider === savedModel.provider : true) && m.id === savedModel.id,
+      )
+      : undefined;
+    const thinkingLevels = matchedModel?.thinkingLevels ?? (snapshot.state.thinkingLevel ? [snapshot.state.thinkingLevel] : []);
+    const thinkingLevel = thinkingLevels.length > 0
+      ? clampThinkingLevel(thinkingLevels, snapshot.state.thinkingLevel || matchedModel?.defaultThinkingLevel || draftCatalog.defaultThinkingLevel)
+      : snapshot.state.thinkingLevel;
+    return [
+      {
+        type: "init",
+        state: {
+          ...snapshot.state,
+          model: matchedModel ?? savedModel,
+          thinkingLevel,
+        },
+        messages: snapshot.messages,
+        models: draftCatalog.models,
+        thinkingLevels,
+        statuses: [],
+        widgets: [],
+        subagents: [],
+        backgroundTasks: [],
+        skills: [],
+        lifecycle: "active",
+      },
+      {
+        type: "session_meta",
+        session: {
+          id: record.id,
+          cwd: record.cwd,
+          title: snapshot.title,
+          sessionFile: record.sessionFile,
+          lifecycle: "active",
+          ...resolveSessionScope(record.cwd, scopesCatalog),
+        },
+      },
+    ];
+  };
+
   const fetch = async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
     const protocol = server.url.protocol;
     const host = request.headers.get("host")?.toLowerCase() ?? "";
@@ -796,10 +1000,65 @@ export async function startWeb(options: Options) {
     const json = (data: unknown, status = 200) => Response.json(data, { status, headers: HEADERS });
     try {
       if (request.method === "GET") {
-        if (path === "/" || /^\/sessions\/[A-Za-z0-9_-]{1,128}$/.test(path)) return new Response(html, { headers: { ...HEADERS, "Content-Type": "text/html; charset=utf-8" } });
-        if (path === "/browser.js") return new Response(javascript, { headers: { ...HEADERS, "Content-Type": "text/javascript; charset=utf-8" } });
+        if (path === "/" || /^\/sessions\/[A-Za-z0-9_-]{1,128}$/.test(path)) {
+          const pageSessionId = path.startsWith("/sessions/") ? path.slice("/sessions/".length) : undefined;
+          const scopes = loadScopesCatalog();
+          const allSessions = await listSessions();
+          const bootstrap: WebBootstrapData = { sessions: allSessions, scopes };
+          let workspaceClass = "";
+          let showConversation = false;
+          let pageTitle = "Pi Door";
+          if (pageSessionId) {
+            workspaceClass = "workspace-chat";
+            showConversation = true;
+            const live = sessions.get(pageSessionId);
+            const record = live?.summary() ?? allSessions.find((item) => item.id === pageSessionId);
+            if (record) pageTitle = `${record.title} - Pi Door`;
+            const sessionEvents = await buildBootstrapSessionEvents(pageSessionId, record, scopes);
+            if (sessionEvents?.length) bootstrap.sessionEvents = sessionEvents;
+          } else {
+            bootstrap.models = loadDraftModelsWithFallback();
+            const queryFolder = url.searchParams.get("folder")?.trim();
+            if (queryFolder) {
+              bootstrap.queryFolder = await canonicalDirectory(queryFolder).catch(() => undefined);
+            }
+            if (url.searchParams.get("new") === "1" || Boolean(queryFolder)) {
+              workspaceClass = "workspace-draft";
+            }
+            const attentionCount = allSessions.filter((item) => item.lifecycle !== "archived" && Boolean(item.attention)).length;
+            if (attentionCount > 0) pageTitle = `(${attentionCount}) Pi Door`;
+          }
+          let serialized = serializeBootstrapJson(bootstrap);
+          if (serialized.length > MAX_BOOTSTRAP_JSON_BYTES && bootstrap.sessionEvents) {
+            delete bootstrap.sessionEvents;
+            serialized = serializeBootstrapJson(bootstrap);
+          }
+          let pageHtml = htmlTemplate
+            .replace("<title>Pi Door</title>", () => `<title>${escapeHtml(pageTitle)}</title>`)
+            .replace(
+              "<script type=\"module\" blocking=\"render\"",
+              () => `<script id="pi-bootstrap" type="application/json">${serialized}</script>\n  <script type="module" blocking="render"`,
+            );
+          if (workspaceClass) {
+            pageHtml = pageHtml.replace(`<div id="workspace">`, `<div id="workspace" class="${workspaceClass}">`);
+          }
+          if (showConversation) {
+            pageHtml = pageHtml.replace(`<main id="conversation" hidden>`, `<main id="conversation">`);
+          }
+          const htmlHeaders: Record<string, string> = {
+            ...HEADERS,
+            "Content-Type": "text/html; charset=utf-8",
+            "Vary": "Accept-Encoding",
+          };
+          if (acceptsGzip(request)) {
+            htmlHeaders["Content-Encoding"] = "gzip";
+            return new Response(new Uint8Array(gzipSync(Buffer.from(pageHtml, "utf8"))), { headers: htmlHeaders });
+          }
+          return new Response(pageHtml, { headers: htmlHeaders });
+        }
+        if (path === "/browser.js") return servePreparedAsset(request, url, javascriptAsset);
         const asset = staticAssets.get(path);
-        if (asset) return new Response(asset.body, { headers: asset.headers });
+        if (asset) return servePreparedAsset(request, url, asset);
         if (path === "/notification-sound") return json({ error: "Notification sound is not configured." }, 404);
         if (path === "/api/push/vapid-key") {
           try { return json({ publicKey: pushService.publicKey }); }
@@ -807,22 +1066,7 @@ export async function startWeb(options: Options) {
         }
         if (path === "/api/sessions") return json({ sessions: await listSessions() });
         if (path === "/api/scopes") return json(loadScopesCatalog());
-        if (path === "/api/models") {
-          const catalog = loadDraftModels();
-          if (catalog.models.length > 0) return json(catalog);
-          for (const live of sessions.values()) {
-            if (live.visibleModels.length > 0) {
-              return json({
-                ...catalog,
-                models: live.visibleModels.map((m) => ({
-                  ...m,
-                  thinkingLevels: m.reasoning ? ["off", "minimal", "low", "medium", "high"] : ["off"],
-                })),
-              });
-            }
-          }
-          return json(catalog);
-        }
+        if (path === "/api/models") return json(loadDraftModelsWithFallback());
         if (path === "/api/folders") {
           const folder = url.searchParams.get("path") ?? "~";
           if (url.searchParams.get("select") === "1") return json({ path: await canonicalDirectory(folder) });
@@ -880,39 +1124,7 @@ export async function startWeb(options: Options) {
         const live = sessions.get(record.id);
         const isLive = Boolean(starting.has(record.id) || (live && !live.stopped));
         if (!isLive && record.lifecycle === "archived") {
-          const snapshot = await readArchivedSessionSnapshot(record.sessionFile, {
-            id: record.id,
-            title: record.title,
-            archiveReason: record.archiveReason,
-          });
-          const initialEvents: ServerEvent[] = [
-            {
-              type: "init",
-              state: snapshot.state,
-              messages: snapshot.messages,
-              models: [],
-              thinkingLevels: [],
-              statuses: [],
-              widgets: [],
-              subagents: [],
-              backgroundTasks: [],
-              skills: [],
-              lifecycle: "archived",
-              ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
-            },
-            {
-              type: "session_meta",
-              session: {
-                id: record.id,
-                cwd: record.cwd,
-                title: snapshot.title,
-                sessionFile: record.sessionFile,
-                lifecycle: "archived",
-                ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
-                ...resolveSessionScope(record.cwd, loadScopesCatalog()),
-              },
-            },
-          ];
+          const initialEvents = await buildArchivedSessionEvents(record, loadScopesCatalog());
           return events(request, (send) => subscribeArchivedClient(record.id, send, { inlineImages }, initialEvents));
         }
         const session = await open(record, true);

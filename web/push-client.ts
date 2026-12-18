@@ -91,8 +91,18 @@ export function initPushNotifications(): void {
   const statusEl = document.getElementById("project-action-status");
   if (!button || !("PushManager" in window) || !("Notification" in window)) return;
 
-  let subscribed = false;
-  let busy = true;
+  const PUSH_STATE_KEY = "pi-door.push-subscribed";
+  const readStoredPush = (): boolean => {
+    try { return localStorage.getItem(PUSH_STATE_KEY) === "1"; }
+    catch { return false; }
+  };
+  const writeStoredPush = (value: boolean) => {
+    try { localStorage.setItem(PUSH_STATE_KEY, value ? "1" : "0"); }
+    catch { /* ignore storage errors */ }
+  };
+
+  let subscribed = Notification.permission === "granted" && readStoredPush();
+  let busy = false;
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
 
   const showStatus = (message: string) => {
@@ -118,27 +128,32 @@ export function initPushNotifications(): void {
     button.setAttribute("aria-label", label);
   };
 
-  void registrationPromise.then(async (reg) => {
-    if (!reg) return;
-    button.hidden = false;
-    render();
+  button.hidden = false;
+  render();
+
+  const initSync = registrationPromise.then(async (reg) => {
+    if (!reg) {
+      button.hidden = true;
+      return;
+    }
+    let nextSubscribed = false;
     try {
       const existing = await reg.pushManager.getSubscription().catch(() => null);
       if (existing && Notification.permission === "granted") {
         const { publicKey } = await webApi<{ publicKey: string }>("/api/push/vapid-key");
         if (sameBytes(existing.options?.applicationServerKey, base64UrlToBytes(publicKey))) {
           await webApi("/api/push/subscribe", existing.toJSON());
-          subscribed = true;
+          nextSubscribed = true;
           void loadNotificationSound();
         }
       }
     } catch (error) {
-      subscribed = false;
+      nextSubscribed = false;
       showStatus(error instanceof Error ? error.message : String(error));
-    } finally {
-      busy = false;
-      render();
     }
+    subscribed = nextSubscribed;
+    writeStoredPush(subscribed);
+    render();
   });
 
   button.addEventListener("click", async () => {
@@ -151,6 +166,7 @@ export function initPushNotifications(): void {
         showStatus("Service worker unavailable.");
         return;
       }
+      await initSync;
       if (subscribed) {
         const existing = await reg.pushManager.getSubscription();
         if (existing) {
@@ -158,6 +174,7 @@ export function initPushNotifications(): void {
           await existing.unsubscribe();
         }
         subscribed = false;
+        writeStoredPush(false);
         showStatus("Notifications disabled.");
         return;
       }
@@ -186,6 +203,7 @@ export function initPushNotifications(): void {
       });
       await webApi("/api/push/subscribe", current.toJSON());
       subscribed = true;
+      writeStoredPush(true);
       void loadNotificationSound();
       showStatus("Notifications enabled.");
     } catch (error) {

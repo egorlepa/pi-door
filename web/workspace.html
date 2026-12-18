@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-booting>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
@@ -14,7 +14,8 @@
   <link rel="stylesheet" href="/chat.css">
   <link rel="stylesheet" href="/session-list.css">
   <link rel="stylesheet" href="/theme.css">
-  <script type="module" src="/browser.js"></script>
+  <noscript><style>html[data-booting] #workspace { visibility: visible; }</style></noscript>
+  <script type="module" blocking="render" src="/browser.js"></script>
 </head>
 <body>
   <div id="workspace">

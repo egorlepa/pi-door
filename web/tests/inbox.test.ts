@@ -338,14 +338,47 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
       return a?.attention === "done" && b?.attention === "done" ? true : undefined;
     }, "both seeded sessions finished");
 
+    // Verify server HTML embeds bootstrap state and versioned immutable assets for both / and /sessions/:id.
+    const draftHtmlRes = await fetch(app.url, { headers: { "Accept-Encoding": "gzip" } });
+    expect(draftHtmlRes.status).toBe(200);
+    const draftHtml = await draftHtmlRes.text();
+    expect(draftHtml).toContain('lang="en" data-booting');
+    expect(draftHtml).toContain('blocking="render"');
+    expect(draftHtml).toContain("<title>(2) Pi Door</title>");
+    const assetMatch = draftHtml.match(/src="(\/browser\.js\?v=[0-9a-f]+)"/);
+    expect(assetMatch).not.toBeNull();
+    const versionedJs = await fetch(new URL(assetMatch![1], app.url), { headers: { "Accept-Encoding": "gzip" } });
+    expect(versionedJs.status).toBe(200);
+    expect(versionedJs.headers.get("cache-control")).toContain("immutable");
+    const bootstrapMatch = draftHtml.match(/<script id="pi-bootstrap" type="application\/json">([\s\S]*?)<\/script>/);
+    expect(bootstrapMatch).not.toBeNull();
+    const draftBootstrap = JSON.parse(bootstrapMatch![1]) as { sessions: SessionSummary[]; scopes: { presets: unknown[] }; models?: { models: unknown[] } };
+    expect(draftBootstrap.sessions.length).toBe(2);
+    expect(draftBootstrap.scopes.presets.length).toBeGreaterThan(0);
+    expect(draftBootstrap.models?.models.length).toBe(2);
+
+    const sessionHtml = await (await fetch(new URL(`/sessions/${sessPersonal.id}`, app.url))).text();
+    expect(sessionHtml).toContain('<div id="workspace" class="workspace-chat">');
+    expect(sessionHtml).toContain('<main id="conversation">');
+    expect(sessionHtml).toContain("<title>Personal task - Pi Door</title>");
+    const sessionBootstrapMatch = sessionHtml.match(/<script id="pi-bootstrap" type="application\/json">([\s\S]*?)<\/script>/);
+    expect(sessionBootstrapMatch).not.toBeNull();
+    const sessionBootstrap = JSON.parse(sessionBootstrapMatch![1]) as { sessionEvents?: Array<{ type: string }> };
+    expect(sessionBootstrap.sessionEvents?.some((ev) => ev.type === "init")).toBe(true);
+
     const tab = await browser.tab({ width: 1200, height: 800 });
     await tab.navigate(app.url);
 
-    // Both sessions appear in unified inbox with scope labels and attention badge = 2.
+    // Bootstrapped draft page settles immediately without async /api/scopes or /api/models roundtrips.
     await waitFor(
-      () => tab.evaluate<boolean>(`document.querySelectorAll("#project-sessions .session-list-row").length === 2 && document.querySelectorAll("#project-sessions a[href]").length === 0 && document.getElementById("inbox-attention-badge").textContent === "2"`).then((ok) => ok || undefined),
-      "two cross-scope sessions and attention badge 2",
+      () => tab.evaluate<boolean>(`!document.documentElement.hasAttribute("data-booting") && document.querySelectorAll("#project-sessions .session-list-row").length === 2 && document.querySelectorAll("#project-sessions a[href]").length === 0 && document.getElementById("inbox-attention-badge").textContent === "2" && document.querySelector("#draft-composer .pill-main")?.textContent === "Fixture"`).then((ok) => ok || undefined),
+      "bootstrapped draft page rendered synchronously with sessions, badge, and model",
     );
+    const fetchedUrls = JSON.parse(
+      await tab.evaluate<string>(`JSON.stringify(performance.getEntriesByType("resource").map((e) => new URL(e.name).pathname))`),
+    ) as string[];
+    expect(fetchedUrls).not.toContain("/api/scopes");
+    expect(fetchedUrls).not.toContain("/api/models");
     const scopesShown = JSON.parse(await tab.evaluate<string>(`JSON.stringify([...document.querySelectorAll(".session-list-scope")].map((el) => el.textContent))`)) as string[];
     expect(scopesShown.sort()).toEqual(["Personal", "Work / service-a"]);
 

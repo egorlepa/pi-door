@@ -1,12 +1,13 @@
 import { render } from "preact";
 import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
+import type { HostToWebviewMessage } from "../shared/protocol";
 import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
 import { configureHostBridge, type HostBridge } from "./host";
 import { useSessionState } from "./session-state";
 import { Transcript } from "./transcript";
 
-function App() {
-  const { state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState();
+function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMessage[] }) {
+  const { state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState(initialMessages);
   const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
   const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
   const closePreview = useCallback(() => setPreviewImage(null), []);
@@ -56,6 +57,7 @@ function App() {
     const list = listRef.current;
     const inner = innerRef.current;
     if (!list || !inner) return;
+    if (stickToBottom.current) pinToBottom();
     const observer = new ResizeObserver(() => {
       if (stickToBottom.current) pinToBottom();
       else handleScroll();
@@ -132,8 +134,8 @@ function App() {
   );
 }
 
-function DraftApp() {
-  const { state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState();
+function DraftApp({ initialMessages }: { initialMessages?: readonly HostToWebviewMessage[] }) {
+  const { state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState(initialMessages);
   const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
   const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
   const closePreview = useCallback(() => setPreviewImage(null), []);
@@ -156,12 +158,12 @@ function DraftApp() {
   );
 }
 
-export function mountChat(root: HTMLElement, host: HostBridge): void {
+export function mountChat(root: HTMLElement, host: HostBridge, initialMessages?: readonly HostToWebviewMessage[]): void {
   configureHostBridge(host);
-  render(<App />, root);
+  render(<App initialMessages={initialMessages} />, root);
 }
 
-export function mountDraftComposer(root: HTMLElement, host: HostBridge): void {
+export function mountDraftComposer(root: HTMLElement, host: HostBridge, initialMessages?: readonly HostToWebviewMessage[]): void {
   configureHostBridge(host);
-  render(<DraftApp />, root);
+  render(<DraftApp initialMessages={initialMessages} />, root);
 }

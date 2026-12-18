@@ -48,6 +48,7 @@
 }
 
 [hidden] { display: none !important; }
+html[data-booting] #workspace { visibility: hidden; }
 button, input { font: inherit; }
 a { color: var(--pi-link-fg); }
 :where(a:any-link, button, summary, input, select, textarea, [tabindex="0"]):focus-visible {

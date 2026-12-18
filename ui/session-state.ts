@@ -6,6 +6,7 @@ import {
   MAX_IMAGE_ENCODED_BYTES,
   MAX_IMAGES_PER_MESSAGE,
   MAX_TOTAL_IMAGE_ENCODED_BYTES,
+  type HostToWebviewMessage,
   type McpAction,
 } from "../shared/protocol";
 import {
@@ -110,8 +111,14 @@ type DecodedAttachment =
   | { kind: "image"; value: PendingImage }
   | { kind: "file"; value: PendingFile };
 
-export function useSessionState() {
-  const [state, setState] = useState(initialSessionState);
+export function useSessionState(initialMessages?: readonly HostToWebviewMessage[]) {
+  const [state, setState] = useState(() => {
+    let next = initialSessionState;
+    if (initialMessages) {
+      for (const msg of initialMessages) next = reduceHostMessage(next, msg);
+    }
+    return next;
+  });
   const current = useRef(state);
   const updateState = (update: (previous: WebviewSessionState) => WebviewSessionState) => {
     const next = update(current.current);

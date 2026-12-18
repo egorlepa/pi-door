@@ -11,6 +11,7 @@ import {
   type ScopePreset,
   type ScopesResponse,
   type SessionSummary,
+  type WebBootstrapData,
 } from "../shared/client";
 import { createFolderPicker, folderName } from "./folder-picker";
 import { openResilientEventSource } from "./sse";
@@ -103,7 +104,7 @@ function supportsAnchorPositioning(): boolean {
   }
 }
 
-export function mountProjects(sessionId?: string) {
+export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData): { focusInitial: () => void } {
   const shell = document.querySelector<HTMLElement>("#workspace")!;
   const title = document.querySelector<HTMLElement>("#session-title")!;
   const sessionScopeEl = document.querySelector<HTMLElement>("#session-scope")!;
@@ -127,17 +128,19 @@ export function mountProjects(sessionId?: string) {
   const queryFolder = params.get("folder")?.trim();
   const initialDraftMobile = !sessionId && (params.get("new") === "1" || Boolean(queryFolder));
 
-  let sessions: SessionSummary[] = [];
-  let scopesCatalog: ScopesResponse = { home: "", presets: [], scopes: [] };
+  let sessions: SessionSummary[] = bootstrap?.sessions ?? [];
+  let scopesCatalog: ScopesResponse = bootstrap?.scopes ?? { home: "", presets: [], scopes: [] };
   let draftModels: DraftModelOption[] = [];
   let selectedModel: DraftModelOption | undefined;
   let selectedThinkingLevel = "off";
   let userPickedModel = false;
   let userPickedThinking = false;
   let remembered = readStoredList(RECENT_KEY);
-  let selectedScopePath = queryFolder ? trimTrailingSlash(queryFolder) : readStoredString(LAST_SCOPE_KEY);
+  let selectedScopePath = queryFolder
+    ? trimTrailingSlash(bootstrap?.queryFolder ?? queryFolder)
+    : (readStoredString(LAST_SCOPE_KEY) ?? scopesCatalog.presets[0]?.path ?? (scopesCatalog.home || undefined));
   let mobileDraftOpen = initialDraftMobile;
-  let loaded = false;
+  let loaded = Boolean(bootstrap);
   let creating = false;
   let requestId = 0;
   let error: string | undefined;
@@ -156,6 +159,28 @@ export function mountProjects(sessionId?: string) {
 
   function currentDraftThinkingLevels(): string[] {
     return selectedModel?.thinkingLevels ?? [];
+  }
+
+  function applyDraftModelsCatalog(catalog: DraftModelsResponse): void {
+    draftModels = catalog.models;
+    if (!userPickedModel) {
+      selectedModel = (catalog.defaultModel
+        ? draftModels.find((m) => m.provider === catalog.defaultModel!.provider && m.id === catalog.defaultModel!.id)
+        : undefined) ?? draftModels[0];
+    } else if (selectedModel) {
+      selectedModel = draftModels.find((m) => m.provider === selectedModel!.provider && m.id === selectedModel!.id) ?? selectedModel;
+    }
+    const levels = currentDraftThinkingLevels();
+    if (!userPickedThinking) {
+      const preferred = selectedModel?.defaultThinkingLevel ?? catalog.defaultThinkingLevel;
+      selectedThinkingLevel = clampThinkingLevel(levels, preferred);
+    } else {
+      selectedThinkingLevel = clampThinkingLevel(levels, selectedThinkingLevel);
+    }
+  }
+
+  if (!sessionId && bootstrap?.models) {
+    applyDraftModelsCatalog(bootstrap.models);
   }
 
   function draftInitPayload(): HostToWebviewMessage {
@@ -511,11 +536,15 @@ export function mountProjects(sessionId?: string) {
   }
 
   if (!sessionId) {
+    let needsReadySync = !bootstrap?.models;
     mountDraftComposer(draftComposerRoot, {
       send(message: WebviewToHostMessage) {
         switch (message.type) {
           case "ready":
-            emitDraft(draftInitPayload());
+            if (needsReadySync) {
+              needsReadySync = false;
+              emitDraft(draftInitPayload());
+            }
             return;
           case "set_model": {
             const next = draftModels.find((m) => m.provider === message.provider && m.id === message.modelId);
@@ -553,7 +582,7 @@ export function mountProjects(sessionId?: string) {
         draftListeners.add(listener);
         return () => draftListeners.delete(listener);
       },
-    });
+    }, [draftInitPayload()]);
   }
 
   if (hasNativePopover) {
@@ -685,28 +714,14 @@ export function mountProjects(sessionId?: string) {
     if (sessionId) return;
     try {
       const catalog = await webApi<DraftModelsResponse>("/api/models");
-      draftModels = catalog.models;
-      if (!userPickedModel) {
-        selectedModel = (catalog.defaultModel
-          ? draftModels.find((m) => m.provider === catalog.defaultModel!.provider && m.id === catalog.defaultModel!.id)
-          : undefined) ?? draftModels[0];
-      } else if (selectedModel) {
-        selectedModel = draftModels.find((m) => m.provider === selectedModel!.provider && m.id === selectedModel!.id) ?? selectedModel;
-      }
-      const levels = currentDraftThinkingLevels();
-      if (!userPickedThinking) {
-        const preferred = selectedModel?.defaultThinkingLevel ?? catalog.defaultThinkingLevel;
-        selectedThinkingLevel = clampThinkingLevel(levels, preferred);
-      } else {
-        selectedThinkingLevel = clampThinkingLevel(levels, selectedThinkingLevel);
-      }
+      applyDraftModelsCatalog(catalog);
       emitDraft(draftInitPayload());
     } catch {
       // Composer stays usable with Pi defaults even if /api/models fails.
     }
   }
 
-  if (queryFolder) {
+  if (queryFolder && !bootstrap?.queryFolder) {
     void webApi<{ path: string }>(`/api/folders?${new URLSearchParams({ path: queryFolder, select: "1" })}`)
       .then(({ path }) => {
         if (selectedScopePath && trimTrailingSlash(queryFolder) === selectedScopePath && path !== selectedScopePath) {
@@ -716,8 +731,8 @@ export function mountProjects(sessionId?: string) {
       }, () => {});
   }
 
-  void loadScopes();
-  void loadModels();
+  if (!bootstrap?.scopes) void loadScopes();
+  if (!sessionId && !bootstrap?.models) void loadModels();
 
   openResilientEventSource({
     url: "/api/sessions/events",
@@ -726,7 +741,12 @@ export function mountProjects(sessionId?: string) {
   });
 
   render();
-  if (!sessionId && (!window.matchMedia("(max-width: 900px)").matches || mobileDraftOpen)) {
-    focusDraftEditor();
-  }
+
+  return {
+    focusInitial() {
+      if (!sessionId && (!window.matchMedia("(max-width: 900px)").matches || mobileDraftOpen)) {
+        focusDraftEditor();
+      }
+    },
+  };
 }
