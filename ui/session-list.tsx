@@ -12,11 +12,9 @@ export interface SessionListData {
 
 type SessionListProps = SessionListData & {
   selectedId?: string;
+  open: (id: string) => void;
   archive?: (item: SessionSummary) => void;
-} & (
-  { href: (item: SessionSummary) => string; open?: never }
-  | { open: (id: string) => void; href?: never }
-);
+};
 
 function ArchiveBoxIcon() {
   return (
@@ -78,8 +76,7 @@ function renderRow(
   selectedId: string | undefined,
   showScope: boolean,
   showAttention: boolean,
-  href: ((item: SessionSummary) => string) | undefined,
-  open: ((id: string) => void) | undefined,
+  open: (id: string) => void,
   archive: ((item: SessionSummary) => void) | undefined,
 ) {
   const status = archived ? "archived" : (item.status === "idle" ? "open" : item.status);
@@ -123,11 +120,7 @@ function renderRow(
 
   return (
     <li key={item.id} class={`session-list-item session-list-item-${status}${attentionClass}${showScope ? " session-list-item-scoped" : ""}`}>
-      {href ? (
-        <a class="session-list-row" href={href(item)} title={title} aria-current={selectedId === item.id ? "page" : undefined}>{content}</a>
-      ) : (
-        <button type="button" class="session-list-row" title={title} aria-current={selectedId === item.id ? "page" : undefined} onClick={() => open!(item.id)}>{content}</button>
-      )}
+      <button type="button" class="session-list-row" data-session-id={item.id} title={title} aria-current={selectedId === item.id ? "page" : undefined} onClick={() => open(item.id)}>{content}</button>
       {!archived && archive && (
         <button
           type="button"
@@ -147,7 +140,7 @@ function renderRow(
   );
 }
 
-function SessionList({ items, emptyText, selectedId, showScope = false, sortByAttention = false, showAttention = sortByAttention || showScope, href, open, archive }: SessionListProps) {
+function SessionList({ items, emptyText, selectedId, showScope = false, sortByAttention = false, showAttention = sortByAttention || showScope, open, archive }: SessionListProps) {
   const ordered = sortByAttention ? sortInboxSessions(items) : items;
   const activeItems: SessionSummary[] = [];
   const archivedItems: SessionSummary[] = [];
@@ -167,7 +160,7 @@ function SessionList({ items, emptyText, selectedId, showScope = false, sortByAt
       {emptyText && <p class="session-list-message" role="status">{emptyText}</p>}
       {activeItems.length > 0 && (
         <ul class="session-list" aria-label="Active sessions">
-          {activeItems.map((item) => renderRow(item, false, selectedId, showScope, showAttention, href, open, archive))}
+          {activeItems.map((item) => renderRow(item, false, selectedId, showScope, showAttention, open, archive))}
         </ul>
       )}
       {archivedItems.length > 0 && (
@@ -184,7 +177,7 @@ function SessionList({ items, emptyText, selectedId, showScope = false, sortByAt
             <span class="session-archive-count">{archivedItems.length}</span>
           </summary>
           <ul class="session-list session-list-archived" aria-label="Archived sessions">
-            {archivedItems.map((item) => renderRow(item, true, selectedId, showScope, showAttention, href, open, undefined))}
+            {archivedItems.map((item) => renderRow(item, true, selectedId, showScope, showAttention, open, undefined))}
           </ul>
         </details>
       )}

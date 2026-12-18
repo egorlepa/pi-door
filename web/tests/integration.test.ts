@@ -161,7 +161,7 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
       const typePath = (path: string) => browser.evaluate(`(() => { const input = document.getElementById("folder-path"); input.value = ${JSON.stringify(path)}; input.dispatchEvent(new Event("input")); })()`);
       const submitFolder = () => browser.evaluate('document.querySelector("#folder-picker form").requestSubmit()');
       // Unified inbox shows existing sessions across folders right on /.
-      await waitFor(async () => await browser.evaluate<boolean>('document.querySelectorAll("#project-sessions a").length === 2') || undefined, "two sessions in the unified inbox");
+      await waitFor(async () => await browser.evaluate<boolean>('document.querySelectorAll("#project-sessions .session-list-row").length === 2 && document.querySelectorAll("#project-sessions a[href]").length === 0') || undefined, "two sessions in the unified inbox");
       await browser.evaluate('document.getElementById("new-session").click()');
       await waitFor(async () => await browser.evaluate<boolean>('document.getElementById("workspace").classList.contains("workspace-draft")') || undefined, "draft composer opened");
       await browser.evaluate('document.getElementById("choose-scope").click()');
@@ -178,7 +178,8 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
       await waitFor(async () => await browser.evaluate<boolean>('location.pathname.startsWith("/sessions/") && Boolean(document.querySelector("#conversation textarea.prompt-input")) && Boolean(document.getElementById("session-title").title)') || undefined, "the existing Preact composer");
       expect(await browser.evaluate<string>('document.querySelector("#conversation textarea.prompt-input").placeholder')).toBe("Message pi…");
       expect(await browser.evaluate<string>('getComputedStyle(document.getElementById("project-panel")).display')).toBe("none");
-      expect(await browser.evaluate<string>('new URL(document.getElementById("back-to-sessions").href).pathname')).toBe("/");
+      expect(await browser.evaluate<string>('document.getElementById("back-to-sessions").tagName')).toBe("BUTTON");
+      expect(await browser.evaluate<boolean>('document.getElementById("back-to-sessions").hasAttribute("href")')).toBe(false);
       await browser.evaluate('document.querySelector("#conversation textarea.prompt-input").focus()');
       await waitFor(async () => await browser.evaluate<boolean>(`getComputedStyle(document.querySelector("#conversation .composer-card")).borderTopColor === "rgb(0, 127, 212)"`) || undefined, "composer focus border");
       expect(await browser.evaluate<string>('getComputedStyle(document.querySelector("#conversation textarea.prompt-input")).outlineStyle')).toBe("none");

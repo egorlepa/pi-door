@@ -130,3 +130,18 @@ test("renderMarkdown only applies strikethrough to double tildes", () => {
   expect(table).not.toContain("<del>");
   expect(table).toContain("(~7.6 ГБ) + (~20 ГБ)");
 });
+
+
+test("renderMarkdown renders file and external links without href to suppress browser status popups", () => {
+  const rendered = renderMarkdown(
+    '[transcript.tsx](ui/transcript.tsx#L10) and [Docs](https://example.com/docs "API docs") and [bad](javascript:alert(1))',
+  );
+  expect(rendered.html).not.toContain("href=");
+  expect(rendered.html).toContain('role="button" tabindex="0" class="file-link"');
+  expect(rendered.html).toContain('title="ui/transcript.tsx#L10"');
+  expect(rendered.html).toContain('role="link" tabindex="0" class="external-link"');
+  expect(rendered.html).toContain('title="API docs\nhttps://example.com/docs"');
+  expect(rendered.html).not.toContain("javascript:");
+  expect([...rendered.fileLinks.values()]).toEqual(["ui/transcript.tsx#L10"]);
+  expect([...rendered.externalLinks.values()]).toEqual(["https://example.com/docs"]);
+});

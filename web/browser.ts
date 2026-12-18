@@ -214,6 +214,20 @@ function openChat(id: string): void {
       case "open_file":
         respond({ type: "error", message: `This link refers to a file on the Pi host: ${message.href}` });
         return;
+      case "open_external": {
+        let url: URL;
+        try {
+          url = new URL(message.href.trim());
+        } catch {
+          return;
+        }
+        if (url.protocol === "mailto:") {
+          location.assign(url.href);
+        } else if (url.protocol === "http:" || url.protocol === "https:") {
+          window.open(url.href, "_blank", "noopener,noreferrer");
+        }
+        return;
+      }
       case "archive":
         try {
           await webApi(`${base}/archive`, {

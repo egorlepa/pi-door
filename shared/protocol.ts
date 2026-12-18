@@ -350,6 +350,7 @@ export type WebviewToHostMessage =
   | { type: "copy_text"; text: string; requestId?: string }
   | { type: "save_markdown"; text: string }
   | { type: "open_file"; href: string }
+  | { type: "open_external"; href: string }
   | { type: "archive"; reason?: string; force?: boolean }
   | { type: "reopen" };
 

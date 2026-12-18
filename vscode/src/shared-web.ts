@@ -5,7 +5,7 @@ import { realpath } from "node:fs/promises";
 import { basename, extname, isAbsolute, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isSessionId, readWebEvents, webApi, type SessionSummary } from "../../shared/client";
-import { getWebviewHtml, openSessionFileLink } from "./panel";
+import { getWebviewHtml, openExternalLink, openSessionFileLink } from "./panel";
 import { sendDesktopNotification } from "./notifications";
 import type { DialogResponse, SessionDialog, SessionLifecycle, SessionNotification, HostToWebviewMessage, WebviewToHostMessage } from "../../shared/protocol";
 import { isRejectedBinaryType, MAX_IMAGE_BYTES, MAX_TEXT_FILE_BYTES } from "../../ui/attachments";
@@ -595,6 +595,9 @@ export class SessionTabs implements vscode.Disposable {
           }
           case "open_file":
             await openSessionFileLink(message.href, current.cwd, getTargetViewColumn(panel.viewColumn));
+            return;
+          case "open_external":
+            await openExternalLink(message.href);
             return;
           case "save_markdown": {
             const target = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.joinPath(vscode.Uri.file(current.cwd), "pi-answer.md") });

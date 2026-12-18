@@ -107,7 +107,7 @@ export function mountProjects(sessionId?: string) {
   const shell = document.querySelector<HTMLElement>("#workspace")!;
   const title = document.querySelector<HTMLElement>("#session-title")!;
   const sessionScopeEl = document.querySelector<HTMLElement>("#session-scope")!;
-  const back = document.querySelector<HTMLAnchorElement>("#back-to-sessions")!;
+  const back = document.querySelector<HTMLButtonElement>("#back-to-sessions")!;
   const backToInbox = document.querySelector<HTMLButtonElement>("#back-to-inbox")!;
   const list = document.querySelector<HTMLElement>("#project-sessions")!;
   const newButton = document.querySelector<HTMLButtonElement>("#new-session")!;
@@ -396,7 +396,6 @@ export function mountProjects(sessionId?: string) {
     const activeSession = sessions.find((item) => item.id === sessionId);
     shell.classList.toggle("workspace-chat", Boolean(sessionId));
     shell.classList.toggle("workspace-draft", !sessionId && mobileDraftOpen);
-    back.href = "/";
 
     if (activeSession) {
       title.textContent = activeSession.title;
@@ -432,7 +431,7 @@ export function mountProjects(sessionId?: string) {
       selectedId: sessionId,
       showScope: true,
       sortByAttention: true,
-      href: (item) => `/sessions/${item.id}`,
+      open: (id) => { location.assign(`/sessions/${id}`); },
       archive: (item) => { void archiveFromList(item); },
       emptyText,
     });
@@ -632,6 +631,10 @@ export function mountProjects(sessionId?: string) {
     mobileDraftOpen = true;
     render();
     focusDraftEditor();
+  });
+
+  back.addEventListener("click", () => {
+    location.assign("/");
   });
 
   backToInbox.addEventListener("click", () => {

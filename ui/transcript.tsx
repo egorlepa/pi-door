@@ -87,9 +87,9 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const SVG_ALLOWED_ELEMENTS = ["svg", "rect", "path"] as const;
 
 const SANITIZER_ATTRIBUTES = [
-  "class", "href", "title", "rel", "align", "colspan", "rowspan", "start",
+  "class", "title", "align", "colspan", "rowspan", "start",
   "type", "checked", "disabled", "tabindex", "role", "aria-label", "aria-hidden",
-  "data-pi-copy-id", "data-pi-file-id",
+  "data-pi-copy-id", "data-pi-file-id", "data-pi-ext-id",
   "width", "height", "viewBox", "fill", "stroke", "stroke-width",
   "stroke-linecap", "stroke-linejoin", "x", "y", "rx", "d",
 ] as const;
@@ -123,7 +123,7 @@ async function safeSetHTML(el: HTMLElement, html: string, isCancelled?: () => bo
   el.innerHTML = DOMPurify.sanitize(html, {
     ALLOWED_TAGS: [...HTML_ALLOWED_ELEMENTS, ...SVG_ALLOWED_ELEMENTS, "#text"],
     ALLOWED_ATTR: [...SANITIZER_ATTRIBUTES],
-    ADD_URI_SAFE_ATTR: ["aria-label", "data-pi-copy-id", "data-pi-file-id"],
+    ADD_URI_SAFE_ATTR: ["aria-label", "data-pi-copy-id", "data-pi-file-id", "data-pi-ext-id"],
     ALLOW_ARIA_ATTR: false,
     ALLOW_DATA_ATTR: false,
     KEEP_CONTENT: false,
@@ -196,9 +196,11 @@ export function renderMarkdown(md: string): {
   html: string;
   codeBlocks: Map<string, string>;
   fileLinks: Map<string, string>;
+  externalLinks: Map<string, string>;
 } {
   const codeBlocks = new Map<string, string>();
   const fileLinks = new Map<string, string>();
+  const externalLinks = new Map<string, string>();
   let nonce: string | undefined;
   const renderer = new Renderer();
   renderer.html = ({ text }) => escapeHtml(text);
@@ -214,10 +216,14 @@ export function renderMarkdown(md: string): {
       const fileId = `${nonce}-f${fileLinks.size}`;
       fileLinks.set(fileId, link.href);
       const titleAttr = ` title="${escapeHtml(title || link.href)}"`;
-      return `<a href="#" class="file-link" data-pi-file-id="${fileId}"${titleAttr}>${renderer.parser.parseInline(tokens)}</a>`;
+      return `<a role="button" tabindex="0" class="file-link" data-pi-file-id="${fileId}"${titleAttr}>${renderer.parser.parseInline(tokens)}</a>`;
     }
-    const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
-    return `<a href="${escapeHtml(link.href)}"${titleAttr} rel="noopener noreferrer">${renderer.parser.parseInline(tokens)}</a>`;
+    nonce ??= randomClientId();
+    const extId = `${nonce}-e${externalLinks.size}`;
+    externalLinks.set(extId, link.href);
+    const tooltip = title && title !== link.href ? `${title}\n${link.href}` : (title || link.href);
+    const titleAttr = ` title="${escapeHtml(tooltip)}"`;
+    return `<a role="link" tabindex="0" class="external-link" data-pi-ext-id="${extId}"${titleAttr}>${renderer.parser.parseInline(tokens)}</a>`;
   };
   renderer.code = ({ text, lang, codeBlockStyle }) => {
     const cleanLang = (lang ?? "").trim().split(/\s+/)[0].toLowerCase();
@@ -245,9 +251,9 @@ export function renderMarkdown(md: string): {
   };
 
   try {
-    return { html: marked.parse(md, { async: false, renderer }), codeBlocks, fileLinks };
+    return { html: marked.parse(md, { async: false, renderer }), codeBlocks, fileLinks, externalLinks };
   } catch {
-    return { html: `<pre tabindex="0" role="region" aria-label="Code block">${escapeHtml(md)}</pre>`, codeBlocks: new Map(), fileLinks: new Map() };
+    return { html: `<pre tabindex="0" role="region" aria-label="Code block">${escapeHtml(md)}</pre>`, codeBlocks: new Map(), fileLinks: new Map(), externalLinks: new Map() };
   }
 }
 
@@ -290,18 +296,29 @@ function MarkdownBlock({ text }: { text: string }) {
     if (live) live.textContent = "";
   };
 
-  const handleClick = (ev: MouseEvent) => {
-    const fileLink = ev.target instanceof Element
-      ? ev.target.closest<HTMLAnchorElement>("a.file-link[data-pi-file-id]")
-      : null;
+  const resolveLink = (target: EventTarget | null): { type: "open_file" | "open_external"; href: string } | undefined => {
+    if (!(target instanceof Element)) return undefined;
+    const fileLink = target.closest<HTMLAnchorElement>("a.file-link[data-pi-file-id]");
     if (fileLink) {
       const fileId = fileLink.dataset.piFileId;
       const href = fileId ? rendered.fileLinks.get(fileId) : undefined;
-      if (href !== undefined) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        getHostBridge().send({ type: "open_file", href });
-      }
+      return href !== undefined ? { type: "open_file", href } : undefined;
+    }
+    const extLink = target.closest<HTMLAnchorElement>("a.external-link[data-pi-ext-id]");
+    if (extLink) {
+      const extId = extLink.dataset.piExtId;
+      const href = extId ? rendered.externalLinks.get(extId) : undefined;
+      return href !== undefined ? { type: "open_external", href } : undefined;
+    }
+    return undefined;
+  };
+
+  const handleClick = (ev: MouseEvent) => {
+    const linkAction = resolveLink(ev.target);
+    if (linkAction) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      getHostBridge().send(linkAction);
       return;
     }
 
@@ -342,7 +359,44 @@ function MarkdownBlock({ text }: { text: string }) {
     bridge.send({ type: "copy_text", text: code, requestId });
   };
 
-  return <div ref={containerRef} class="markdown-body" onClick={handleClick} />;
+  const handleMouseDown = (ev: MouseEvent) => {
+    if (ev.button !== 1) return;
+    const linkAction = resolveLink(ev.target);
+    if (linkAction?.type === "open_external") ev.preventDefault();
+  };
+
+  const handleAuxClick = (ev: MouseEvent) => {
+    if (ev.button !== 1) return;
+    const linkAction = resolveLink(ev.target);
+    if (linkAction?.type !== "open_external") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    getHostBridge().send(linkAction);
+  };
+
+  const handleKeyDown = (ev: KeyboardEvent) => {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    const linkAction = resolveLink(ev.target);
+    if (!linkAction) return;
+    const activates = linkAction.type === "open_file"
+      ? (ev.key === "Enter" || ev.key === " ")
+      : ev.key === "Enter";
+    if (!activates) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    getHostBridge().send(linkAction);
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      class="markdown-body"
+      onClick={handleClick}
+      onMouseDown={handleMouseDown}
+      onAuxClick={handleAuxClick}
+      onKeyDown={handleKeyDown}
+    />
+  );
 }
 
 function useLiveElapsed(active: boolean, startedAt: number | undefined): number {
@@ -1265,18 +1319,15 @@ function MessageItemView({
     return (
       <div class="compaction-point-divider" role="separator" aria-label={label}>
         {hasCompactionSummary ? (
-          <a
-            href="#pi-compaction-summary"
+          <button
+            type="button"
             class="compaction-point-link"
             title="Jump to compaction summary"
-            onClick={(ev) => {
-              ev.preventDefault();
-              onJumpToSummary();
-            }}
+            onClick={onJumpToSummary}
           >
             <span class="compaction-point-label">{label}</span>
             <span class="compaction-point-jump" aria-hidden="true">Summary ↑</span>
-          </a>
+          </button>
         ) : (
           <span class="compaction-point-label">{label}</span>
         )}

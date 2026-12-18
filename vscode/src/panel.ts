@@ -30,6 +30,20 @@ export function getWebviewHtml(
 </html>`;
 }
 
+const EXTERNAL_LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
+export async function openExternalLink(href: string): Promise<void> {
+  if (typeof href !== "string") return;
+  let url: URL;
+  try {
+    url = new URL(href.trim());
+  } catch {
+    return;
+  }
+  if (!EXTERNAL_LINK_PROTOCOLS.has(url.protocol)) return;
+  await vscode.env.openExternal(vscode.Uri.parse(url.href));
+}
+
 export async function openSessionFileLink(href: string, cwd: string, viewColumn: vscode.ViewColumn): Promise<void> {
   if (typeof href !== "string" || !href.trim()) return;
   const workspaceDirs = (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);

@@ -343,14 +343,14 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
 
     // Both sessions appear in unified inbox with scope labels and attention badge = 2.
     await waitFor(
-      () => tab.evaluate<boolean>(`document.querySelectorAll("#project-sessions a").length === 2 && document.getElementById("inbox-attention-badge").textContent === "2"`).then((ok) => ok || undefined),
+      () => tab.evaluate<boolean>(`document.querySelectorAll("#project-sessions .session-list-row").length === 2 && document.querySelectorAll("#project-sessions a[href]").length === 0 && document.getElementById("inbox-attention-badge").textContent === "2"`).then((ok) => ok || undefined),
       "two cross-scope sessions and attention badge 2",
     );
     const scopesShown = JSON.parse(await tab.evaluate<string>(`JSON.stringify([...document.querySelectorAll(".session-list-scope")].map((el) => el.textContent))`)) as string[];
     expect(scopesShown.sort()).toEqual(["Personal", "Work / service-a"]);
 
     // Clicking an unread session opens it, shows its scope pill, and clears its unread attention via /seen.
-    await tab.evaluate(`document.querySelector('a[href="/sessions/${sessPersonal.id}"]').click()`);
+    await tab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessPersonal.id}"]').click()`);
     await waitFor(
       () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessPersonal.id}" && document.getElementById("inbox-attention-badge").textContent === "1"`).then((ok) => ok || undefined),
       "opening unread session clears its attention via /seen",
