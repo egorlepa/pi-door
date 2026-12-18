@@ -69,7 +69,6 @@ a { color: var(--pi-link-fg); }
   overflow-y: auto;
 }
 .workspace-chat #draft-stage { display: none; }
-.draft-mobile-bar { display: none; }
 #back-to-inbox {
   display: inline-flex;
   align-items: center;
@@ -697,6 +696,7 @@ a { color: var(--pi-link-fg); }
   padding: max(5px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 5px max(12px, env(safe-area-inset-left));
   border-bottom: 1px solid var(--pi-border);
 }
+.top-bar.draft-mobile-bar { display: none; }
 #back-to-sessions { display: none; flex-shrink: 0; text-decoration: none; }
 .top-bar-title-group {
   flex: 1;

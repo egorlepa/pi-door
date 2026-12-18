@@ -363,6 +363,7 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
       () => tab.evaluate<boolean>(`location.pathname === "/" && document.getElementById("choose-scope") !== null`).then((ok) => ok || undefined),
       "returned to draft composer",
     );
+    expect(await tab.evaluate<string>(`getComputedStyle(document.querySelector(".draft-mobile-bar")).display`)).toBe("none");
     // Open scope dropdown and launch interactive FS tree picker via Browse folder..., verify shortcuts, git badge, and inline expand.
     await tab.evaluate(`document.getElementById("choose-scope").click()`);
     await waitFor(
@@ -440,6 +441,7 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
       () => mobileTab.evaluate<boolean>(`getComputedStyle(document.getElementById("draft-stage")).display === "flex" && getComputedStyle(document.getElementById("project-panel")).display === "none"`).then((ok) => ok || undefined),
       "mobile + opens draft stage",
     );
+    expect(await mobileTab.evaluate<string>(`getComputedStyle(document.querySelector(".draft-mobile-bar")).display`)).toBe("flex");
     await mobileTab.evaluate(`document.getElementById("back-to-inbox").click()`);
     await waitFor(
       () => mobileTab.evaluate<boolean>(`getComputedStyle(document.getElementById("project-panel")).display !== "none" && getComputedStyle(document.getElementById("draft-stage")).display === "none"`).then((ok) => ok || undefined),
