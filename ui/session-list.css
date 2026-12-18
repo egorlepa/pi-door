@@ -45,6 +45,40 @@
   cursor: pointer;
 }
 
+.session-list-item-scoped .session-list-row {
+  align-items: flex-start;
+  padding: 7px 10px;
+}
+
+.session-list-item-scoped .session-list-dot {
+  margin-top: 6px;
+}
+
+.session-list-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.session-list-primary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.session-list-scope {
+  font-size: 0.78em;
+  line-height: 1.25;
+  color: var(--pi-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
 .session-list-item:hover .session-list-row,
 .session-list-row:hover {
   background: var(--pi-list-hover-bg);
@@ -69,6 +103,10 @@
   background: var(--pi-list-hover-bg, rgba(128, 128, 128, 0.25));
   color: var(--pi-fg-muted);
   cursor: pointer;
+}
+
+.session-list-item-scoped .session-list-archive-btn {
+  top: 6px;
 }
 
 .session-list-archive-btn:hover {
@@ -105,6 +143,24 @@
   opacity: 1;
 }
 
+.session-list-dot-unread {
+  background: var(--pi-accent-blue, #4daafc);
+  border: 0;
+  opacity: 1;
+}
+
+.session-list-dot-dialog {
+  background: var(--pi-accent-orange, #d18616);
+  border: 0;
+  opacity: 1;
+}
+
+.session-list-dot-error {
+  background: var(--pi-error-fg, #f48771);
+  border: 0;
+  opacity: 1;
+}
+
 .session-list-dot-unloaded {
   background: transparent;
   border: 1.5px solid var(--pi-fg-muted);
@@ -112,12 +168,15 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .session-list-dot-running { animation: session-list-pulse 1.1s ease-in-out infinite; }
+  .session-list-dot-running,
+  .session-list-dot-dialog {
+    animation: session-list-pulse 1.1s ease-in-out infinite;
+  }
 }
 
 @keyframes session-list-pulse {
   0%, 100% { opacity: 1; }
-  50% { opacity: 0.2; }
+  50% { opacity: 0.25; }
 }
 
 .session-list-title {
@@ -127,6 +186,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   line-height: 1.35;
+}
+
+.session-list-item-attention-dialog .session-list-title,
+.session-list-item-attention-error .session-list-title,
+.session-list-item-attention-done .session-list-title {
+  font-weight: 600;
+  color: var(--pi-fg, inherit);
 }
 
 .session-list-item-saved .session-list-title,
@@ -143,6 +209,25 @@
   font-size: 0.82em;
   color: var(--pi-fg-muted);
   white-space: nowrap;
+}
+
+.session-list-meta-dialog {
+  color: var(--pi-accent-orange, #d18616);
+  font-weight: 600;
+}
+
+.session-list-meta-error {
+  color: var(--pi-error-fg, #f48771);
+  font-weight: 600;
+}
+
+.session-list-meta-done {
+  color: var(--pi-accent-blue, #4daafc);
+  font-weight: 500;
+}
+
+.session-list-meta-running {
+  color: var(--pi-success-fg, #89d185);
 }
 
 .session-archive-fold {

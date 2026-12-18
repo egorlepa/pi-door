@@ -498,7 +498,7 @@ function ImageLightbox({ preview, onClose, fallbackFocus }: {
 
 type Menu = "context" | "agents" | "mcp" | "model";
 
-export function Composer({ state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, onSubmit, onMcpAction, previewImage, onPreviewImage, onClosePreview }: {
+export function Composer({ state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, onSubmit, onMcpAction, previewImage, onPreviewImage, onClosePreview, draftMode = false }: {
   state: WebviewSessionState;
   setDraftText: (text: string) => void;
   addFiles: (files: Iterable<File>) => Promise<void>;
@@ -510,6 +510,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   previewImage: ImagePreview | null;
   onPreviewImage: OpenImagePreview;
   onClosePreview: () => void;
+  draftMode?: boolean;
 }) {
   const {
     loaded, isStreaming, isCompacting, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
@@ -939,7 +940,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                 <PlusIcon />
               </button>
 
-              <div class="picker-anchor">
+              {!draftMode && <div class="picker-anchor">
                 {(() => {
                   const cu = stats?.contextUsage;
                   const win = cu?.contextWindow ?? 0;
@@ -979,7 +980,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                     onClose={closeMenu}
                   />
                 )}
-              </div>
+              </div>}
 
               <div class="picker-anchor">
                 <button
@@ -1126,16 +1127,18 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                 </span>
               ))}
 
-              <button
-                type="button"
-                class="archive-btn"
-                title="Archive session"
-                aria-label="Archive session"
-                disabled={archiving || Boolean(exited) || !loaded}
-                onClick={handleArchiveClick}
-              >
-                <ArchiveIcon size={14} />
-              </button>
+              {!draftMode && (
+                <button
+                  type="button"
+                  class="archive-btn"
+                  title="Archive session"
+                  aria-label="Archive session"
+                  disabled={archiving || Boolean(exited) || !loaded}
+                  onClick={handleArchiveClick}
+                >
+                  <ArchiveIcon size={14} />
+                </button>
+              )}
 
               {(isStreaming || isCompacting) && !canSubmit(state) ? (
                 <button

@@ -8,11 +8,12 @@ import type {
 import { parseUserMessage } from "../shared/attached-files";
 import { initialSessionState, reduceHostMessage } from "../shared/session-state";
 import { parseMcpStatusMessage } from "./mcp-status";
+import { loadScopesCatalog, resolveSessionScope } from "./scopes";
 import { enrichSessionMessages, filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
 import { collectRestoredDraft, planClearedQueue, queueCandidates, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RpcQueue } from "./queue";
 import { PiRpcClient, resolvePiBinary } from "./rpc-client";
 
-import type { SessionRecord, SessionSummary } from "../shared/client";
+import type { SessionAttention, SessionRecord, SessionSummary } from "../shared/client";
 
 type RpcRecord = Record<string, unknown>;
 type Send = (message: ServerEvent) => void;
@@ -86,6 +87,10 @@ export class WebSession {
   private aborting = false;
   private stopPendingSteer?: () => Promise<ServerEvent | undefined>;
   private lastAssistantFailed = false;
+  private attentionState?: Exclude<SessionAttention, "dialog">;
+  private attentionAt?: number;
+  private dialogAttentionAt?: number;
+  private lastActiveWork = false;
   private submitting?: { item: QueuedPrompt; kind: QueueKind; queued: boolean };
   private readonly dialogs = new Map<string, { dialog: SessionDialog; timer?: ReturnType<typeof setTimeout> }>();
   private mutation = Promise.resolve();
@@ -123,6 +128,10 @@ export class WebSession {
         this.catalogChanged();
         return;
       }
+      if (code !== 0 || signal !== null) {
+        this.attentionState = "error";
+        this.attentionAt = Date.now();
+      }
       this.emit(this.exit);
       this.catalogChanged();
     });
@@ -133,6 +142,12 @@ export class WebSession {
   get stopped(): boolean { return Boolean(this.exit); }
 
   get currentLifecycle(): SessionLifecycle { return this.pendingArchive ? "archived" : this.lifecycle; }
+
+  get currentModel(): PiModel | undefined { return this.rpcState?.model; }
+
+  get currentThinkingLevel(): string | undefined { return this.rpcState?.thinkingLevel; }
+
+  get visibleModels(): readonly PiModel[] { return this.view.models; }
 
   get hasActiveWork(): boolean {
     if (this.stopped) return false;
@@ -148,6 +163,16 @@ export class WebSession {
     this.archivedByServer = true;
     this.lifecycle = "archived";
     this.archiveReason = reason;
+    this.attentionState = undefined;
+    this.attentionAt = undefined;
+    this.dialogAttentionAt = undefined;
+  }
+
+  markSeen(): void {
+    if (!this.attentionState) return;
+    this.attentionState = undefined;
+    this.attentionAt = undefined;
+    this.onCatalogChange();
   }
 
   getImage(hash: string): StoredImage | undefined {
@@ -388,6 +413,11 @@ export class WebSession {
     else this.idleSince = undefined;
     const isIdle = this.idleSince !== undefined;
     if (wasIdle !== isIdle) this.onIdleChange?.(this, isIdle);
+    const activeWork = this.hasActiveWork;
+    if (activeWork !== this.lastActiveWork) {
+      this.lastActiveWork = activeWork;
+      if (!this.isEmpty) this.onCatalogChange();
+    }
   }
 
   idleDurationMs(now = Date.now()): number {
@@ -396,6 +426,19 @@ export class WebSession {
   }
 
   summary(): SessionSummary {
+    const isArchived = this.currentLifecycle === "archived";
+    const hasDialog = !isArchived && this.dialogs.size > 0;
+    const attention: SessionAttention | undefined = isArchived
+      ? undefined
+      : hasDialog
+        ? "dialog"
+        : this.attentionState;
+    const attentionAt = isArchived
+      ? undefined
+      : hasDialog
+        ? this.dialogAttentionAt
+        : this.attentionAt;
+    const activeWork = !isArchived && this.hasActiveWork;
     return {
       ...this.record,
       updatedAt: this.updatedAt,
@@ -404,6 +447,8 @@ export class WebSession {
       status: this.stopped ? "stopped" : this.view.isStreaming || this.isCompactionPending ? "running" : "idle",
       lifecycle: this.lifecycle,
       ...(this.archiveReason ? { archiveReason: this.archiveReason } : {}),
+      ...(attention ? { attention, ...(attentionAt ? { attentionAt } : {}) } : {}),
+      ...(activeWork ? { activeWork: true } : {}),
     };
   }
 
@@ -467,6 +512,7 @@ export class WebSession {
   }
 
   private meta(): SessionMeta {
+    const scope = resolveSessionScope(this.record.cwd, loadScopesCatalog());
     return {
       id: this.record.id,
       cwd: this.record.cwd,
@@ -474,6 +520,7 @@ export class WebSession {
       sessionFile: this.rpcState?.sessionFile ?? this.record.sessionFile,
       lifecycle: this.lifecycle,
       ...(this.archiveReason ? { archiveReason: this.archiveReason } : {}),
+      ...scope,
     };
   }
 
@@ -581,7 +628,11 @@ export class WebSession {
       this.hasActivity = true;
     }
     let refreshStats = type === "agent_settled" || type === "compaction_end";
-    if (type === "agent_start") this.lastAssistantFailed = false;
+    if (type === "agent_start") {
+      this.lastAssistantFailed = false;
+      this.attentionState = undefined;
+      this.attentionAt = undefined;
+    }
     if (type === "message_end") {
       const message = event.message as AgentMessage;
       if (message?.role === "toolResult") this.activeTools.delete(message.toolCallId);
@@ -614,6 +665,8 @@ export class WebSession {
           this.pendingArchive.reason ? `Archived: ${this.pendingArchive.reason}` : "Session archived",
         );
       } else {
+        this.attentionState = this.lastAssistantFailed ? "error" : "done";
+        this.attentionAt = Date.now();
         this.notify(
           this.lastAssistantFailed ? "error" : "done",
           this.lastAssistantFailed ? "Response failed" : "Response ready",
@@ -745,7 +798,9 @@ export class WebSession {
     const timer = typeof event.timeout === "number" && Number.isFinite(event.timeout) && event.timeout > 0
       ? setTimeout(() => this.respondDialog(id, { cancelled: true }), Math.min(event.timeout, 2_147_483_647)) : undefined;
     this.dialogs.set(id, { dialog, timer });
+    this.dialogAttentionAt = Date.now();
     this.emit({ type: "ui_dialog", dialog });
+    this.catalogChanged();
     this.notify("dialog", dialog.title ? `Action required: ${dialog.title.slice(0, 120)}` : "Action required");
   }
 
@@ -761,7 +816,9 @@ export class WebSession {
     this.rpc.sendUiResponse({ id, ...response });
     this.dialogs.delete(id);
     clearTimeout(timer);
+    if (this.dialogs.size === 0) this.dialogAttentionAt = undefined;
     this.emit({ type: "ui_dialog_closed", id });
+    this.onCatalogChange();
   }
 
   private cancelDialogs(): void {
@@ -774,6 +831,7 @@ export class WebSession {
       this.emit({ type: "ui_dialog_closed", id });
     }
     this.dialogs.clear();
+    this.dialogAttentionAt = undefined;
   }
 
   private postQueue(): void { this.emit({ type: "queue_state", items: this.queuedPromptItems() }); }

@@ -132,7 +132,36 @@ function App() {
   );
 }
 
+function DraftApp() {
+  const { state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState();
+  const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
+  const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
+  const closePreview = useCallback(() => setPreviewImage(null), []);
+
+  return (
+    <Composer
+      state={state}
+      setDraftText={setDraftText}
+      addFiles={addFiles}
+      addResolvedFiles={addResolvedFiles}
+      removeImage={removeImage}
+      removeFile={removeFile}
+      onSubmit={() => { submit(); }}
+      onMcpAction={runMcpAction}
+      previewImage={previewImage}
+      onPreviewImage={openPreview}
+      onClosePreview={closePreview}
+      draftMode
+    />
+  );
+}
+
 export function mountChat(root: HTMLElement, host: HostBridge): void {
   configureHostBridge(host);
   render(<App />, root);
+}
+
+export function mountDraftComposer(root: HTMLElement, host: HostBridge): void {
+  configureHostBridge(host);
+  render(<DraftApp />, root);
 }

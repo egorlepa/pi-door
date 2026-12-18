@@ -275,6 +275,8 @@ export interface SessionMeta {
   sessionFile?: string;
   lifecycle?: SessionLifecycle;
   archiveReason?: string;
+  scopeLabel?: string;
+  scopeRoot?: string;
 }
 
 export interface SessionNotification {

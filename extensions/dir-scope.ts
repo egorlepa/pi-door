@@ -8,6 +8,10 @@ const DEFAULT_MCP_EXPOSURE = "deferred";
 interface DirScope {
   /** Directory prefix where this user-owned scope applies (root and all descendants). */
   root: string;
+  /** Optional human-readable label for UI badges and scope presets. */
+  label?: string;
+  /** Optional flag to include or hide this scope from quick-create presets in web UI. */
+  preset?: boolean;
   /** User-owned skill directories to attach when cwd is inside root. */
   skills?: string[];
   /** User-owned subagent template directories to attach when cwd is inside root. */

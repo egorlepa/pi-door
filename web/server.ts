@@ -8,7 +8,9 @@ import { createGzip, constants as zlibConstants } from "node:zlib";
 import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction, type SessionNotification } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
 import { appendSessionLifecycle, readArchivedSessionSnapshot } from "./sessions";
-import { isSessionId, type FolderEntry, type FolderListing, type SessionRecord, type SessionSummary } from "../shared/client";
+import { isSessionId, type FolderEntry, type FolderListing, type SessionAttention, type SessionRecord, type SessionSummary } from "../shared/client";
+import { loadDraftModels } from "./models";
+import { loadScopesCatalog, resolveSessionScope } from "./scopes";
 import { PushService, PushStorageError, type PushSender } from "./push";
 import { WebSession, type SubscribeOptions } from "./session";
 
@@ -101,20 +103,38 @@ async function listFolders(input: string, complete: boolean): Promise<FolderList
   const candidates = entries.filter(({ name }) =>
     name.toLowerCase().startsWith(prefix) && (!name.startsWith(".") || prefix.startsWith(".")))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-  const directories: FolderEntry[] = [];
+  const matchedDirs: Array<{ name: string; path: string }> = [];
   for (const entry of candidates) {
     const child = join(path, entry.name);
     if (entry.isDirectory() || (entry.isSymbolicLink() && (await stat(child).catch(() => undefined))?.isDirectory())) {
-      directories.push({ name: entry.name, path: child });
-      if (directories.length > 100) break;
+      matchedDirs.push({ name: entry.name, path: child });
+      if (matchedDirs.length > 100) break;
     }
   }
+  const truncated = matchedDirs.length > 100;
+  const visibleDirs = matchedDirs.slice(0, 100);
+  const scopesByPath = new Map(loadScopesCatalog().scopes.map((scope) => [scope.path, scope.label]));
+  const directories: FolderEntry[] = await Promise.all(
+    visibleDirs.map(async (item) => {
+      const [gitStat, realChild] = await Promise.all([
+        stat(join(item.path, ".git")).catch(() => undefined),
+        realpath(item.path).catch(() => item.path),
+      ]);
+      const scopeLabel = scopesByPath.get(realChild);
+      return {
+        name: item.name,
+        path: item.path,
+        ...(gitStat ? { isGit: true } : {}),
+        ...(scopeLabel ? { scopeLabel } : {}),
+      };
+    }),
+  );
   const ancestors: FolderEntry[] = [];
   for (let current = path;; current = dirname(current)) {
     ancestors.unshift({ name: basename(current) || current, path: current });
     if (dirname(current) === current) break;
   }
-  return { path, ancestors, directories: directories.slice(0, 100), truncated: directories.length > 100 };
+  return { path, ancestors, directories, truncated };
 }
 
 async function readBody(request: Request): Promise<Record<string, unknown>> {
@@ -207,7 +227,23 @@ export async function startWeb(options: Options) {
     sender: options.pushSender,
   });
   await pushService.ready;
+  const rememberedAttention = new Map<string, { attention: Exclude<SessionAttention, "dialog">; attentionAt: number }>();
+  const setRememberedAttention = (id: string, attention: Exclude<SessionAttention, "dialog">, attentionAt = Date.now()) => {
+    rememberedAttention.delete(id);
+    if (rememberedAttention.size >= 500) {
+      const oldest = rememberedAttention.keys().next().value;
+      if (oldest) rememberedAttention.delete(oldest);
+    }
+    rememberedAttention.set(id, { attention, attentionAt });
+  };
+  const sessions = new Map<string, WebSession>();
   const notifySession = (event: SessionNotification) => {
+    if (event.kind === "done" || event.kind === "error") {
+      const live = sessions.get(event.sessionId);
+      if (live && live.currentLifecycle !== "archived") {
+        setRememberedAttention(event.sessionId, event.kind);
+      }
+    }
     void pushService.notify({
       title: event.title,
       body: event.body,
@@ -217,7 +253,6 @@ export async function startWeb(options: Options) {
       kind: event.kind,
     });
   };
-  const sessions = new Map<string, WebSession>();
   const starting = new Map<string, StartingWorker>();
   const evicting = new Map<string, Promise<void>>();
   const emptyTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -308,6 +343,7 @@ export async function startWeb(options: Options) {
           ensureOpen();
           const onSessionArchived = (archivedSession: WebSession) => {
             clearEmptyTimer(archivedSession.record.id);
+            rememberedAttention.delete(archivedSession.record.id);
             if (sessions.get(archivedSession.record.id) === archivedSession) {
               archivedSession.detachSubscribers();
               sessions.delete(archivedSession.record.id);
@@ -397,6 +433,7 @@ export async function startWeb(options: Options) {
   ): Promise<{ ok: true; discarded: boolean } | { conflict: true; error: string }> => {
     ensureOpen();
     const id = record.id;
+    rememberedAttention.delete(id);
     const normalizedReason = typeof reason === "string" && reason.trim()
       ? reason.replace(/\s+/g, " ").trim().slice(0, 240)
       : undefined;
@@ -457,6 +494,7 @@ export async function startWeb(options: Options) {
   const reopenSession = async (record: SessionSummary): Promise<SessionSummary> => {
     ensureOpen();
     const id = record.id;
+    rememberedAttention.delete(id);
     const closingPrevious = evicting.get(id);
     if (closingPrevious) await closingPrevious;
     const existing = sessions.get(id);
@@ -525,18 +563,83 @@ export async function startWeb(options: Options) {
   let listing: Promise<SessionSummary[]> | undefined;
   const listSessions = (): Promise<SessionSummary[]> => listing ??= (async () => {
     const saved = await listSavedSessions(prototypeDirectory);
+    const scopesCatalog = loadScopesCatalog();
     for (const [id, session] of sessions) {
       if (session.isEmpty && !saved.has(id)) continue;
       saved.set(id, session.summary());
     }
-    return [...saved.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    const enriched: SessionSummary[] = [];
+    for (const item of saved.values()) {
+      const scope = resolveSessionScope(item.cwd, scopesCatalog);
+      const live = sessions.has(item.id);
+      const remembered = !live && item.lifecycle !== "archived" ? rememberedAttention.get(item.id) : undefined;
+      enriched.push({
+        ...item,
+        ...scope,
+        ...(remembered && !item.attention ? remembered : {}),
+      });
+    }
+    return enriched.sort((a, b) => b.updatedAt - a.updatedAt);
   })().finally(() => { listing = undefined; });
 
   const create = async (request: Request) => {
     const body = await readBody(request);
-    const cwd = await canonicalDirectory(body.cwd);
-    const session = await open({ id: randomUUID(), cwd, createdAt: Date.now() });
-    return session.summary();
+    const cwd = await canonicalDirectory(body.cwd === undefined ? "~" : body.cwd);
+    let modelAction: SessionAction | undefined;
+    if (body.model !== undefined) {
+      if (!body.model || typeof body.model !== "object" || Array.isArray(body.model)) {
+        throw new RequestError("Invalid model selection.");
+      }
+      const m = body.model as Record<string, unknown>;
+      modelAction = validateAction({ type: "set_model", provider: m.provider, modelId: m.modelId });
+    }
+    let thinkingAction: SessionAction | undefined;
+    if (body.thinkingLevel !== undefined) {
+      thinkingAction = validateAction({ type: "set_thinking_level", level: body.thinkingLevel });
+    }
+    if (body.prompt !== undefined && typeof body.prompt !== "string") {
+      throw new RequestError("Invalid prompt.");
+    }
+    let sendAction: SessionAction | undefined;
+    if (body.prompt !== undefined || body.images !== undefined) {
+      sendAction = validateAction({
+        type: "send",
+        message: body.prompt ?? "",
+        ...(body.images !== undefined ? { images: body.images } : {}),
+        clientId: typeof body.clientId === "string" && body.clientId.trim() ? body.clientId.trim() : randomUUID(),
+      });
+    }
+    const id = randomUUID();
+    const session = await open({ id, cwd, createdAt: Date.now() });
+    try {
+      if (
+        modelAction
+        && modelAction.type === "set_model"
+        && (session.currentModel?.provider !== modelAction.provider || session.currentModel?.id !== modelAction.modelId)
+      ) {
+        await session.action(modelAction);
+      }
+      if (
+        thinkingAction
+        && thinkingAction.type === "set_thinking_level"
+        && session.currentThinkingLevel !== thinkingAction.level
+      ) {
+        await session.action(thinkingAction);
+      }
+      if (sendAction) {
+        const result = await session.action(sendAction);
+        if (result && result.type === "send_result" && !result.ok) {
+          throw new RequestError(result.error || "Could not send initial prompt.", 400);
+        }
+      }
+    } catch (error) {
+      clearEmptyTimer(id);
+      if (sessions.get(id) === session) sessions.delete(id);
+      await session.close().catch(() => {});
+      throw error;
+    }
+    const summary = session.summary();
+    return { ...summary, ...resolveSessionScope(summary.cwd, loadScopesCatalog()) };
   };
 
   const streams = new Set<() => void>();
@@ -653,6 +756,23 @@ export async function startWeb(options: Options) {
           catch (error) { throw new RequestError(error instanceof Error ? error.message : String(error), error instanceof PushStorageError ? 503 : 500); }
         }
         if (path === "/api/sessions") return json({ sessions: await listSessions() });
+        if (path === "/api/scopes") return json(loadScopesCatalog());
+        if (path === "/api/models") {
+          const catalog = loadDraftModels();
+          if (catalog.models.length > 0) return json(catalog);
+          for (const live of sessions.values()) {
+            if (live.visibleModels.length > 0) {
+              return json({
+                ...catalog,
+                models: live.visibleModels.map((m) => ({
+                  ...m,
+                  thinkingLevels: m.reasoning ? ["off", "minimal", "low", "medium", "high"] : ["off"],
+                })),
+              });
+            }
+          }
+          return json(catalog);
+        }
         if (path === "/api/folders") {
           const folder = url.searchParams.get("path") ?? "~";
           if (url.searchParams.get("select") === "1") return json({ path: await canonicalDirectory(folder) });
@@ -671,7 +791,10 @@ export async function startWeb(options: Options) {
         catch (error) { throw new RequestError(error instanceof Error ? error.message : String(error), error instanceof PushStorageError ? 503 : 400); }
         return json({ ok: true });
       }
-      if (request.method === "POST" && path === "/api/sessions") return json(await create(request), 201);
+      if (request.method === "POST" && path === "/api/sessions") {
+        server.timeout(request, 0);
+        return json(await create(request), 201);
+      }
       if (request.method === "GET" && path === "/api/sessions/events") {
         server.timeout(request, 0);
         return events(request, (push) => {
@@ -681,7 +804,7 @@ export async function startWeb(options: Options) {
           return () => { listeners.delete(listen); };
         });
       }
-      const match = /^\/api\/sessions\/([^/]+)\/(?:(events|action|archive|reopen)|images\/([0-9a-f]{32}))$/.exec(path);
+      const match = /^\/api\/sessions\/([^/]+)\/(?:(events|action|archive|reopen|seen)|images\/([0-9a-f]{32}))$/.exec(path);
       const id = match?.[1];
       if (!match || !isSessionId(id)) return json({ error: "Session or route not found." }, 404);
       const pendingEvict = evicting.get(id);
@@ -736,6 +859,7 @@ export async function startWeb(options: Options) {
                 sessionFile: record.sessionFile,
                 lifecycle: "archived",
                 ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
+                ...resolveSessionScope(record.cwd, loadScopesCatalog()),
               },
             },
           ];
@@ -761,6 +885,13 @@ export async function startWeb(options: Options) {
         server.timeout(request, 0);
         return json({ session: await reopenSession(record) });
       }
+      if (request.method === "POST" && match[2] === "seen") {
+        const hadRemembered = rememberedAttention.delete(record.id);
+        const live = sessions.get(record.id);
+        if (live) live.markSeen();
+        else if (hadRemembered) catalogChanged();
+        return json({ ok: true });
+      }
       if (request.method === "POST" && match[2] === "action") {
         const live = sessions.get(record.id);
         const isLive = Boolean(starting.has(record.id) || (live && !live.stopped));
@@ -778,7 +909,11 @@ export async function startWeb(options: Options) {
           return json({ message: await reload(record, clientId) });
         }
         if (action.type === "mcp_action" || action.type === "compact") server.timeout(request, 0);
-        return json({ message: await (await open(record)).action(action) });
+        const message = await (await open(record)).action(action);
+        if (action.type === "send" && (!message || message.type !== "send_result" || message.ok)) {
+          rememberedAttention.delete(record.id);
+        }
+        return json({ message });
       }
       return json({ error: "Method not allowed." }, 405);
     } catch (error) {
@@ -813,6 +948,11 @@ export async function startWeb(options: Options) {
     const summary = session.summary();
     const wasActive = session.currentLifecycle === "active";
     const wasEmpty = session.isEmpty;
+    if (wasActive && (summary.attention === "done" || summary.attention === "error")) {
+      setRememberedAttention(id, summary.attention, summary.attentionAt);
+    } else {
+      rememberedAttention.delete(id);
+    }
     sessions.delete(id);
     if (!wasEmpty) catalogChanged();
     const cleanup = session.close().catch(() => {}).then(async () => {

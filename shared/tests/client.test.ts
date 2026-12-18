@@ -35,3 +35,51 @@ test("webApi preserves AbortError without rewriting it", async () => {
   }) as unknown as typeof fetch;
   await expect(webApi("http://localhost/test")).rejects.toThrow(abortError);
 });
+
+import { pathBasename, sessionScopeDisplay, sortInboxSessions, type SessionSummary } from "../client";
+
+function makeSession(overrides: Partial<SessionSummary> & { id: string }): SessionSummary {
+  return {
+    cwd: "/tmp/project",
+    createdAt: 1000,
+    updatedAt: 1000,
+    title: overrides.id,
+    status: "idle",
+    lifecycle: "active",
+    ...overrides,
+  };
+}
+
+test("sortInboxSessions prioritizes dialog > error > done > running/activeWork > idle, keeping archived last", () => {
+  const items: SessionSummary[] = [
+    makeSession({ id: "idle-new", updatedAt: 9000, status: "idle" }),
+    makeSession({ id: "archived", updatedAt: 9999, lifecycle: "archived", attention: "dialog" }),
+    makeSession({ id: "done-old", updatedAt: 2000, attention: "done", attentionAt: 2000 }),
+    makeSession({ id: "running", updatedAt: 5000, status: "running" }),
+    makeSession({ id: "bg-work", updatedAt: 6000, status: "idle", activeWork: true }),
+    makeSession({ id: "error", updatedAt: 1500, attention: "error", attentionAt: 1500 }),
+    makeSession({ id: "dialog", updatedAt: 1000, attention: "dialog", attentionAt: 1000 }),
+    makeSession({ id: "done-new", updatedAt: 3000, attention: "done", attentionAt: 4000 }),
+  ];
+
+  expect(sortInboxSessions(items).map((item) => item.id)).toEqual([
+    "dialog",
+    "error",
+    "done-new",
+    "done-old",
+    "bg-work",
+    "running",
+    "idle-new",
+    "archived",
+  ]);
+});
+
+test("sessionScopeDisplay formats general, exact scope, nested repo, and unscoped paths cleanly", () => {
+  expect(pathBasename("/home/u/projects/pi-door/")).toBe("pi-door");
+  expect(sessionScopeDisplay({ cwd: "/home/u", scopeRoot: "/home/u", scopeLabel: "General" })).toBe("General");
+  expect(sessionScopeDisplay({ cwd: "/home/u/work", scopeRoot: "/home/u/work", scopeLabel: "work" })).toBe("work");
+  expect(sessionScopeDisplay({ cwd: "/home/u/work/api-service", scopeRoot: "/home/u/work", scopeLabel: "work" })).toBe("work / api-service");
+  expect(sessionScopeDisplay({ cwd: "/home/u/my_projects/pi-door", scopeRoot: "/home/u/my_projects/pi-door", scopeLabel: "pi-door" })).toBe("pi-door");
+  expect(sessionScopeDisplay({ cwd: "/home/u/misc" })).toBe("misc");
+  expect(sessionScopeDisplay({ cwd: "/home/u/proj/", scopeRoot: "/home/u/proj", scopeLabel: "Proj" })).toBe("Proj");
+});

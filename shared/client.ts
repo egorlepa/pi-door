@@ -1,4 +1,5 @@
-import type { ServerEvent, SessionLifecycle } from "./protocol";
+import type { PiModel, ServerEvent, SessionLifecycle } from "./protocol";
+
 export interface SessionRecord {
   id: string;
   cwd: string;
@@ -11,17 +12,111 @@ export function isSessionId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 }
 
+export type SessionAttention = "dialog" | "error" | "done";
+
 export interface SessionSummary extends SessionRecord {
   title: string;
   updatedAt: number;
   status: "saved" | "idle" | "running" | "stopped";
   lifecycle?: SessionLifecycle;
   archiveReason?: string;
+  attention?: SessionAttention;
+  attentionAt?: number;
+  activeWork?: boolean;
+  scopeLabel?: string;
+  scopeRoot?: string;
+}
+
+export interface ScopePreset {
+  id: string;
+  path: string;
+  label: string;
+  isGeneral?: boolean;
+  hasSkills?: boolean;
+  hasMcp?: boolean;
+  hasAgents?: boolean;
+}
+
+export interface ScopesResponse {
+  home: string;
+  presets: ScopePreset[];
+  scopes: ScopePreset[];
+}
+
+export function pathBasename(pathValue: string): string {
+  const trimmed = pathValue.length > 1 ? pathValue.replace(/[\\/]+$/, "") || "/" : pathValue;
+  const separator = /^[A-Za-z]:[\\/]|^\\\\/.test(trimmed) ? /[\\/]/ : "/";
+  return trimmed.split(separator).filter(Boolean).at(-1) || trimmed;
+}
+
+export function sessionAttentionRank(item: SessionSummary): number {
+  if (item.lifecycle === "archived") return 10;
+  if (item.attention === "dialog") return 0;
+  if (item.attention === "error") return 1;
+  if (item.attention === "done") return 2;
+  if (item.status === "running" || item.activeWork) return 3;
+  return 4;
+}
+
+export function sortInboxSessions(items: readonly SessionSummary[]): SessionSummary[] {
+  return [...items].sort((a, b) => {
+    const rankDiff = sessionAttentionRank(a) - sessionAttentionRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    const aTime = (a.attention && a.attentionAt) ? Math.max(a.updatedAt, a.attentionAt) : a.updatedAt;
+    const bTime = (b.attention && b.attentionAt) ? Math.max(b.updatedAt, b.attentionAt) : b.updatedAt;
+    if (bTime !== aTime) return bTime - aTime;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function normalizeComparePath(value: string): string {
+  if (/^[A-Za-z]:[\\/]+$/.test(value)) return `${value.slice(0, 2)}/`;
+  return value.length > 1 ? value.replace(/[\\/]+$/, "") || "/" : value;
+}
+
+export function sessionScopeDisplay(item: Pick<SessionSummary, "cwd" | "scopeLabel" | "scopeRoot">): string {
+  const folder = pathBasename(item.cwd);
+  const label = item.scopeLabel?.trim();
+  if (!label) return folder;
+  if (!item.scopeRoot || normalizeComparePath(item.scopeRoot) === normalizeComparePath(item.cwd) || label === folder) return label;
+  return `${label} / ${folder}`;
+}
+
+
+export interface DraftModelOption extends PiModel {
+  thinkingLevels: string[];
+  defaultThinkingLevel?: string;
+}
+
+export interface DraftModelsResponse {
+  models: DraftModelOption[];
+  defaultModel?: { provider: string; id: string };
+  defaultThinkingLevel: string;
+}
+
+const THINKING_LEVEL_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+export function clampThinkingLevel(levels: readonly string[], requested: string | undefined): string {
+  if (levels.length === 0) return "off";
+  if (requested && levels.includes(requested)) return requested;
+  const reqIdx = requested ? THINKING_LEVEL_ORDER.indexOf(requested as typeof THINKING_LEVEL_ORDER[number]) : -1;
+  if (reqIdx === -1) return levels[0]!;
+  for (let i = reqIdx; i < THINKING_LEVEL_ORDER.length; i++) {
+    const candidate = THINKING_LEVEL_ORDER[i]!;
+    if (levels.includes(candidate)) return candidate;
+  }
+  for (let i = reqIdx - 1; i >= 0; i--) {
+    const candidate = THINKING_LEVEL_ORDER[i]!;
+    if (levels.includes(candidate)) return candidate;
+  }
+  return levels[0]!;
 }
 
 export interface FolderEntry {
   name: string;
   path: string;
+  isGit?: boolean;
+  scopeLabel?: string;
 }
 
 export interface FolderListing {

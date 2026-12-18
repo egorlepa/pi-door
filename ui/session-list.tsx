@@ -1,10 +1,13 @@
 import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import type { SessionSummary } from "../shared/client";
+import { sessionScopeDisplay, sortInboxSessions, type SessionSummary } from "../shared/client";
 
 export interface SessionListData {
   items: SessionSummary[];
   emptyText?: string;
+  showScope?: boolean;
+  sortByAttention?: boolean;
+  showAttention?: boolean;
 }
 
 type SessionListProps = SessionListData & {
@@ -35,33 +38,71 @@ function formatRelativeTime(mtimeMs: number): string {
   return days < 30 ? `${days}d` : new Date(mtimeMs).toLocaleDateString();
 }
 
-function activeDotClass(status: SessionSummary["status"]): string {
-  if (status === "running") return "session-list-dot-running";
-  if (status === "idle") return "session-list-dot-open";
+function visibleAttention(item: SessionSummary, showAttention: boolean): SessionSummary["attention"] {
+  if (item.attention === "dialog") return "dialog";
+  return showAttention ? item.attention : undefined;
+}
+
+function activeDotClass(item: SessionSummary, showAttention: boolean): string {
+  const attention = visibleAttention(item, showAttention);
+  if (attention === "dialog") return "session-list-dot-dialog";
+  if (attention === "error") return "session-list-dot-error";
+  if (attention === "done") return "session-list-dot-unread";
+  if (item.status === "running" || item.activeWork) return "session-list-dot-running";
+  if (item.status === "idle") return "session-list-dot-open";
   return "session-list-dot-unloaded";
+}
+
+function formatMeta(item: SessionSummary, archived: boolean, showAttention: boolean): { text: string; tone?: string } {
+  if (archived) return { text: formatRelativeTime(item.updatedAt) };
+  const attention = visibleAttention(item, showAttention);
+  if (attention === "dialog") return { text: "action", tone: "dialog" };
+  if (attention === "error") return { text: "error", tone: "error" };
+  if (item.status === "running" || item.activeWork) return { text: "running", tone: "running" };
+  if (attention === "done") return { text: "ready", tone: "done" };
+  return { text: formatRelativeTime(item.updatedAt) };
 }
 
 function renderRow(
   item: SessionSummary,
   archived: boolean,
   selectedId: string | undefined,
+  showScope: boolean,
+  showAttention: boolean,
   href: ((item: SessionSummary) => string) | undefined,
   open: ((id: string) => void) | undefined,
   archive: ((item: SessionSummary) => void) | undefined,
 ) {
   const status = archived ? "archived" : (item.status === "idle" ? "open" : item.status);
+  const attention = archived ? undefined : visibleAttention(item, showAttention);
+  const attentionClass = attention ? ` session-list-item-attention-${attention}` : "";
   const titleParts = [item.title, item.cwd];
   if (archived && item.archiveReason) titleParts.push(`Archived: ${item.archiveReason}`);
   const title = titleParts.join("\n");
-  const content = (
+  const meta = formatMeta(item, archived, showAttention);
+  const scopeText = showScope ? sessionScopeDisplay(item) : undefined;
+
+  const content = showScope ? (
     <>
-      {!archived && <span class={`session-list-dot ${activeDotClass(item.status)}`} aria-hidden="true" />}
+      {!archived && <span class={`session-list-dot ${activeDotClass(item, showAttention)}`} aria-hidden="true" />}
+      <span class="session-list-body">
+        <span class="session-list-primary">
+          <span class="session-list-title">{item.title}</span>
+          <span class={`session-list-meta${meta.tone ? ` session-list-meta-${meta.tone}` : ""}`}>{meta.text}</span>
+        </span>
+        <span class="session-list-scope">{scopeText}</span>
+      </span>
+    </>
+  ) : (
+    <>
+      {!archived && <span class={`session-list-dot ${activeDotClass(item, showAttention)}`} aria-hidden="true" />}
       <span class="session-list-title">{item.title}</span>
-      <span class="session-list-meta">{!archived && item.status === "running" ? "running" : formatRelativeTime(item.updatedAt)}</span>
+      <span class={`session-list-meta${meta.tone ? ` session-list-meta-${meta.tone}` : ""}`}>{meta.text}</span>
     </>
   );
+
   return (
-    <li key={item.id} class={`session-list-item session-list-item-${status}`}>
+    <li key={item.id} class={`session-list-item session-list-item-${status}${attentionClass}${showScope ? " session-list-item-scoped" : ""}`}>
       {href ? (
         <a class="session-list-row" href={href(item)} title={title} aria-current={selectedId === item.id ? "page" : undefined}>{content}</a>
       ) : (
@@ -86,10 +127,11 @@ function renderRow(
   );
 }
 
-function SessionList({ items, emptyText, selectedId, href, open, archive }: SessionListProps) {
+function SessionList({ items, emptyText, selectedId, showScope = false, sortByAttention = false, showAttention = sortByAttention || showScope, href, open, archive }: SessionListProps) {
+  const ordered = sortByAttention ? sortInboxSessions(items) : items;
   const activeItems: SessionSummary[] = [];
   const archivedItems: SessionSummary[] = [];
-  for (const item of items) {
+  for (const item of ordered) {
     if (item.lifecycle === "archived") archivedItems.push(item);
     else activeItems.push(item);
   }
@@ -105,7 +147,7 @@ function SessionList({ items, emptyText, selectedId, href, open, archive }: Sess
       {emptyText && <p class="session-list-message" role="status">{emptyText}</p>}
       {activeItems.length > 0 && (
         <ul class="session-list" aria-label="Active sessions">
-          {activeItems.map((item) => renderRow(item, false, selectedId, href, open, archive))}
+          {activeItems.map((item) => renderRow(item, false, selectedId, showScope, showAttention, href, open, archive))}
         </ul>
       )}
       {archivedItems.length > 0 && (
@@ -122,7 +164,7 @@ function SessionList({ items, emptyText, selectedId, href, open, archive }: Sess
             <span class="session-archive-count">{archivedItems.length}</span>
           </summary>
           <ul class="session-list session-list-archived" aria-label="Archived sessions">
-            {archivedItems.map((item) => renderRow(item, true, selectedId, href, open, undefined))}
+            {archivedItems.map((item) => renderRow(item, true, selectedId, showScope, showAttention, href, open, undefined))}
           </ul>
         </details>
       )}

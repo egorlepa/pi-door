@@ -1,0 +1,443 @@
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const REPO_ROOT = resolve(import.meta.dir, "../..");
+import type { ScopesResponse, SessionSummary } from "../../shared/client";
+import type { ServerEvent } from "../../shared/protocol";
+import { loadScopesCatalog, resolveSessionScope } from "../scopes";
+import { startWeb } from "../server";
+import { startFirefox, waitFor } from "./firefox";
+
+const post = (url: URL, path: string, body: object = {}) => fetch(new URL(path, url), {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+async function setupAgentDir(config: string, baseUrl: URL, extraExtensions: string[] = []): Promise<void> {
+  await mkdir(join(config, "extensions"), { recursive: true });
+  await writeFile(join(config, "models.json"), JSON.stringify({
+    providers: {
+      fixture: {
+        baseUrl: baseUrl.href,
+        api: "openai-completions",
+        apiKey: "test",
+        models: [
+          { id: "fixture", name: "Fixture", reasoning: false },
+          { id: "fixture-think", name: "Fixture Think", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" } },
+          { id: "hidden-model", name: "Hidden" },
+        ],
+      },
+    },
+  }));
+  await writeFile(join(config, "settings.json"), JSON.stringify({
+    defaultProvider: "fixture",
+    defaultModel: "fixture",
+    defaultThinkingLevel: "off",
+    enableInstallTelemetry: false,
+    enabledModels: ["fixture/fixture", "fixture/fixture-think"],
+    packages: [],
+    extensions: [join(REPO_ROOT, "extensions", "session-lifecycle.ts"), ...extraExtensions],
+  }));
+}
+
+function scriptedModelServer(replyText = "Fixture reply.") {
+  let hold = false;
+  let releaseHold: (() => void) | undefined;
+  let num = 0;
+  const encoder = new TextEncoder();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (!new URL(request.url).pathname.endsWith("/chat/completions")) {
+        return new Response(null, { status: 404 });
+      }
+      await request.json();
+      const id = ++num;
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const chunk = (delta: object, finish_reason: string | null = null) =>
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+              id: `inbox-${id}`,
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "fixture",
+              choices: [{ index: 0, delta, finish_reason }],
+            })}\n\n`));
+          chunk({ role: "assistant" });
+          if (hold) {
+            chunk({ content: "Hold..." });
+            await new Promise<void>((resolve) => { releaseHold = resolve; });
+          }
+          chunk({ content: replyText });
+          chunk({}, "stop");
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      }), { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+  return {
+    server,
+    setHold(value: boolean) { hold = value; },
+    release() { releaseHold?.(); releaseHold = undefined; },
+  };
+}
+
+async function connect(url: URL, id: string) {
+  const response = await fetch(new URL(`api/sessions/${id}/events`, url));
+  expect(response.status).toBe(200);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  return {
+    async until(match: (message: ServerEvent) => boolean, timeoutMs = 15_000) {
+      const timeout = setTimeout(() => void reader.cancel(), timeoutMs);
+      try {
+        for (;;) {
+          const end = buffer.indexOf("\n\n");
+          if (end >= 0) {
+            const frame = buffer.slice(0, end);
+            buffer = buffer.slice(end + 2);
+            if (!frame.startsWith("data: ")) continue;
+            const message = JSON.parse(frame.slice(6)) as ServerEvent;
+            if (match(message)) return message;
+            continue;
+          }
+          const { done, value } = await reader.read();
+          if (done) throw new Error("SSE stream ended before expected event.");
+          buffer += decoder.decode(value, { stream: true });
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+    close: () => reader.cancel(),
+  };
+}
+
+test("loadScopesCatalog parses labels, ignores / by default, handles preset:false, and resolves longest prefix", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-scopes-"));
+  const config = join(temp, "agent");
+  const workRoot = join(temp, "work");
+  const nestedRepo = join(workRoot, "api-service");
+  const hiddenScope = join(temp, "internal");
+  const outsideRepo = join(temp, "standalone");
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+
+  try {
+    await mkdir(config, { recursive: true });
+    await mkdir(nestedRepo, { recursive: true });
+    await mkdir(hiddenScope, { recursive: true });
+    await mkdir(outsideRepo, { recursive: true });
+    process.env.PI_CODING_AGENT_DIR = config;
+
+    await writeFile(join(config, "scopes.json"), JSON.stringify({
+      scopes: [
+        { root: "/", mcpFiles: ["mcp.global.json"] },
+        { root: workRoot, label: "Work", skills: ["./skills"], mcpFiles: ["mcp.work.json"] },
+        { root: hiddenScope, label: "Internal", preset: false },
+      ],
+    }));
+
+    const catalog = loadScopesCatalog();
+    const realHome = await realpath(homedir());
+    const realWork = await realpath(workRoot);
+    const realNested = await realpath(nestedRepo);
+    const realHidden = await realpath(hiddenScope);
+    const realOutside = await realpath(outsideRepo);
+
+    expect(catalog.home).toBe(realHome);
+    expect(catalog.presets.map((p) => p.label)).toEqual(["General", "Work"]);
+    expect(catalog.presets.find((p) => p.label === "Work")).toMatchObject({
+      path: realWork,
+      hasSkills: true,
+      hasMcp: true,
+    });
+    expect(catalog.scopes.map((s) => s.label)).toEqual(["General", "Work", "Internal"]);
+
+    expect(resolveSessionScope(realHome, catalog)).toEqual({ scopeRoot: realHome, scopeLabel: "General" });
+    expect(resolveSessionScope(realNested, catalog)).toEqual({ scopeRoot: realWork, scopeLabel: "Work" });
+    expect(resolveSessionScope(realHidden, catalog)).toEqual({ scopeRoot: realHidden, scopeLabel: "Internal" });
+    expect(resolveSessionScope(realOutside, catalog)).toEqual({ scopeRoot: realOutside, scopeLabel: "standalone" });
+
+    // Malformed scopes.json falls back cleanly to General.
+    await writeFile(join(config, "scopes.json"), "{ invalid json");
+    const fallback = loadScopesCatalog();
+    expect(fallback.presets.map((p) => p.label)).toEqual(["General"]);
+  } finally {
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("POST /api/sessions supports initial prompt, default cwd, attention persistence across idle eviction, /seen, and dialog attention", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-inbox-api-"));
+  const config = join(temp, "agent");
+  const workDir = join(temp, "work");
+  const repoDir = join(workDir, "alpha");
+  const dialogExt = join(temp, "dialog-ext.ts");
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = scriptedModelServer("Spawned answer.");
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+
+  try {
+    await mkdir(repoDir, { recursive: true });
+    await writeFile(dialogExt, `export default function (pi) {
+      pi.registerCommand("ask", {
+        description: "Prompt confirm dialog",
+        async handler(_args, ctx) {
+          await ctx.ui.confirm("Approve deploy?", "Proceed?");
+        },
+      });
+    }`);
+    await setupAgentDir(config, model.server.url, [dialogExt]);
+    await writeFile(join(config, "scopes.json"), JSON.stringify({
+      scopes: [{ root: workDir, label: "Work" }],
+    }));
+    process.env.PI_CODING_AGENT_DIR = config;
+
+    app = await startWeb({
+      stateDir: join(temp, "state"),
+      port: 0,
+      idleTimeoutMs: 400,
+      scavengeIntervalMs: 80,
+    });
+
+    const scopesRes = await fetch(new URL("api/scopes", app.url));
+    expect(scopesRes.status).toBe(200);
+    const scopes = (await scopesRes.json()) as ScopesResponse;
+    expect(scopes.presets.map((p) => p.label)).toEqual(["General", "Work"]);
+
+    const modelsRes = await fetch(new URL("api/models", app.url));
+    expect(modelsRes.status).toBe(200);
+    const modelsText = await modelsRes.text();
+    expect(modelsText).not.toContain("apiKey");
+    const modelsPayload = JSON.parse(modelsText) as { models: Array<{ id: string; thinkingLevels: string[] }>; defaultModel?: { id: string } };
+    expect(modelsPayload.defaultModel?.id).toBe("fixture");
+    expect(modelsPayload.models.map((m) => m.id)).toEqual(["fixture", "fixture-think"]);
+    expect(modelsPayload.models[0]?.thinkingLevels).toEqual(["off"]);
+    expect(modelsPayload.models[1]?.thinkingLevels).toEqual(["off", "minimal", "low", "medium", "high", "xhigh"]);
+
+    // 1. Omitting cwd defaults to ~ (General), while invalid cwd still returns 400.
+    expect((await post(app.url, "api/sessions", { cwd: "relative/nope" })).status).toBe(400);
+    expect((await post(app.url, "api/sessions", { cwd: repoDir, prompt: 123 as unknown as string })).status).toBe(400);
+    const generalRes = await post(app.url, "api/sessions", { prompt: "Hello general" });
+    expect(generalRes.status).toBe(201);
+    const general = (await generalRes.json()) as SessionSummary;
+    expect(general.cwd).toBe(await realpath(homedir()));
+    expect(general.scopeLabel).toBe("General");
+
+    // 2. Spawn in repoDir with initial prompt -> becomes visible immediately, settles with attention:"done".
+    const spawnRes = await post(app.url, "api/sessions", { cwd: repoDir, prompt: "Run check" });
+    expect(spawnRes.status).toBe(201);
+    const spawned = (await spawnRes.json()) as SessionSummary;
+    expect(spawned.scopeLabel).toBe("Work");
+    expect(spawned.scopeRoot).toBe(await realpath(workDir));
+
+    await waitFor(async () => {
+      const cat = (await (await fetch(new URL("api/sessions", app!.url))).json()) as { sessions: SessionSummary[] };
+      const row = cat.sessions.find((s) => s.id === spawned.id);
+      return row?.attention === "done" ? row : undefined;
+    }, "spawned session settled with unread done attention");
+
+    // 3. Even after idle eviction (status -> "saved"), unread attention stays preserved!
+    const evictedRow = await waitFor(async () => {
+      const cat = (await (await fetch(new URL("api/sessions", app!.url))).json()) as { sessions: SessionSummary[] };
+      const row = cat.sessions.find((s) => s.id === spawned.id);
+      return row?.status === "saved" ? row : undefined;
+    }, "idle eviction to saved state");
+    expect(evictedRow.attention).toBe("done");
+    expect(evictedRow.scopeLabel).toBe("Work");
+
+    // 4. POST /seen clears remembered unread attention even while unloaded.
+    expect((await post(app.url, `api/sessions/${spawned.id}/seen`, {})).status).toBe(200);
+    const afterSeen = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
+    expect(afterSeen.sessions.find((s) => s.id === spawned.id)?.attention).toBeUndefined();
+
+    // 5. Dialog attention takes priority and does NOT clear on /seen until answered.
+    const stream = await connect(app.url, spawned.id);
+    await stream.until((msg) => msg.type === "init");
+    const askPromise = post(app.url, `api/sessions/${spawned.id}/action`, { type: "send", message: "/ask", clientId: "ask-1" });
+    const dlgEvent = await stream.until((msg) => msg.type === "ui_dialog");
+    expect(dlgEvent.type).toBe("ui_dialog");
+
+    const withDialog = await waitFor(async () => {
+      const cat = (await (await fetch(new URL("api/sessions", app!.url))).json()) as { sessions: SessionSummary[] };
+      const row = cat.sessions.find((s) => s.id === spawned.id);
+      return row?.attention === "dialog" ? row : undefined;
+    }, "dialog attention visible in catalog");
+    expect(withDialog.attention).toBe("dialog");
+
+    // /seen must not dismiss active dialog attention.
+    await post(app.url, `api/sessions/${spawned.id}/seen`, {});
+    const stillDialog = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
+    expect(stillDialog.sessions.find((s) => s.id === spawned.id)?.attention).toBe("dialog");
+
+    // Answering dialog clears dialog attention.
+    const dialogId = dlgEvent.type === "ui_dialog" ? dlgEvent.dialog.id : "";
+    await post(app.url, `api/sessions/${spawned.id}/action`, {
+      type: "respond_dialog",
+      id: dialogId,
+      response: { confirmed: true },
+    });
+    await waitFor(async () => {
+      const cat = (await (await fetch(new URL("api/sessions", app!.url))).json()) as { sessions: SessionSummary[] };
+      const row = cat.sessions.find((s) => s.id === spawned.id);
+      return row && row.attention !== "dialog" ? row : undefined;
+    }, "dialog attention cleared after response");
+    expect((await askPromise).status).toBe(200);
+    await stream.close();
+  } finally {
+    await app?.close();
+    model.server.stop(true);
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("unified web inbox renders cross-scope sessions, spawns via draft composer with model/thinking, clears unread on open, and switches draft on mobile", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-inbox-browser-"));
+  const config = join(temp, "agent");
+  const workDir = join(temp, "work");
+  const repoA = join(workDir, "service-a");
+  const personalDir = join(temp, "personal");
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = scriptedModelServer("Inbox E2E reply.");
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let browser: Awaited<ReturnType<typeof startFirefox>> | undefined;
+
+  try {
+    await mkdir(join(repoA, ".git"), { recursive: true });
+    await mkdir(personalDir, { recursive: true });
+    await setupAgentDir(config, model.server.url);
+    await writeFile(join(config, "scopes.json"), JSON.stringify({
+      scopes: [
+        { root: workDir, label: "Work" },
+        { root: personalDir, label: "Personal" },
+      ],
+    }));
+    process.env.PI_CODING_AGENT_DIR = config;
+
+    app = await startWeb({ stateDir: join(temp, "state"), port: 0 });
+    browser = await startFirefox(temp);
+
+    // Seed two active sessions in different scopes.
+    const sessWork = (await (await post(app.url, "api/sessions", { cwd: repoA, prompt: "Work task" })).json()) as SessionSummary;
+    const sessPersonal = (await (await post(app.url, "api/sessions", { cwd: personalDir, prompt: "Personal task" })).json()) as SessionSummary;
+
+    await waitFor(async () => {
+      const cat = (await (await fetch(new URL("api/sessions", app!.url))).json()) as { sessions: SessionSummary[] };
+      const a = cat.sessions.find((s) => s.id === sessWork.id);
+      const b = cat.sessions.find((s) => s.id === sessPersonal.id);
+      return a?.attention === "done" && b?.attention === "done" ? true : undefined;
+    }, "both seeded sessions finished");
+
+    const tab = await browser.tab({ width: 1200, height: 800 });
+    await tab.navigate(app.url);
+
+    // Both sessions appear in unified inbox with scope labels and attention badge = 2.
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.querySelectorAll("#project-sessions a").length === 2 && document.getElementById("inbox-attention-badge").textContent === "2"`).then((ok) => ok || undefined),
+      "two cross-scope sessions and attention badge 2",
+    );
+    const scopesShown = JSON.parse(await tab.evaluate<string>(`JSON.stringify([...document.querySelectorAll(".session-list-scope")].map((el) => el.textContent))`)) as string[];
+    expect(scopesShown.sort()).toEqual(["Personal", "Work / service-a"]);
+
+    // Clicking an unread session opens it, shows its scope pill, and clears its unread attention via /seen.
+    await tab.evaluate(`document.querySelector('a[href="/sessions/${sessPersonal.id}"]').click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessPersonal.id}" && document.getElementById("inbox-attention-badge").textContent === "1"`).then((ok) => ok || undefined),
+      "opening unread session clears its attention via /seen",
+    );
+    expect(await tab.evaluate<string>(`document.getElementById("session-scope").textContent`)).toBe("Personal");
+
+    // Clicking + from a session navigates to / draft composer, selects Work preset, and spawns a live session with prompt!
+    await tab.evaluate(`document.getElementById("new-session").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/" && [...document.querySelectorAll(".draft-preset-chip")].some((el) => el.textContent === "Work")`).then((ok) => ok || undefined),
+      "returned to draft composer with presets",
+    );
+    // Open interactive FS tree picker via Other folder..., verify shortcuts, git badge, and inline expand.
+    await tab.evaluate(`document.querySelector(".draft-preset-other").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.getElementById("folder-picker").open && [...document.querySelectorAll("#folder-scopes-list .shortcut-btn")].some((el) => el.textContent === "Work")`).then((ok) => ok || undefined),
+      "folder tree picker opened with Work shortcut",
+    );
+    await tab.evaluate(`[...document.querySelectorAll("#folder-scopes-list .shortcut-btn")].find((el) => el.textContent === "Work").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.querySelector("#folder-directories .tree-row .tree-name")?.textContent === "service-a" && document.querySelector("#folder-directories .tree-badge-git")?.textContent === "git"`).then((ok) => ok || undefined),
+      "tree shows service-a with git badge under Work",
+    );
+    await tab.evaluate(`document.getElementById("cancel-folder-picker").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`!document.getElementById("folder-picker").open`).then((ok) => ok || undefined),
+      "folder tree picker closed",
+    );
+
+    await tab.evaluate(`[...document.querySelectorAll(".draft-preset-chip")].find((el) => el.textContent === "Work").click()`);
+    // Pick a different model & thinking level right from the full draft composer!
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.querySelector("#draft-composer .pill-main")?.textContent === "Fixture"`).then((ok) => ok || undefined),
+      "draft composer model pill loaded",
+    );
+    await tab.evaluate(`document.querySelector("#draft-composer .pill-btn").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`[...document.querySelectorAll("#draft-composer .popover-item")].some((el) => el.textContent.includes("Fixture Think"))`).then((ok) => ok || undefined),
+      "model popover opened",
+    );
+    await tab.evaluate(`[...document.querySelectorAll("#draft-composer .popover-item")].find((el) => el.textContent.includes("Fixture Think")).click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`[...document.querySelectorAll("#draft-composer .thinking-steps button")].some((el) => el.textContent === "high")`).then((ok) => ok || undefined),
+      "thinking steps updated for reasoning model",
+    );
+    await tab.evaluate(`[...document.querySelectorAll("#draft-composer .thinking-steps button")].find((el) => el.textContent === "high").click()`);
+    await tab.evaluate(`(() => { const el = document.querySelector("#draft-composer textarea.prompt-input"); el.value = "Draft spawned prompt"; el.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.querySelector('#draft-composer button[aria-label="Send"]')?.disabled === false`).then((ok) => ok || undefined),
+      "draft send enabled",
+    );
+    await tab.evaluate(`document.querySelector('#draft-composer button[aria-label="Send"]').click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname.startsWith("/sessions/") && document.body.textContent.includes("Inbox E2E reply.")`).then((ok) => ok || undefined),
+      "draft composer spawned session and streamed reply",
+    );
+    expect(await tab.evaluate<string>(`document.getElementById("session-scope").textContent`)).toBe("Work");
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.querySelector("#conversation .pill-main")?.textContent === "Fixture Think" && document.querySelector("#conversation .pill-sub")?.textContent === "high"`).then((ok) => ok || undefined),
+      "spawned session inherited chosen model and thinking level",
+    );
+    await tab.close();
+
+    // Mobile viewport: / shows Inbox list, + toggles Draft Composer, Back returns to Inbox.
+    const mobileTab = await browser.tab({ width: 390, height: 844 });
+    await mobileTab.navigate(app.url);
+    await waitFor(
+      () => mobileTab.evaluate<boolean>(`getComputedStyle(document.getElementById("project-panel")).display !== "none" && getComputedStyle(document.getElementById("draft-stage")).display === "none"`).then((ok) => ok || undefined),
+      "mobile home shows inbox list",
+    );
+    await mobileTab.evaluate(`document.getElementById("new-session").click()`);
+    await waitFor(
+      () => mobileTab.evaluate<boolean>(`getComputedStyle(document.getElementById("draft-stage")).display === "flex" && getComputedStyle(document.getElementById("project-panel")).display === "none"`).then((ok) => ok || undefined),
+      "mobile + opens draft stage",
+    );
+    await mobileTab.evaluate(`document.getElementById("back-to-inbox").click()`);
+    await waitFor(
+      () => mobileTab.evaluate<boolean>(`getComputedStyle(document.getElementById("project-panel")).display !== "none" && getComputedStyle(document.getElementById("draft-stage")).display === "none"`).then((ok) => ok || undefined),
+      "mobile back returns to inbox",
+    );
+    await mobileTab.close();
+  } finally {
+    await browser?.close();
+    await app?.close();
+    model.server.stop(true);
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 45_000);

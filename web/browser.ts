@@ -1,6 +1,6 @@
 import { mountChat } from "../ui/index";
 import type { HostToWebviewMessage, ServerEvent, SessionAction, SessionLifecycle, WebviewToHostMessage } from "../shared/protocol";
-import { isSessionId, webApi } from "../shared/client";
+import { isSessionId, sessionScopeDisplay, webApi } from "../shared/client";
 import { mountProjects } from "./projects";
 import { browserDialogs } from "./dialogs";
 import { initPushNotifications } from "./push-client";
@@ -45,10 +45,13 @@ function openChat(id: string): void {
   const connection = element("connection");
   const reconnectButton = element<HTMLButtonElement>("reconnect-session");
   const title = element("session-title");
+  const scopeEl = document.getElementById("session-scope");
   let events: ResilientEventSource | undefined;
   let lastLifecycle: SessionLifecycle | undefined;
-  let sessionCwd: string | undefined;
   let closing = false;
+  let unseenInTab = false;
+  let seenInFlight = false;
+  let seenQueued = false;
   const listeners = new Set<(message: HostToWebviewMessage) => void>();
   const respond = (message: HostToWebviewMessage) => {
     for (const listener of listeners) listener(message);
@@ -56,20 +59,44 @@ function openChat(id: string): void {
   element("conversation").hidden = false;
   connection.textContent = "Connecting…";
 
+  const markSeen = () => {
+    if (closing || lastLifecycle === "archived") return;
+    if (document.visibilityState !== "visible") {
+      unseenInTab = true;
+      return;
+    }
+    unseenInTab = false;
+    if (seenInFlight) {
+      seenQueued = true;
+      return;
+    }
+    seenInFlight = true;
+    void webApi(`${base}/seen`, {})
+      .catch(() => { unseenInTab = true; })
+      .finally(() => {
+        seenInFlight = false;
+        if (seenQueued && !closing && lastLifecycle !== "archived" && document.visibilityState === "visible") {
+          seenQueued = false;
+          markSeen();
+        }
+      });
+  };
+
+  const onVisible = () => {
+    if (unseenInTab && document.visibilityState === "visible") markSeen();
+  };
+  document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("focus", onVisible);
+
   const dialogs = browserDialogs((dialogId, response) => void sendAction({ type: "respond_dialog", id: dialogId, response }));
   const closeSession = () => {
     if (closing) return;
     closing = true;
+    document.removeEventListener("visibilitychange", onVisible);
+    window.removeEventListener("focus", onVisible);
     dialogs.reset();
     events?.close();
-    const back = document.getElementById("back-to-sessions") as HTMLAnchorElement | null;
-    const href = back?.getAttribute("href");
-    if (href && href !== "/") {
-      location.replace(href);
-      return;
-    }
-    const folder = new URLSearchParams(location.search).get("folder")?.trim() || sessionCwd;
-    location.replace(folder ? `/?${new URLSearchParams({ folder })}` : "/");
+    location.replace("/");
   };
   const connect = () => {
     if (events) return;
@@ -85,13 +112,22 @@ function openChat(id: string): void {
       onMessage(event) {
         const message = JSON.parse(event.data) as ServerEvent;
         if (message.type === "session_meta") {
-          sessionCwd = message.session.cwd;
           title.textContent = message.session.title;
           title.title = message.session.cwd;
+          if (scopeEl) {
+            scopeEl.textContent = sessionScopeDisplay(message.session);
+            scopeEl.title = message.session.cwd;
+            scopeEl.hidden = false;
+          }
           document.title = `${message.session.title} - Pi Door`;
           return;
         }
-        if (message.type === "session_notification") return;
+        if (message.type === "session_notification") {
+          if (message.notification.kind === "done" || message.notification.kind === "error") {
+            markSeen();
+          }
+          return;
+        }
         if (message.type === "ui_dialog") { dialogs.open(message.dialog); return; }
         if (message.type === "ui_dialog_closed") { dialogs.close(message.id); return; }
         if (message.type === "ui_notice") {
@@ -108,6 +144,7 @@ function openChat(id: string): void {
           }
           lastLifecycle = nextLifecycle;
           connection.textContent = nextLifecycle === "archived" ? "Archived" : "";
+          if (nextLifecycle !== "archived") markSeen();
         } else if (message.type === "session_lifecycle") {
           dialogs.reset();
           lastLifecycle = message.lifecycle;
@@ -116,6 +153,7 @@ function openChat(id: string): void {
             return;
           }
           connection.textContent = "";
+          markSeen();
         } else if (message.type === "process_exit") {
           dialogs.reset();
           connection.textContent = "Pi stopped";

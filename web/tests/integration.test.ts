@@ -160,31 +160,33 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
       if (lanUrl) expect(await browser.evaluate<boolean>("window.isSecureContext")).toBe(false);
       const typePath = (path: string) => browser.evaluate(`(() => { const input = document.getElementById("folder-path"); input.value = ${JSON.stringify(path)}; input.dispatchEvent(new Event("input")); })()`);
       const submitFolder = () => browser.evaluate('document.querySelector("#folder-picker form").requestSubmit()');
-      await browser.evaluate('document.getElementById("choose-project").click()');
+      // Unified inbox shows existing sessions across folders right on /.
+      await waitFor(async () => await browser.evaluate<boolean>('document.querySelectorAll("#project-sessions a").length === 2') || undefined, "two sessions in the unified inbox");
+      await browser.evaluate('document.getElementById("new-session").click()');
+      await waitFor(async () => await browser.evaluate<boolean>('document.getElementById("workspace").classList.contains("workspace-draft")') || undefined, "draft composer opened");
+      await browser.evaluate('document.getElementById("choose-scope").click()');
+      await waitFor(async () => await browser.evaluate<boolean>('Boolean(document.querySelector(".scope-menu-browse"))') || undefined, "scope popover opened");
+      await browser.evaluate('document.querySelector(".scope-menu-browse").click()');
       await typePath(join(temp, "work"));
-      await waitFor(async () => await browser.evaluate<boolean>('document.querySelector("#folder-directories button")?.textContent === "workspace with spaces"') || undefined, "host path completion");
-      await browser.evaluate('document.querySelector("#folder-directories button").click()');
-      await waitFor(async () => await browser.evaluate<boolean>('document.querySelector("#folder-directories button")?.textContent === "nested"') || undefined, "navigated to a subfolder list");
-      await typePath(otherProject);
-      await submitFolder();
-      await waitFor(async () => await browser.evaluate<boolean>('document.querySelector(".session-list-message")?.textContent === "No sessions in this project"') || undefined, "filtered empty project");
-      await browser.evaluate('document.getElementById("choose-project").click()');
+      await waitFor(async () => await browser.evaluate<boolean>('document.querySelector("#folder-directories .tree-row .tree-name")?.textContent === "workspace with spaces"') || undefined, "host path completion");
+      await browser.evaluate('document.querySelector("#folder-directories .tree-row").click()');
+      await waitFor(async () => await browser.evaluate<boolean>('[...document.querySelectorAll("#folder-directories .tree-row .tree-name")].some((el) => el.textContent === "nested")') || undefined, "expanded subfolder inline in tree");
       await typePath(alias);
       await submitFolder();
-      await waitFor(async () => await browser.evaluate<boolean>('document.querySelectorAll("#project-sessions a").length === 2') || undefined, "two sessions in the chosen project");
-      await browser.evaluate('document.getElementById("new-session").click()');
-      await waitFor(async () => await browser.evaluate<boolean>('Boolean(document.querySelector("textarea"))') || undefined, "the existing Preact composer");
-      expect(await browser.evaluate<string>('document.querySelector("textarea.prompt-input").placeholder')).toBe("Message pi…");
+      await waitFor(async () => await browser.evaluate<boolean>(`document.getElementById("choose-scope").title === ${JSON.stringify(workspace)}`) || undefined, "canonical scope chosen");
+      await browser.evaluate('document.getElementById("draft-open-empty").click()');
+      await waitFor(async () => await browser.evaluate<boolean>('location.pathname.startsWith("/sessions/") && Boolean(document.querySelector("#conversation textarea.prompt-input")) && Boolean(document.getElementById("session-title").title)') || undefined, "the existing Preact composer");
+      expect(await browser.evaluate<string>('document.querySelector("#conversation textarea.prompt-input").placeholder')).toBe("Message pi…");
       expect(await browser.evaluate<string>('getComputedStyle(document.getElementById("project-panel")).display')).toBe("none");
-      expect(await browser.evaluate<string>('new URL(document.getElementById("back-to-sessions").href).searchParams.get("folder")')).toBe(workspace);
-      await browser.evaluate('document.querySelector("textarea.prompt-input").focus()');
-      await waitFor(async () => await browser.evaluate<boolean>(`getComputedStyle(document.querySelector(".composer-card")).borderTopColor === "rgb(0, 127, 212)"`) || undefined, "composer focus border");
-      expect(await browser.evaluate<string>('getComputedStyle(document.querySelector("textarea.prompt-input")).outlineStyle')).toBe("none");
+      expect(await browser.evaluate<string>('new URL(document.getElementById("back-to-sessions").href).pathname')).toBe("/");
+      await browser.evaluate('document.querySelector("#conversation textarea.prompt-input").focus()');
+      await waitFor(async () => await browser.evaluate<boolean>(`getComputedStyle(document.querySelector("#conversation .composer-card")).borderTopColor === "rgb(0, 127, 212)"`) || undefined, "composer focus border");
+      expect(await browser.evaluate<string>('getComputedStyle(document.querySelector("#conversation textarea.prompt-input")).outlineStyle')).toBe("none");
     }
     const created = browser
       ? {
         id: await browser.evaluate<string>('location.pathname.split("/")[2]'),
-        cwd: new URL(await browser.evaluate<string>('document.getElementById("back-to-sessions").href')).searchParams.get("folder")!,
+        cwd: await browser.evaluate<string>('document.getElementById("session-title").title'),
       }
       : await (await post(url, "api/sessions", { cwd: alias })).json();
     const { id, cwd } = created;
@@ -201,9 +203,9 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
     const action = `api/sessions/${id}/action`;
     const firstPrompt = { type: "send", message: "First fixture prompt", clientId: "first" };
     if (browser) {
-      await browser.evaluate(`(() => { const editor = document.querySelector("textarea"); editor.focus(); editor.value = ${JSON.stringify(firstPrompt.message)}; editor.dispatchEvent(new Event("input", { bubbles: true })); })()`);
-      await waitFor(async () => await browser.evaluate<boolean>(`document.querySelector('button[aria-label="Send"]')?.disabled === false`) || undefined, "enabled send button");
-      await browser.evaluate(`document.querySelector('button[aria-label="Send"]').click()`);
+      await browser.evaluate(`(() => { const editor = document.querySelector("#conversation textarea"); editor.focus(); editor.value = ${JSON.stringify(firstPrompt.message)}; editor.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await waitFor(async () => await browser.evaluate<boolean>(`document.querySelector('#conversation button[aria-label="Send"]')?.disabled === false`) || undefined, "enabled send button");
+      await browser.evaluate(`document.querySelector('#conversation button[aria-label="Send"]').click()`);
     } else {
       expect(await (await post(url, action, firstPrompt)).json()).toMatchObject({ message: { ok: true } });
     }
