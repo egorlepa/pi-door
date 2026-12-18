@@ -20,7 +20,7 @@ function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMess
 
   const pinToBottom = () => {
     const list = listRef.current;
-    if (!list) return;
+    if (!list || !list.clientHeight) return;
     list.scrollTop = list.scrollHeight;
     lastScroll.current = { top: list.scrollTop, height: list.scrollHeight, viewportHeight: list.clientHeight };
   };
@@ -42,6 +42,7 @@ function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMess
     if (!list) return;
     const previous = lastScroll.current;
     const { scrollHeight, scrollTop, clientHeight } = list;
+    if (clientHeight === 0) return;
     const distFromBottom = scrollHeight - scrollTop - clientHeight;
     const layoutChanged = scrollHeight !== previous.height || clientHeight !== previous.viewportHeight;
     if (distFromBottom <= 2) {
@@ -59,6 +60,7 @@ function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMess
     if (!list || !inner) return;
     if (stickToBottom.current) pinToBottom();
     const observer = new ResizeObserver(() => {
+      if (!list.clientHeight) return;
       if (stickToBottom.current) pinToBottom();
       else handleScroll();
     });

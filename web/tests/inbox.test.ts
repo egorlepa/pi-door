@@ -402,21 +402,32 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
     expect(await tab.evaluate<string>(`document.getElementById("session-scope").textContent`)).toBe("Personal");
     expect(await tab.evaluate<string>(`window.__spaSentinel`)).toBe("spa-alive");
 
-    // Switching directly to another session updates URL, header, and transcript in-place without reloading.
+    // Record active DOM view and type an unsent draft in sessPersonal before switching away.
+    await tab.evaluate(`(() => {
+      window.__personalViewNode = document.querySelector("#app .chat-view");
+      const el = document.querySelector("#app textarea.prompt-input");
+      el.value = "unsent draft in personal";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+
+    // Switching directly to another session updates URL, header, and transcript in-place without reloading, keeping sessPersonal warm in #chat-cache.
     await tab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessWork.id}"]').click()`);
     await waitFor(
-      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessWork.id}" && document.getElementById("session-scope").textContent === "Work / service-a" && document.body.textContent.includes("Work task") && document.getElementById("inbox-attention-badge").hidden === true`).then((ok) => ok || undefined),
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessWork.id}" && document.getElementById("session-scope").textContent === "Work / service-a" && document.getElementById("app").textContent.includes("Work task") && document.getElementById("inbox-attention-badge").hidden === true`).then((ok) => ok || undefined),
       "switched directly to second session via SPA",
     );
     expect(await tab.evaluate<string>(`window.__spaSentinel`)).toBe("spa-alive");
+    expect(await tab.evaluate<number>(`document.querySelectorAll("#app .chat-view").length`)).toBe(1);
+    expect(await tab.evaluate<boolean>(`document.querySelector('#chat-cache .chat-view[data-session-id="${sessPersonal.id}"]') === window.__personalViewNode`)).toBe(true);
 
-    // Browser Back and Forward navigate between sessions in-place without reloading.
+    // Browser Back restores the exact cached DOM node and unsent draft of sessPersonal without remounting.
     await tab.evaluate(`history.back()`);
     await waitFor(
-      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessPersonal.id}" && document.getElementById("session-scope").textContent === "Personal" && document.body.textContent.includes("Personal task")`).then((ok) => ok || undefined),
-      "browser back returned to first session via SPA",
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessPersonal.id}" && document.getElementById("session-scope").textContent === "Personal" && document.querySelector("#app .chat-view") === window.__personalViewNode`).then((ok) => ok || undefined),
+      "browser back restored cached first session via SPA",
     );
     expect(await tab.evaluate<string>(`window.__spaSentinel`)).toBe("spa-alive");
+    expect(await tab.evaluate<string>(`document.querySelector("#app textarea.prompt-input").value`)).toBe("unsent draft in personal");
 
     await tab.evaluate(`history.forward()`);
     await waitFor(
@@ -533,6 +544,69 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
       "mobile back returns to inbox",
     );
     await mobileTab.close();
+  } finally {
+    await browser?.close();
+    await app?.close();
+    model.server.stop(true);
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test("warm cached session views evict automatically when server idles them to saved", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-warm-cache-"));
+  const config = join(temp, "agent");
+  const project = join(temp, "project");
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = scriptedModelServer("Warm cache reply.");
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let browser: Awaited<ReturnType<typeof startFirefox>> | undefined;
+  try {
+    await mkdir(project, { recursive: true });
+    await setupAgentDir(config, model.server.url);
+    process.env.PI_CODING_AGENT_DIR = config;
+
+    app = await startWeb({
+      stateDir: join(temp, "state"),
+      port: 0,
+      idleTimeoutMs: 400,
+      scavengeIntervalMs: 50,
+    });
+    browser = await startFirefox(temp);
+
+    const sessA = (await (await post(app.url, "api/sessions", { cwd: project, prompt: "Prompt A" })).json()) as SessionSummary;
+    const sessB = (await (await post(app.url, "api/sessions", { cwd: project, prompt: "Prompt B" })).json()) as SessionSummary;
+    await waitFor(async () => {
+      const cat = (await (await fetch(new URL("api/sessions", app!.url))).json()) as { sessions: SessionSummary[] };
+      const a = cat.sessions.find((s) => s.id === sessA.id);
+      const b = cat.sessions.find((s) => s.id === sessB.id);
+      return a?.attention === "done" && b?.attention === "done" ? true : undefined;
+    }, "both sessions finished");
+
+    const tab = await browser.tab({ width: 1200, height: 800 });
+    await tab.navigate(new URL(`/sessions/${sessA.id}`, app.url));
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.getElementById("app").textContent.includes("Prompt A")`).then((ok) => ok || undefined),
+      "session A loaded",
+    );
+
+    // Switch to session B: session A stays warm in #chat-cache and closes its SSE so server idle eviction can proceed.
+    await tab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessB.id}"]').click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessB.id}" && document.getElementById("app").textContent.includes("Prompt B") && document.querySelector('#chat-cache .chat-view[data-session-id="${sessA.id}"]') !== null`).then((ok) => ok || undefined),
+      "session B active and session A cached",
+    );
+
+    // Once server idle-evicts session A (status -> saved), client automatically disposes A from #chat-cache.
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.querySelector('#chat-cache .chat-view[data-session-id="${sessA.id}"]') === null`).then((ok) => ok || undefined),
+      "session A evicted from #chat-cache after server idle timeout",
+    );
+
+    // Session B (still active with live SSE) remains mounted in #app.
+    expect(await tab.evaluate<boolean>(`document.querySelector('#app .chat-view[data-session-id="${sessB.id}"]') !== null`)).toBe(true);
+    await tab.close();
   } finally {
     await browser?.close();
     await app?.close();

@@ -129,6 +129,7 @@ export function mountProjects(
   initialRoute: AppRoute,
   bootstrap: WebBootstrapData | undefined,
   navigate: NavigateFn,
+  onSessionsUpdated?: (sessions: readonly SessionSummary[]) => void,
 ): ProjectsController {
   const shell = document.querySelector<HTMLElement>("#workspace")!;
   const title = document.querySelector<HTMLElement>("#session-title")!;
@@ -728,6 +729,7 @@ export function mountProjects(
       sessions = response.sessions;
       error = undefined;
       loaded = true;
+      onSessionsUpdated?.(sessions);
     } catch (cause) {
       if (request !== requestId) return;
       error = cause instanceof Error ? cause.message : String(cause);

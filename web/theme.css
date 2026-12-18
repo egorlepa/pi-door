@@ -710,10 +710,30 @@ a { color: var(--pi-link-fg); }
 .folder-button-secondary:hover { background: var(--pi-list-hover-bg); }
 
 #conversation #app {
+  position: relative;
   flex: 1;
   min-height: 0;
   --pi-input-bg: #3a3a3a;
   --pi-input-border: #626262;
+}
+.chat-view {
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+}
+.chat-cache {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  visibility: hidden;
+  content-visibility: hidden;
+  overflow: hidden;
+  z-index: -1;
+}
+@supports not (content-visibility: hidden) {
+  .chat-cache {
+    display: none;
+  }
 }
 #conversation .shell { height: 100%; }
 #conversation :is(.composer-top, .composer-bottom, .composer-toolbar) {
