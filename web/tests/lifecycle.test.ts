@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import type { SessionSummary } from "../../shared/client";
 import type { ServerEvent } from "../../shared/protocol";
 import { startWeb } from "../server";
+import { startFirefox, waitFor } from "./firefox";
 import { getSessionDirForCwd } from "../sessions";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
@@ -489,3 +490,83 @@ test("empty sessions stay hidden from catalog until first message and evict quic
     await rm(temp, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("browser closes active session on composer archive and model self-archive, while archived sessions stay open read-only", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-life-browser-"));
+  const config = join(temp, "agent");
+  const project = join(temp, "project");
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = scriptedModelServer([
+    { text: "Ready to archive" },
+    { toolCall: { id: "tc-load-ui", name: "tool_search", args: { names: ["session_archive"] } } },
+    { toolCall: { id: "tc-arch-ui", name: "session_archive", args: { reason: "Clean handoff" } } },
+    { text: "Everything landed." },
+  ]);
+  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let browser: Awaited<ReturnType<typeof startFirefox>> | undefined;
+  try {
+    await mkdir(project, { recursive: true });
+    await setupAgentDir(config, model.server.url, true);
+    process.env.PI_CODING_AGENT_DIR = config;
+
+    app = await startWeb({ stateDir: join(temp, "state"), port: 0 });
+    browser = await startFirefox(temp);
+    const tab = await browser.tab({ width: 1200, height: 800 });
+
+    // 1. Composer archive button closes the active session view and returns to the project list.
+    const sessionA = (await (await post(app.url, "api/sessions", { cwd: project })).json()) as SessionSummary;
+    await tab.navigate(new URL(`/sessions/${sessionA.id}?folder=${encodeURIComponent(project)}`, app.url));
+    await waitFor(
+      () => tab.evaluate<boolean>(`Boolean(document.querySelector(".archive-btn") && !document.querySelector(".archive-btn").disabled)`).then((ok) => ok || undefined),
+      "composer archive button ready",
+    );
+    await tab.evaluate(`document.querySelector(".archive-btn").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/" && document.getElementById("conversation").hidden === true`).then((ok) => ok || undefined),
+      "redirect to project view after composer archive",
+    );
+
+    // 2. Model self-archive (/die -> session_archive) closes the open session view automatically.
+    const sessionB = (await (await post(app.url, "api/sessions", { cwd: project })).json()) as SessionSummary;
+    await tab.navigate(new URL(`/sessions/${sessionB.id}?folder=${encodeURIComponent(project)}`, app.url));
+    await waitFor(
+      () => tab.evaluate<boolean>(`Boolean(document.querySelector(".archive-btn") && !document.querySelector(".archive-btn").disabled)`).then((ok) => ok || undefined),
+      "second session ready",
+    );
+    expect((await post(app.url, `api/sessions/${sessionB.id}/action`, {
+      type: "send",
+      message: "Hello",
+      clientId: "ui-hello-1",
+    })).status).toBe(200);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.body.textContent.includes("Ready to archive")`).then((ok) => ok || undefined),
+      "first reply rendered",
+    );
+    expect((await post(app.url, `api/sessions/${sessionB.id}/action`, {
+      type: "send",
+      message: "Close out now",
+      clientId: "ui-die-1",
+    })).status).toBe(200);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/" && document.getElementById("conversation").hidden === true`).then((ok) => ok || undefined),
+      "redirect to project view after model self-archive",
+    );
+
+    // 3. Opening an already-archived session from the archive stays open read-only.
+    await tab.navigate(new URL(`/sessions/${sessionB.id}?folder=${encodeURIComponent(project)}`, app.url));
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessionB.id}" && Boolean(document.querySelector(".archived-card"))`).then((ok) => ok || undefined),
+      "archived session read-only banner",
+    );
+    await Bun.sleep(200);
+    expect(await tab.evaluate<string>(`location.pathname`)).toBe(`/sessions/${sessionB.id}`);
+    await tab.close();
+  } finally {
+    await browser?.close();
+    await app?.close();
+    model.server.stop(true);
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 45_000);

@@ -132,7 +132,7 @@ export class WebSession {
 
   get stopped(): boolean { return Boolean(this.exit); }
 
-  get currentLifecycle(): SessionLifecycle { return this.lifecycle; }
+  get currentLifecycle(): SessionLifecycle { return this.pendingArchive ? "archived" : this.lifecycle; }
 
   get hasActiveWork(): boolean {
     if (this.stopped) return false;
@@ -691,7 +691,6 @@ export class WebSession {
                 const reason = typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason.trim() : undefined;
                 const by = parsed.by === "user" ? "user" : "agent";
                 this.pendingArchive = { by, reason };
-                this.lifecycle = "archived";
                 this.archiveReason = reason;
               } else if (parsed.state === "active") {
                 this.pendingArchive = undefined;

@@ -146,6 +146,10 @@ export function mountProjects(sessionId?: string) {
     actionStatus.textContent = "";
     try {
       await webApi(`/api/sessions/${encodeURIComponent(item.id)}/archive`, {});
+      if (item.id === sessionId) {
+        location.replace(projectLink(project));
+        return;
+      }
       void refresh();
     } catch (cause) {
       if (cause instanceof WebApiError && cause.status === 409 && cause.data?.activeWork === true) {
@@ -153,6 +157,10 @@ export function mountProjects(sessionId?: string) {
         if (!confirmed) return;
         try {
           await webApi(`/api/sessions/${encodeURIComponent(item.id)}/archive`, { force: true });
+          if (item.id === sessionId) {
+            location.replace(projectLink(project));
+            return;
+          }
           void refresh();
         } catch (forceCause) {
           actionStatus.textContent = forceCause instanceof Error ? forceCause.message : String(forceCause);

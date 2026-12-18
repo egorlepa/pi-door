@@ -30,6 +30,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const endpoint = new URL(`api/sessions/${encodeURIComponent(session.id)}/archive`, getServiceUrl());
     try {
       await webApi(endpoint, {}, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+      tabs.close(session.id);
       void refresh();
     } catch (error) {
       if (error instanceof WebApiError && error.status === 409 && error.data?.activeWork === true) {
@@ -41,6 +42,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (answer !== "Archive & stop") return;
         try {
           await webApi(endpoint, { force: true }, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+          tabs.close(session.id);
           void refresh();
         } catch (forceError) {
           void vscode.window.showErrorMessage(`Pi Door: ${forceError instanceof Error ? forceError.message : String(forceError)}`);

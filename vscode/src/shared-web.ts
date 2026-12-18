@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isSessionId, readWebEvents, webApi, type SessionSummary } from "../../shared/client";
 import { getWebviewHtml, openSessionFileLink } from "./panel";
 import { sendDesktopNotification } from "./notifications";
-import type { DialogResponse, SessionDialog, SessionNotification, HostToWebviewMessage, WebviewToHostMessage } from "../../shared/protocol";
+import type { DialogResponse, SessionDialog, SessionLifecycle, SessionNotification, HostToWebviewMessage, WebviewToHostMessage } from "../../shared/protocol";
 import { isRejectedBinaryType, MAX_IMAGE_BYTES, MAX_TEXT_FILE_BYTES } from "../../ui/attachments";
 
 const VIEW_TYPE = "piDoor.session";
@@ -329,6 +329,11 @@ export class SessionTabs implements vscode.Disposable {
 
   open(session: SessionSummary): void { this.attach(getServiceUrl(), session); }
 
+  close(sessionId: string): void {
+    const key = `${getServiceUrl().origin}/${sessionId}`;
+    this.panels.get(key)?.dispose();
+  }
+
   private create(url: URL, cwd: string, signal?: AbortSignal): Promise<SessionSummary> {
     const timeout = AbortSignal.timeout(90_000);
     return webApi<SessionSummary>(new URL("api/sessions", url), { cwd }, signal ? AbortSignal.any([signal, timeout]) : timeout);
@@ -458,6 +463,12 @@ export class SessionTabs implements vscode.Disposable {
     const controller = new AbortController();
     const { signal } = controller;
     const base = new URL(`api/sessions/${session.id}/`, url);
+    let closed = false;
+    const closePanel = () => {
+      if (closed) return;
+      closed = true;
+      panel.dispose();
+    };
     const post = (message: VsCodeHostMessage) => {
       if (!signal.aborted) return panel.webview.postMessage(message);
     };
@@ -486,6 +497,7 @@ export class SessionTabs implements vscode.Disposable {
     };
 
     let streaming = false;
+    let lastLifecycle: SessionLifecycle | undefined;
     const connect = async (): Promise<void> => {
       let initialized = false;
       let reported = false;
@@ -519,7 +531,23 @@ export class SessionTabs implements vscode.Disposable {
               else void vscode.window.showInformationMessage(message.message);
               continue;
             }
-            if (message.type === "init" || message.type === "session_lifecycle") resetDialogs();
+            if (message.type === "init") {
+              resetDialogs();
+              const nextLifecycle: SessionLifecycle = message.lifecycle ?? "active";
+              if (lastLifecycle === "active" && nextLifecycle === "archived") {
+                closePanel();
+                return;
+              }
+              lastLifecycle = nextLifecycle;
+            }
+            if (message.type === "session_lifecycle") {
+              resetDialogs();
+              lastLifecycle = message.lifecycle;
+              if (message.lifecycle === "archived") {
+                closePanel();
+                return;
+              }
+            }
             await post(message);
             if (message.type === "init") {
               initialized = true;
@@ -577,7 +605,8 @@ export class SessionTabs implements vscode.Disposable {
             await webApi(new URL("archive", base), {
               ...(message.reason ? { reason: message.reason } : {}),
               ...(message.force ? { force: true } : {}),
-            }, signal);
+            }, AbortSignal.timeout(30_000));
+            closePanel();
             return;
           case "reopen":
             await webApi(new URL("reopen", base), {}, signal);
@@ -594,6 +623,7 @@ export class SessionTabs implements vscode.Disposable {
       }
     });
     const cleanup = () => {
+      closed = true;
       controller.abort();
       resetDialogs();
       messages.dispose();

@@ -1,5 +1,5 @@
 import { mountChat } from "../ui/index";
-import type { HostToWebviewMessage, ServerEvent, SessionAction, WebviewToHostMessage } from "../shared/protocol";
+import type { HostToWebviewMessage, ServerEvent, SessionAction, SessionLifecycle, WebviewToHostMessage } from "../shared/protocol";
 import { isSessionId, webApi } from "../shared/client";
 import { mountProjects } from "./projects";
 import { browserDialogs } from "./dialogs";
@@ -46,6 +46,9 @@ function openChat(id: string): void {
   const reconnectButton = element<HTMLButtonElement>("reconnect-session");
   const title = element("session-title");
   let events: ResilientEventSource | undefined;
+  let lastLifecycle: SessionLifecycle | undefined;
+  let sessionCwd: string | undefined;
+  let closing = false;
   const listeners = new Set<(message: HostToWebviewMessage) => void>();
   const respond = (message: HostToWebviewMessage) => {
     for (const listener of listeners) listener(message);
@@ -54,6 +57,20 @@ function openChat(id: string): void {
   connection.textContent = "Connecting…";
 
   const dialogs = browserDialogs((dialogId, response) => void sendAction({ type: "respond_dialog", id: dialogId, response }));
+  const closeSession = () => {
+    if (closing) return;
+    closing = true;
+    dialogs.reset();
+    events?.close();
+    const back = document.getElementById("back-to-sessions") as HTMLAnchorElement | null;
+    const href = back?.getAttribute("href");
+    if (href && href !== "/") {
+      location.replace(href);
+      return;
+    }
+    const folder = new URLSearchParams(location.search).get("folder")?.trim() || sessionCwd;
+    location.replace(folder ? `/?${new URLSearchParams({ folder })}` : "/");
+  };
   const connect = () => {
     if (events) return;
     events = openResilientEventSource({
@@ -68,6 +85,7 @@ function openChat(id: string): void {
       onMessage(event) {
         const message = JSON.parse(event.data) as ServerEvent;
         if (message.type === "session_meta") {
+          sessionCwd = message.session.cwd;
           title.textContent = message.session.title;
           title.title = message.session.cwd;
           document.title = `${message.session.title} - Pi Door`;
@@ -83,10 +101,21 @@ function openChat(id: string): void {
         }
         if (message.type === "init") {
           dialogs.reset();
-          connection.textContent = message.lifecycle === "archived" ? "Archived" : "";
+          const nextLifecycle: SessionLifecycle = message.lifecycle ?? "active";
+          if (lastLifecycle === "active" && nextLifecycle === "archived") {
+            closeSession();
+            return;
+          }
+          lastLifecycle = nextLifecycle;
+          connection.textContent = nextLifecycle === "archived" ? "Archived" : "";
         } else if (message.type === "session_lifecycle") {
           dialogs.reset();
-          connection.textContent = message.lifecycle === "archived" ? "Archived" : "";
+          lastLifecycle = message.lifecycle;
+          if (message.lifecycle === "archived") {
+            closeSession();
+            return;
+          }
+          connection.textContent = "";
         } else if (message.type === "process_exit") {
           dialogs.reset();
           connection.textContent = "Pi stopped";
@@ -148,6 +177,7 @@ function openChat(id: string): void {
             ...(message.reason ? { reason: message.reason } : {}),
             ...(message.force ? { force: true } : {}),
           });
+          closeSession();
         } catch (error) {
           respond({ type: "error", message: describe(error) });
         }
