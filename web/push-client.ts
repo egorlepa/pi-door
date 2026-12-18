@@ -1,5 +1,55 @@
 import { webApi } from "../shared/client";
 
+let notificationSoundUrl: string | null | undefined;
+let notificationSoundLoad: Promise<string | null> | undefined;
+let notificationAudio: HTMLAudioElement | undefined;
+
+function loadNotificationSound(): Promise<string | null> {
+  if (notificationSoundUrl !== undefined) return Promise.resolve(notificationSoundUrl);
+  notificationSoundLoad ??= fetch("/notification-sound", { cache: "no-store" })
+    .then(async (response) => {
+      if (response.status === 404) {
+        notificationSoundUrl = null;
+        return null;
+      }
+      if (!response.ok) return null;
+      const blob = await response.blob();
+      if (!blob.size) {
+        notificationSoundUrl = null;
+        return null;
+      }
+      notificationSoundUrl = URL.createObjectURL(blob);
+      return notificationSoundUrl;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (notificationSoundUrl === undefined) notificationSoundLoad = undefined;
+    });
+  return notificationSoundLoad;
+}
+
+async function playNotificationSound(): Promise<boolean> {
+  const url = await loadNotificationSound();
+  if (!url || typeof Audio === "undefined") return false;
+  notificationAudio ??= new Audio(url);
+  notificationAudio.pause();
+  notificationAudio.currentTime = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      notificationAudio.play(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), 250);
+      }),
+    ]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function base64UrlToBytes(base64Url: string): Uint8Array<ArrayBuffer> {
   const padding = "=".repeat((4 - (base64Url.length % 4)) % 4);
   const base64 = (base64Url + padding).replace(/-/g, "+").replace(/_/g, "/");
@@ -20,6 +70,14 @@ function sameBytes(a: ArrayBuffer | null | undefined, b: Uint8Array): boolean {
 
 export function initPushNotifications(): void {
   if (!window.isSecureContext || !("serviceWorker" in navigator)) return;
+
+  navigator.serviceWorker.addEventListener("message", (event: MessageEvent) => {
+    if (event.data?.type !== "play_notification_sound") return;
+    const port = event.ports[0];
+    void playNotificationSound().then((played) => {
+      port?.postMessage({ played });
+    });
+  });
 
   const registrationPromise = navigator.serviceWorker
     .register("/sw.js", { scope: "/" })
@@ -71,6 +129,7 @@ export function initPushNotifications(): void {
         if (sameBytes(existing.options?.applicationServerKey, base64UrlToBytes(publicKey))) {
           await webApi("/api/push/subscribe", existing.toJSON());
           subscribed = true;
+          void loadNotificationSound();
         }
       }
     } catch (error) {
@@ -127,6 +186,7 @@ export function initPushNotifications(): void {
       });
       await webApi("/api/push/subscribe", current.toJSON());
       subscribed = true;
+      void loadNotificationSound();
       showStatus("Notifications enabled.");
     } catch (error) {
       showStatus(error instanceof Error ? error.message : String(error));

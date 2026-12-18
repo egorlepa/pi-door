@@ -6,6 +6,39 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+async function playNotificationSound(clients) {
+  if (!clients.length || typeof MessageChannel === "undefined") return false;
+  const ordered = [...clients].sort((a, b) =>
+    (b.visibilityState === "visible" ? 1 : 0) - (a.visibilityState === "visible" ? 1 : 0),
+  );
+  const deadline = Date.now() + 450;
+  for (const client of ordered) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 20) break;
+    const played = await new Promise((resolve) => {
+      const channel = new MessageChannel();
+      const timer = setTimeout(() => {
+        channel.port1.close();
+        resolve(false);
+      }, Math.min(300, remaining));
+      channel.port1.onmessage = (msgEvent) => {
+        clearTimeout(timer);
+        channel.port1.close();
+        resolve(Boolean(msgEvent.data && msgEvent.data.played));
+      };
+      try {
+        client.postMessage({ type: "play_notification_sound" }, [channel.port2]);
+      } catch {
+        clearTimeout(timer);
+        channel.port1.close();
+        resolve(false);
+      }
+    });
+    if (played) return true;
+  }
+  return false;
+}
+
 self.addEventListener("push", (event) => {
   let data = { title: "Pi Door", body: "Session update", url: "/", tag: "pi-door" };
   if (event.data) {
@@ -25,20 +58,14 @@ self.addEventListener("push", (event) => {
 
   event.waitUntil((async () => {
     const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    for (const client of clients) {
-      if (client.visibilityState !== "visible") continue;
-      try {
-        if (new URL(client.url).pathname === data.url) return;
-      } catch {
-        // Ignore malformed client URLs.
-      }
-    }
+    const playedInClient = await playNotificationSound(clients);
     await self.registration.showNotification(data.title, {
       body: data.body,
       icon: "/icons/icon-192.png",
       badge: "/icons/badge-96.png",
       tag: data.tag,
       renotify: true,
+      silent: playedInClient,
       data: { url: data.url },
     });
   })());

@@ -735,3 +735,127 @@ test("PushService keeps committed subscriptions intact when persistence fails an
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("web server serves optional /notification-sound asset and allows media-src in CSP", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-door-sound-test-"));
+  const soundPath = join(dir, "complete.oga");
+  const sampleBytes = Buffer.from("OggS-test-audio");
+  await writeFile(soundPath, sampleBytes);
+
+  const withSound = await startWeb({ stateDir: dir, port: 0, notificationSound: soundPath });
+  const withoutSound = await startWeb({ stateDir: dir, port: 0, notificationSound: "off" });
+  try {
+    const htmlRes = await fetch(withSound.url);
+    expect(htmlRes.headers.get("content-security-policy") ?? "").toContain("media-src 'self' blob:");
+
+    const soundRes = await fetch(new URL("/notification-sound", withSound.url));
+    expect(soundRes.status).toBe(200);
+    expect(soundRes.headers.get("content-type")).toBe("audio/ogg");
+    expect(Buffer.from(await soundRes.arrayBuffer())).toEqual(sampleBytes);
+
+    const disabledRes = await fetch(new URL("/notification-sound", withoutSound.url));
+    expect(disabledRes.status).toBe(404);
+
+    await expect(startWeb({ stateDir: dir, port: 0, notificationSound: join(dir, "missing.oga") }))
+      .rejects.toThrow("PI_DOOR_WEB_NOTIFICATION_SOUND does not exist");
+  } finally {
+    await Promise.all([withSound.close(), withoutSound.close()]);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("service worker always shows push notifications and coordinates sound with open tabs", async () => {
+  const swSource = await readFile(new URL("../sw.js", import.meta.url), "utf8");
+
+  interface MockClient {
+    url: string;
+    visibilityState: "visible" | "hidden";
+    focused: boolean;
+    postMessage: (data: unknown, transfer?: Transferable[]) => void;
+  }
+
+  function loadSw(clients: MockClient[]) {
+    const listeners = new Map<string, (event: unknown) => void>();
+    const notifications: Array<{ title: string; options: Record<string, unknown> }> = [];
+    const scope = {
+      location: { origin: "https://pi-door.test" },
+      skipWaiting: () => {},
+      addEventListener: (name: string, fn: (event: unknown) => void) => { listeners.set(name, fn); },
+      clients: {
+        claim: async () => {},
+        matchAll: async () => clients,
+        openWindow: async () => {},
+      },
+      registration: {
+        showNotification: async (title: string, options: Record<string, unknown>) => {
+          notifications.push({ title, options });
+        },
+      },
+    };
+    new Function("self", swSource)(scope);
+    return {
+      notifications,
+      async dispatchPush(payload: Record<string, unknown>) {
+        const handler = listeners.get("push");
+        expect(handler).toBeDefined();
+        let pending: Promise<unknown> | undefined;
+        handler!({
+          data: { json: () => payload, text: () => JSON.stringify(payload) },
+          waitUntil: (promise: Promise<unknown>) => { pending = promise; },
+        });
+        await pending;
+      },
+    };
+  }
+
+  // 1. Focused visible client on the same session still notifies and plays custom sound (matches VS Code).
+  const playedMessages: unknown[] = [];
+  const focusedSw = loadSw([{
+    url: "https://pi-door.test/sessions/s1",
+    visibilityState: "visible",
+    focused: true,
+    postMessage: (data, transfer) => {
+      playedMessages.push(data);
+      (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: true });
+    },
+  }]);
+  await focusedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
+  expect(playedMessages).toEqual([{ type: "play_notification_sound" }]);
+  expect(focusedSw.notifications).toHaveLength(1);
+  expect(focusedSw.notifications[0]?.options.silent).toBe(true);
+
+  // 2. Unfocused visible client on the same session also shows silent notification when tab plays custom sound.
+  const unfocusedMessages: unknown[] = [];
+  const unfocusedSw = loadSw([{
+    url: "https://pi-door.test/sessions/s1",
+    visibilityState: "visible",
+    focused: false,
+    postMessage: (data, transfer) => {
+      unfocusedMessages.push(data);
+      (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: true });
+    },
+  }]);
+  await unfocusedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
+  expect(unfocusedMessages).toEqual([{ type: "play_notification_sound" }]);
+  expect(unfocusedSw.notifications).toHaveLength(1);
+  expect(unfocusedSw.notifications[0]?.options.silent).toBe(true);
+
+  // 3. When tab cannot play sound (autoplay blocked / missing file), fall back to OS sound (silent: false).
+  const blockedSw = loadSw([{
+    url: "https://pi-door.test/",
+    visibilityState: "hidden",
+    focused: false,
+    postMessage: (_data, transfer) => {
+      (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: false });
+    },
+  }]);
+  await blockedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
+  expect(blockedSw.notifications).toHaveLength(1);
+  expect(blockedSw.notifications[0]?.options.silent).toBe(false);
+
+  // 4. With no open tabs, fall back immediately to OS sound (silent: false).
+  const noClientSw = loadSw([]);
+  await noClientSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
+  expect(noClientSw.notifications).toHaveLength(1);
+  expect(noClientSw.notifications[0]?.options.silent).toBe(false);
+});

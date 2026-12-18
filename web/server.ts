@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGzip, constants as zlibConstants } from "node:zlib";
 import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction, type SessionNotification } from "../shared/protocol";
@@ -28,6 +28,7 @@ interface Options {
   tlsKey?: string;
   pushFile?: string;
   pushSender?: PushSender;
+  notificationSound?: string;
 }
 
 interface StartingWorker {
@@ -55,6 +56,19 @@ const STATIC_ASSETS = new Map<string, { file: ReturnType<typeof Bun.file>; heade
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_EMPTY_IDLE_TIMEOUT_MS = 15_000;
 const DEFAULT_SCAVENGE_INTERVAL_MS = 60_000;
+const DEFAULT_NOTIFICATION_SOUND = "/usr/share/sounds/freedesktop/stereo/complete.oga";
+const MAX_NOTIFICATION_SOUND_BYTES = 1024 * 1024;
+const NOTIFICATION_SOUND_MIME: Record<string, string> = {
+  ".oga": "audio/ogg",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/opus",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".mp4": "audio/mp4",
+  ".wav": "audio/wav",
+  ".webm": "audio/webm",
+  ".flac": "audio/flac",
+};
 const LAN_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 32_000];
 function acceptsGzip(request: Request): boolean {
   const header = request.headers.get("accept-encoding");
@@ -72,7 +86,7 @@ function acceptsGzip(request: Request): boolean {
 
 const HEADERS = {
   "Cache-Control": "no-store",
-  "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+  "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
 };
@@ -82,6 +96,39 @@ function absoluteFolderPath(value: unknown): string {
   const path = value === "~" ? homedir() : value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
   if (!isAbsolute(path)) throw new RequestError("Enter an absolute path or a path starting with ~/.");
   return path;
+}
+
+async function loadNotificationSoundAsset(
+  configuredPath: string | undefined,
+): Promise<{ body: ArrayBuffer; headers: Record<string, string> } | undefined> {
+  const trimmed = configuredPath?.trim();
+  if (trimmed && /^(?:off|none)$/i.test(trimmed)) return undefined;
+  const explicit = Boolean(trimmed);
+  const candidate = trimmed
+    ? (trimmed === "~" ? homedir() : trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(2)) : resolve(trimmed))
+    : DEFAULT_NOTIFICATION_SOUND;
+  const mime = NOTIFICATION_SOUND_MIME[extname(candidate).toLowerCase()];
+  if (!mime) {
+    if (explicit) throw new Error("Unsupported PI_DOOR_WEB_NOTIFICATION_SOUND audio format.");
+    return undefined;
+  }
+  const info = await stat(candidate).catch(() => undefined);
+  if (!info?.isFile()) {
+    if (explicit) throw new Error(`PI_DOOR_WEB_NOTIFICATION_SOUND does not exist: ${candidate}`);
+    return undefined;
+  }
+  if (info.size === 0 || info.size > MAX_NOTIFICATION_SOUND_BYTES) {
+    if (explicit) throw new Error("PI_DOOR_WEB_NOTIFICATION_SOUND must be non-empty and at most 1 MiB.");
+    return undefined;
+  }
+  const body = await Bun.file(candidate).arrayBuffer();
+  return {
+    body,
+    headers: {
+      ...HEADERS,
+      "Content-Type": mime,
+    },
+  };
 }
 
 async function canonicalDirectory(value: unknown): Promise<string> {
@@ -284,6 +331,8 @@ export async function startWeb(options: Options) {
       ] as const),
     ),
   );
+  const notificationSound = await loadNotificationSoundAsset(options.notificationSound);
+  if (notificationSound) staticAssets.set("/notification-sound", notificationSound);
 
   const clearEmptyTimer = (id: string) => {
     const timer = emptyTimers.get(id);
@@ -751,6 +800,7 @@ export async function startWeb(options: Options) {
         if (path === "/browser.js") return new Response(javascript, { headers: { ...HEADERS, "Content-Type": "text/javascript; charset=utf-8" } });
         const asset = staticAssets.get(path);
         if (asset) return new Response(asset.body, { headers: asset.headers });
+        if (path === "/notification-sound") return json({ error: "Notification sound is not configured." }, 404);
         if (path === "/api/push/vapid-key") {
           try { return json({ publicKey: pushService.publicKey }); }
           catch (error) { throw new RequestError(error instanceof Error ? error.message : String(error), error instanceof PushStorageError ? 503 : 500); }
@@ -1028,6 +1078,7 @@ if (import.meta.main) {
     tlsCert: process.env.PI_DOOR_WEB_TLS_CERT,
     tlsKey: process.env.PI_DOOR_WEB_TLS_KEY,
     pushFile: join(stateDir, "push.json"),
+    notificationSound: process.env.PI_DOOR_WEB_NOTIFICATION_SOUND,
   });
   console.log(`Pi Door Web is listening at ${service.url}`);
   if (service.lanUrl) console.log(`Pi Door Web is also listening at ${service.lanUrl}`);
