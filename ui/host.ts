@@ -1,3 +1,5 @@
+import { createContext } from "preact";
+import { useContext } from "preact/hooks";
 import type { HostToWebviewMessage, WebviewToHostMessage } from "../shared/protocol";
 
 export interface ResolvedHostFiles {
@@ -11,6 +13,8 @@ export interface HostBridge {
   resolveClipboardFiles?(): Promise<ResolvedHostFiles>;
 }
 
+export const HostBridgeContext = createContext<HostBridge | undefined>(undefined);
+
 let bridge: HostBridge | undefined;
 
 export function configureHostBridge(host: HostBridge): void {
@@ -20,4 +24,8 @@ export function configureHostBridge(host: HostBridge): void {
 export function getHostBridge(): HostBridge {
   if (!bridge) throw new Error("Chat host is unavailable.");
   return bridge;
+}
+
+export function useHostBridge(): HostBridge {
+  return useContext(HostBridgeContext) ?? getHostBridge();
 }

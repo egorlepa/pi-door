@@ -859,3 +859,69 @@ test("service worker always shows push notifications and coordinates sound with 
   expect(noClientSw.notifications).toHaveLength(1);
   expect(noClientSw.notifications[0]?.options.silent).toBe(false);
 });
+
+test("service worker notificationclick navigates existing open tab in-place instead of opening a new window", async () => {
+  const swSource = await readFile(new URL("../sw.js", import.meta.url), "utf8");
+
+  interface MockNavClient {
+    url: string;
+    visibilityState: "visible" | "hidden";
+    focusedCount: number;
+    messages: unknown[];
+    focus: () => Promise<void>;
+    postMessage: (data: unknown) => void;
+  }
+
+  function makeClient(url: string, visibilityState: "visible" | "hidden"): MockNavClient {
+    const client: MockNavClient = {
+      url,
+      visibilityState,
+      focusedCount: 0,
+      messages: [],
+      focus: async () => { client.focusedCount++; },
+      postMessage: (data) => { client.messages.push(data); },
+    };
+    return client;
+  }
+
+  async function clickNotification(clients: MockNavClient[], targetUrl: string) {
+    const listeners = new Map<string, (event: unknown) => void>();
+    const openedUrls: string[] = [];
+    const scope = {
+      location: { origin: "https://pi-door.test" },
+      skipWaiting: () => {},
+      addEventListener: (name: string, fn: (event: unknown) => void) => { listeners.set(name, fn); },
+      clients: {
+        claim: async () => {},
+        matchAll: async () => clients,
+        openWindow: async (url: string) => { openedUrls.push(url); },
+      },
+      registration: { showNotification: async () => {} },
+    };
+    new Function("self", swSource)(scope);
+    const handler = listeners.get("notificationclick");
+    expect(handler).toBeDefined();
+    let pending: Promise<unknown> | undefined;
+    handler!({
+      notification: { data: { url: targetUrl }, close: () => {} },
+      waitUntil: (promise: Promise<unknown>) => { pending = promise; },
+    });
+    await pending;
+    return openedUrls;
+  }
+
+  // 1. Open tab on another route gets focused + sent a SPA navigate message; no new window opened.
+  const otherTab = makeClient("https://pi-door.test/sessions/s1", "visible");
+  expect(await clickNotification([otherTab], "/sessions/s2")).toEqual([]);
+  expect(otherTab.focusedCount).toBe(1);
+  expect(otherTab.messages).toEqual([{ type: "navigate", url: "/sessions/s2" }]);
+
+  // 2. Open tab already on the target route is focused directly without extra navigate message.
+  const sameTab = makeClient("https://pi-door.test/sessions/s2", "hidden");
+  expect(await clickNotification([sameTab], "/sessions/s2")).toEqual([]);
+  expect(sameTab.focusedCount).toBe(1);
+  expect(sameTab.messages).toEqual([]);
+
+  // 3. No open tabs falls back to openWindow.
+  expect(await clickNotification([], "/sessions/s2")).toEqual(["https://pi-door.test/sessions/s2"]);
+});

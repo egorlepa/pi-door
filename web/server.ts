@@ -1043,7 +1043,9 @@ export async function startWeb(options: Options) {
             pageHtml = pageHtml.replace(`<div id="workspace">`, `<div id="workspace" class="${workspaceClass}">`);
           }
           if (showConversation) {
-            pageHtml = pageHtml.replace(`<main id="conversation" hidden>`, `<main id="conversation">`);
+            pageHtml = pageHtml
+              .replace(`<main id="conversation" hidden>`, `<main id="conversation">`)
+              .replace(`<main id="draft-stage" aria-label="New session">`, `<main id="draft-stage" aria-label="New session" hidden>`);
           }
           const htmlHeaders: Record<string, string> = {
             ...HEADERS,
@@ -1098,11 +1100,18 @@ export async function startWeb(options: Options) {
           return () => { listeners.delete(listen); };
         });
       }
-      const match = /^\/api\/sessions\/([^/]+)\/(?:(events|action|archive|reopen|seen)|images\/([0-9a-f]{32}))$/.exec(path);
+      const match = /^\/api\/sessions\/([^/]+)\/(?:(events|action|archive|reopen|seen|snapshot)|images\/([0-9a-f]{32}))$/.exec(path);
       const id = match?.[1];
       if (!match || !isSessionId(id)) return json({ error: "Session or route not found." }, 404);
       const pendingEvict = evicting.get(id);
       if (pendingEvict) await pendingEvict;
+      if (request.method === "GET" && match[2] === "snapshot") {
+        const snapshotRecord = sessions.get(id)?.summary()
+          ?? (await listSessions()).find((session) => session.id === id);
+        if (!snapshotRecord) return json({ error: "Session or route not found." }, 404);
+        const sessionEvents = await buildBootstrapSessionEvents(id, snapshotRecord, loadScopesCatalog());
+        return json({ events: sessionEvents ?? [] });
+      }
       const record = ((await starting.get(id)?.ready.catch(() => undefined)) ?? sessions.get(id))?.summary()
         ?? (await listSessions()).find((session) => session.id === id);
       if (!record) return json({ error: "Session or route not found." }, 404);

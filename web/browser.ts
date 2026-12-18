@@ -1,7 +1,7 @@
 import { mountChat } from "../ui/index";
 import type { HostToWebviewMessage, ServerEvent, SessionAction, SessionLifecycle, WebviewToHostMessage } from "../shared/protocol";
-import { isSessionId, sessionScopeDisplay, webApi, type WebBootstrapData } from "../shared/client";
-import { mountProjects } from "./projects";
+import { isSessionId, sessionScopeDisplay, webApi, type SessionSummary, type WebBootstrapData } from "../shared/client";
+import { mountProjects, type AppRoute, type NavigateFn, type NavigateOptions, type ProjectsController } from "./projects";
 import { browserDialogs } from "./dialogs";
 import { initPushNotifications } from "./push-client";
 import { openResilientEventSource, type ResilientEventSource } from "./sse";
@@ -67,35 +67,92 @@ function isHostMessage(event: ServerEvent): event is Extract<ServerEvent, HostTo
     && event.type !== "ui_notice";
 }
 
-function openChat(id: string, bootstrap?: WebBootstrapData): void {
-  const base = `/api/sessions/${id}`;
+function parseRoute(input: string | URL | Location): AppRoute {
+  const url = input instanceof URL
+    ? input
+    : typeof input === "string"
+      ? new URL(input, location.origin)
+      : new URL(input.href);
+  const parts = url.pathname.split("/");
+  const routeId = parts.length === 3 && parts[1] === "sessions" ? parts[2] : undefined;
+  if (isSessionId(routeId)) {
+    return { sessionId: routeId, newDraft: false };
+  }
+  const folder = url.searchParams.get("folder")?.trim() || undefined;
+  return {
+    sessionId: undefined,
+    newDraft: url.searchParams.get("new") === "1" || Boolean(folder),
+    folder,
+  };
+}
+
+interface OpenChatOptions {
+  initialEvents?: ServerEvent[];
+  summary?: SessionSummary;
+  onNavigate: NavigateFn;
+  onRefreshSessions: () => Promise<void>;
+}
+
+interface ActiveChat {
+  readonly id: string;
+  reconnect(): void;
+  dispose(options?: { unmount?: boolean }): void;
+}
+
+function openChat(id: string, options: OpenChatOptions): ActiveChat {
+  const base = `/api/sessions/${encodeURIComponent(id)}`;
+  const appRoot = element("app");
+  const conversation = element("conversation");
   const connection = element("connection");
-  const reconnectButton = element<HTMLButtonElement>("reconnect-session");
   const title = element("session-title");
   const scopeEl = document.getElementById("session-scope");
+
   let events: ResilientEventSource | undefined;
+  let unmountApp: (() => void) | undefined;
   let lastLifecycle: SessionLifecycle | undefined;
-  let closing = false;
+  let disposed = false;
+  let receivedLiveEvent = false;
+  let snapshotController: AbortController | undefined;
   let unseenInTab = false;
   let seenInFlight = false;
   let seenQueued = false;
+
   const listeners = new Set<(message: HostToWebviewMessage) => void>();
   const respond = (message: HostToWebviewMessage) => {
+    if (disposed) return;
     for (const listener of listeners) listener(message);
   };
-  const initialEvents = bootstrap?.sessionEvents;
+
+  const applySessionMeta = (meta: Pick<SessionSummary, "title" | "cwd" | "scopeLabel" | "scopeRoot">) => {
+    if (disposed) return;
+    title.textContent = meta.title;
+    title.title = meta.cwd;
+    if (scopeEl) {
+      scopeEl.textContent = sessionScopeDisplay(meta);
+      scopeEl.title = meta.cwd;
+      scopeEl.hidden = false;
+    }
+    document.title = `${meta.title} - Pi Door`;
+  };
+
+  if (options.summary) {
+    applySessionMeta(options.summary);
+  } else {
+    title.textContent = "Session";
+    title.title = "";
+    if (scopeEl) {
+      scopeEl.textContent = "";
+      scopeEl.title = "";
+      scopeEl.hidden = true;
+    }
+    document.title = "Pi Door";
+  }
+
   const initialMessages: HostToWebviewMessage[] = [];
-  if (initialEvents?.length) {
-    for (const event of initialEvents) {
+  if (options.initialEvents?.length) {
+    for (const event of options.initialEvents) {
       if (event.type === "session_meta") {
-        title.textContent = event.session.title;
-        title.title = event.session.cwd;
-        if (scopeEl) {
-          scopeEl.textContent = sessionScopeDisplay(event.session);
-          scopeEl.title = event.session.cwd;
-          scopeEl.hidden = false;
-        }
-        document.title = `${event.session.title} - Pi Door`;
+        applySessionMeta(event.session);
       } else if (isHostMessage(event)) {
         if (event.type === "init") {
           lastLifecycle = event.lifecycle ?? "active";
@@ -104,13 +161,14 @@ function openChat(id: string, bootstrap?: WebBootstrapData): void {
       }
     }
   }
-  element("conversation").hidden = false;
+
+  conversation.hidden = false;
   connection.textContent = initialMessages.length > 0
     ? (lastLifecycle === "archived" ? "Archived" : "")
     : "Connecting…";
 
   const markSeen = () => {
-    if (closing || lastLifecycle === "archived") return;
+    if (disposed || lastLifecycle === "archived") return;
     if (document.visibilityState !== "visible") {
       unseenInTab = true;
       return;
@@ -125,7 +183,7 @@ function openChat(id: string, bootstrap?: WebBootstrapData): void {
       .catch(() => { unseenInTab = true; })
       .finally(() => {
         seenInFlight = false;
-        if (seenQueued && !closing && lastLifecycle !== "archived" && document.visibilityState === "visible") {
+        if (seenQueued && !disposed && lastLifecycle !== "archived" && document.visibilityState === "visible") {
           seenQueued = false;
           markSeen();
         }
@@ -138,38 +196,82 @@ function openChat(id: string, bootstrap?: WebBootstrapData): void {
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("focus", onVisible);
 
-  const dialogs = browserDialogs((dialogId, response) => void sendAction({ type: "respond_dialog", id: dialogId, response }));
-  const closeSession = () => {
-    if (closing) return;
-    closing = true;
+  const dialogs = browserDialogs((dialogId, response) => {
+    if (!disposed) void sendAction({ type: "respond_dialog", id: dialogId, response });
+  });
+
+  const dispose = ({ unmount = true }: { unmount?: boolean } = {}) => {
+    if (disposed) return;
+    disposed = true;
+    snapshotController?.abort();
+    snapshotController = undefined;
     document.removeEventListener("visibilitychange", onVisible);
     window.removeEventListener("focus", onVisible);
     dialogs.reset();
     events?.close();
-    location.replace("/");
+    events = undefined;
+    listeners.clear();
+    if (unmount) {
+      unmountApp?.();
+      unmountApp = undefined;
+      connection.textContent = "";
+      conversation.hidden = true;
+    }
   };
+
+  const closeSession = () => {
+    if (disposed) return;
+    void options.onRefreshSessions();
+    options.onNavigate("/", { replace: true });
+  };
+
+  const needsSnapshot = initialMessages.length === 0
+    && (!options.summary || (options.summary.lifecycle !== "archived" && (options.summary.status === "saved" || options.summary.status === "stopped")));
+
+  const fetchSnapshot = () => {
+    if (!needsSnapshot || disposed || receivedLiveEvent) return;
+    snapshotController = new AbortController();
+    const signal = snapshotController.signal;
+    void fetch(`${base}/snapshot`, { signal, headers: { Accept: "application/json" } })
+      .then(async (res) => {
+        if (!res.ok || disposed || receivedLiveEvent) return;
+        const body = await res.json() as { events?: ServerEvent[] };
+        if (disposed || receivedLiveEvent || !body.events?.length) return;
+        for (const ev of body.events) {
+          if (ev.type === "session_meta") {
+            applySessionMeta(ev.session);
+          } else if (isHostMessage(ev)) {
+            if (ev.type === "init" && ev.lifecycle !== "archived") markSeen();
+            respond(ev);
+          }
+        }
+      })
+      .catch(() => {});
+  };
+
   const connect = () => {
-    if (events) return;
+    if (events || disposed) return;
+    fetchSnapshot();
     events = openResilientEventSource({
       url: `${base}/events`,
       onReconnect() {
-        connection.textContent = "Reconnecting…";
+        if (!disposed) connection.textContent = "Reconnecting…";
       },
       onError(source) {
+        if (disposed) return;
         dialogs.reset();
         connection.textContent = source.readyState === EventSource.CLOSED ? "Session unavailable" : "Reconnecting…";
       },
       onMessage(event) {
+        if (disposed) return;
+        if (!receivedLiveEvent) {
+          receivedLiveEvent = true;
+          snapshotController?.abort();
+          snapshotController = undefined;
+        }
         const message = JSON.parse(event.data) as ServerEvent;
         if (message.type === "session_meta") {
-          title.textContent = message.session.title;
-          title.title = message.session.cwd;
-          if (scopeEl) {
-            scopeEl.textContent = sessionScopeDisplay(message.session);
-            scopeEl.title = message.session.cwd;
-            scopeEl.hidden = false;
-          }
-          document.title = `${message.session.title} - Pi Door`;
+          applySessionMeta(message.session);
           return;
         }
         if (message.type === "session_notification") {
@@ -213,16 +315,14 @@ function openChat(id: string, bootstrap?: WebBootstrapData): void {
       },
     });
   };
-  reconnectButton.addEventListener("click", () => {
-    if (events) events.reconnect();
-    else connect();
-  });
 
   async function sendAction(message: SessionAction): Promise<void> {
+    if (disposed) return;
     try {
       const answer = await webApi<{ message?: HostToWebviewMessage }>(`${base}/action`, message);
-      if (answer.message) respond(answer.message);
+      if (!disposed && answer.message) respond(answer.message);
     } catch (error) {
+      if (disposed) return;
       if (message.type === "send" && message.clientId) {
         respond({ type: "send_result", clientId: message.clientId, ok: false, error: describe(error) });
       } else {
@@ -232,6 +332,7 @@ function openChat(id: string, bootstrap?: WebBootstrapData): void {
   }
 
   async function send(message: WebviewToHostMessage): Promise<void> {
+    if (disposed) return;
     switch (message.type) {
       case "ready":
         connect();
@@ -295,13 +396,23 @@ function openChat(id: string, bootstrap?: WebBootstrapData): void {
     await sendAction(message);
   }
 
-  mountChat(element("app"), {
+  unmountApp = mountChat(appRoot, {
     send: (message) => { void send(message); },
     onMessage(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-  }, initialMessages.length > 0 ? initialMessages : undefined);
+  }, initialMessages.length > 0 ? initialMessages : undefined, id);
+
+  return {
+    id,
+    reconnect() {
+      if (disposed) return;
+      if (events) events.reconnect();
+      else connect();
+    },
+    dispose,
+  };
 }
 
 const viewport = window.visualViewport;
@@ -311,14 +422,80 @@ if (viewport) {
   resize();
 }
 
+let activeChat: ActiveChat | undefined;
+let projects: ProjectsController | undefined;
+
+element<HTMLButtonElement>("reconnect-session").addEventListener("click", () => {
+  activeChat?.reconnect();
+});
+
+function applyRoute(route: AppRoute, options?: { initialBootstrap?: WebBootstrapData; isInitial?: boolean }): void {
+  projects?.closeOverlays();
+  if (!options?.isInitial) {
+    projects?.setRoute(route);
+  }
+  if (route.sessionId) {
+    if (activeChat?.id !== route.sessionId) {
+      activeChat?.dispose({ unmount: false });
+      activeChat = openChat(route.sessionId, {
+        initialEvents: options?.initialBootstrap?.sessionEvents,
+        summary: projects?.getSession(route.sessionId),
+        onNavigate: navigate,
+        onRefreshSessions: () => projects?.refresh() ?? Promise.resolve(),
+      });
+    }
+    if (!options?.isInitial && !window.matchMedia("(max-width: 900px)").matches) {
+      document.querySelector<HTMLTextAreaElement>("#conversation textarea.prompt-input")?.focus({ preventScroll: true });
+    }
+  } else {
+    activeChat?.dispose({ unmount: true });
+    activeChat = undefined;
+    if (!options?.isInitial) {
+      projects?.focusInitial();
+    }
+  }
+}
+
+function navigate(to: string, options?: NavigateOptions): void {
+  let target: URL;
+  try {
+    target = new URL(to, location.origin);
+  } catch {
+    return;
+  }
+  if (target.origin !== location.origin) return;
+  const nextUrl = target.pathname + target.search;
+  const currentUrl = location.pathname + location.search;
+  if (nextUrl !== currentUrl) {
+    if (options?.replace) history.replaceState(options.state ?? null, "", nextUrl);
+    else history.pushState(options?.state ?? null, "", nextUrl);
+  } else if (options?.replace && options.state !== undefined) {
+    history.replaceState(options.state, "", nextUrl);
+  }
+  applyRoute(parseRoute(target));
+}
+
+window.addEventListener("popstate", () => {
+  applyRoute(parseRoute(location));
+});
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    const data = event.data as { type?: unknown; url?: unknown } | null;
+    if (data?.type !== "navigate" || typeof data.url !== "string") return;
+    if (!data.url.startsWith("/") || data.url.startsWith("//")) return;
+    navigate(data.url);
+  });
+}
+
 const bootstrap = readBootstrap();
-const routeId = location.pathname.split("/")[2];
-const sessionId = isSessionId(routeId) ? routeId : undefined;
-let projects: { focusInitial: () => void } | undefined;
+const initialRoute = parseRoute(location);
 try {
-  projects = mountProjects(sessionId, bootstrap);
+  projects = mountProjects(initialRoute, bootstrap, navigate);
   initPushNotifications();
-  if (sessionId) openChat(sessionId, bootstrap);
+  if (initialRoute.sessionId) {
+    applyRoute(initialRoute, { initialBootstrap: bootstrap, isInitial: true });
+  }
 } finally {
   delete document.documentElement.dataset.booting;
 }

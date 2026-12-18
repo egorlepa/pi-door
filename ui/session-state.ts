@@ -28,7 +28,7 @@ import {
   SUPPORTED_IMAGE_MIMES,
   targetCanvasMime,
 } from "./attachments";
-import { getHostBridge, type ResolvedHostFiles } from "./host";
+import { useHostBridge, type ResolvedHostFiles } from "./host";
 
 const ATTACHMENT_COUNT_LIMIT = `Attachments are limited to ${MAX_ATTACHMENTS} files.`;
 const IMAGE_COUNT_LIMIT = `At most ${MAX_IMAGES_PER_MESSAGE} images can be attached per message.`;
@@ -112,6 +112,7 @@ type DecodedAttachment =
   | { kind: "file"; value: PendingFile };
 
 export function useSessionState(initialMessages?: readonly HostToWebviewMessage[]) {
+  const host = useHostBridge();
   const [state, setState] = useState(() => {
     let next = initialSessionState;
     if (initialMessages) {
@@ -128,18 +129,17 @@ export function useSessionState(initialMessages?: readonly HostToWebviewMessage[
   };
 
   useEffect(() => {
-    const bridge = getHostBridge();
-    const unsubscribe = bridge.onMessage((msg) => {
+    const unsubscribe = host.onMessage((msg) => {
       updateState((previous) => reduceHostMessage(previous, msg));
     });
-    bridge.send({ type: "ready" });
+    host.send({ type: "ready" });
     return unsubscribe;
-  }, []);
+  }, [host]);
 
   const runMcpAction = (action: McpAction, serverName: string) => {
     if (current.current.exited || current.current.mcpBusy.has(serverName)) return;
     updateState((previous) => ({ ...previous, mcpBusy: new Set(previous.mcpBusy).add(serverName) }));
-    getHostBridge().send({ type: "mcp_action", action, serverName });
+    host.send({ type: "mcp_action", action, serverName });
   };
 
   const setDraftText = (text: string) => {
@@ -289,7 +289,7 @@ export function useSessionState(initialMessages?: readonly HostToWebviewMessage[
       errorMsg: null,
     }));
     try {
-      getHostBridge().send({
+      host.send({
         type: "send",
         clientId,
         message,

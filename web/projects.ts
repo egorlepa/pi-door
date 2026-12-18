@@ -104,7 +104,32 @@ function supportsAnchorPositioning(): boolean {
   }
 }
 
-export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData): { focusInitial: () => void } {
+export interface AppRoute {
+  sessionId?: string;
+  newDraft: boolean;
+  folder?: string;
+}
+
+export interface NavigateOptions {
+  replace?: boolean;
+  state?: unknown;
+}
+
+export type NavigateFn = (to: string, options?: NavigateOptions) => void;
+
+export interface ProjectsController {
+  setRoute(route: AppRoute): void;
+  getSession(id: string): SessionSummary | undefined;
+  refresh(): Promise<void>;
+  focusInitial(): void;
+  closeOverlays(): void;
+}
+
+export function mountProjects(
+  initialRoute: AppRoute,
+  bootstrap: WebBootstrapData | undefined,
+  navigate: NavigateFn,
+): ProjectsController {
   const shell = document.querySelector<HTMLElement>("#workspace")!;
   const title = document.querySelector<HTMLElement>("#session-title")!;
   const sessionScopeEl = document.querySelector<HTMLElement>("#session-scope")!;
@@ -124,9 +149,9 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
   const chooseScopeBtn = document.querySelector<HTMLButtonElement>("#choose-scope")!;
   const scopeMenu = document.querySelector<HTMLElement>("#scope-menu")!;
 
-  const params = new URLSearchParams(location.search);
-  const queryFolder = params.get("folder")?.trim();
-  const initialDraftMobile = !sessionId && (params.get("new") === "1" || Boolean(queryFolder));
+  let sessionId = initialRoute.sessionId;
+  const initialQueryFolder = initialRoute.folder;
+  let mobileDraftOpen = !sessionId && initialRoute.newDraft;
 
   let sessions: SessionSummary[] = bootstrap?.sessions ?? [];
   let scopesCatalog: ScopesResponse = bootstrap?.scopes ?? { home: "", presets: [], scopes: [] };
@@ -136,11 +161,13 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
   let userPickedModel = false;
   let userPickedThinking = false;
   let remembered = readStoredList(RECENT_KEY);
-  let selectedScopePath = queryFolder
-    ? trimTrailingSlash(bootstrap?.queryFolder ?? queryFolder)
+  let selectedScopePath = initialQueryFolder
+    ? trimTrailingSlash(bootstrap?.queryFolder ?? initialQueryFolder)
     : (readStoredString(LAST_SCOPE_KEY) ?? scopesCatalog.presets[0]?.path ?? (scopesCatalog.home || undefined));
-  let mobileDraftOpen = initialDraftMobile;
   let loaded = Boolean(bootstrap);
+  let draftMounted = false;
+  let modelsLoaded = Boolean(bootstrap?.models);
+  let modelsLoading = false;
   let creating = false;
   let requestId = 0;
   let error: string | undefined;
@@ -179,7 +206,7 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
     }
   }
 
-  if (!sessionId && bootstrap?.models) {
+  if (bootstrap?.models) {
     applyDraftModelsCatalog(bootstrap.models);
   }
 
@@ -419,6 +446,7 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
 
   function render(): void {
     const activeSession = sessions.find((item) => item.id === sessionId);
+    if (draftStage) draftStage.hidden = Boolean(sessionId);
     shell.classList.toggle("workspace-chat", Boolean(sessionId));
     shell.classList.toggle("workspace-draft", !sessionId && mobileDraftOpen);
 
@@ -456,7 +484,7 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
       selectedId: sessionId,
       showScope: true,
       sortByAttention: true,
-      open: (id) => { location.assign(`/sessions/${id}`); },
+      open: (id) => { navigate(`/sessions/${id}`); },
       archive: (item) => { void archiveFromList(item); },
       emptyText,
     });
@@ -470,8 +498,7 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
     try {
       await webApi(archiveUrl, {});
       if (item.id === sessionId) {
-        location.replace("/");
-        return;
+        navigate("/", { replace: true });
       }
       await refresh();
     } catch (cause) {
@@ -481,8 +508,7 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
         try {
           await webApi(archiveUrl, { force: true });
           if (item.id === sessionId) {
-            location.replace("/");
-            return;
+            navigate("/", { replace: true });
           }
           await refresh();
         } catch (forceCause) {
@@ -520,7 +546,16 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
       if (options.clientId) payload.clientId = options.clientId;
       const session = await webApi<SessionSummary>("/api/sessions", payload);
       remember(session.cwd);
-      location.assign(`/sessions/${session.id}`);
+      creating = false;
+      actionStatus.textContent = "";
+      newButton.disabled = false;
+      if (options.clientId) {
+        emitDraft({ type: "send_result", clientId: options.clientId, ok: true });
+      }
+      sessions = [session, ...sessions.filter((item) => item.id !== session.id)];
+      renderDraftControls();
+      navigate(`/sessions/${session.id}`);
+      void refresh();
     } catch (cause) {
       creating = false;
       const message = cause instanceof Error ? cause.message : String(cause);
@@ -535,9 +570,11 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
     }
   }
 
-  if (!sessionId) {
-    let needsReadySync = !bootstrap?.models;
-    mountDraftComposer(draftComposerRoot, {
+  function ensureDraftReady(): void {
+    if (!draftMounted) {
+      draftMounted = true;
+      let needsReadySync = !modelsLoaded;
+      mountDraftComposer(draftComposerRoot, {
       send(message: WebviewToHostMessage) {
         switch (message.type) {
           case "ready":
@@ -583,6 +620,10 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
         return () => draftListeners.delete(listener);
       },
     }, [draftInitPayload()]);
+    }
+    if (!modelsLoaded && !modelsLoading) {
+      void loadModels();
+    }
   }
 
   if (hasNativePopover) {
@@ -650,12 +691,16 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
 
   newButton.addEventListener("click", () => {
     if (creating) return;
+    const isMobile = window.matchMedia("(max-width: 900px)").matches;
     if (sessionId) {
-      location.assign("/?new=1");
+      navigate(isMobile ? "/?new=1" : "/", isMobile ? { state: { draft: true } } : undefined);
+      focusDraftEditor();
       return;
     }
-    if (!mobileDraftOpen && window.matchMedia("(max-width: 900px)").matches) {
-      history.pushState({ draft: true }, "", "/?new=1");
+    if (!mobileDraftOpen && isMobile) {
+      navigate("/?new=1", { state: { draft: true } });
+      focusDraftEditor();
+      return;
     }
     mobileDraftOpen = true;
     render();
@@ -663,7 +708,7 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
   });
 
   back.addEventListener("click", () => {
-    location.assign("/");
+    navigate("/");
   });
 
   backToInbox.addEventListener("click", () => {
@@ -672,15 +717,7 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
       return;
     }
     mobileDraftOpen = false;
-    if (location.search) history.replaceState(null, "", "/");
-    render();
-  });
-
-  window.addEventListener("popstate", () => {
-    if (sessionId) return;
-    const nextParams = new URLSearchParams(location.search);
-    mobileDraftOpen = nextParams.get("new") === "1" || Boolean(nextParams.get("folder")?.trim());
-    render();
+    navigate("/", { replace: true });
   });
 
   async function refresh(): Promise<void> {
@@ -711,28 +748,37 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
   }
 
   async function loadModels(): Promise<void> {
-    if (sessionId) return;
+    if (modelsLoading) return;
+    modelsLoading = true;
     try {
       const catalog = await webApi<DraftModelsResponse>("/api/models");
+      modelsLoaded = true;
       applyDraftModelsCatalog(catalog);
       emitDraft(draftInitPayload());
     } catch {
       // Composer stays usable with Pi defaults even if /api/models fails.
+    } finally {
+      modelsLoading = false;
     }
   }
 
-  if (queryFolder && !bootstrap?.queryFolder) {
-    void webApi<{ path: string }>(`/api/folders?${new URLSearchParams({ path: queryFolder, select: "1" })}`)
+  function resolveQueryFolder(folder: string): void {
+    const requested = trimTrailingSlash(folder);
+    void webApi<{ path: string }>(`/api/folders?${new URLSearchParams({ path: folder, select: "1" })}`)
       .then(({ path }) => {
-        if (selectedScopePath && trimTrailingSlash(queryFolder) === selectedScopePath && path !== selectedScopePath) {
+        if (selectedScopePath && requested === selectedScopePath && path !== selectedScopePath) {
           selectedScopePath = path;
           render();
         }
       }, () => {});
   }
 
+  if (initialQueryFolder && !bootstrap?.queryFolder) {
+    resolveQueryFolder(initialQueryFolder);
+  }
+
   if (!bootstrap?.scopes) void loadScopes();
-  if (!sessionId && !bootstrap?.models) void loadModels();
+  if (!sessionId) ensureDraftReady();
 
   openResilientEventSource({
     url: "/api/sessions/events",
@@ -743,6 +789,24 @@ export function mountProjects(sessionId?: string, bootstrap?: WebBootstrapData):
   render();
 
   return {
+    setRoute(route: AppRoute) {
+      sessionId = route.sessionId;
+      mobileDraftOpen = !sessionId && route.newDraft;
+      if (route.folder) {
+        selectedScopePath = trimTrailingSlash(route.folder);
+        resolveQueryFolder(route.folder);
+      }
+      if (!sessionId) ensureDraftReady();
+      render();
+    },
+    getSession(id: string) {
+      return sessions.find((item) => item.id === id);
+    },
+    refresh,
+    closeOverlays() {
+      closeScopeMenu(false);
+      picker.close();
+    },
     focusInitial() {
       if (!sessionId && (!window.matchMedia("(max-width: 900px)").matches || mobileDraftOpen)) {
         focusDraftEditor();

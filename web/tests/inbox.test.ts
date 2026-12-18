@@ -366,6 +366,14 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
     const sessionBootstrap = JSON.parse(sessionBootstrapMatch![1]) as { sessionEvents?: Array<{ type: string }> };
     expect(sessionBootstrap.sessionEvents?.some((ev) => ev.type === "init")).toBe(true);
 
+    const snapRes = await fetch(new URL(`/api/sessions/${sessPersonal.id}/snapshot`, app.url));
+    expect(snapRes.status).toBe(200);
+    const snapBody = (await snapRes.json()) as { events: Array<{ type: string }> };
+    expect(snapBody.events.some((ev) => ev.type === "init")).toBe(true);
+    expect(snapBody.events.some((ev) => ev.type === "session_meta")).toBe(true);
+    const missingSnapRes = await fetch(new URL("/api/sessions/nonexistent-session-id/snapshot", app.url));
+    expect(missingSnapRes.status).toBe(404);
+
     const tab = await browser.tab({ width: 1200, height: 800 });
     await tab.navigate(app.url);
 
@@ -382,15 +390,42 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
     const scopesShown = JSON.parse(await tab.evaluate<string>(`JSON.stringify([...document.querySelectorAll(".session-list-scope")].map((el) => el.textContent))`)) as string[];
     expect(scopesShown.sort()).toEqual(["Personal", "Work / service-a"]);
 
-    // Clicking an unread session opens it, shows its scope pill, and clears its unread attention via /seen.
+    // Mark window to verify all SPA transitions happen without any full-page reload.
+    await tab.evaluate(`window.__spaSentinel = "spa-alive"`);
+
+    // Clicking an unread session opens it without reloading, shows its scope pill, and clears its unread attention via /seen.
     await tab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessPersonal.id}"]').click()`);
     await waitFor(
-      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessPersonal.id}" && document.getElementById("inbox-attention-badge").textContent === "1"`).then((ok) => ok || undefined),
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessPersonal.id}" && document.getElementById("inbox-attention-badge").textContent === "1" && document.body.textContent.includes("Personal task")`).then((ok) => ok || undefined),
       "opening unread session clears its attention via /seen",
     );
     expect(await tab.evaluate<string>(`document.getElementById("session-scope").textContent`)).toBe("Personal");
+    expect(await tab.evaluate<string>(`window.__spaSentinel`)).toBe("spa-alive");
 
-    // Clicking + from a session navigates to / draft composer, selects Work scope from dropdown, and spawns a live session with prompt!
+    // Switching directly to another session updates URL, header, and transcript in-place without reloading.
+    await tab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessWork.id}"]').click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessWork.id}" && document.getElementById("session-scope").textContent === "Work / service-a" && document.body.textContent.includes("Work task") && document.getElementById("inbox-attention-badge").hidden === true`).then((ok) => ok || undefined),
+      "switched directly to second session via SPA",
+    );
+    expect(await tab.evaluate<string>(`window.__spaSentinel`)).toBe("spa-alive");
+
+    // Browser Back and Forward navigate between sessions in-place without reloading.
+    await tab.evaluate(`history.back()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessPersonal.id}" && document.getElementById("session-scope").textContent === "Personal" && document.body.textContent.includes("Personal task")`).then((ok) => ok || undefined),
+      "browser back returned to first session via SPA",
+    );
+    expect(await tab.evaluate<string>(`window.__spaSentinel`)).toBe("spa-alive");
+
+    await tab.evaluate(`history.forward()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessWork.id}" && document.getElementById("session-scope").textContent === "Work / service-a" && document.body.textContent.includes("Work task")`).then((ok) => ok || undefined),
+      "browser forward returned to second session via SPA",
+    );
+    expect(await tab.evaluate<string>(`window.__spaSentinel`)).toBe("spa-alive");
+
+    // Clicking + from a session navigates to / draft composer without reloading, selects Work scope from dropdown, and spawns a live session with prompt!
     await tab.evaluate(`document.getElementById("new-session").click()`);
     await waitFor(
       () => tab.evaluate<boolean>(`location.pathname === "/" && document.getElementById("choose-scope") !== null`).then((ok) => ok || undefined),
@@ -456,11 +491,28 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
       "draft composer spawned session and streamed reply",
     );
     expect(await tab.evaluate<string>(`document.getElementById("session-scope").textContent`)).toBe("Work");
+    expect(await tab.evaluate<string>(`window.__spaSentinel`)).toBe("spa-alive");
     await waitFor(
       () => tab.evaluate<boolean>(`document.querySelector("#conversation .pill-main")?.textContent === "Fixture Think" && document.querySelector("#conversation .pill-sub")?.textContent === "high"`).then((ok) => ok || undefined),
       "spawned session inherited chosen model and thinking level",
     );
     await tab.close();
+
+    // Direct deep-link to a session (without draft models in SSR bootstrap) lazily mounts draft composer and loads /api/models on +.
+    const deepTab = await browser.tab({ width: 1200, height: 800 });
+    await deepTab.navigate(new URL(`/sessions/${sessPersonal.id}`, app.url));
+    await waitFor(
+      () => deepTab.evaluate<boolean>(`!document.documentElement.hasAttribute("data-booting") && document.getElementById("session-scope").textContent === "Personal"`).then((ok) => ok || undefined),
+      "deep-linked session rendered",
+    );
+    await deepTab.evaluate(`window.__spaSentinel = "deep-alive"`);
+    await deepTab.evaluate(`document.getElementById("new-session").click()`);
+    await waitFor(
+      () => deepTab.evaluate<boolean>(`location.pathname === "/" && document.getElementById("conversation").hidden === true && document.querySelector("#draft-composer .pill-main")?.textContent === "Fixture"`).then((ok) => ok || undefined),
+      "deep-linked tab navigated to draft composer and loaded models lazily",
+    );
+    expect(await deepTab.evaluate<string>(`window.__spaSentinel`)).toBe("deep-alive");
+    await deepTab.close();
 
     // Mobile viewport: / shows Inbox list, + toggles Draft Composer, Back returns to Inbox.
     const mobileTab = await browser.tab({ width: 390, height: 844 });

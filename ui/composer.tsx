@@ -1,4 +1,4 @@
-import { getHostBridge, type ResolvedHostFiles } from "./host";
+import { useHostBridge, type ResolvedHostFiles } from "./host";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { McpAction, McpServerItem, PiModel, SessionStats, SubagentItem } from "../shared/protocol";
@@ -608,6 +608,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   onClosePreview: () => void;
   draftMode?: boolean;
 }) {
+  const host = useHostBridge();
   const {
     loaded, isStreaming, isCompacting, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
     statuses, widgets, subagents, backgroundTasks, mcpServers, mcpBusy, skills, stats, postCompactTokens,
@@ -698,7 +699,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
     else inputRef.current?.focus();
   };
 
-  const refreshMcp = () => getHostBridge().send({ type: "refresh_mcp" });
+  const refreshMcp = () => host.send({ type: "refresh_mcp" });
   const closeAutocompleteRef = useRef(autocomplete.close);
   closeAutocompleteRef.current = autocomplete.close;
   const refreshMcpRef = useRef(refreshMcp);
@@ -805,7 +806,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
       return;
     }
     if (!dt.getData("text/plain") && !dt.getData("text/html")) {
-      const resolveClipboardFiles = getHostBridge().resolveClipboardFiles;
+      const resolveClipboardFiles = host.resolveClipboardFiles;
       if (resolveClipboardFiles) {
         ev.preventDefault();
         void addResolvedFiles(resolveClipboardFiles());
@@ -883,7 +884,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
       }
     }
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && (ev.code === "KeyV" || ev.key.toLowerCase() === "v")) {
-      const resolveClipboardFiles = getHostBridge().resolveClipboardFiles;
+      const resolveClipboardFiles = host.resolveClipboardFiles;
       if (resolveClipboardFiles) {
         clearPasteFallback();
         pasteFallbackTimer.current = window.setTimeout(() => {
@@ -899,13 +900,13 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
       else onSubmit();
     } else if (ev.key === "Escape" && !ev.repeat && (isStreaming || isCompacting)) {
       ev.preventDefault();
-      getHostBridge().send({ type: "abort" });
+      host.send({ type: "abort" });
     }
   };
 
   const thinkingIndex = Math.max(0, thinkingLevels.indexOf(thinkingLevel));
   const selectThinking = (level: string | undefined) => {
-    if (level !== undefined) getHostBridge().send({ type: "set_thinking_level", level });
+    if (level !== undefined) host.send({ type: "set_thinking_level", level });
   };
 
   const mcpCounts = { connected: 0, "needs-auth": 0, failed: 0, starting: 0, disabled: 0, disconnected: 0 };
@@ -949,13 +950,13 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
       return;
     }
     setArchiving(true);
-    getHostBridge().send({ type: "archive" });
+    host.send({ type: "archive" });
   };
 
   const handleReopenClick = () => {
     if (reopening) return;
     setReopening(true);
-    getHostBridge().send({ type: "reopen" });
+    host.send({ type: "reopen" });
   };
 
   if (lifecycle === "archived") {
@@ -1167,7 +1168,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                   isBusy={isStreaming || isCompacting || queuedPrompts.length > 0 || Boolean(exited)}
                   onCompact={() => {
                     closeMenu();
-                    getHostBridge().send({ type: "compact" });
+                    host.send({ type: "compact" });
                   }}
                   onClose={() => closeMenu()}
                 />
@@ -1222,7 +1223,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                           key={`${m.provider}::${m.id}`}
                           class={`popover-item ${selected ? "popover-item-selected" : ""}`}
                           aria-pressed={selected}
-                          onClick={() => getHostBridge().send({ type: "set_model", provider: m.provider, modelId: m.id })}
+                          onClick={() => host.send({ type: "set_model", provider: m.provider, modelId: m.id })}
                         >
                           <span class="popover-check" aria-hidden="true">{selected ? "✓" : ""}</span>
                           <span class="popover-label">{m.name || m.id}</span>
@@ -1367,7 +1368,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                   class="action-btn action-stop"
                   title="Stop (Esc)"
                   aria-label="Stop"
-                  onClick={() => getHostBridge().send({ type: "abort" })}
+                  onClick={() => host.send({ type: "abort" })}
                 >
                   <StopIcon />
                 </button>
@@ -1419,7 +1420,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
           dialog.returnValue = "";
           if (result === "confirm") {
             setArchiving(true);
-            getHostBridge().send({ type: "archive", force: true });
+            host.send({ type: "archive", force: true });
           }
         }}
       >

@@ -2,7 +2,7 @@ import { render } from "preact";
 import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { HostToWebviewMessage } from "../shared/protocol";
 import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
-import { configureHostBridge, type HostBridge } from "./host";
+import { configureHostBridge, HostBridgeContext, type HostBridge } from "./host";
 import { useSessionState } from "./session-state";
 import { Transcript } from "./transcript";
 
@@ -158,12 +158,32 @@ function DraftApp({ initialMessages }: { initialMessages?: readonly HostToWebvie
   );
 }
 
-export function mountChat(root: HTMLElement, host: HostBridge, initialMessages?: readonly HostToWebviewMessage[]): void {
+export function mountChat(
+  root: HTMLElement,
+  host: HostBridge,
+  initialMessages?: readonly HostToWebviewMessage[],
+  sessionKey?: string,
+): () => void {
   configureHostBridge(host);
-  render(<App initialMessages={initialMessages} />, root);
+  render(
+    <HostBridgeContext.Provider key={sessionKey} value={host}>
+      <App initialMessages={initialMessages} />
+    </HostBridgeContext.Provider>,
+    root,
+  );
+  return () => render(null, root);
 }
 
-export function mountDraftComposer(root: HTMLElement, host: HostBridge, initialMessages?: readonly HostToWebviewMessage[]): void {
-  configureHostBridge(host);
-  render(<DraftApp initialMessages={initialMessages} />, root);
+export function mountDraftComposer(
+  root: HTMLElement,
+  host: HostBridge,
+  initialMessages?: readonly HostToWebviewMessage[],
+): () => void {
+  render(
+    <HostBridgeContext.Provider value={host}>
+      <DraftApp initialMessages={initialMessages} />
+    </HostBridgeContext.Provider>,
+    root,
+  );
+  return () => render(null, root);
 }

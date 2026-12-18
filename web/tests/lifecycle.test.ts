@@ -520,11 +520,13 @@ test("browser closes active session on composer archive and model self-archive, 
       () => tab.evaluate<boolean>(`Boolean(document.querySelector(".archive-btn") && !document.querySelector(".archive-btn").disabled)`).then((ok) => ok || undefined),
       "composer archive button ready",
     );
+    await tab.evaluate(`window.__spaSentinel = "lc-alive"`);
     await tab.evaluate(`document.querySelector(".archive-btn").click()`);
     await waitFor(
       () => tab.evaluate<boolean>(`location.pathname === "/" && document.getElementById("conversation").hidden === true`).then((ok) => ok || undefined),
       "redirect to project view after composer archive",
     );
+    expect(await tab.evaluate<string>(`window.__spaSentinel`)).toBe("lc-alive");
 
     // 2. Model self-archive (/die -> session_archive) closes the open session view automatically.
     const sessionB = (await (await post(app.url, "api/sessions", { cwd: project })).json()) as SessionSummary;

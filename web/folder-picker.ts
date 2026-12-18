@@ -518,6 +518,9 @@ export function createFolderPicker(onChoose: (path: string) => void) {
   }
 
   return {
+    close() {
+      if (dialog.open) dialog.close();
+    },
     open(options: FolderPickerOpenOptions | string | undefined, legacyRecent?: string[]) {
       const resolved: FolderPickerOpenOptions = typeof options === "object" && options !== null
         ? options

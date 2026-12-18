@@ -81,9 +81,23 @@ self.addEventListener("notificationclick", (event) => {
 
   event.waitUntil((async () => {
     const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    for (const client of clients) {
+    const ordered = [...clients].sort((a, b) =>
+      (b.visibilityState === "visible" ? 1 : 0) - (a.visibilityState === "visible" ? 1 : 0),
+    );
+    for (const client of ordered) {
       try {
         if (new URL(client.url).pathname === targetPath && "focus" in client) {
+          await client.focus();
+          return;
+        }
+      } catch {
+        // Ignore malformed client URLs.
+      }
+    }
+    for (const client of ordered) {
+      try {
+        if (new URL(client.url).origin === self.location.origin && "focus" in client) {
+          client.postMessage({ type: "navigate", url: targetPath });
           await client.focus();
           return;
         }

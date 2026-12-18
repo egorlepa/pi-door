@@ -1,4 +1,4 @@
-import { getHostBridge } from "./host";
+import { useHostBridge } from "./host";
 import { randomClientId } from "../shared/client-id";
 import type { ComponentChildren, RefObject } from "preact";
 import { memo } from "preact/compat";
@@ -258,6 +258,7 @@ export function renderMarkdown(md: string): {
 }
 
 function MarkdownBlock({ text }: { text: string }) {
+  const host = useHostBridge();
   const rendered = useMemo(() => renderMarkdown(text), [text]);
   const containerRef = useRef<HTMLDivElement>(null);
   const pendingCopies = useRef(new Map<string, { requestId: string; button: HTMLButtonElement }>());
@@ -318,7 +319,7 @@ function MarkdownBlock({ text }: { text: string }) {
     if (linkAction) {
       ev.preventDefault();
       ev.stopPropagation();
-      getHostBridge().send(linkAction);
+      host.send(linkAction);
       return;
     }
 
@@ -333,7 +334,7 @@ function MarkdownBlock({ text }: { text: string }) {
 
     if (feedbackTimers.current.has(button)) resetCopyButton(button);
     const requestId = randomClientId();
-    const bridge = getHostBridge();
+    const bridge = host;
     pendingCopies.current.set(copyId, { requestId, button });
     unsubscribeCopyResults.current ??= bridge.onMessage((msg) => {
       if (msg.type !== "copy_result") return;
@@ -371,7 +372,7 @@ function MarkdownBlock({ text }: { text: string }) {
     if (linkAction?.type !== "open_external") return;
     ev.preventDefault();
     ev.stopPropagation();
-    getHostBridge().send(linkAction);
+    host.send(linkAction);
   };
 
   const handleKeyDown = (ev: KeyboardEvent) => {
@@ -384,7 +385,7 @@ function MarkdownBlock({ text }: { text: string }) {
     if (!activates) return;
     ev.preventDefault();
     ev.stopPropagation();
-    getHostBridge().send(linkAction);
+    host.send(linkAction);
   };
 
   return (
@@ -867,6 +868,7 @@ function ToolCallCard({
 }
 
 function AssistantMessageActions({ text }: { text: string }) {
+  const host = useHostBridge();
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [copyAnnouncement, setCopyAnnouncement] = useState("");
   const cleanupCopy = useRef<() => void>();
@@ -876,7 +878,7 @@ function AssistantMessageActions({ text }: { text: string }) {
   const copy = () => {
     cleanupCopy.current?.();
     const requestId = randomClientId();
-    const bridge = getHostBridge();
+    const bridge = host;
     const unsubscribe = bridge.onMessage((msg) => {
       if (msg.type !== "copy_result" || msg.requestId !== requestId) return;
       unsubscribe();
@@ -911,7 +913,7 @@ function AssistantMessageActions({ text }: { text: string }) {
         type="button"
         title="Save to Markdown"
         aria-label="Save to Markdown"
-        onClick={() => getHostBridge().send({ type: "save_markdown", text })}
+        onClick={() => host.send({ type: "save_markdown", text })}
       >
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path
@@ -1489,6 +1491,7 @@ export function Transcript({
   onBeforeProgrammaticScroll?: () => void;
   onPreviewImage: OpenImagePreview;
 }) {
+  const host = useHostBridge();
   const { loaded, messages, models, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
   const activeBackgroundTasks = useMemo(
     () => new Map(backgroundTasks.map((task) => [task.id, task])),
@@ -1574,7 +1577,7 @@ export function Transcript({
                   class="queued-cancel"
                   title="Cancel queued message"
                   aria-label="Cancel queued message"
-                  onClick={() => getHostBridge().send({ type: "cancel_steer", id: item.id })}
+                  onClick={() => host.send({ type: "cancel_steer", id: item.id })}
                 >
                   <CloseIcon size={11} />
                 </button>
@@ -1589,7 +1592,7 @@ export function Transcript({
                 class="queued-send-now"
                 title="Interrupt current run and send queued messages now"
                 aria-label="Send now"
-                onClick={() => getHostBridge().send({ type: "send_steer_now" })}
+                onClick={() => host.send({ type: "send_steer_now" })}
               >
                 Send now
               </button>
