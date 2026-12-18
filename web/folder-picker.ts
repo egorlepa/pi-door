@@ -101,7 +101,6 @@ export function createFolderPicker(onChoose: (path: string) => void) {
   const status = dialog.querySelector<HTMLElement>("#folder-status")!;
   const preview = dialog.querySelector<HTMLElement>("#folder-selected-preview")!;
   const choose = dialog.querySelector<HTMLButtonElement>("[type=submit]")!;
-  const cancelBtn = dialog.querySelector<HTMLButtonElement>("#cancel-folder-picker")!;
 
   let request: AbortController | undefined;
   let debounce: ReturnType<typeof setTimeout> | undefined;
@@ -488,24 +487,33 @@ export function createFolderPicker(onChoose: (path: string) => void) {
   });
 
   form.addEventListener("submit", (event) => {
+    if (event.submitter instanceof HTMLButtonElement && event.submitter.formMethod === "dialog") return;
     event.preventDefault();
     const typed = input.value.trim();
     const target = isAbsoluteInput(typed) ? typed : (selectedPath || currentRootPath || "~");
     void load(target, "choose");
   });
 
-  dialog.querySelector("#close-folder-picker")!.addEventListener("click", () => dialog.close());
-  cancelBtn.addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", resetRequest);
 
   // Light-dismiss fallback for browsers without native <dialog closedby="any"> support (e.g. Safari).
   if (!("closedBy" in HTMLDialogElement.prototype)) {
-    dialog.addEventListener("click", (event) => {
-      if (event.target !== dialog) return;
+    let pointerDownOutside = false;
+    const isOutsideDialog = (event: PointerEvent) => {
+      if (event.target !== dialog) return false;
       const rect = dialog.getBoundingClientRect();
-      const inside = rect.top <= event.clientY && event.clientY <= rect.bottom
-        && rect.left <= event.clientX && event.clientX <= rect.right;
-      if (!inside) dialog.close();
+      return event.clientY < rect.top || event.clientY > rect.bottom
+        || event.clientX < rect.left || event.clientX > rect.right;
+    };
+    dialog.addEventListener("pointerdown", (event) => {
+      pointerDownOutside = isOutsideDialog(event);
+    });
+    dialog.addEventListener("pointerup", (event) => {
+      if (pointerDownOutside && isOutsideDialog(event)) dialog.close();
+      pointerDownOutside = false;
+    });
+    dialog.addEventListener("pointercancel", () => {
+      pointerDownOutside = false;
     });
   }
 

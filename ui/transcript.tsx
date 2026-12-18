@@ -2,7 +2,7 @@ import { getHostBridge } from "./host";
 import { randomClientId } from "../shared/client-id";
 import type { ComponentChildren, RefObject } from "preact";
 import { memo } from "preact/compat";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Marked, Renderer } from "marked";
 import hljs from "highlight.js/lib/common";
 import type {
@@ -25,16 +25,110 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
-const COPY_SVG =
-  "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\">" +
+const COPY_ICON_HTML =
+  "<svg class=\"code-copy-icon code-copy-icon-copy\" width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\">" +
   "<rect x=\"5.5\" y=\"5.5\" width=\"8\" height=\"8\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.4\"/>" +
   "<path d=\"M10.5 5.5V3.5C10.5 2.95 10.05 2.5 9.5 2.5H3.5C2.95 2.5 2.5 2.95 2.5 3.5V9.5C2.5 10.05 2.95 10.5 3.5 10.5H5.5\" stroke=\"currentColor\" stroke-width=\"1.4\"/>" +
   "</svg>";
 
-const CHECK_SVG =
-  "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\">" +
+const CHECK_ICON_HTML =
+  "<svg class=\"code-copy-icon code-copy-icon-check\" width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\">" +
   "<path d=\"M3.5 8.5L6.5 11.5L12.5 4.5\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>" +
   "</svg>";
+
+const ERROR_ICON_HTML =
+  "<svg class=\"code-copy-icon code-copy-icon-error\" width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\">" +
+  "<path d=\"M4 4L12 12M12 4L4 12\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/>" +
+  "</svg>";
+
+function CopyIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" stroke="currentColor" stroke-width="1.4" />
+      <path
+        d="M10.5 5.5V3.5C10.5 2.95 10.05 2.5 9.5 2.5H3.5C2.95 2.5 2.5 2.95 2.5 3.5V9.5C2.5 10.05 2.95 10.5 3.5 10.5H5.5"
+        stroke="currentColor"
+        stroke-width="1.4"
+      />
+    </svg>
+  );
+}
+
+function CheckIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M3.5 8.5L6.5 11.5L12.5 4.5"
+        stroke="currentColor"
+        stroke-width="1.7"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </svg>
+  );
+}
+
+let lastCopyAnnouncement = "";
+function formatCopyAnnouncement(message: string): string {
+  const next = message === lastCopyAnnouncement ? `${message}\u00A0` : message;
+  lastCopyAnnouncement = next;
+  return next;
+}
+
+const HTML_ALLOWED_ELEMENTS = [
+  "p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6",
+  "ul", "ol", "li", "blockquote", "pre", "code", "span", "div",
+  "a", "strong", "em", "del", "s",
+  "table", "thead", "tbody", "tr", "th", "td",
+  "input", "button",
+] as const;
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const SVG_ALLOWED_ELEMENTS = ["svg", "rect", "path"] as const;
+
+const SANITIZER_ATTRIBUTES = [
+  "class", "href", "title", "rel", "align", "colspan", "rowspan", "start",
+  "type", "checked", "disabled", "tabindex", "role", "aria-label", "aria-hidden",
+  "data-pi-copy-id", "data-pi-file-id",
+  "width", "height", "viewBox", "fill", "stroke", "stroke-width",
+  "stroke-linecap", "stroke-linejoin", "x", "y", "rx", "d",
+] as const;
+
+const NATIVE_SANITIZER_CONFIG = {
+  elements: [
+    ...HTML_ALLOWED_ELEMENTS,
+    ...SVG_ALLOWED_ELEMENTS.map((name) => ({ name, namespace: SVG_NS })),
+  ],
+  attributes: [...SANITIZER_ATTRIBUTES],
+};
+
+type SanitizerElement = Element & {
+  setHTML?: (input: string, options?: { sanitizer?: unknown }) => void;
+};
+
+let domPurifyPromise: Promise<typeof import("dompurify").default> | undefined;
+
+function loadDOMPurify() {
+  domPurifyPromise ??= import("dompurify").then((mod) => mod.default ?? (mod as unknown as typeof import("dompurify").default));
+  return domPurifyPromise;
+}
+
+async function safeSetHTML(el: HTMLElement, html: string, isCancelled?: () => boolean): Promise<void> {
+  if ("setHTML" in Element.prototype && typeof (el as SanitizerElement).setHTML === "function") {
+    (el as SanitizerElement).setHTML!(html, { sanitizer: NATIVE_SANITIZER_CONFIG });
+    return;
+  }
+  const DOMPurify = await loadDOMPurify();
+  if (isCancelled?.()) return;
+  el.innerHTML = DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: [...HTML_ALLOWED_ELEMENTS, ...SVG_ALLOWED_ELEMENTS, "#text"],
+    ALLOWED_ATTR: [...SANITIZER_ATTRIBUTES],
+    ADD_URI_SAFE_ATTR: ["aria-label", "data-pi-copy-id", "data-pi-file-id"],
+    ALLOW_ARIA_ATTR: false,
+    ALLOW_DATA_ATTR: false,
+    KEEP_CONTENT: false,
+  });
+}
 
 const DOUBLE_TILDE_DEL_RE = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 
@@ -143,23 +237,36 @@ export function renderMarkdown(md: string): {
       nonce ??= randomClientId();
       const copyId = `${nonce}-${codeBlocks.size}`;
       codeBlocks.set(copyId, text);
-      copyButton = `<button type="button" class="code-copy-btn" data-pi-copy-id="${copyId}" title="Copy code" aria-label="Copy code">${COPY_SVG}</button>`;
+      const copyAriaLabel = cleanLang ? `Copy ${cleanLang} code` : "Copy code";
+      copyButton = `<span class="code-copy-wrap"><button type="button" class="code-copy-btn" data-pi-copy-id="${copyId}" title="Copy code" aria-label="${escapeHtml(copyAriaLabel)}">${COPY_ICON_HTML}${CHECK_ICON_HTML}${ERROR_ICON_HTML}</button><span class="copy-live" role="status"></span></span>`;
     }
-    return `<div class="code-block">${copyButton}<pre><code${codeClass}>${highlighted}</code></pre></div>`;
+    const preAriaLabel = cleanLang ? `${cleanLang} code block` : "Code block";
+    return `<div class="code-block">${copyButton}<pre tabindex="0" role="region" aria-label="${escapeHtml(preAriaLabel)}"><code${codeClass}>${highlighted}</code></pre></div>`;
   };
 
   try {
     return { html: marked.parse(md, { async: false, renderer }), codeBlocks, fileLinks };
   } catch {
-    return { html: `<pre>${escapeHtml(md)}</pre>`, codeBlocks: new Map(), fileLinks: new Map() };
+    return { html: `<pre tabindex="0" role="region" aria-label="Code block">${escapeHtml(md)}</pre>`, codeBlocks: new Map(), fileLinks: new Map() };
   }
 }
 
 function MarkdownBlock({ text }: { text: string }) {
   const rendered = useMemo(() => renderMarkdown(text), [text]);
+  const containerRef = useRef<HTMLDivElement>(null);
   const pendingCopies = useRef(new Map<string, { requestId: string; button: HTMLButtonElement }>());
   const feedbackTimers = useRef(new Map<HTMLButtonElement, number>());
   const unsubscribeCopyResults = useRef<(() => void) | null>(null);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    let cancelled = false;
+    void safeSetHTML(el, rendered.html, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [rendered]);
 
   useLayoutEffect(() => () => {
     unsubscribeCopyResults.current?.();
@@ -169,14 +276,18 @@ function MarkdownBlock({ text }: { text: string }) {
     feedbackTimers.current.clear();
   }, [rendered]);
 
+  const getLiveRegion = (button: HTMLButtonElement): HTMLElement | null => {
+    return button.parentElement?.querySelector<HTMLElement>(".copy-live") ?? null;
+  };
+
   const resetCopyButton = (button: HTMLButtonElement) => {
     const timer = feedbackTimers.current.get(button);
     if (timer !== undefined) window.clearTimeout(timer);
     feedbackTimers.current.delete(button);
-    button.classList.remove("copied");
-    button.innerHTML = COPY_SVG;
+    delete button.dataset.copyState;
     button.title = "Copy code";
-    button.setAttribute("aria-label", "Copy code");
+    const live = getLiveRegion(button);
+    if (live) live.textContent = "";
   };
 
   const handleClick = (ev: MouseEvent) => {
@@ -212,11 +323,13 @@ function MarkdownBlock({ text }: { text: string }) {
       for (const [id, pending] of pendingCopies.current) {
         if (pending.requestId !== msg.requestId) continue;
         pendingCopies.current.delete(id);
-        if (msg.ok && pending.button.isConnected) {
-          pending.button.classList.add("copied");
-          pending.button.innerHTML = CHECK_SVG;
-          pending.button.title = "Copied";
-          pending.button.setAttribute("aria-label", "Copied");
+        if (pending.button.isConnected) {
+          const ok = Boolean(msg.ok);
+          const statusText = ok ? "Copied" : "Copy failed";
+          pending.button.dataset.copyState = ok ? "copied" : "failed";
+          pending.button.title = statusText;
+          const live = getLiveRegion(pending.button);
+          if (live) live.textContent = formatCopyAnnouncement(statusText);
           feedbackTimers.current.set(pending.button, window.setTimeout(() => resetCopyButton(pending.button), 1500));
         }
         break;
@@ -229,7 +342,7 @@ function MarkdownBlock({ text }: { text: string }) {
     bridge.send({ type: "copy_text", text: code, requestId });
   };
 
-  return <div class="markdown-body" onClick={handleClick} dangerouslySetInnerHTML={{ __html: rendered.html }} />;
+  return <div ref={containerRef} class="markdown-body" onClick={handleClick} />;
 }
 
 function useLiveElapsed(active: boolean, startedAt: number | undefined): number {
@@ -440,9 +553,39 @@ function ToolArgumentValue({ value, depth }: { value: unknown; depth: number }) 
 }
 
 function LongToolArgument({ text }: { text: string }) {
+  const headingId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   const preview = text.slice(0, MAX_INLINE_ARGUMENT_LENGTH).replace(/\s+/g, " ").trim();
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || typeof HTMLDialogElement === "undefined" || "closedBy" in HTMLDialogElement.prototype) return;
+    let downOutside = false;
+    const isOutside = (ev: PointerEvent): boolean => {
+      const rect = dialog.getBoundingClientRect();
+      return (
+        ev.clientX < rect.left ||
+        ev.clientX > rect.right ||
+        ev.clientY < rect.top ||
+        ev.clientY > rect.bottom
+      );
+    };
+    const onPointerDown = (ev: PointerEvent) => {
+      downOutside = ev.target === dialog && isOutside(ev);
+    };
+    const onPointerUp = (ev: PointerEvent) => {
+      const shouldClose = downOutside && ev.target === dialog && isOutside(ev);
+      downOutside = false;
+      if (shouldClose) dialog.close();
+    };
+    dialog.addEventListener("pointerdown", onPointerDown);
+    dialog.addEventListener("pointerup", onPointerUp);
+    return () => {
+      dialog.removeEventListener("pointerdown", onPointerDown);
+      dialog.removeEventListener("pointerup", onPointerUp);
+    };
+  }, []);
 
   return (
     <>
@@ -462,19 +605,19 @@ function LongToolArgument({ text }: { text: string }) {
       </button>
       <dialog
         class="tool-value-dialog"
-        aria-label="Argument value"
+        aria-labelledby={headingId}
         ref={dialogRef}
+        {...({ closedby: "any" } as Record<string, unknown>)}
         onClose={() => setOpen(false)}
-        onClick={(event) => {
-          if (event.target === event.currentTarget) event.currentTarget.close();
-        }}
       >
         <div class="tool-value-window">
           <div class="tool-value-header">
-            <h2>Argument value</h2>
-            <button type="button" class="icon-btn" aria-label="Close value" onClick={() => dialogRef.current?.close()}>
-              <CloseIcon size={14} />
-            </button>
+            <h1 id={headingId}>Argument value</h1>
+            <form method="dialog">
+              <button type="submit" class="icon-btn" aria-label="Close value">
+                <CloseIcon size={14} />
+              </button>
+            </form>
           </div>
           <div class="tool-value-body" tabIndex={-1}>
             {open && <pre>{text}</pre>}
@@ -670,7 +813,8 @@ function ToolCallCard({
 }
 
 function AssistantMessageActions({ text }: { text: string }) {
-  const [copyLabel, setCopyLabel] = useState("Copy response");
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [copyAnnouncement, setCopyAnnouncement] = useState("");
   const cleanupCopy = useRef<() => void>();
 
   useLayoutEffect(() => () => cleanupCopy.current?.(), []);
@@ -682,21 +826,33 @@ function AssistantMessageActions({ text }: { text: string }) {
     const unsubscribe = bridge.onMessage((msg) => {
       if (msg.type !== "copy_result" || msg.requestId !== requestId) return;
       unsubscribe();
-      setCopyLabel(msg.ok ? "Copied" : "Copy failed");
-      const timer = window.setTimeout(() => setCopyLabel("Copy response"), 1500);
+      const ok = Boolean(msg.ok);
+      setCopyState(ok ? "copied" : "failed");
+      setCopyAnnouncement(formatCopyAnnouncement(ok ? "Copied" : "Copy failed"));
+      const timer = window.setTimeout(() => {
+        setCopyState("idle");
+        setCopyAnnouncement("");
+      }, 1500);
       cleanupCopy.current = () => window.clearTimeout(timer);
     });
     cleanupCopy.current = unsubscribe;
     bridge.send({ type: "copy_text", text, requestId });
   };
 
+  const copyTitle = copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed" : "Copy response";
+
   return (
     <div class="assistant-message-actions">
-      <button type="button" onClick={copy} title={copyLabel} aria-label={copyLabel}>
-        {copyLabel === "Copy failed"
-          ? <CloseIcon size={13} />
-          : <span dangerouslySetInnerHTML={{ __html: copyLabel === "Copied" ? CHECK_SVG : COPY_SVG }} />}
-      </button>
+      <span class="copy-live-wrap">
+        <button type="button" onClick={copy} title={copyTitle} aria-label="Copy response">
+          {copyState === "failed"
+            ? <CloseIcon size={13} />
+            : copyState === "copied"
+              ? <CheckIcon size={13} />
+              : <CopyIcon size={13} />}
+        </button>
+        <span class="copy-live sr-only" role="status">{copyAnnouncement}</span>
+      </span>
       <button
         type="button"
         title="Save to Markdown"

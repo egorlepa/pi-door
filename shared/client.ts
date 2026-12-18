@@ -59,7 +59,7 @@ export function sessionAttentionRank(item: SessionSummary): number {
 }
 
 export function sortInboxSessions(items: readonly SessionSummary[]): SessionSummary[] {
-  return [...items].sort((a, b) => {
+  return items.toSorted((a, b) => {
     const rankDiff = sessionAttentionRank(a) - sessionAttentionRank(b);
     if (rankDiff !== 0) return rankDiff;
     const aTime = (a.attention && a.attentionAt) ? Math.max(a.updatedAt, a.attentionAt) : a.updatedAt;

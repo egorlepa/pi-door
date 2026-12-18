@@ -51,12 +51,13 @@ function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
     dialog.className = "confirm-dialog";
     const headingId = "list-archive-confirm-title";
     dialog.setAttribute("aria-labelledby", headingId);
+    dialog.setAttribute("closedby", "closerequest");
 
     const form = document.createElement("form");
     form.method = "dialog";
     form.className = "confirm-dialog-form";
 
-    const heading = document.createElement("h2");
+    const heading = document.createElement("h1");
     heading.id = headingId;
     heading.className = "confirm-dialog-title";
     heading.textContent = "Archive active session?";
@@ -96,7 +97,7 @@ function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
 
 function supportsAnchorPositioning(): boolean {
   try {
-    return typeof CSS !== "undefined" && CSS.supports("anchor-name", "--pi-scope-trigger");
+    return typeof CSS !== "undefined" && CSS.supports("position-area", "block-end");
   } catch {
     return false;
   }
@@ -223,6 +224,7 @@ export function mountProjects(sessionId?: string) {
   function stopFallbackPositioning(): void {
     detachFallbackListeners?.();
     detachFallbackListeners = undefined;
+    scopeMenu.style.margin = "";
   }
 
   function startFallbackPositioning(): void {
@@ -261,6 +263,7 @@ export function mountProjects(sessionId?: string) {
     const openAbove = spaceBelow < 180 && spaceAbove > spaceBelow;
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
     scopeMenu.style.position = "fixed";
+    scopeMenu.style.margin = "0";
     scopeMenu.style.left = `${left}px`;
     scopeMenu.style.right = "auto";
     scopeMenu.style.maxHeight = `${Math.max(120, Math.min(maxMenuHeight, openAbove ? spaceAbove : spaceBelow))}px`;
@@ -314,6 +317,7 @@ export function mountProjects(sessionId?: string) {
       if (!items.length) return;
       const heading = document.createElement("div");
       heading.className = "scope-menu-heading";
+      heading.setAttribute("role", "presentation");
       heading.textContent = headingText;
       nodes.push(heading);
       for (const item of items) {

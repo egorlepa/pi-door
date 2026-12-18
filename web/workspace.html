@@ -22,7 +22,7 @@
       <header class="top-bar">
         <a id="back-to-sessions" href="/"><span class="back-arrow" aria-hidden="true">←</span> Inbox</a>
         <div class="top-bar-title-group">
-          <strong id="session-title">Session</strong>
+          <h1 id="session-title">Session</h1>
           <span id="session-scope" class="top-bar-scope" hidden></span>
         </div>
         <span id="connection" role="status"></span>
@@ -85,9 +85,9 @@
           <svg class="folder-picker-title-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3.1l1.3 1.4h5.1A1.25 1.25 0 0 1 14 5.65v6.1A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
           </svg>
-          <h2 id="folder-picker-title">Choose scope folder</h2>
+          <h1 id="folder-picker-title">Choose scope folder</h1>
         </div>
-        <button id="close-folder-picker" type="button" aria-label="Close folder picker">
+        <button id="close-folder-picker" type="submit" formmethod="dialog" formnovalidate aria-label="Close folder picker">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
           </svg>
@@ -95,7 +95,7 @@
       </header>
       <div class="folder-picker-bar">
         <div class="folder-path-wrap">
-          <input id="folder-path" type="text" required autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="Path (~/projects/) or filter…" aria-label="Folder path or filter">
+          <input id="folder-path" type="text" required autofocus autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="Path (~/projects/) or filter…" aria-label="Folder path or filter">
         </div>
         <nav id="folder-ancestors" aria-label="Parent folders"></nav>
       </div>
@@ -118,7 +118,7 @@
       <footer class="folder-picker-footer">
         <span id="folder-selected-preview" class="folder-selected-preview"></span>
         <div class="folder-picker-actions">
-          <button id="cancel-folder-picker" type="button" class="folder-button-secondary">Cancel</button>
+          <button id="cancel-folder-picker" type="submit" formmethod="dialog" formnovalidate class="folder-button-secondary">Cancel</button>
           <button class="project-button-primary" type="submit">Select folder</button>
         </div>
       </footer>

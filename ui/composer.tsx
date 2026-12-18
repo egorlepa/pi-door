@@ -130,13 +130,91 @@ function ContextRingIcon({ percent }: { percent: number | null | undefined }) {
   );
 }
 
+const supportsFieldSizing =
+  typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
+
+function supportsAnchorPositioning(): boolean {
+  return typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("position-area", "block-start");
+}
+
+function clearPopoverFallbackStyles(popoverEl: HTMLElement): void {
+  popoverEl.style.removeProperty("position");
+  popoverEl.style.removeProperty("inset");
+  popoverEl.style.removeProperty("left");
+  popoverEl.style.removeProperty("right");
+  popoverEl.style.removeProperty("top");
+  popoverEl.style.removeProperty("bottom");
+  popoverEl.style.removeProperty("margin");
+}
+
+function positionPopoverFallback(triggerEl: HTMLElement | null, popoverEl: HTMLElement): void {
+  if (supportsAnchorPositioning() || !triggerEl) return;
+  const margin = 8;
+  const gap = 6;
+  const rect = triggerEl.getBoundingClientRect();
+  popoverEl.style.position = "fixed";
+  popoverEl.style.inset = "auto";
+  popoverEl.style.margin = "0";
+  const popRect = popoverEl.getBoundingClientRect();
+  const width = popRect.width || 260;
+  const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+  const left = Math.max(margin, Math.min(rect.left, maxLeft));
+  const spaceAbove = rect.top - gap - margin;
+  const spaceBelow = window.innerHeight - rect.bottom - gap - margin;
+  if (spaceAbove < 120 && spaceBelow > spaceAbove) {
+    popoverEl.style.top = `${Math.max(margin, Math.min(window.innerHeight - margin - 40, rect.bottom + gap))}px`;
+    popoverEl.style.bottom = "auto";
+  } else {
+    popoverEl.style.top = "auto";
+    popoverEl.style.bottom = `${Math.max(margin, window.innerHeight - rect.top + gap)}px`;
+  }
+  popoverEl.style.left = `${left}px`;
+  popoverEl.style.right = "auto";
+}
+
+function attachLightDismissFallback(dialog: HTMLDialogElement): () => void {
+  if (typeof HTMLDialogElement === "undefined" || "closedBy" in HTMLDialogElement.prototype) {
+    return () => {};
+  }
+  let downOutside = false;
+  const isOutside = (ev: PointerEvent): boolean => {
+    const rect = dialog.getBoundingClientRect();
+    return (
+      ev.clientX < rect.left ||
+      ev.clientX > rect.right ||
+      ev.clientY < rect.top ||
+      ev.clientY > rect.bottom
+    );
+  };
+  const onPointerDown = (ev: PointerEvent) => {
+    downOutside = ev.target === dialog && isOutside(ev);
+  };
+  const onPointerUp = (ev: PointerEvent) => {
+    const shouldClose = downOutside && ev.target === dialog && isOutside(ev);
+    downOutside = false;
+    if (shouldClose) dialog.close();
+  };
+  dialog.addEventListener("pointerdown", onPointerDown);
+  dialog.addEventListener("pointerup", onPointerUp);
+  return () => {
+    dialog.removeEventListener("pointerdown", onPointerDown);
+    dialog.removeEventListener("pointerup", onPointerUp);
+  };
+}
+
 function ContextPopover({
+  id,
+  dialogRef,
+  anchorName,
   stats,
   postCompactTokens,
   isBusy,
   onCompact,
   onClose,
 }: {
+  id: string;
+  dialogRef: RefObject<HTMLDialogElement>;
+  anchorName: string;
   stats: SessionStats | null;
   postCompactTokens: number | null;
   isBusy: boolean;
@@ -164,7 +242,7 @@ function ContextPopover({
   const canCompact = !isBusy && realTokens !== null && realTokens > 0;
 
   return (
-    <div class="popover-menu context-popover" role="dialog" aria-label="Context usage">
+    <dialog id={id} ref={dialogRef} class="popover-menu context-popover" aria-label="Context usage" style={{ positionAnchor: anchorName } as Record<string, string>} {...({ popover: "auto" } as Record<string, unknown>)}>
       <div class="agents-header">
         <div class="agents-header-title">
           <span>Context</span>
@@ -184,12 +262,19 @@ function ContextPopover({
       </div>
 
       <div class="context-body">
-        <div class="context-bar-track">
-          <div
-            class={`context-bar-fill context-${tone}`}
-            style={{ width: `${clamped}%` }}
-          />
-        </div>
+        <progress
+          class={`context-progress context-${tone}`}
+          value={clamped}
+          max={100}
+          aria-label="Context usage"
+          aria-valuetext={
+            percent !== null
+              ? `${approxPrefix}${Math.round(percent)}%`
+              : isFreshEmpty
+                ? "0%"
+                : "Unknown"
+          }
+        />
 
         <div class="context-window-row">
           <span>
@@ -259,14 +344,20 @@ function ContextPopover({
           Compact context
         </button>
       </div>
-    </div>
+    </dialog>
   );
 }
 
 function AgentsPopover({
+  id,
+  dialogRef,
+  anchorName,
   agents,
   onClose,
 }: {
+  id: string;
+  dialogRef: RefObject<HTMLDialogElement>;
+  anchorName: string;
   agents: SubagentItem[];
   onClose: () => void;
 }) {
@@ -290,12 +381,12 @@ function AgentsPopover({
 
   const statusRank = (s: SubagentItem["status"]) =>
     s === "running" || s === "starting" ? 0 : s === "idle" ? 1 : 2;
-  const sortedAgents = [...agents].sort(
+  const sortedAgents = agents.toSorted(
     (a, b) => statusRank(a.status) - statusRank(b.status) || a.startedAt - b.startedAt,
   );
 
   return (
-    <div class="popover-menu agents-popover" role="dialog" aria-label="Subagents">
+    <dialog id={id} ref={dialogRef} class="popover-menu agents-popover" aria-label="Subagents" style={{ positionAnchor: anchorName } as Record<string, string>} {...({ popover: "auto" } as Record<string, unknown>)}>
       <div class="agents-header">
         <div class="agents-header-title">
           <span>Agents</span>
@@ -337,7 +428,7 @@ function AgentsPopover({
           );
         })}
       </div>
-    </div>
+    </dialog>
   );
 }
 
@@ -359,7 +450,10 @@ const MCP_STATE_DOTS: Record<McpServerItem["state"], string> = {
   disconnected: "dot-idle",
 };
 
-function McpPopover({ servers, summary, busy, onRefresh, onAction, onClose }: {
+function McpPopover({ id, dialogRef, anchorName, servers, summary, busy, onRefresh, onAction, onClose }: {
+  id: string;
+  dialogRef: RefObject<HTMLDialogElement>;
+  anchorName: string;
   servers: McpServerItem[];
   summary: string;
   busy: ReadonlySet<string>;
@@ -368,7 +462,7 @@ function McpPopover({ servers, summary, busy, onRefresh, onAction, onClose }: {
   onClose: () => void;
 }) {
   return (
-    <div class="popover-menu agents-popover" role="dialog" aria-label="MCP servers">
+    <dialog id={id} ref={dialogRef} class="popover-menu agents-popover" aria-label="MCP servers" style={{ positionAnchor: anchorName } as Record<string, string>} {...({ popover: "auto" } as Record<string, unknown>)}>
       <div class="agents-header">
         <div class="agents-header-title">
           <span>MCP</span>
@@ -416,7 +510,7 @@ function McpPopover({ servers, summary, busy, onRefresh, onAction, onClose }: {
           );
         })}
       </div>
-    </div>
+    </dialog>
   );
 }
 
@@ -435,21 +529,20 @@ export function PreviewableImage({ src, alt, class: className, lazy, onPreview }
   onPreview: OpenImagePreview;
 }) {
   return (
-    <img
-      src={src}
-      alt={alt}
-      class={className}
-      loading={lazy ? "lazy" : undefined}
-      decoding={lazy ? "async" : undefined}
-      role="button"
-      tabIndex={0}
+    <button
+      type="button"
+      class="image-preview-btn"
+      aria-label={`Preview ${alt}`}
       onClick={(ev) => onPreview(src, ev.currentTarget)}
-      onKeyDown={(ev) => {
-        if (ev.isComposing || ev.keyCode === 229 || (ev.key !== "Enter" && ev.key !== " ")) return;
-        ev.preventDefault();
-        onPreview(src, ev.currentTarget);
-      }}
-    />
+    >
+      <img
+        src={src}
+        alt={alt}
+        class={className}
+        loading={lazy ? "lazy" : undefined}
+        decoding={lazy ? "async" : undefined}
+      />
+    </button>
   );
 }
 
@@ -458,45 +551,48 @@ function ImageLightbox({ preview, onClose, fallbackFocus }: {
   onClose: () => void;
   fallbackFocus: RefObject<HTMLTextAreaElement>;
 }) {
-  const closeRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
 
   useLayoutEffect(() => {
-    closeRef.current?.focus();
-    const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.isComposing || ev.keyCode === 229 || (ev.key !== "Escape" && ev.key !== "Tab")) return;
-      ev.preventDefault();
-      ev.stopImmediatePropagation();
-      if (ev.key === "Escape") onClose();
-      else closeRef.current?.focus();
-    };
-    document.addEventListener("keydown", handleKeyDown, true);
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
+    const detachFallback = attachLightDismissFallback(dialog);
     return () => {
-      document.removeEventListener("keydown", handleKeyDown, true);
-      const target = preview.trigger.isConnected ? preview.trigger : fallbackFocus.current;
-      target?.focus();
+      detachFallback();
+      if (dialog.open) dialog.close();
+      if (!preview.trigger.isConnected) fallbackFocus.current?.focus();
     };
-  }, [preview, onClose, fallbackFocus]);
+  }, [preview, fallbackFocus]);
 
   return (
-    <div class="lightbox" onClick={onClose}>
-      <div class="lightbox-frame" role="dialog" aria-modal="true" aria-label="Image preview" onClick={(ev) => ev.stopPropagation()}>
+    <dialog
+      ref={dialogRef}
+      class="lightbox"
+      aria-label="Image preview"
+      {...({ closedby: "any" } as Record<string, unknown>)}
+      onClose={onClose}
+    >
+      <div class="lightbox-frame">
         <img src={preview.src} class="lightbox-img" alt="Preview" />
         <button
-          ref={closeRef}
           type="button"
           class="lightbox-close"
           title="Close (Esc)"
           aria-label="Close preview"
-          onClick={onClose}
+          autoFocus
+          onClick={() => dialogRef.current?.close()}
         >
           <CloseIcon size={14} />
         </button>
       </div>
-    </div>
+    </dialog>
   );
 }
 
 type Menu = "context" | "agents" | "mcp" | "model";
+
+let nextComposerUid = 0;
 
 export function Composer({ state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, onSubmit, onMcpAction, previewImage, onPreviewImage, onClosePreview, draftMode = false }: {
   state: WebviewSessionState;
@@ -523,7 +619,30 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   const [composing, setComposing] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [reopening, setReopening] = useState(false);
+  const [uid] = useState(() => `pi-c${++nextComposerUid}`);
+  const inputId = `${uid}-input`;
+  const thinkingId = `${uid}-thinking`;
+  const archiveTitleId = `${uid}-archive-title`;
+  const contextMenuId = `${uid}-context-menu`;
+  const modelMenuId = `${uid}-model-menu`;
+  const mcpMenuId = `${uid}-mcp-menu`;
+  const agentsMenuId = `${uid}-agents-menu`;
+  const contextAnchor = `--pi-ctx-${uid}`;
+  const modelAnchor = `--pi-model-${uid}`;
+  const mcpAnchor = `--pi-mcp-${uid}`;
+  const agentsAnchor = `--pi-agents-${uid}`;
+
   const confirmDialogRef = useRef<HTMLDialogElement>(null);
+  const cancelArchiveRef = useRef<HTMLButtonElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const contextPopoverRef = useRef<HTMLDialogElement>(null);
+  const modelPopoverRef = useRef<HTMLDialogElement>(null);
+  const mcpPopoverRef = useRef<HTMLDialogElement>(null);
+  const agentsPopoverRef = useRef<HTMLDialogElement>(null);
+  const contextTriggerRef = useRef<HTMLButtonElement>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement>(null);
+  const mcpTriggerRef = useRef<HTMLButtonElement>(null);
+  const agentsTriggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setArchiving(false);
@@ -542,8 +661,6 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   const completionCaret = useRef<number | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const menuWrapRef = useRef<HTMLDivElement>(null);
-  const menuTrigger = useRef<HTMLButtonElement | null>(null);
   const pasteFallbackTimer = useRef<number | null>(null);
   const clearPasteFallback = () => {
     if (pasteFallbackTimer.current !== null) {
@@ -553,50 +670,102 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   };
   useEffect(() => clearPasteFallback, []);
 
+  const getMenuElements = (menu: Menu): { popover: HTMLDialogElement | null; trigger: HTMLButtonElement | null } => {
+    switch (menu) {
+      case "context": return { popover: contextPopoverRef.current, trigger: contextTriggerRef.current };
+      case "model": return { popover: modelPopoverRef.current, trigger: modelTriggerRef.current };
+      case "mcp": return { popover: mcpPopoverRef.current, trigger: mcpTriggerRef.current };
+      case "agents": return { popover: agentsPopoverRef.current, trigger: agentsTriggerRef.current };
+    }
+  };
+
+  const hidePopoverSafe = (popover: HTMLDialogElement | null) => {
+    if (!popover) return;
+    try {
+      if (popover.matches(":popover-open")) popover.hidePopover();
+    } catch {
+      // Ignore environments without :popover-open support.
+    }
+  };
+
   const closeMenu = (restoreFocus = true) => {
+    const current = openMenu;
     setOpenMenu(null);
-    const trigger = menuTrigger.current;
-    menuTrigger.current = null;
+    const { popover, trigger } = current ? getMenuElements(current) : { popover: null, trigger: null };
+    hidePopoverSafe(popover);
     if (!restoreFocus) return;
     if (trigger?.isConnected) trigger.focus();
     else inputRef.current?.focus();
   };
 
   const refreshMcp = () => getHostBridge().send({ type: "refresh_mcp" });
+  const closeAutocompleteRef = useRef(autocomplete.close);
+  closeAutocompleteRef.current = autocomplete.close;
+  const refreshMcpRef = useRef(refreshMcp);
+  refreshMcpRef.current = refreshMcp;
 
-  const toggleMenu = (menu: Menu, trigger: HTMLButtonElement) => {
-    if (openMenu === menu) {
-      closeMenu();
-    } else {
-      autocomplete.close();
-      menuTrigger.current = trigger;
-      setOpenMenu(menu);
-      if (menu === "mcp") refreshMcp();
+  const hasContextMenu = !draftMode && lifecycle !== "archived";
+  const hasModelMenu = lifecycle !== "archived";
+  const hasMcpMenu = mcpServers.length > 0 && lifecycle !== "archived";
+  const hasAgentsMenu = subagents.length > 0 && lifecycle !== "archived";
+
+  useEffect(() => {
+    const entries: Array<{ menu: Menu; popover: HTMLDialogElement | null; trigger: HTMLButtonElement | null }> = [
+      { menu: "context", popover: contextPopoverRef.current, trigger: contextTriggerRef.current },
+      { menu: "model", popover: modelPopoverRef.current, trigger: modelTriggerRef.current },
+      { menu: "mcp", popover: mcpPopoverRef.current, trigger: mcpTriggerRef.current },
+      { menu: "agents", popover: agentsPopoverRef.current, trigger: agentsTriggerRef.current },
+    ];
+    const cleanups: Array<() => void> = [];
+    for (const { menu, popover, trigger } of entries) {
+      if (!popover) continue;
+      const onBeforeToggle = (ev: Event) => {
+        const next = (ev as ToggleEvent).newState;
+        if (next === "open") {
+          closeAutocompleteRef.current();
+          if (menu === "mcp") refreshMcpRef.current();
+          setOpenMenu(menu);
+        }
+      };
+      const onToggle = (ev: Event) => {
+        const next = (ev as ToggleEvent).newState;
+        if (next === "open") {
+          setOpenMenu(menu);
+          positionPopoverFallback(trigger, popover);
+        } else {
+          clearPopoverFallbackStyles(popover);
+          setOpenMenu((prev) => (prev === menu ? null : prev));
+        }
+      };
+      popover.addEventListener("beforetoggle", onBeforeToggle);
+      popover.addEventListener("toggle", onToggle);
+      cleanups.push(() => {
+        popover.removeEventListener("beforetoggle", onBeforeToggle);
+        popover.removeEventListener("toggle", onToggle);
+      });
     }
-  };
+    return () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }, [hasContextMenu, hasModelMenu, hasMcpMenu, hasAgentsMenu]);
 
   useLayoutEffect(() => {
     if (!openMenu) return;
-    if ((openMenu === "agents" && subagents.length === 0) || (openMenu === "mcp" && mcpServers.length === 0)) {
+    if (
+      previewImage
+      || (openMenu === "agents" && subagents.length === 0)
+      || (openMenu === "mcp" && mcpServers.length === 0)
+    ) {
       closeMenu(!previewImage);
       return;
     }
-    if (previewImage) return;
-    const onDocMouseDown = (ev: MouseEvent) => {
-      if (ev.target instanceof Node && !menuWrapRef.current?.contains(ev.target)) closeMenu();
-    };
-    const onDocKeyDown = (ev: KeyboardEvent) => {
-      if (ev.isComposing || ev.keyCode === 229 || ev.key !== "Escape") return;
-      ev.preventDefault();
-      ev.stopImmediatePropagation();
-      closeMenu();
-    };
-    document.addEventListener("mousedown", onDocMouseDown);
-    document.addEventListener("keydown", onDocKeyDown, true);
-    return () => {
-      document.removeEventListener("mousedown", onDocMouseDown);
-      document.removeEventListener("keydown", onDocKeyDown, true);
-    };
+    if (supportsAnchorPositioning()) return;
+    const { popover, trigger } = getMenuElements(openMenu);
+    if (!popover || !trigger) return;
+    positionPopoverFallback(trigger, popover);
+    const onResize = () => positionPopoverFallback(trigger, popover);
+    window.addEventListener("resize", onResize, { passive: true });
+    return () => window.removeEventListener("resize", onResize);
   }, [openMenu, previewImage, subagents.length, mcpServers.length]);
 
   useLayoutEffect(() => {
@@ -726,7 +895,8 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
     }
     if (ev.key === "Enter" && !ev.shiftKey && !touch) {
       ev.preventDefault();
-      onSubmit();
+      if (formRef.current) formRef.current.requestSubmit();
+      else onSubmit();
     } else if (ev.key === "Escape" && !ev.repeat && (isStreaming || isCompacting)) {
       ev.preventDefault();
       getHostBridge().send({ type: "abort" });
@@ -766,10 +936,16 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
     || backgroundTasks.length > 0
     || subagents.some((a) => a.status === "starting" || a.status === "running");
 
+  const handleFormSubmit = (ev: Event) => {
+    ev.preventDefault();
+    if (canSubmit(state)) onSubmit();
+  };
+
   const handleArchiveClick = () => {
     if (archiving || exited || !loaded) return;
     if (hasActiveWork) {
       confirmDialogRef.current?.showModal();
+      cancelArchiveRef.current?.focus();
       return;
     }
     setArchiving(true);
@@ -885,43 +1061,50 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
             </div>
           )}
 
+          <form ref={formRef} class="composer-form" onSubmit={handleFormSubmit}>
           <div class="composer-input-area">
-            <textarea
-              ref={inputRef}
-              class="prompt-input"
-              rows={1}
-              placeholder={placeholder}
-              enterkeyhint={touch ? "enter" : "send"}
-              value={input}
-              readOnly={Boolean(exited)}
-              aria-label="Message pi"
-              aria-autocomplete="list"
-              aria-controls={autocomplete.listId}
-              aria-activedescendant={autocomplete.activeId}
-              onInput={(ev) => {
-                setDraftText(ev.currentTarget.value);
-                if (!ev.isComposing) updateAutocomplete(ev.currentTarget);
-              }}
-              onSelect={(ev) => autocomplete.updatePosition(ev.currentTarget)}
-              onClick={(ev) => autocomplete.updatePosition(ev.currentTarget)}
-              onBlur={autocomplete.close}
-              onCompositionStart={() => setComposing(true)}
-              onCompositionEnd={(ev) => {
-                setComposing(false);
-                updateAutocomplete(ev.currentTarget);
-              }}
-              onKeyDown={handleKeyDown}
-              onKeyUp={(ev) => {
-                if (!ev.isComposing && !composing && /^(Arrow(?:Up|Down|Left|Right)|Home|End|PageUp|PageDown)$/.test(ev.key)) {
-                  autocomplete.updatePosition(ev.currentTarget);
-                }
-              }}
-              onPaste={handlePaste}
-            />
+            <label htmlFor={inputId} class="sr-only">Message pi</label>
+            <div
+              class="prompt-input-grow"
+              data-replicated-value={!supportsFieldSizing ? input : undefined}
+            >
+              <textarea
+                id={inputId}
+                ref={inputRef}
+                class="prompt-input"
+                rows={1}
+                placeholder={placeholder}
+                enterkeyhint={touch ? "enter" : "send"}
+                value={input}
+                readOnly={Boolean(exited)}
+                aria-autocomplete="list"
+                aria-controls={autocomplete.listId}
+                aria-activedescendant={autocomplete.activeId}
+                onInput={(ev) => {
+                  setDraftText(ev.currentTarget.value);
+                  if (!ev.isComposing) updateAutocomplete(ev.currentTarget);
+                }}
+                onSelect={(ev) => autocomplete.updatePosition(ev.currentTarget)}
+                onClick={(ev) => autocomplete.updatePosition(ev.currentTarget)}
+                onBlur={autocomplete.close}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={(ev) => {
+                  setComposing(false);
+                  updateAutocomplete(ev.currentTarget);
+                }}
+                onKeyDown={handleKeyDown}
+                onKeyUp={(ev) => {
+                  if (!ev.isComposing && ev.keyCode !== 229 && !composing && /^(Arrow(?:Up|Down|Left|Right)|Home|End|PageUp|PageDown)$/.test(ev.key)) {
+                    autocomplete.updatePosition(ev.currentTarget);
+                  }
+                }}
+                onPaste={handlePaste}
+              />
+            </div>
           </div>
 
           <div class="composer-toolbar">
-            <div class="toolbar-left" ref={menuWrapRef}>
+            <div class="toolbar-left">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -955,41 +1138,52 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                       : win > 0
                         ? `Context: ${(stats?.totalMessages ?? 0) === 0 ? "0" : "?"} / ${formatTokens(win)}`
                         : "Context usage";
+                  const ariaLabel = effPct !== null
+                    ? `Context usage: ${est ? "~" : ""}${Math.round(effPct)}%`
+                    : "Context usage";
                   return (
                     <button
+                      ref={contextTriggerRef}
                       type="button"
                       class={`icon-btn ${openMenu === "context" ? "icon-btn-active" : ""}`}
                       title={title}
-                      aria-label="Context usage"
+                      aria-label={ariaLabel}
+                      aria-haspopup="dialog"
+                      aria-controls={contextMenuId}
                       aria-expanded={openMenu === "context"}
-                      onClick={(ev) => toggleMenu("context", ev.currentTarget)}
+                      style={{ anchorName: contextAnchor } as Record<string, string>}
+                      {...({ popovertarget: contextMenuId } as Record<string, unknown>)}
                     >
                       <ContextRingIcon percent={effPct} />
                     </button>
                   );
                 })()}
-                {openMenu === "context" && (
-                  <ContextPopover
-                    stats={stats}
-                    postCompactTokens={postCompactTokens}
-                    isBusy={isStreaming || isCompacting || queuedPrompts.length > 0 || Boolean(exited)}
-                    onCompact={() => {
-                      closeMenu();
-                      getHostBridge().send({ type: "compact" });
-                    }}
-                    onClose={closeMenu}
-                  />
-                )}
+                <ContextPopover
+                  id={contextMenuId}
+                  dialogRef={contextPopoverRef}
+                  anchorName={contextAnchor}
+                  stats={stats}
+                  postCompactTokens={postCompactTokens}
+                  isBusy={isStreaming || isCompacting || queuedPrompts.length > 0 || Boolean(exited)}
+                  onCompact={() => {
+                    closeMenu();
+                    getHostBridge().send({ type: "compact" });
+                  }}
+                  onClose={() => closeMenu()}
+                />
               </div>}
 
               <div class="picker-anchor">
                 <button
+                  ref={modelTriggerRef}
                   type="button"
                   class={`pill-btn ${openMenu === "model" ? "pill-active" : ""}`}
                   title={thinkingLevels.length > 0 ? "Model & thinking level" : "Select model"}
                   aria-haspopup="dialog"
+                  aria-controls={modelMenuId}
                   aria-expanded={openMenu === "model"}
-                  onClick={(ev) => toggleMenu("model", ev.currentTarget)}
+                  style={{ anchorName: modelAnchor } as Record<string, string>}
+                  {...({ popovertarget: modelMenuId } as Record<string, unknown>)}
                 >
                   <span class="pill-main">{currentModel?.name || currentModel?.id || "No model"}</span>
                   {thinkingLevels.length > 0 && (
@@ -999,71 +1193,92 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                     </>
                   )}
                 </button>
-                {openMenu === "model" && (
-                  <div class="popover-menu model-popover" role="dialog" aria-label="Model and thinking level">
-                    <div class="model-list" role="group" aria-label="Available models">
-                      {models.map((m) => {
-                        const selected = currentModel?.provider === m.provider && currentModel?.id === m.id;
-                        return (
+                <dialog
+                  id={modelMenuId}
+                  ref={modelPopoverRef}
+                  class="popover-menu model-popover"
+                  aria-label="Model and thinking level"
+                  style={{ positionAnchor: modelAnchor } as Record<string, string>}
+                  {...({ popover: "auto" } as Record<string, unknown>)}
+                >
+                  <div class="agents-header model-popover-header">
+                    <span class="agents-header-title">Model</span>
+                    <button
+                      type="button"
+                      class="agents-close"
+                      title="Close"
+                      aria-label="Close"
+                      onClick={() => closeMenu()}
+                    >
+                      <CloseIcon size={12} />
+                    </button>
+                  </div>
+                  <div class="model-list" role="group" aria-label="Available models">
+                    {models.map((m) => {
+                      const selected = currentModel?.provider === m.provider && currentModel?.id === m.id;
+                      return (
+                        <button
+                          type="button"
+                          key={`${m.provider}::${m.id}`}
+                          class={`popover-item ${selected ? "popover-item-selected" : ""}`}
+                          aria-pressed={selected}
+                          onClick={() => getHostBridge().send({ type: "set_model", provider: m.provider, modelId: m.id })}
+                        >
+                          <span class="popover-check" aria-hidden="true">{selected ? "✓" : ""}</span>
+                          <span class="popover-label">{m.name || m.id}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {thinkingLevels.length > 0 && (
+                    <div class="model-thinking">
+                      <div class="thinking-header">
+                        <label htmlFor={thinkingId}>Thinking</label>
+                        <span>{thinkingLevel || "off"}</span>
+                      </div>
+                      <input
+                        id={thinkingId}
+                        class="thinking-slider"
+                        type="range"
+                        min={0}
+                        max={thinkingLevels.length - 1}
+                        step={1}
+                        value={thinkingIndex}
+                        aria-valuetext={thinkingLevels[thinkingIndex]}
+                        disabled={thinkingLevels.length === 1}
+                        onInput={(ev) => selectThinking(thinkingLevels[ev.currentTarget.valueAsNumber])}
+                      />
+                      <div class="thinking-steps">
+                        {thinkingLevels.map((level, index) => (
                           <button
                             type="button"
-                            key={`${m.provider}::${m.id}`}
-                            class={`popover-item ${selected ? "popover-item-selected" : ""}`}
-                            aria-pressed={selected}
-                            onClick={() => getHostBridge().send({ type: "set_model", provider: m.provider, modelId: m.id })}
+                            key={level}
+                            aria-pressed={index === thinkingIndex}
+                            disabled={thinkingLevels.length === 1}
+                            onClick={() => selectThinking(level)}
                           >
-                            <span class="popover-check" aria-hidden="true">{selected ? "✓" : ""}</span>
-                            <span class="popover-label">{m.name || m.id}</span>
+                            {level}
                           </button>
-                        );
-                      })}
-                    </div>
-                    {thinkingLevels.length > 0 && (
-                      <div class="model-thinking">
-                        <div class="thinking-header">
-                          <label for="thinking-level">Thinking</label>
-                          <span>{thinkingLevel || "off"}</span>
-                        </div>
-                        <input
-                          id="thinking-level"
-                          class="thinking-slider"
-                          type="range"
-                          min={0}
-                          max={thinkingLevels.length - 1}
-                          step={1}
-                          value={thinkingIndex}
-                          aria-valuetext={thinkingLevels[thinkingIndex]}
-                          disabled={thinkingLevels.length === 1}
-                          onInput={(ev) => selectThinking(thinkingLevels[ev.currentTarget.valueAsNumber])}
-                        />
-                        <div class="thinking-steps">
-                          {thinkingLevels.map((level, index) => (
-                            <button
-                              type="button"
-                              key={level}
-                              aria-pressed={index === thinkingIndex}
-                              disabled={thinkingLevels.length === 1}
-                              onClick={() => selectThinking(level)}
-                            >
-                              {level}
-                            </button>
-                          ))}
-                        </div>
+                        ))}
                       </div>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  )}
+                </dialog>
               </div>
 
               {mcpServers.length > 0 && (
                 <div class="picker-anchor mcp-anchor">
                   <button
+                    ref={mcpTriggerRef}
                     type="button"
                     class={`pill-btn ${openMenu === "mcp" ? "pill-active" : ""}`}
                     title={mcpSummary}
                     aria-label={`MCP servers, ${mcpSummary}`}
+                    aria-haspopup="dialog"
+                    aria-controls={mcpMenuId}
                     aria-expanded={openMenu === "mcp"}
-                    onClick={(ev) => toggleMenu("mcp", ev.currentTarget)}
+                    style={{ anchorName: mcpAnchor } as Record<string, string>}
+                    {...({ popovertarget: mcpMenuId } as Record<string, unknown>)}
                   >
                     <span class={`pill-dot ${mcpDot}`} aria-hidden="true" />
                     <svg class="pill-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true">
@@ -1071,28 +1286,33 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                     </svg>
                     <span>{mcpCount}<span class="mcp-pill-label"> mcp</span></span>
                   </button>
-                  {openMenu === "mcp" && (
-                    <McpPopover
-                      servers={mcpServers}
-                      summary={mcpSummary}
-                      busy={mcpBusy}
-                      onRefresh={refreshMcp}
-                      onAction={onMcpAction}
-                      onClose={closeMenu}
-                    />
-                  )}
+                  <McpPopover
+                    id={mcpMenuId}
+                    dialogRef={mcpPopoverRef}
+                    anchorName={mcpAnchor}
+                    servers={mcpServers}
+                    summary={mcpSummary}
+                    busy={mcpBusy}
+                    onRefresh={refreshMcp}
+                    onAction={onMcpAction}
+                    onClose={() => closeMenu()}
+                  />
                 </div>
               )}
 
               {subagents.length > 0 && (
                 <div class="picker-anchor agents-anchor">
                   <button
+                    ref={agentsTriggerRef}
                     type="button"
                     class={`pill-btn ${openMenu === "agents" ? "pill-active" : ""}`}
                     title="Subagents"
                     aria-label={`Subagents, ${subagents.length}`}
+                    aria-haspopup="dialog"
+                    aria-controls={agentsMenuId}
                     aria-expanded={openMenu === "agents"}
-                    onClick={(ev) => toggleMenu("agents", ev.currentTarget)}
+                    style={{ anchorName: agentsAnchor } as Record<string, string>}
+                    {...({ popovertarget: agentsMenuId } as Record<string, unknown>)}
                   >
                     <span
                       class={`pill-dot ${
@@ -1110,12 +1330,13 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                     </svg>
                     <span>{subagents.length}<span class="agents-pill-label"> {subagents.length === 1 ? "agent" : "agents"}</span></span>
                   </button>
-                  {openMenu === "agents" && (
-                    <AgentsPopover
-                      agents={subagents}
-                      onClose={closeMenu}
-                    />
-                  )}
+                  <AgentsPopover
+                    id={agentsMenuId}
+                    dialogRef={agentsPopoverRef}
+                    anchorName={agentsAnchor}
+                    agents={subagents}
+                    onClose={() => closeMenu()}
+                  />
                 </div>
               )}
             </div>
@@ -1152,7 +1373,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                 </button>
               ) : (
                 <button
-                  type="button"
+                  type="submit"
                   class={`action-btn ${isStreaming || isCompacting ? "action-steer" : "action-send"}`}
                   title={
                     isStreaming
@@ -1163,13 +1384,13 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
                   }
                   aria-label={isStreaming || isCompacting ? "Send steering message" : "Send"}
                   disabled={!canSubmit(state)}
-                  onClick={onSubmit}
                 >
                   {isStreaming || isCompacting ? <SteerIcon /> : <SendIcon />}
                 </button>
               )}
             </div>
           </div>
+          </form>
 
           {belowWidgets.length > 0 && (
             <div class="composer-bottom">
@@ -1190,7 +1411,8 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
       <dialog
         ref={confirmDialogRef}
         class="confirm-dialog"
-        aria-labelledby="archive-confirm-title"
+        aria-labelledby={archiveTitleId}
+        {...({ closedby: "closerequest" } as Record<string, unknown>)}
         onClose={(ev) => {
           const dialog = ev.currentTarget as HTMLDialogElement;
           const result = dialog.returnValue;
@@ -1202,12 +1424,12 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
         }}
       >
         <form method="dialog" class="confirm-dialog-form">
-          <h2 id="archive-confirm-title" class="confirm-dialog-title">Archive active session?</h2>
+          <h1 id={archiveTitleId} class="confirm-dialog-title">Archive active session?</h1>
           <p class="confirm-dialog-body">
             This session still has active work running. Archiving will stop the Pi process and any active subagents or background tasks.
           </p>
           <div class="confirm-dialog-actions">
-            <button type="submit" value="cancel" class="confirm-dialog-btn" autoFocus>Cancel</button>
+            <button ref={cancelArchiveRef} type="submit" value="cancel" class="confirm-dialog-btn" autoFocus>Cancel</button>
             <button type="submit" value="confirm" class="confirm-dialog-btn confirm-dialog-btn-danger">Archive &amp; stop</button>
           </div>
         </form>

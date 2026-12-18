@@ -48,13 +48,15 @@ function readBlobAsDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-function decodeImage(dataUrl: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Failed to decode image"));
+async function decodeImage(dataUrl: string): Promise<HTMLImageElement> {
+  const img = new Image();
+  try {
     img.src = dataUrl;
-  });
+    await img.decode();
+  } catch (error) {
+    throw new Error("Failed to decode image", { cause: error });
+  }
+  return img;
 }
 
 function encodeOnCanvas(
@@ -100,7 +102,7 @@ async function fileToPendingImage(file: File): Promise<PendingImage> {
     }
     return { id: randomClientId(), type: "image", data: encoded.data, mimeType: encoded.mimeType, name };
   } catch (error) {
-    throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
 }
 

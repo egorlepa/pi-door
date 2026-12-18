@@ -18,8 +18,12 @@ function describe(error: unknown): string {
 
 async function copyText(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      /* fall through to legacy copy */
+    }
   }
 
   const previous = document.activeElement;
@@ -28,6 +32,7 @@ async function copyText(text: string): Promise<void> {
   field.readOnly = true;
   field.tabIndex = -1;
   field.style.position = "fixed";
+  field.style.insetBlockStart = "0";
   field.style.opacity = "0";
   document.body.append(field);
   try {
@@ -198,12 +203,12 @@ function openChat(id: string): void {
         return;
       }
       case "save_markdown": {
-        const href = URL.createObjectURL(new Blob([message.text], { type: "text/markdown" }));
+        const href = URL.createObjectURL(new Blob([message.text], { type: "text/markdown;charset=utf-8" }));
         const anchor = document.createElement("a");
         anchor.href = href;
         anchor.download = "pi-answer.md";
         anchor.click();
-        setTimeout(() => URL.revokeObjectURL(href), 1_000);
+        setTimeout(() => URL.revokeObjectURL(href), 10_000);
         return;
       }
       case "open_file":

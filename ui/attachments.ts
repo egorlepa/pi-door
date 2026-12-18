@@ -98,6 +98,6 @@ export async function fileToPendingFile(file: File): Promise<PendingFile> {
       size: file.size,
     };
   } catch (error) {
-    throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
 }

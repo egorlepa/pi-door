@@ -28,6 +28,15 @@ function ArchiveBoxIcon() {
   );
 }
 
+const absoluteTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+function formatAbsoluteTime(mtimeMs: number): string {
+  return absoluteTimeFormatter.format(mtimeMs);
+}
+
 function formatRelativeTime(mtimeMs: number): string {
   const minutes = Math.max(0, Math.floor((Date.now() - mtimeMs) / 60_000));
   if (minutes < 1) return "now";
@@ -81,6 +90,17 @@ function renderRow(
   const title = titleParts.join("\n");
   const meta = formatMeta(item, archived, showAttention);
   const scopeText = showScope ? sessionScopeDisplay(item) : undefined;
+  const metaNode = meta.tone ? (
+    <span class={`session-list-meta session-list-meta-${meta.tone}`}>{meta.text}</span>
+  ) : (
+    <time
+      class="session-list-meta"
+      dateTime={new Date(item.updatedAt).toISOString()}
+      title={formatAbsoluteTime(item.updatedAt)}
+    >
+      {meta.text}
+    </time>
+  );
 
   const content = showScope ? (
     <>
@@ -88,7 +108,7 @@ function renderRow(
       <span class="session-list-body">
         <span class="session-list-primary">
           <span class="session-list-title">{item.title}</span>
-          <span class={`session-list-meta${meta.tone ? ` session-list-meta-${meta.tone}` : ""}`}>{meta.text}</span>
+          {metaNode}
         </span>
         <span class="session-list-scope">{scopeText}</span>
       </span>
@@ -97,7 +117,7 @@ function renderRow(
     <>
       {!archived && <span class={`session-list-dot ${activeDotClass(item, showAttention)}`} aria-hidden="true" />}
       <span class="session-list-title">{item.title}</span>
-      <span class={`session-list-meta${meta.tone ? ` session-list-meta-${meta.tone}` : ""}`}>{meta.text}</span>
+      {metaNode}
     </>
   );
 

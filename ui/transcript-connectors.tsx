@@ -36,7 +36,7 @@ function measureConnectors(transcript: HTMLDivElement): Connector[] {
   }
 
   const lanes: Connector[][] = [];
-  const shortestFirst = [...connectors].sort((a, b) => (a.end - a.start) - (b.end - b.start) || a.start - b.start);
+  const shortestFirst = connectors.toSorted((a, b) => (a.end - a.start) - (b.end - b.start) || a.start - b.start);
   for (const connector of shortestFirst) {
     for (let lane = lanes.length - 1; lane >= 0; lane--) {
       if (lanes[lane].some((other) => connector.start <= other.end + 1 && other.start <= connector.end + 1)) {

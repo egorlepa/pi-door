@@ -10,9 +10,12 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
     if (!dialog) return;
     const element = document.createElement("dialog");
     element.className = "session-dialog";
+    element.setAttribute("closedby", "none");
     const form = document.createElement("form");
-    const heading = document.createElement("h2");
+    const heading = document.createElement("h1");
+    heading.id = `session-dialog-title-${dialog.id}`;
     heading.textContent = dialog.title;
+    element.setAttribute("aria-labelledby", heading.id);
     form.append(heading);
     if (dialog.message) {
       const message = document.createElement("p");
@@ -21,16 +24,25 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
     }
     const dismiss = () => send(dialog.id, { cancelled: true });
     const buttons = document.createElement("footer");
-    function button(label: string, action: () => void): void {
+    function button(label: string, action: () => void): HTMLButtonElement {
       const control = document.createElement("button");
       control.type = "button";
       control.textContent = label;
       control.addEventListener("click", action);
       buttons.append(control);
+      return control;
     }
-    button("Cancel", dismiss);
+    const cancelBtn = button("Cancel", dismiss);
+    if (dialog.method === "confirm") cancelBtn.autofocus = true;
     element.addEventListener("cancel", (event) => { event.preventDefault(); dismiss(); });
-    form.addEventListener("submit", (event) => event.preventDefault());
+    element.addEventListener("close", () => {
+      if (active?.id === dialog.id) dismiss();
+    });
+    let accept: (() => void) | undefined;
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      accept?.();
+    });
     if (dialog.method === "confirm") {
       button("No", () => send(dialog.id, { confirmed: false }));
       button("Yes", () => send(dialog.id, { confirmed: true }));
@@ -46,11 +58,11 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
         field = document.createElement("input");
         field.placeholder = dialog.placeholder ?? "";
       }
+      field.autofocus = true;
       field.setAttribute("aria-label", dialog.title);
       form.append(field);
-      const accept = () => send(dialog.id, { value: field.value });
+      accept = () => send(dialog.id, { value: field.value });
       button("OK", accept);
-      form.addEventListener("submit", accept);
     }
     form.append(buttons);
     element.append(form);
@@ -63,9 +75,18 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
     open(dialog: SessionDialog) { pending.set(dialog.id, dialog); show(); },
     close(id: string) {
       pending.delete(id);
-      if (active?.id === id) { active.element.remove(); active = undefined; }
+      if (active?.id === id) {
+        const { element } = active;
+        active = undefined;
+        element.remove();
+      }
       show();
     },
-    reset() { pending.clear(); active?.element.remove(); active = undefined; },
+    reset() {
+      pending.clear();
+      const current = active;
+      active = undefined;
+      current?.element.remove();
+    },
   };
 }
