@@ -185,39 +185,6 @@ a { color: var(--pi-link-fg); }
   background: var(--pi-toolbar-hover-bg);
 }
 .draft-secondary-btn:disabled { opacity: 0.45; cursor: default; }
-.draft-presets {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.draft-preset-chip {
-  padding: 4px 10px;
-  border: 1px solid var(--pi-border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--pi-fg-muted);
-  font-size: 0.84em;
-  cursor: pointer;
-  max-width: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.draft-preset-chip:hover:not(:disabled),
-.draft-preset-chip:focus-visible {
-  color: var(--pi-fg);
-  background: var(--pi-list-hover-bg);
-  border-color: color-mix(in oklab, var(--pi-fg-muted) 45%, transparent);
-}
-.draft-preset-chip[aria-pressed="true"] {
-  color: var(--pi-fg);
-  background: color-mix(in oklab, var(--pi-focus-border) 22%, var(--pi-sidebar-bg));
-  border-color: var(--pi-focus-border);
-}
-.draft-preset-chip:disabled { opacity: 0.45; cursor: default; }
-.draft-preset-other {
-  border-style: dashed;
-}
 .draft-error {
   margin: 0;
   color: var(--pi-error-fg);
@@ -821,7 +788,7 @@ a { color: var(--pi-link-fg); }
   .top-bar { gap: 10px; }
   .top-bar-scope { display: none; }
   #new-session, #toggle-notifications, #reconnect-session { width: 40px; height: 38px; }
-  .draft-scope-trigger, .draft-secondary-btn, .draft-preset-chip, #folder-ancestors button, .tree-row, .shortcut-btn { min-height: 36px; }
+  .draft-scope-trigger, .draft-secondary-btn, #folder-ancestors button, .tree-row, .shortcut-btn { min-height: 36px; }
   #folder-path { font-size: 16px; }
   .folder-picker-body { flex-direction: column; }
   .folder-shortcuts {

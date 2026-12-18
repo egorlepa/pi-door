@@ -357,14 +357,19 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
     );
     expect(await tab.evaluate<string>(`document.getElementById("session-scope").textContent`)).toBe("Personal");
 
-    // Clicking + from a session navigates to / draft composer, selects Work preset, and spawns a live session with prompt!
+    // Clicking + from a session navigates to / draft composer, selects Work scope from dropdown, and spawns a live session with prompt!
     await tab.evaluate(`document.getElementById("new-session").click()`);
     await waitFor(
-      () => tab.evaluate<boolean>(`location.pathname === "/" && [...document.querySelectorAll(".draft-preset-chip")].some((el) => el.textContent === "Work")`).then((ok) => ok || undefined),
-      "returned to draft composer with presets",
+      () => tab.evaluate<boolean>(`location.pathname === "/" && document.getElementById("choose-scope") !== null`).then((ok) => ok || undefined),
+      "returned to draft composer",
     );
-    // Open interactive FS tree picker via Other folder..., verify shortcuts, git badge, and inline expand.
-    await tab.evaluate(`document.querySelector(".draft-preset-other").click()`);
+    // Open scope dropdown and launch interactive FS tree picker via Browse folder..., verify shortcuts, git badge, and inline expand.
+    await tab.evaluate(`document.getElementById("choose-scope").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`[...document.querySelectorAll("#scope-menu .scope-menu-label")].some((el) => el.textContent === "Work") && document.querySelector("#scope-menu .scope-menu-browse") !== null`).then((ok) => ok || undefined),
+      "scope menu opened with Work preset and Browse folder",
+    );
+    await tab.evaluate(`document.querySelector("#scope-menu .scope-menu-browse").click()`);
     await waitFor(
       () => tab.evaluate<boolean>(`document.getElementById("folder-picker").open && [...document.querySelectorAll("#folder-scopes-list .shortcut-btn")].some((el) => el.textContent === "Work")`).then((ok) => ok || undefined),
       "folder tree picker opened with Work shortcut",
@@ -380,7 +385,16 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
       "folder tree picker closed",
     );
 
-    await tab.evaluate(`[...document.querySelectorAll(".draft-preset-chip")].find((el) => el.textContent === "Work").click()`);
+    await tab.evaluate(`document.getElementById("choose-scope").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`[...document.querySelectorAll("#scope-menu .scope-menu-item")].some((el) => el.querySelector(".scope-menu-label")?.textContent === "Work")`).then((ok) => ok || undefined),
+      "scope menu reopened with Work",
+    );
+    await tab.evaluate(`[...document.querySelectorAll("#scope-menu .scope-menu-item")].find((el) => el.querySelector(".scope-menu-label")?.textContent === "Work").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.getElementById("draft-scope-label")?.textContent === "Work"`).then((ok) => ok || undefined),
+      "draft scope label updated to Work",
+    );
     // Pick a different model & thinking level right from the full draft composer!
     await waitFor(
       () => tab.evaluate<boolean>(`document.querySelector("#draft-composer .pill-main")?.textContent === "Fixture"`).then((ok) => ok || undefined),

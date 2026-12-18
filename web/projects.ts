@@ -117,7 +117,6 @@ export function mountProjects(sessionId?: string) {
   const draftComposerRoot = document.querySelector<HTMLElement>("#draft-composer")!;
   const draftOpenEmpty = document.querySelector<HTMLButtonElement>("#draft-open-empty")!;
   const draftError = document.querySelector<HTMLElement>("#draft-error")!;
-  const draftPresetsEl = document.querySelector<HTMLElement>("#draft-presets")!;
   const draftScopeLabel = document.querySelector<HTMLElement>("#draft-scope-label")!;
   const draftScopePath = document.querySelector<HTMLElement>("#draft-scope-path")!;
   const chooseScopeBtn = document.querySelector<HTMLButtonElement>("#choose-scope")!;
@@ -141,7 +140,6 @@ export function mountProjects(sessionId?: string) {
   let creating = false;
   let requestId = 0;
   let error: string | undefined;
-  let lastPresetsSig = "";
   let detachFallbackListeners: (() => void) | undefined;
 
   const hasNativePopover = typeof scopeMenu.showPopover === "function";
@@ -385,43 +383,6 @@ export function mountProjects(sessionId?: string) {
     chooseScopeBtn.title = current;
     draftScopePath.textContent = shortenPath(current, scopesCatalog.home);
     draftScopePath.title = current;
-
-    const presets = scopesCatalog.presets.length
-      ? scopesCatalog.presets
-      : [{ id: "~", path: "~", label: "General", isGeneral: true } satisfies ScopePreset];
-    const presetPaths = new Set(presets.map((item) => item.path));
-    const recentExtra = allRecentFolders().filter((p) => !presetPaths.has(p)).slice(0, 3);
-    const chipItems: Array<{ path: string; label: string }> = [
-      ...presets.map((preset) => ({ path: preset.path, label: preset.label })),
-      ...recentExtra.map((p) => ({ path: p, label: folderName(p) })),
-    ];
-
-    const presetsSig = JSON.stringify({ current: trimTrailingSlash(current), creating, chipItems });
-    if (presetsSig !== lastPresetsSig) {
-      lastPresetsSig = presetsSig;
-      const buttons: HTMLElement[] = chipItems.map((item) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "draft-preset-chip";
-        const active = trimTrailingSlash(item.path) === trimTrailingSlash(current);
-        btn.setAttribute("aria-pressed", active ? "true" : "false");
-        btn.title = item.path;
-        btn.textContent = item.label;
-        btn.disabled = creating;
-        btn.addEventListener("click", () => selectScope(item.path, true));
-        return btn;
-      });
-
-      const otherBtn = document.createElement("button");
-      otherBtn.type = "button";
-      otherBtn.className = "draft-preset-chip draft-preset-other";
-      otherBtn.textContent = "Other folder…";
-      otherBtn.disabled = creating;
-      otherBtn.addEventListener("click", openFolderBrowser);
-      buttons.push(otherBtn);
-
-      draftPresetsEl.replaceChildren(...buttons);
-    }
 
     draftOpenEmpty.disabled = creating;
     chooseScopeBtn.disabled = creating;
