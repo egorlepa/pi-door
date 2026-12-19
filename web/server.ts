@@ -554,7 +554,13 @@ export async function startWeb(options: Options) {
           const canResume = await isRegularFile(sessionFile);
           ensureOpen();
           const session = new WebSession(
-            { ...record, cwd, sessionFile: canResume ? sessionFile : undefined },
+            {
+              id: record.id,
+              cwd,
+              createdAt: record.createdAt,
+              ...(record.updatedAt !== undefined ? { updatedAt: record.updatedAt } : {}),
+              ...(canResume ? { sessionFile } : {}),
+            },
             canResume ? ["--session", sessionFile!] : ["--session-id", record.id],
             options.piPath,
             catalogChanged,
@@ -572,6 +578,11 @@ export async function startWeb(options: Options) {
           worker.stop = () => stopped ??= session.close();
           await session.ready;
           ensureOpen();
+          const remembered = !previous ? rememberedAttention.get(record.id) : undefined;
+          if (remembered) {
+            rememberedAttention.delete(record.id);
+            session.restoreAttention(remembered.attention, remembered.attentionAt);
+          }
           sessions.set(record.id, session);
           onReady?.(session);
           syncEmptyTimer(session, session.canEvict);

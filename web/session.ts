@@ -93,8 +93,8 @@ export class WebSession {
   private aborting = false;
   private stopPendingSteer?: () => Promise<ServerEvent | undefined>;
   private lastAssistantFailed = false;
-  private attentionState?: Exclude<SessionAttention, "dialog">;
-  private attentionAt?: number;
+  private attention?: { state: Exclude<SessionAttention, "dialog">; at: number };
+  readonly record: SessionRecord;
   private dialogAttentionAt?: number;
   private lastActiveWork = false;
   private submitting?: { item: QueuedPrompt; kind: QueueKind; queued: boolean };
@@ -102,7 +102,7 @@ export class WebSession {
   readonly ready: Promise<void>;
 
   constructor(
-    readonly record: SessionRecord,
+    record: SessionRecord,
     sessionArgs: string[],
     piPath?: string,
     private readonly onCatalogChange = () => {},
@@ -110,7 +110,14 @@ export class WebSession {
     private readonly onArchived?: (session: WebSession) => void,
     private readonly onIdleChange?: (session: WebSession, idle: boolean) => void,
   ) {
-    this.hasActivity = Boolean(record.sessionFile);
+    this.record = {
+      id: record.id,
+      cwd: record.cwd,
+      createdAt: record.createdAt,
+      ...(record.updatedAt !== undefined ? { updatedAt: record.updatedAt } : {}),
+      ...(record.sessionFile ? { sessionFile: record.sessionFile } : {}),
+    };
+    this.hasActivity = Boolean(this.record.sessionFile);
     this.imageUrlPrefix = `/api/sessions/${encodeURIComponent(record.id)}/images/`;
     this.updatedAt = record.updatedAt ?? record.createdAt;
     // Resolve executable and PATH entries before switching to the selected project folder.
@@ -133,8 +140,7 @@ export class WebSession {
         return;
       }
       if (code !== 0 || signal !== null) {
-        this.attentionState = "error";
-        this.attentionAt = Date.now();
+        this.attention = { state: "error", at: Date.now() };
       }
       this.emit(this.exit);
       this.catalogChanged();
@@ -184,12 +190,17 @@ export class WebSession {
     this.closingByServer = true;
     this.lifecycle = "archived";
     this.archiveReason = reason;
-    this.attentionState = this.attentionAt = this.dialogAttentionAt = undefined;
+    this.attention = this.dialogAttentionAt = undefined;
+  }
+
+  restoreAttention(state: Exclude<SessionAttention, "dialog">, at: number): void {
+    if (this.currentLifecycle === "archived" || this.attention || this.view.isStreaming) return;
+    this.attention = { state, at };
   }
 
   markSeen(): void {
-    if (!this.attentionState) return;
-    this.attentionState = this.attentionAt = undefined;
+    if (!this.attention) return;
+    this.attention = undefined;
     this.onCatalogChange();
   }
 
@@ -290,10 +301,12 @@ export class WebSession {
   summary(): SessionSummary {
     const isArchived = this.currentLifecycle === "archived";
     const hasDialog = !isArchived && this.dialogs.size > 0;
-    const attention: SessionAttention | undefined = isArchived ? undefined : hasDialog ? "dialog" : this.attentionState;
-    const attentionAt = isArchived ? undefined : hasDialog ? this.dialogAttentionAt : this.attentionAt;
+    const attention: SessionAttention | undefined = isArchived ? undefined : hasDialog ? "dialog" : this.attention?.state;
+    const attentionAt = isArchived ? undefined : hasDialog ? this.dialogAttentionAt : this.attention?.at;
     return {
-      ...this.record,
+      id: this.record.id,
+      cwd: this.record.cwd,
+      createdAt: this.record.createdAt,
       updatedAt: this.updatedAt,
       sessionFile: this.rpcState?.sessionFile ?? this.record.sessionFile,
       title: this.displayTitle(),
@@ -458,7 +471,7 @@ export class WebSession {
     let refreshStats = type === "agent_settled" || type === "compaction_end";
     if (type === "agent_start") {
       this.lastAssistantFailed = false;
-      this.attentionState = this.attentionAt = undefined;
+      this.attention = undefined;
     }
     if (type === "message_end") {
       const message = event.message as AgentMessage;
@@ -484,9 +497,9 @@ export class WebSession {
       if (this.pendingArchive) {
         if (!this.lastAssistantFailed) this.notify("done", this.pendingArchive.reason ? `Archived: ${this.pendingArchive.reason}` : "Session archived");
       } else {
-        this.attentionState = this.lastAssistantFailed ? "error" : "done";
-        this.attentionAt = Date.now();
-        this.notify(this.attentionState, this.lastAssistantFailed ? "Response failed" : "Response ready");
+        const state = this.lastAssistantFailed ? "error" : "done";
+        this.attention = { state, at: Date.now() };
+        this.notify(state, this.lastAssistantFailed ? "Response failed" : "Response ready");
       }
     }
     if (refreshStats) void this.refreshStats();
@@ -867,11 +880,13 @@ export class WebSession {
       const request = this.mutate(async (): Promise<ServerEvent> => {
         try {
           if (!message.message.trim() && !images?.length) throw new Error("Enter a message or attach an image.");
+          const priorAttention = this.attention;
           const item: QueuedPrompt = { id: randomUUID(), text: message.message, images, origin: "compaction" };
           if (this.aborting || this.isCompactionPending || this.waitingForCompactionRetry || this.flushScheduled) {
             this.queue.push(this.withPreviewImages(item));
             this.postQueue();
           } else await this.sendPrompt(item);
+          if (priorAttention && this.attention === priorAttention) this.markSeen();
           return { type: "send_result", clientId, ok: true };
         } catch (error) {
           return { type: "send_result", clientId, ok: false, error: errMessage(error) };
