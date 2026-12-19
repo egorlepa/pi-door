@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir, type ExtensionAPI, type ToolResultEvent } from "@earendil-works/pi-coding-agent";
+import { isPathInsideDir, sliceUtf8Start } from "./lib/utils.ts";
 
 interface OutputGuardConfig {
   maxBytes: number;
@@ -18,16 +19,12 @@ const DEFAULT_CONFIG: OutputGuardConfig = {
   excludeTools: ["read", "edit", "write", "skill"],
 };
 
-let cachedTmpDir: string | undefined;
-let cachedRealTmpDir: string | undefined;
-
-function getRealTmpDir(): string {
-  const tmpDir = os.tmpdir();
-  if (cachedTmpDir !== tmpDir || cachedRealTmpDir === undefined) {
-    cachedTmpDir = tmpDir;
-    cachedRealTmpDir = fs.realpathSync(tmpDir);
+function getRealTmpDir(): string | undefined {
+  try {
+    return fs.realpathSync(os.tmpdir());
+  } catch {
+    return undefined;
   }
-  return cachedRealTmpDir;
 }
 
 function loadConfig(): OutputGuardConfig {
@@ -59,15 +56,6 @@ function skipUtf8Continuation(buf: Buffer, start: number, end = buf.length): num
   return start;
 }
 
-function sliceUtf8Start(buf: Buffer, maxBytes: number): string {
-  if (maxBytes <= 0) return "";
-  if (buf.length <= maxBytes) return buf.toString("utf8");
-  let end = maxBytes;
-  // Back up over any UTF-8 continuation bytes (10xxxxxx) and incomplete lead byte
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
-  return buf.subarray(0, end).toString("utf8");
-}
-
 function sliceUtf8End(buf: Buffer, maxBytes: number): string {
   if (maxBytes <= 0) return "";
   if (buf.length <= maxBytes) return buf.toString("utf8");
@@ -95,11 +83,6 @@ function readHeadAndTailFromFile(filePath: string, fileSize: number, headBytes: 
   }
 }
 
-function isPathInsideDir(targetPath: string, dirPath: string): boolean {
-  const rel = path.relative(dirPath, targetPath);
-  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-}
-
 function writeFullOutput(toolCallId: string, text: string): string {
   const safeId = toolCallId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "out";
   const filePath = path.join(os.tmpdir(), `pi-tool-result-${safeId}-${randomBytes(8).toString("hex")}.txt`);
@@ -121,7 +104,10 @@ function extractExistingFullOutputPath(details: unknown): { path: string; size: 
     const lstat = fs.lstatSync(candidate);
     if (lstat.isSymbolicLink() || !lstat.isFile()) return undefined;
     const realCandidate = fs.realpathSync(candidate);
-    return isPathInsideDir(realCandidate, getRealTmpDir()) ? { path: realCandidate, size: lstat.size } : undefined;
+    const realTmpDir = getRealTmpDir();
+    return realTmpDir && isPathInsideDir(realCandidate, realTmpDir)
+      ? { path: realCandidate, size: lstat.size }
+      : undefined;
   } catch {
     return undefined;
   }

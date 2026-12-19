@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { FileContentResponse, FileSearchResponse, FileTreeResponse } from "../../shared/files";
-import { MAX_FILE_PREVIEW_BYTES } from "../files";
+import type { FileContentResponse, FileSearchResponse, FileTreeResponse, FileWatchEvent } from "../../shared/files";
+import { getActiveWatchedDirCount, MAX_FILE_PREVIEW_BYTES, resolveUserFilePath, subscribeFileWatch } from "../files";
 import { startWeb } from "../server";
 
 let rootDir = "";
@@ -125,10 +125,116 @@ describe("/api/files/*", () => {
     expect(dlRes.headers.get("content-disposition")).toContain("attachment");
     expect(await dlRes.text()).toContain("# Hello");
 
+    const svgRawRes = await fetch(`${baseUrl}/api/files/raw?${new URLSearchParams({ path: join(rootDir, "icon.svg") })}`);
+    expect(svgRawRes.status).toBe(200);
+    expect(svgRawRes.headers.get("content-type")).toBe("image/svg+xml");
+    expect(svgRawRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    expect(svgRawRes.headers.get("x-content-type-options")).toBe("nosniff");
+
     const crossOrigin = await fetch(`${baseUrl}/api/files/tree?${new URLSearchParams({ path: rootDir })}`, {
       headers: { Origin: "https://evil.example" },
     });
     expect(crossOrigin.status).toBe(403);
+  });
+
+  test("sanitizes non-ASCII Content-Disposition fallback while preserving UTF-8 filename*", async () => {
+    const unicodeName = "заметка;1.txt";
+    const unicodePath = join(rootDir, unicodeName);
+    writeFileSync(unicodePath, "hello unicode\n", "utf8");
+    try {
+      const res = await fetch(`${baseUrl}/api/files/raw?${new URLSearchParams({ path: unicodePath, download: "1" })}`);
+      expect(res.status).toBe(200);
+      const disp = res.headers.get("content-disposition") ?? "";
+      const fallbackMatch = /filename="([^"]+)"/.exec(disp);
+      expect(fallbackMatch).not.toBeNull();
+      expect(fallbackMatch![1]).toMatch(/^[\x20-\x7e]+$/);
+      expect(fallbackMatch![1]).not.toContain(";");
+      expect(disp).toContain(`filename*=UTF-8''${encodeURIComponent(unicodeName)}`);
+    } finally {
+      unlinkSync(unicodePath);
+    }
+  });
+
+  test("searchWorkspaceFiles returns logical paths for symlinked workspace root", async () => {
+    const wsLink = join(stateDir, "ws-link");
+    symlinkSync(rootDir, wsLink);
+    try {
+      const [treeRes, searchRes] = await Promise.all([
+        fetch(`${baseUrl}/api/files/tree?${new URLSearchParams({ path: wsLink })}`),
+        fetch(`${baseUrl}/api/files/search?${new URLSearchParams({ root: wsLink, q: "README.md" })}`),
+      ]);
+      expect(treeRes.status).toBe(200);
+      expect(searchRes.status).toBe(200);
+      const tree = await treeRes.json() as FileTreeResponse;
+      const search = await searchRes.json() as FileSearchResponse;
+      const treeReadme = tree.entries.find((e) => e.name === "README.md");
+      expect(search.root).toBe(wsLink);
+      expect(treeReadme).toBeDefined();
+      expect(search.results[0]?.path).toBe(treeReadme!.path);
+    } finally {
+      unlinkSync(wsLink);
+    }
+  });
+
+  test("blocks reading pi credential files on content and raw endpoints", async () => {
+    const agentDir = mkdtempSync(join(tmpdir(), "pi-door-cred-agent-"));
+    const authPath = join(agentDir, "auth.json");
+    const authLink = join(rootDir, "auth-symlink.json");
+    writeFileSync(authPath, JSON.stringify({ secret: "nope" }), "utf8");
+    symlinkSync(authPath, authLink);
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      for (const target of [authPath, authLink]) {
+        const contentRes = await fetch(`${baseUrl}/api/files/content?${new URLSearchParams({ path: target })}`);
+        expect(contentRes.status).toBe(403);
+        const rawRes = await fetch(`${baseUrl}/api/files/raw?${new URLSearchParams({ path: target })}`);
+        expect(rawRes.status).toBe(403);
+      }
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      unlinkSync(authLink);
+      rmSync(agentDir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves leading and trailing spaces in resolveUserFilePath", () => {
+    expect(resolveUserFilePath("  leading.txt", rootDir)).toBe(join(rootDir, "  leading.txt"));
+    expect(resolveUserFilePath("trailing.txt ", rootDir)).toBe(join(rootDir, "trailing.txt "));
+    expect(resolveUserFilePath("/tmp/spaced dir /file.txt ")).toBe("/tmp/spaced dir /file.txt ");
+  });
+
+  test("subscribeFileWatch detects change and rename, deduplicates shared dirs, and cleans up", async () => {
+    const watchDir = mkdtempSync(join(tmpdir(), "pi-door-watch-test-"));
+    const watchFile = join(watchDir, "target.txt");
+    const renamedFile = join(watchDir, "renamed.txt");
+    writeFileSync(watchFile, "v1\n", "utf8");
+
+    const eventsA: FileWatchEvent[] = [];
+    const eventsB: FileWatchEvent[] = [];
+    const baseCount = getActiveWatchedDirCount();
+
+    const unsubA = subscribeFileWatch([watchDir], [watchFile], (ev) => { eventsA.push(ev); });
+    const unsubB = subscribeFileWatch([watchDir], [watchFile], (ev) => { eventsB.push(ev); });
+    try {
+      expect(getActiveWatchedDirCount()).toBe(baseCount + 1);
+
+      writeFileSync(watchFile, "v2\n", "utf8");
+      await waitFor(async () => (eventsA.some((e) => e.files?.includes(watchFile)) && eventsB.some((e) => e.files?.includes(watchFile))) ? true : undefined, "watch change event");
+
+      renameSync(watchFile, renamedFile);
+      await waitFor(async () => (eventsA.some((e) => e.dirs?.includes(watchDir)) && eventsB.some((e) => e.dirs?.includes(watchDir))) ? true : undefined, "watch rename event");
+
+      unsubA();
+      expect(getActiveWatchedDirCount()).toBe(baseCount + 1);
+      unsubB();
+      expect(getActiveWatchedDirCount()).toBe(baseCount);
+    } finally {
+      unsubA();
+      unsubB();
+      rmSync(watchDir, { recursive: true, force: true });
+    }
   });
 });
 

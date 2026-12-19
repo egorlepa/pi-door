@@ -65,7 +65,9 @@ export function resolveLanguage(raw: string): string | undefined {
 
 export const isLanguageLoaded = (canonical: string): boolean => Boolean(hljs.getLanguage(canonical));
 
+const LANGUAGE_RETRY_COOLDOWN_MS = 30_000;
 const languagePromises = new Map<string, Promise<boolean>>();
+const languageFailedAt = new Map<string, number>();
 const languageListeners = new Map<string, Set<() => void>>();
 
 export function subscribeLanguage(lang: string, listener: () => void): () => void {
@@ -80,10 +82,13 @@ export function subscribeLanguage(lang: string, listener: () => void): () => voi
 
 export function ensureLanguage(lang: string): void {
   if (hljs.getLanguage(lang) || languagePromises.has(lang)) return;
+  const failedAt = languageFailedAt.get(lang);
+  if (failedAt !== undefined && Date.now() - failedAt < LANGUAGE_RETRY_COOLDOWN_MS) return;
   const loader = Object.hasOwn(LANGUAGE_LOADERS, lang) ? LANGUAGE_LOADERS[lang] : undefined;
   if (!loader) return;
   const promise = loader()
     .then((mod) => {
+      languageFailedAt.delete(lang);
       if (!hljs.getLanguage(lang)) hljs.registerLanguage(lang, mod.default ?? (mod as unknown as LanguageFn));
       const listeners = languageListeners.get(lang);
       if (listeners) {
@@ -92,12 +97,18 @@ export function ensureLanguage(lang: string): void {
       }
       return true;
     })
-    .catch(() => { languagePromises.delete(lang); return false; });
+    .catch(() => {
+      languagePromises.delete(lang);
+      languageFailedAt.set(lang, Date.now());
+      return false;
+    });
   languagePromises.set(lang, promise);
 }
 
 const HIGHLIGHT_CACHE_LIMIT = 256;
+const HIGHLIGHT_CACHE_CHAR_LIMIT = 4_000_000;
 const highlightCache = new Map<string, string>();
+let highlightCacheChars = 0;
 
 export function highlightCached(text: string, canonical: string): string {
   const key = `${canonical}\0${text}`;
@@ -108,11 +119,21 @@ export function highlightCached(text: string, canonical: string): string {
     return cached;
   }
   const value = hljs.highlight(text, { language: canonical, ignoreIllegals: true }).value;
-  if (highlightCache.size >= HIGHLIGHT_CACHE_LIMIT) {
+  const entryChars = key.length + value.length;
+  while (
+    highlightCache.size > 0 &&
+    (highlightCache.size >= HIGHLIGHT_CACHE_LIMIT || highlightCacheChars + entryChars > HIGHLIGHT_CACHE_CHAR_LIMIT)
+  ) {
     const oldest = highlightCache.keys().next().value;
-    if (oldest !== undefined) highlightCache.delete(oldest);
+    if (oldest === undefined) break;
+    const oldestVal = highlightCache.get(oldest);
+    highlightCache.delete(oldest);
+    highlightCacheChars -= oldest.length + (oldestVal?.length ?? 0);
   }
-  highlightCache.set(key, value);
+  if (entryChars <= HIGHLIGHT_CACHE_CHAR_LIMIT) {
+    highlightCache.set(key, value);
+    highlightCacheChars += entryChars;
+  }
   return value;
 }
 

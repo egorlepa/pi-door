@@ -24,6 +24,7 @@ import {
   extractMessageText,
   isPathInsideDir,
   readBoundedInt,
+  resolveUserPath,
   safeSegment,
   safeUnlink,
   sanitizeDisplayText,
@@ -104,16 +105,6 @@ interface SubagentResultDetails {
 type TrustFlag = "--approve" | "--no-approve" | undefined;
 type DeliveryMode = "steer" | "followUp";
 type PublishDormant = (child: { ref: string; title: string; cwd: string; role?: string }) => void;
-
-const expandHome = (p: string): string =>
-  p === "~" ? os.homedir()
-    : p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\")) ? path.join(os.homedir(), p.slice(2))
-      : p;
-
-const resolveUserPath = (p: string, baseDir: string): string => {
-  const expanded = expandHome(p);
-  return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseDir, expanded);
-};
 
 const safeRealpath = (p: string): string => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
 const getSubagentsDir = (parentFile: string): string =>
@@ -481,16 +472,16 @@ export default function subagentExtension(pi: ExtensionAPI) {
   let cachedSubagentIdentity: string | null = null;
 
   const invalidateDormantCache = () => { dormantCache = null; };
-  const getValidatedDormant = (limit = Infinity): DormantSubagent[] => {
-    if (dormantCache === null) {
+  const getValidatedDormant = (limit = Infinity, refresh = false): DormantSubagent[] => {
+    if (refresh || dormantCache === null) {
       const available: DormantSubagent[] = [];
       for (const c of [...dormant.values()].sort((a, b) => b.startedAt - a.startedAt)) {
-        if (!hasSessionFile(c.sessionFile)) { dormant.delete(c.id); continue; }
+        if (!hasSessionFile(c.sessionFile)) continue;
         if (resolveWorkingDirectory(c.cwd)) available.push(c);
       }
       dormantCache = available;
     }
-    return limit >= dormantCache.length ? dormantCache : dormantCache.slice(0, limit);
+    return dormantCache.slice(0, limit);
   };
   const allSubagents = (list: DormantSubagent[]) => [...children.values(), ...list].sort((a, b) => a.startedAt - b.startedAt);
   const activeList = () => [...new Set([...children.values(), ...startingChildren])];
@@ -711,7 +702,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
   };
 
   const formatSubagentsList = (): string => {
-    const list = allSubagents(getValidatedDormant());
+    const list = allSubagents(getValidatedDormant(Infinity, true));
     if (!list.length) return "No subagents spawned by this session.";
     return [
       `Subagents (${children.size}/${config.maxSubagents} live):`,
@@ -1090,7 +1081,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
     const payload = typeof data === "function"
       ? { publish: data as PublishDormant, limit: Infinity, onOverflow: undefined }
       : (data as { publish: PublishDormant; limit?: number; onOverflow?: (count: number) => void });
-    const list = getValidatedDormant(Infinity);
+    const list = getValidatedDormant(Infinity, true);
     const emitCount = Math.min(list.length, payload.limit ?? Infinity);
     for (let i = 0; i < emitCount; i++) {
       const c = list[i];
@@ -1145,7 +1136,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
       const rawModel = params.model?.trim() || template?.model;
       const model = (rawModel ? (config.modelAliases[rawModel] ?? rawModel) : undefined)
         ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
-      const explicitThinking = params.thinking ?? template?.thinking;
+      const explicitThinking = (typeof params.thinking === "string" ? params.thinking : undefined) ?? template?.thinking;
       const thinking: string | undefined = explicitThinking
         ?? (model && splitModelThinkingSuffix(model).hasSuffix ? undefined : ctx.thinkingLevel);
 

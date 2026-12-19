@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import type { ScopesResponse, SessionSummary } from "../../shared/client";
 import type { ServerEvent } from "../../shared/protocol";
 import { loadScopesCatalog, resolveSessionScope } from "../scopes";
+import { getSessionMetadata } from "../sessions";
 import { startWeb } from "../server";
 import { startFirefox, waitFor } from "./firefox";
 
@@ -707,3 +708,29 @@ test("warm cached session views evict automatically when server idles them to sa
     await rm(temp, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("getSessionMetadata strips skill and attached_file XML tags from unloaded titles", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-meta-title-"));
+  try {
+    const writeSession = async (name: string, userText: string) => {
+      const file = join(temp, `${name}.jsonl`);
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: name, timestamp: "2026-01-01T00:00:00.000Z", cwd: temp }),
+        JSON.stringify({ type: "message", id: "u1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: [{ type: "text", text: userText }] } }),
+      ];
+      await writeFile(file, `${lines.join("\n")}\n`, "utf8");
+      return getSessionMetadata(file);
+    };
+
+    const skillMeta = await writeSession("skill-title", '<skill name="grilling" location="/tmp/SKILL.md">\ninstructions\n</skill>\n\nStress-test plan');
+    expect(skillMeta?.info.title).toBe("/grilling Stress-test plan");
+
+    const fileOnlyMeta = await writeSession("file-only", '<attached_file name="notes.md">\nhello world\n</attached_file>');
+    expect(fileOnlyMeta?.info.title).toBe("notes.md");
+
+    const textAndFileMeta = await writeSession("text-and-file", 'Fix bug here\n\n<attached_file name="a.ts">\nconst x = 1;\n</attached_file>');
+    expect(textAndFileMeta?.info.title).toBe("Fix bug here");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});

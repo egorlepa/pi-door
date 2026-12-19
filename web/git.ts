@@ -5,33 +5,28 @@ import {
   type GitChangeStatus, type GitDiffResponse, type GitStatusResponse,
 } from "../shared/git";
 import { FileRequestError, resolveUserFilePath } from "./files";
+import { trimIncompleteTrailingUtf8 } from "./fs-utils";
 
 export const MAX_GIT_STATUS_FILES = 500;
 export const MAX_GIT_DIFF_BYTES = 512 * 1024;
 const MAX_GIT_STATUS_BYTES = 2 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 10_000;
 
+const BASE_GIT_ARGS = [
+  "--no-optional-locks",
+  "-c", "core.quotepath=false",
+  "-c", "core.fsmonitor=false",
+  "-c", "core.pager=cat",
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "diff.external=",
+  "-c", "core.sshCommand=false",
+] as const;
+
 interface GitRunResult {
   exitCode: number;
   stdout: string;
   stderr: string;
   truncated: boolean;
-}
-
-function trimIncompleteTrailingUtf8(bytes: Uint8Array): Uint8Array {
-  let end = bytes.length;
-  let cont = 0;
-  while (end > 0 && cont < 3 && (bytes[end - 1]! & 0xc0) === 0x80) {
-    end--;
-    cont++;
-  }
-  if (end === 0) return bytes;
-  const lead = bytes[end - 1]!;
-  let expected = 1;
-  if ((lead & 0xe0) === 0xc0) expected = 2;
-  else if ((lead & 0xf0) === 0xe0) expected = 3;
-  else if ((lead & 0xf8) === 0xf0) expected = 4;
-  return (bytes.length - (end - 1)) < expected ? bytes.subarray(0, end - 1) : bytes;
 }
 
 async function readBoundedStream(
@@ -81,7 +76,7 @@ async function readBoundedStream(
 async function runGit(
   args: readonly string[],
   cwd: string,
-  options?: { signal?: AbortSignal; maxStdoutBytes?: number },
+  options?: { signal?: AbortSignal; maxStdoutBytes?: number; extraConfigArgs?: readonly string[] },
 ): Promise<GitRunResult> {
   if (options?.signal?.aborted) {
     throw new FileRequestError("Request aborted.", 499);
@@ -90,11 +85,17 @@ async function runGit(
 
   let proc: ReturnType<typeof Bun.spawn>;
   try {
-    proc = Bun.spawn(["git", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", ...args], {
+    proc = Bun.spawn(["git", ...BASE_GIT_ARGS, ...(options?.extraConfigArgs ?? []), ...args], {
       cwd,
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+      env: {
+        ...process.env,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_OPTIONAL_LOCKS: "0",
+        GIT_TERMINAL_PROMPT: "0",
+        LC_ALL: "C",
+      },
     });
   } catch {
     throw new FileRequestError("git is not available.", 500);
@@ -130,6 +131,33 @@ async function runGit(
   }
 }
 
+async function getDisabledFilterArgs(repoRoot: string, signal?: AbortSignal): Promise<string[]> {
+  const res = await runGit(["config", "--null", "--name-only", "--get-regexp", "^filter\\."], repoRoot, {
+    signal,
+    maxStdoutBytes: 64 * 1024,
+  });
+  if (res.exitCode === 1) return [];
+  if (res.exitCode !== 0 && !res.truncated) {
+    throw new FileRequestError(res.stderr || "Could not inspect git config.", 500);
+  }
+  const names = new Set<string>();
+  for (const key of res.stdout.split("\0")) {
+    if (!key) continue;
+    const match = /^filter\.(.+)\.(?:clean|smudge|process|required)$/i.exec(key);
+    if (match?.[1]) names.add(match[1]);
+  }
+  const args: string[] = [];
+  for (const name of names) {
+    args.push(
+      "-c", `filter.${name}.clean=`,
+      "-c", `filter.${name}.smudge=`,
+      "-c", `filter.${name}.process=`,
+      "-c", `filter.${name}.required=false`,
+    );
+  }
+  return args;
+}
+
 export interface ResolvedGitRepo {
   repoRoot: string;
   gitDir: string;
@@ -149,7 +177,7 @@ export async function resolveGitRepo(rawDir: string, signal?: AbortSignal): Prom
   const res = await runGit(["rev-parse", "--show-toplevel", "--git-dir"], targetDir, { signal, maxStdoutBytes: 16 * 1024 });
   if (res.exitCode !== 0) return undefined;
 
-  const lines = res.stdout.replace(/\r\n/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean);
+  const lines = res.stdout.split(/\r?\n/).filter((l) => l.length > 0);
   if (lines.length < 2) return undefined;
 
   const rawRoot = lines[0]!;
@@ -169,9 +197,11 @@ export async function getGitStatus(rawDir: string, signal?: AbortSignal): Promis
   const repo = await resolveGitRepo(rawDir, signal);
   if (!repo) return { isRepo: false, files: [], totalCount: 0 };
 
+  const filterArgs = await getDisabledFilterArgs(repo.repoRoot, signal);
   const res = await runGit(["status", "--porcelain=v1", "-z", "-b", "-uall"], repo.repoRoot, {
     signal,
     maxStdoutBytes: MAX_GIT_STATUS_BYTES,
+    extraConfigArgs: filterArgs,
   });
   if (res.exitCode !== 0 && !res.truncated) {
     throw new FileRequestError(res.stderr || "Could not read git status.", 500);
@@ -199,26 +229,31 @@ export async function getGitStatus(rawDir: string, signal?: AbortSignal): Promis
   };
 }
 
+function isOutsideRepo(rel: string): boolean {
+  return !rel || rel === "." || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
+}
+
 async function normalizeRepoRelativePath(repoRoot: string, rawPath: string): Promise<string> {
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0")) throw new FileRequestError("Path is required.", 400);
+  if (!rawPath || rawPath.trim().length === 0 || rawPath.includes("\0")) {
+    throw new FileRequestError("Path is required.", 400);
+  }
 
   let candidate: string;
-  if (trimmed.startsWith("~") || isAbsolute(trimmed)) {
-    candidate = resolveUserFilePath(trimmed);
+  if (rawPath.startsWith("~") || isAbsolute(rawPath)) {
+    candidate = resolveUserFilePath(rawPath);
   } else {
-    candidate = resolve(repoRoot, trimmed);
+    candidate = resolve(repoRoot, rawPath);
   }
 
   let rel = relative(repoRoot, candidate);
-  if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
+  if (isOutsideRepo(rel)) {
     const realCandidate = await realpath(candidate).catch(async () => {
       const realParent = await realpath(dirname(candidate)).catch(() => undefined);
       return realParent ? join(realParent, relative(dirname(candidate), candidate)) : undefined;
     });
     if (realCandidate) rel = relative(repoRoot, realCandidate);
   }
-  if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
+  if (isOutsideRepo(rel)) {
     throw new FileRequestError("Path is outside the git repository.", 403);
   }
   return rel.split(sep).join("/");
@@ -251,10 +286,12 @@ export async function getGitDiff(
     }
   }
 
+  const filterArgs = await getDisabledFilterArgs(repo.repoRoot, options?.signal);
   const [statusRes, headRes, diskStat] = await Promise.all([
     runGit(["status", "--porcelain=v1", "-z", "-uall", "--", ...(validOldPath ? [validOldPath, relPath] : [relPath])], repo.repoRoot, {
       signal: options?.signal,
       maxStdoutBytes: 32 * 1024,
+      extraConfigArgs: filterArgs,
     }),
     runGit(["rev-parse", "--verify", "-q", "HEAD"], repo.repoRoot, {
       signal: options?.signal,
@@ -266,11 +303,31 @@ export async function getGitDiff(
   const hasHead = headRes.exitCode === 0;
   const parsedStatus = parseGitPorcelain(statusRes.stdout, repo.repoRoot, 8);
   const matchedEntry = parsedStatus.files.find((f) => f.path === relPath);
-  const status: GitChangeStatus = matchedEntry?.status ?? (diskStat ? "M" : "D");
-  const effectiveOldPath = matchedEntry?.oldPath ?? validOldPath;
+  let status: GitChangeStatus = matchedEntry?.status ?? (diskStat ? "M" : "D");
+  let effectiveOldPath = matchedEntry?.oldPath ?? validOldPath;
+
+  if (hasHead && status === "A" && !effectiveOldPath) {
+    const fullStatusRes = await runGit(["status", "--porcelain=v1", "-z"], repo.repoRoot, {
+      signal: options?.signal,
+      maxStdoutBytes: MAX_GIT_STATUS_BYTES,
+      extraConfigArgs: filterArgs,
+    });
+    if (fullStatusRes.exitCode === 0 || fullStatusRes.truncated) {
+      const fullParsed = parseGitPorcelain(fullStatusRes.stdout, repo.repoRoot, Number.MAX_SAFE_INTEGER);
+      const fullEntry = fullParsed.files.find((f) => f.path === relPath);
+      if (fullEntry?.oldPath) {
+        status = fullEntry.status;
+        effectiveOldPath = fullEntry.oldPath;
+      }
+    }
+  }
 
   let diffRes: GitRunResult;
   const isUntracked = status === "?";
+
+  if (diskStat?.isDirectory() && (isUntracked || !hasHead || !matchedEntry)) {
+    throw new FileRequestError("Cannot diff a directory.", 400);
+  }
 
   if (isUntracked || (!hasHead && diskStat)) {
     if (!diskStat) {
@@ -289,10 +346,16 @@ export async function getGitDiff(
         deletions: 0,
       };
     }
+    if (diskStat.isDirectory()) {
+      throw new FileRequestError("Cannot diff a directory.", 400);
+    }
+    if (!diskStat.isFile() && !diskStat.isSymbolicLink()) {
+      throw new FileRequestError("Cannot diff non-regular file.", 400);
+    }
     diffRes = await runGit(
       ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--", "/dev/null", absPath],
       repo.repoRoot,
-      { signal: options?.signal, maxStdoutBytes: MAX_GIT_DIFF_BYTES },
+      { signal: options?.signal, maxStdoutBytes: MAX_GIT_DIFF_BYTES, extraConfigArgs: filterArgs },
     );
     if (diffRes.exitCode > 1 && !diffRes.truncated) {
       throw new FileRequestError(diffRes.stderr || "Could not compute git diff.", 500);
@@ -301,7 +364,7 @@ export async function getGitDiff(
     diffRes = await runGit(
       ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--", relPath],
       repo.repoRoot,
-      { signal: options?.signal, maxStdoutBytes: MAX_GIT_DIFF_BYTES },
+      { signal: options?.signal, maxStdoutBytes: MAX_GIT_DIFF_BYTES, extraConfigArgs: filterArgs },
     );
     if (diffRes.exitCode !== 0 && !diffRes.truncated) {
       throw new FileRequestError(diffRes.stderr || "Could not compute git diff.", 500);
@@ -311,7 +374,7 @@ export async function getGitDiff(
     diffRes = await runGit(
       ["diff", "HEAD", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--", ...pathArgs],
       repo.repoRoot,
-      { signal: options?.signal, maxStdoutBytes: MAX_GIT_DIFF_BYTES },
+      { signal: options?.signal, maxStdoutBytes: MAX_GIT_DIFF_BYTES, extraConfigArgs: filterArgs },
     );
     if (diffRes.exitCode !== 0 && !diffRes.truncated) {
       throw new FileRequestError(diffRes.stderr || "Could not compute git diff.", 500);

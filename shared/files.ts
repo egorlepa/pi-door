@@ -1,3 +1,5 @@
+import { stripTrailingSep } from "./client";
+
 export interface FileTreeEntry {
   name: string;
   path: string;
@@ -162,15 +164,10 @@ export function formatFileSize(bytes: number): string {
   return `${value >= 100 ? Math.round(value) : Number(value.toFixed(1))} ${units[idx]}`;
 }
 
-function stripTrailingSlashes(p: string): string {
-  if (p === "/") return "/";
-  return p.replace(/\/+$/, "");
-}
-
 export function relativeToRoot(filePath: string, rootDir?: string): string | undefined {
   if (!rootDir) return undefined;
-  const root = stripTrailingSlashes(rootDir);
-  const target = stripTrailingSlashes(filePath);
+  const root = stripTrailingSep(rootDir);
+  const target = stripTrailingSep(filePath);
   if (target === root) return "";
   const prefix = root === "/" ? "/" : `${root}/`;
   return target.startsWith(prefix) ? target.slice(prefix.length) : undefined;
@@ -179,7 +176,7 @@ export function relativeToRoot(filePath: string, rootDir?: string): string | und
 export function ancestorDirsBetween(targetPath: string, rootDir: string, targetIsDir = false): string[] {
   const rel = relativeToRoot(targetPath, rootDir);
   if (rel === undefined) return [];
-  const root = stripTrailingSlashes(rootDir);
+  const root = stripTrailingSep(rootDir);
   if (!rel) return [root];
   const segments = rel.split("/").filter(Boolean);
   const dirSegments = targetIsDir ? segments : segments.slice(0, -1);
@@ -193,7 +190,7 @@ export function ancestorDirsBetween(targetPath: string, rootDir: string, targetI
 }
 
 export function parentDirectory(filePath: string): string {
-  const normalized = stripTrailingSlashes(filePath);
+  const normalized = stripTrailingSep(filePath);
   if (normalized === "/") return "/";
   const idx = normalized.lastIndexOf("/");
   if (idx < 0) return "";

@@ -150,6 +150,8 @@ test("validatePushSubscription enforces HTTPS, blocks private hosts, and validat
   for (const blocked of [
     "https://127.0.0.1/push",
     "https://localhost/push",
+    "https://localhost./p",
+    "https://sub.localhost./p",
     "https://192.168.1.33/push",
     "https://10.7.1.33/push",
     "https://169.254.169.254/latest",
@@ -842,7 +844,7 @@ test("service worker always shows push notifications and coordinates sound with 
     },
   }]);
   await focusedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
-  expect(playedMessages).toEqual([{ type: "play_notification_sound" }]);
+  expect(playedMessages).toEqual([{ type: "play_notification_sound", deadline: expect.any(Number) }]);
   expect(focusedSw.notifications).toHaveLength(1);
   expect(focusedSw.notifications[0]?.options.silent).toBe(true);
 
@@ -858,7 +860,7 @@ test("service worker always shows push notifications and coordinates sound with 
     },
   }]);
   await unfocusedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
-  expect(unfocusedMessages).toEqual([{ type: "play_notification_sound" }]);
+  expect(unfocusedMessages).toEqual([{ type: "play_notification_sound", deadline: expect.any(Number) }]);
   expect(unfocusedSw.notifications).toHaveLength(1);
   expect(unfocusedSw.notifications[0]?.options.silent).toBe(true);
 
@@ -887,6 +889,37 @@ test("service worker always shows push notifications and coordinates sound with 
   await slowSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
   expect(slowSw.notifications).toHaveLength(1);
   expect(slowSw.notifications[0]?.options.silent).toBe(false);
+
+  // 4b. When visible clients exist, hidden clients are skipped and deadline is passed.
+  let hiddenCalled = false;
+  let visiblePayload: { type?: string; deadline?: number } | undefined;
+  const mixedBefore = Date.now();
+  const mixedSw = await createSwHarness([
+    {
+      url: "https://pi-door.test/",
+      visibilityState: "hidden",
+      focused: false,
+      postMessage: (_data, transfer) => {
+        hiddenCalled = true;
+        (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: true });
+      },
+    },
+    {
+      url: "https://pi-door.test/sessions/s1",
+      visibilityState: "visible",
+      focused: false,
+      postMessage: (data, transfer) => {
+        visiblePayload = data as { type?: string; deadline?: number };
+        (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: false });
+      },
+    },
+  ]);
+  await mixedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
+  expect(hiddenCalled).toBe(false);
+  expect(visiblePayload?.type).toBe("play_notification_sound");
+  expect(typeof visiblePayload?.deadline).toBe("number");
+  expect(visiblePayload!.deadline!).toBeGreaterThanOrEqual(mixedBefore);
+  expect(mixedSw.notifications[0]?.options.silent).toBe(false);
 
   // 5. With no open tabs, fall back immediately to OS sound (silent: false).
   const noClientSw = await createSwHarness([]);

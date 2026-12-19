@@ -4,7 +4,7 @@ import {
   ancestorDirsBetween, type FileSearchResponse, type FileSearchResult, type FileTreeEntry, type FileTreeResponse,
 } from "../shared/files";
 import type { GitChangedFile, GitChangeStatus, GitStatusResponse } from "../shared/git";
-import { CloseIcon } from "./icons";
+import { ChevronRightIcon, CloseIcon, FileIcon, FolderIcon } from "./icons";
 
 export interface RevealRequest {
   path: string;
@@ -82,27 +82,8 @@ function fileExtCategory(name: string): string {
   return "";
 }
 
-const ChevronSvg = ({ open }: { open: boolean }) => (
-  <svg class={`fe-chevron-svg${open ? " is-open" : ""}`} width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path d="M6 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-  </svg>
-);
-
-const FolderSvg = ({ open }: { open: boolean }) => (
-  <svg class="fe-entry-icon fe-icon-dir" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    {open ? (
-      <path d="M1.75 4.25A1.25 1.25 0 0 1 3 3h3l1.25 1.35h5.25A1.25 1.25 0 0 1 13.75 5.6v.9H3.5L1.9 12.25A1.25 1.25 0 0 1 1.75 11.7V4.25Zm1.75 2.25h10.75l-1.35 5.5a1 1 0 0 1-.97.75H2.85a.75.75 0 0 1-.73-.93L3.5 6.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-    ) : (
-      <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3.1l1.3 1.4h5.1A1.25 1.25 0 0 1 14 5.65v6.1A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-    )}
-  </svg>
-);
-
 const FileSvg = ({ name }: { name: string }) => (
-  <svg class={`fe-entry-icon fe-icon-file ${fileExtCategory(name)}`} width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path d="M4 2.25h5.25L12.5 5.5v8.25a.75.75 0 0 1-.75.75H4.25a.75.75 0 0 1-.75-.75V3a.75.75 0 0 1 .5-.75Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-    <path d="M9 2.5V5.75H12.25" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-  </svg>
+  <FileIcon size={14} strokeWidth={1.25} class={`fe-entry-icon fe-icon-file ${fileExtCategory(name)}`} />
 );
 
 const HiddenSvg = () => (
@@ -201,6 +182,8 @@ export function FileExplorer({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const inFlightDirs = useRef(new Map<string, Promise<FileTreeResponse | undefined>>());
+  const dirReqSeq = useRef(new Map<string, number>());
+  const dirControllers = useRef(new Map<string, AbortController>());
   const rootRef = useRef(rootPath);
   rootRef.current = rootPath;
   const hiddenRef = useRef(showHidden);
@@ -215,9 +198,18 @@ export function FileExplorer({
     if (!force && cache.dirs.has(dirPath)) return cache.dirs.get(dirPath);
 
     const hidden = hiddenRef.current;
-    const flightKey = `${hidden ? "1" : "0"}\0${dirPath}`;
+    const flightKey = `${currentRoot}\0${hidden ? "1" : "0"}\0${dirPath}`;
     const existing = inFlightDirs.current.get(flightKey);
     if (existing && !force) return existing;
+
+    if (force) {
+      dirControllers.current.get(flightKey)?.abort();
+    }
+    const seq = (dirReqSeq.current.get(flightKey) ?? 0) + 1;
+    dirReqSeq.current.set(flightKey, seq);
+    const controller = new AbortController();
+    dirControllers.current.set(flightKey, controller);
+    const isCurrent = () => dirReqSeq.current.get(flightKey) === seq && !controller.signal.aborted;
 
     setLoadingDirs((prev) => {
       if (prev.has(dirPath)) return prev;
@@ -233,8 +225,9 @@ export function FileExplorer({
     });
 
     const params = new URLSearchParams({ path: dirPath, hidden: hidden ? "1" : "0" });
-    const promise = webApi<FileTreeResponse>(`/api/files/tree?${params.toString()}`)
+    const promise = webApi<FileTreeResponse>(`/api/files/tree?${params.toString()}`, undefined, controller.signal)
       .then((res) => {
+        if (!isCurrent()) return undefined;
         if (rootRef.current === currentRoot && hiddenRef.current === hidden) {
           cache.dirs.set(dirPath, res);
           bumpTree();
@@ -242,7 +235,7 @@ export function FileExplorer({
         return res;
       })
       .catch((err) => {
-        if (rootRef.current === currentRoot && hiddenRef.current === hidden) {
+        if (isCurrent() && rootRef.current === currentRoot && hiddenRef.current === hidden) {
           if (dirPath !== currentRoot && cache.dirs.has(dirPath)) {
             cache.dirs.delete(dirPath);
             cache.expanded.delete(dirPath);
@@ -255,13 +248,16 @@ export function FileExplorer({
         return undefined;
       })
       .finally(() => {
+        if (dirControllers.current.get(flightKey) === controller) dirControllers.current.delete(flightKey);
         if (inFlightDirs.current.get(flightKey) === promise) inFlightDirs.current.delete(flightKey);
-        setLoadingDirs((prev) => {
-          if (!prev.has(dirPath)) return prev;
-          const next = new Set(prev);
-          next.delete(dirPath);
-          return next;
-        });
+        if (dirReqSeq.current.get(flightKey) === seq) {
+          setLoadingDirs((prev) => {
+            if (!prev.has(dirPath)) return prev;
+            const next = new Set(prev);
+            next.delete(dirPath);
+            return next;
+          });
+        }
       });
 
     inFlightDirs.current.set(flightKey, promise);
@@ -294,7 +290,7 @@ export function FileExplorer({
     for (const dir of cache.expanded) void fetchDir(dir, true);
   }, [showHidden, rootPath, fetchDir, bumpTree]);
 
-  // Focus search on Ctrl+P
+  // Focus search when requested
   useEffect(() => {
     if (!focusSearchSeq) return;
     searchInputRef.current?.focus();
@@ -506,14 +502,17 @@ export function FileExplorer({
       return;
     }
     if (!rootPath) return;
-    const cache = getRootCache(rootPath);
-    const ancestors = ancestorDirsBetween(item.path, rootPath, true);
+    const targetRoot = rootPath;
+    const cache = getRootCache(targetRoot);
+    const ancestors = ancestorDirsBetween(item.path, targetRoot, true);
     setQuery("");
     void (async () => {
       for (const dir of ancestors) {
-        if (dir !== rootPath) cache.expanded.add(dir);
+        if (rootRef.current !== targetRoot) return;
+        if (dir !== targetRoot) cache.expanded.add(dir);
         await fetchDir(dir);
       }
+      if (rootRef.current !== targetRoot) return;
       bumpTree();
       focusTreeRow(item.path);
     })();
@@ -583,7 +582,7 @@ export function FileExplorer({
           </div>
         ) : (
           <div class="fe-title-wrap" title={rootPath || "Files"}>
-            <FolderSvg open={false} />
+            <FolderIcon open={false} size={14} class="fe-entry-icon fe-icon-dir" />
             <span class="fe-title">{rootLabel}</span>
           </div>
         )}
@@ -784,7 +783,7 @@ export function FileExplorer({
                       onMouseEnter={() => setSearchIndex(idx)}
                       onClick={() => openSearchResult(item)}
                     >
-                      {item.kind === "dir" ? <FolderSvg open={false} /> : <FileSvg name={item.name} />}
+                      {item.kind === "dir" ? <FolderIcon open={false} size={14} class="fe-entry-icon fe-icon-dir" /> : <FileSvg name={item.name} />}
                       <span class="fe-search-text">
                         <span class="fe-search-name">{item.name}</span>
                         {dirPart && <span class="fe-search-dir">{dirPart}</span>}
@@ -834,9 +833,9 @@ export function FileExplorer({
                       onKeyDown={(ev) => handleTreeKeyDown(ev, idx)}
                     >
                       <span class="fe-chevron">
-                        {isDir ? <ChevronSvg open={row.isExpanded} /> : null}
+                        {isDir ? <ChevronRightIcon size={12} class={`fe-chevron-svg${row.isExpanded ? " is-open" : ""}`} /> : null}
                       </span>
-                      {isDir ? <FolderSvg open={row.isExpanded} /> : <FileSvg name={row.entry.name} />}
+                      {isDir ? <FolderIcon open={row.isExpanded} size={14} class="fe-entry-icon fe-icon-dir" /> : <FileSvg name={row.entry.name} />}
                       <span class="fe-name">{row.entry.name}</span>
                       {row.entry.isSymlink && <span class="fe-symlink-tag" aria-label="symlink">→</span>}
                       {!isDir && gitStatusByPath.has(row.entry.path) && (

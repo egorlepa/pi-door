@@ -13,7 +13,7 @@ import {
   ensureLanguage, escapeHtml, highlightCached, isLanguageLoaded, resolveLanguage, splitHighlightedLines,
   subscribeLanguage,
 } from "./highlight";
-import { CheckIcon, CloseIcon, CopyIcon, FileIcon } from "./icons";
+import { CheckIcon, CloseIcon, CopyIcon, FileIcon, RevealIcon } from "./icons";
 import { MarkdownBlock } from "./transcript";
 
 export type FileViewMode = "preview" | "raw" | "diff";
@@ -44,7 +44,7 @@ export interface FileViewerProps {
   onSelectTab(path: string): void;
   onCloseTab(path: string): void;
   onCloseAll(): void;
-  onRefresh(path: string): void;
+  onRefresh(path: string, mode: "file" | "diff"): void;
   onSetViewMode(path: string, mode: FileViewMode): void;
   onSelectLineRange(path: string, lineStart: number, lineEnd?: number): void;
   onOpenFileAtLine?(path: string, line: number): void;
@@ -54,17 +54,21 @@ export interface FileViewerProps {
 }
 
 const MAX_HIGHLIGHT_BYTES = 250 * 1024;
+const CHUNK_LINE_THRESHOLD = 500;
+const CHUNK_LINE_SIZE = 100;
+
+function countContentLines(content: string): number {
+  if (content.length === 0) return 1;
+  let count = 1;
+  for (let i = 0; i < content.length; i++) {
+    if (content.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
 
 const DownloadSvg = () => (
   <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
     <path d="M8 2.5v7.25m0 0-2.75-2.75M8 9.75l2.75-2.75M2.75 12.25v.5a.75.75 0 0 0 .75.75h9a.75.75 0 0 0 .75-.75v-.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-  </svg>
-);
-
-const RevealSvg = () => (
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3l1.2 1.3h5.3A1.25 1.25 0 0 1 14 5.55v6.2A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-    <circle cx="8" cy="8.75" r="1.4" fill="currentColor" />
   </svg>
 );
 
@@ -161,6 +165,33 @@ function CodeView({
     }
   };
 
+  const isChunked = lines.length > CHUNK_LINE_THRESHOLD;
+  const chunks = useMemo(() => {
+    if (!isChunked) return undefined;
+    const out: Array<{ startIdx: number; slice: string[] }> = [];
+    for (let i = 0; i < lines.length; i += CHUNK_LINE_SIZE) {
+      out.push({ startIdx: i, slice: lines.slice(i, i + CHUNK_LINE_SIZE) });
+    }
+    return out;
+  }, [lines, isChunked]);
+
+  const renderLine = (htmlLine: string, lineNum: number) => {
+    const highlighted = rangeStart !== undefined && rangeEnd !== undefined && lineNum >= rangeStart && lineNum <= rangeEnd;
+    return (
+      <div key={lineNum} class={`fv-line${highlighted ? " is-highlighted" : ""}`} data-line={lineNum}>
+        <button
+          type="button"
+          class="fv-ln"
+          aria-label={`Line ${lineNum}`}
+          onClick={(ev) => handleLineClick(ev, lineNum)}
+        >
+          {lineNum}
+        </button>
+        <span class="fv-code" dangerouslySetInnerHTML={{ __html: htmlLine || " " }} />
+      </div>
+    );
+  };
+
   return (
     <div
       ref={scrollerRef}
@@ -170,24 +201,26 @@ function CodeView({
       role="region"
       aria-label={`Source code of ${name}`}
     >
-      <div class="fv-code-lines">
-        {lines.map((htmlLine, idx) => {
-          const lineNum = idx + 1;
-          const highlighted = rangeStart !== undefined && rangeEnd !== undefined && lineNum >= rangeStart && lineNum <= rangeEnd;
+      <div class="fv-code-lines" style={isChunked ? { display: "block" } : undefined}>
+        {chunks ? chunks.map((chunk) => {
+          const chunkStartLine = chunk.startIdx + 1;
+          const chunkEndLine = chunk.startIdx + chunk.slice.length;
+          const containsTarget = rangeStart !== undefined && rangeEnd !== undefined
+            && chunkStartLine <= rangeEnd && chunkEndLine >= rangeStart;
+          const chunkStyle: Record<string, string> = {
+            display: wrap ? "block" : "table",
+            minInlineSize: "100%",
+            ...(containsTarget ? {} : {
+              contentVisibility: "auto",
+              containIntrinsicSize: "auto 2000px",
+            }),
+          };
           return (
-            <div key={lineNum} class={`fv-line${highlighted ? " is-highlighted" : ""}`} data-line={lineNum}>
-              <button
-                type="button"
-                class="fv-ln"
-                aria-label={`Line ${lineNum}`}
-                onClick={(ev) => handleLineClick(ev, lineNum)}
-              >
-                {lineNum}
-              </button>
-              <span class="fv-code" dangerouslySetInnerHTML={{ __html: htmlLine || " " }} />
+            <div key={chunkStartLine} class="fv-code-chunk" style={chunkStyle}>
+              {chunk.slice.map((htmlLine, offset) => renderLine(htmlLine, chunkStartLine + offset))}
             </div>
           );
-        })}
+        }) : lines.map((htmlLine, idx) => renderLine(htmlLine, idx + 1))}
       </div>
     </div>
   );
@@ -229,46 +262,64 @@ function DiffView({
     const lines = parsed.lines;
     if (lines.length === 0) return [];
 
-    let oldHtml: string[] | undefined;
-    let newHtml: string[] | undefined;
+    const shouldHighlight = Boolean(canHighlight && canonicalLang && isLanguageLoaded(canonicalLang));
+    const result: Array<(typeof lines)[number] & { html: string }> = [];
 
-    if (canHighlight && canonicalLang && isLanguageLoaded(canonicalLang)) {
-      const oldTexts: string[] = [];
-      const newTexts: string[] = [];
-      for (const line of lines) {
-        if (line.kind === "context" || line.kind === "del") oldTexts.push(line.text);
-        if (line.kind === "context" || line.kind === "add") newTexts.push(line.text);
+    const flushHunk = (hunkLines: typeof lines) => {
+      if (hunkLines.length === 0) return;
+      let oldHtml: string[] | undefined;
+      let newHtml: string[] | undefined;
+
+      if (shouldHighlight && canonicalLang) {
+        const oldTexts: string[] = [];
+        const newTexts: string[] = [];
+        for (const line of hunkLines) {
+          if (line.kind === "context" || line.kind === "del") oldTexts.push(line.text);
+          if (line.kind === "context" || line.kind === "add") newTexts.push(line.text);
+        }
+        try {
+          if (oldTexts.length > 0) oldHtml = splitHighlightedLines(highlightCached(oldTexts.join("\n"), canonicalLang));
+          if (newTexts.length > 0) newHtml = splitHighlightedLines(highlightCached(newTexts.join("\n"), canonicalLang));
+        } catch {
+          oldHtml = undefined;
+          newHtml = undefined;
+        }
       }
-      try {
-        if (oldTexts.length > 0) oldHtml = splitHighlightedLines(highlightCached(oldTexts.join("\n"), canonicalLang));
-        if (newTexts.length > 0) newHtml = splitHighlightedLines(highlightCached(newTexts.join("\n"), canonicalLang));
-      } catch {
-        oldHtml = undefined;
-        newHtml = undefined;
+
+      let oldIdx = 0;
+      let newIdx = 0;
+      for (const line of hunkLines) {
+        if (line.kind === "meta") {
+          result.push({ ...line, html: escapeHtml(line.text) });
+        } else if (line.kind === "del") {
+          const html = oldHtml?.[oldIdx] ?? escapeHtml(line.text);
+          oldIdx++;
+          result.push({ ...line, html });
+        } else if (line.kind === "add") {
+          const html = newHtml?.[newIdx] ?? escapeHtml(line.text);
+          newIdx++;
+          result.push({ ...line, html });
+        } else {
+          const html = newHtml?.[newIdx] ?? oldHtml?.[oldIdx] ?? escapeHtml(line.text);
+          oldIdx++;
+          newIdx++;
+          result.push({ ...line, html });
+        }
+      }
+    };
+
+    let currentHunk: typeof lines = [];
+    for (const line of lines) {
+      if (line.kind === "hunk") {
+        flushHunk(currentHunk);
+        currentHunk = [];
+        result.push({ ...line, html: escapeHtml(line.text) });
+      } else {
+        currentHunk.push(line);
       }
     }
-
-    let oldIdx = 0;
-    let newIdx = 0;
-    return lines.map((line) => {
-      if (line.kind === "hunk" || line.kind === "meta") {
-        return { ...line, html: escapeHtml(line.text) };
-      }
-      if (line.kind === "del") {
-        const html = oldHtml?.[oldIdx] ?? escapeHtml(line.text);
-        oldIdx++;
-        return { ...line, html };
-      }
-      if (line.kind === "add") {
-        const html = newHtml?.[newIdx] ?? escapeHtml(line.text);
-        newIdx++;
-        return { ...line, html };
-      }
-      const html = newHtml?.[newIdx] ?? oldHtml?.[oldIdx] ?? escapeHtml(line.text);
-      oldIdx++;
-      newIdx++;
-      return { ...line, html };
-    });
+    flushHunk(currentHunk);
+    return result;
   }, [parsed, canHighlight, canonicalLang, langVersion]);
 
   let maxOld = 0;
@@ -422,9 +473,18 @@ export function FileViewer({
   }, []);
 
   const activeTab = tabs.find((t) => t.path === activePath) ?? tabs[0];
+  const activeData = activeTab?.data;
+  const previewLineCount = useMemo(() => (
+    activeData && (activeData.kind === "text" || activeData.kind === "svg") && activeData.truncated
+      ? countContentLines(activeData.content)
+      : undefined
+  ), [activeData]);
   if (!activeTab) return null;
 
   const data = activeTab.data;
+  const lineBeyondPreview = previewLineCount !== undefined
+    && activeTab.lineStart !== undefined
+    && activeTab.lineStart > previewLineCount;
   const diffData = activeTab.diffData;
   const resolvedPath = data?.path ?? diffData?.absPath ?? activeTab.path;
   const relPath = relativeToRoot(resolvedPath, rootPath);
@@ -664,7 +724,7 @@ export function FileViewer({
               aria-label="Reveal in file tree"
               onClick={() => onRevealInTree(resolvedPath)}
             >
-              <RevealSvg />
+              <RevealIcon size={13} />
             </button>
           )}
 
@@ -684,7 +744,10 @@ export function FileViewer({
 
       {!isDiffMode && data && (data.kind === "text" || data.kind === "svg") && data.truncated && (
         <div class="fv-banner" role="status">
-          <span>Showing first {formatFileSize(data.maxBytes)} of {formatFileSize(data.size)}.</span>
+          <span>
+            Showing first {formatFileSize(data.maxBytes)} of {formatFileSize(data.size)}.
+            {lineBeyondPreview ? ` Line ${activeTab.lineStart} is beyond the preview limit.` : ""}
+          </span>
           <a href={fileRawUrl(resolvedPath, { download: true })} download={data.name}>Download full file</a>
         </div>
       )}
@@ -703,7 +766,7 @@ export function FileViewer({
             <div class="fv-card fv-error-card">
               <p class="fv-card-title">{activeTab.name}</p>
               <p class="fv-card-meta">{activeTab.diffError}</p>
-              <button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path)}>Retry</button>
+              <button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path, "diff")}>Retry</button>
             </div>
           ) : !diffData ? null : diffData.binary ? (
             <div class="fv-card">
@@ -741,7 +804,7 @@ export function FileViewer({
           <div class="fv-card fv-error-card">
             <p class="fv-card-title">{activeTab.name}</p>
             <p class="fv-card-meta">{activeTab.error}</p>
-            <button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path)}>Retry</button>
+            <button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path, "file")}>Retry</button>
           </div>
         ) : !data ? null : data.kind === "image" || (data.kind === "svg" && effectiveMode === "preview") ? (
           <ImageView path={data.path} name={data.name} size={data.size} mtimeMs={data.mtimeMs} mimeType={data.mimeType} />

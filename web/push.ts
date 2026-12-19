@@ -53,7 +53,7 @@ function decodeAuthKey(value: string, label: string): Buffer {
   return buf;
 }
 function isBlockedPushHost(rawHostname: string): boolean {
-  const h = rawHostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const h = rawHostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   return !h || h === "localhost" || h.endsWith(".localhost") || Boolean(isIP(h));
 }
 

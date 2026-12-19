@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage, CompactionPointAgentMessage, ModelChangeAgentMessage, PiModel, RpcSessionState, SessionLifecycle } from "../shared/protocol";
+import { parseUserMessage } from "../shared/attached-files";
 import { isVisibleTranscriptMessage, normalizeModelChangeMessages, type ModelRef } from "../shared/session-state";
 import { expandHome, getAgentDir, lruSet, mapWithConcurrency } from "./fs-utils";
 
@@ -15,9 +16,9 @@ const LIFECYCLE_BUF = Buffer.from(LIFECYCLE_ENTRY_TYPE);
 const MESSAGE_BUF = Buffer.from("\"message\"");
 const USER_ROLE_BUF = Buffer.from("\"user\"");
 const LINE_READ_CHUNK_BYTES = 64 * 1024;
+const MAX_JSONL_LINE_BYTES = 32 * 1024 * 1024;
 const METADATA_CACHE_MAX = 1024;
 const FAST_PARSE_LIMIT_BYTES = 8192;
-const ENTRY_ID_RE = /"id"\s*:\s*"([A-Za-z0-9_-]{1,64})"/;
 const READ_FILE_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 export interface SessionInfo {
@@ -53,7 +54,7 @@ interface ContextWindow {
   compactionPoint?: CompactionPointAgentMessage;
 }
 
-const metadataCache = new Map<string, { mtimeMs: number; size: number; result: Promise<SessionMetadata | null> }>();
+const metadataCache = new Map<string, { ino: number; mtimeMs: number; size: number; result: Promise<SessionMetadata | null> }>();
 
 export function getSessionDirForCwd(cwd: string): string {
   const override = process.env.PI_CODING_AGENT_SESSION_DIR?.trim();
@@ -112,6 +113,7 @@ async function forEachJsonlLine(
     const buf = Buffer.allocUnsafe(LINE_READ_CHUNK_BYTES);
     let pending: Buffer[] = [];
     let pendingBytes = 0;
+    let skippingLine = false;
     let hasBytes = false;
     let lastByte = 0x0a;
     while (true) {
@@ -123,11 +125,31 @@ async function forEachJsonlLine(
       while (start < bytesRead) {
         const nl = buf.indexOf(0x0a, start);
         if (nl === -1 || nl >= bytesRead) {
-          pending.push(Buffer.from(buf.subarray(start, bytesRead)));
-          pendingBytes += bytesRead - start;
+          if (!skippingLine) {
+            const chunkLen = bytesRead - start;
+            if (pendingBytes + chunkLen > MAX_JSONL_LINE_BYTES) {
+              pending = [];
+              pendingBytes = 0;
+              skippingLine = true;
+            } else {
+              pending.push(Buffer.from(buf.subarray(start, bytesRead)));
+              pendingBytes += chunkLen;
+            }
+          }
           break;
         }
+        if (skippingLine) {
+          skippingLine = false;
+          start = nl + 1;
+          continue;
+        }
         const slice = buf.subarray(start, nl);
+        if (pendingBytes + slice.length > MAX_JSONL_LINE_BYTES) {
+          pending = [];
+          pendingBytes = 0;
+          start = nl + 1;
+          continue;
+        }
         const line = pending.length === 0 ? slice : Buffer.concat([...pending, slice], pendingBytes + slice.length);
         pending = [];
         pendingBytes = 0;
@@ -135,7 +157,7 @@ async function forEachJsonlLine(
         start = nl + 1;
       }
     }
-    if (pendingBytes > 0) onLine(Buffer.concat(pending, pendingBytes));
+    if (!skippingLine && pendingBytes > 0) onLine(Buffer.concat(pending, pendingBytes));
     return { exists: true, hasBytes, endsWithNewline: lastByte === 0x0a };
   } finally {
     await file.close();
@@ -158,7 +180,12 @@ function applyMetaEntry(entry: JsonEntry, meta: SessionMetaFields): void {
     if (update) { meta.lifecycle = update.state; meta.archiveReason = update.reason; }
   } else if (!meta.firstUserText && entry.type === "message") {
     const msg = entry.message as JsonEntry | undefined;
-    if (msg?.role === "user") meta.firstUserText = extractText(msg.content).trim();
+    if (msg?.role === "user") {
+      const parsed = parseUserMessage(extractText(msg.content).trim());
+      const label = [parsed.skill ? `/${parsed.skill.name}` : "", parsed.text].filter(Boolean).join(" ")
+        || parsed.files.map((f) => f.name).join(", ");
+      meta.firstUserText = label.replace(/\s+/g, " ").trim();
+    }
   }
 }
 
@@ -206,8 +233,8 @@ export async function getSessionMetadata(filePath: string, cwdMemo?: Map<string,
   const stat = await fs.lstat(filePath);
   if (!stat.isFile()) return null;
   const cached = metadataCache.get(filePath);
-  if (cached?.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.result;
-  const entry = { mtimeMs: stat.mtimeMs, size: stat.size, result: readSessionMeta(filePath, stat.mtimeMs, cwdMemo) };
+  if (cached?.ino === stat.ino && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.result;
+  const entry = { ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size, result: readSessionMeta(filePath, stat.mtimeMs, cwdMemo) };
   lruSet(metadataCache, filePath, entry, METADATA_CACHE_MAX);
   try { return await entry.result; }
   catch (err) {
@@ -531,10 +558,101 @@ export async function readArchivedSessionSnapshot(
   };
 }
 
+const isJsonWs = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
+const isEntryIdByte = (b: number): boolean =>
+  (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b === 0x5f || b === 0x2d;
+
 function extractEntryIdFast(lineBuf: Buffer): string | undefined {
-  const head = ENTRY_ID_RE.exec(lineBuf.subarray(0, 512).toString("utf8"));
-  if (head) return head[1];
-  return lineBuf.length > 512 ? ENTRY_ID_RE.exec(lineBuf.subarray(lineBuf.length - 512).toString("utf8"))?.[1] : undefined;
+  const len = lineBuf.length;
+  let i = 0;
+  while (i < len && isJsonWs(lineBuf[i]!)) i++;
+  if (i >= len || lineBuf[i] !== 0x7b) return undefined;
+  let end = len;
+  while (end > i && isJsonWs(lineBuf[end - 1]!)) end--;
+  if (end <= i || lineBuf[end - 1] !== 0x7d) return undefined;
+
+  const closers: number[] = [0x7d];
+  let expectKey = true;
+  let inString = false;
+  let escaped = false;
+  let id: string | undefined;
+
+  for (i = i + 1; i < end; i++) {
+    const b = lineBuf[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (b === 0x5c) escaped = true;
+      else if (b === 0x22) inString = false;
+      continue;
+    }
+    if (isJsonWs(b)) continue;
+    if (closers.length === 0) return undefined;
+    if (b === 0x22) {
+      if (closers.length === 1 && expectKey) {
+        const keyStart = i + 1;
+        let j = keyStart;
+        while (j < end && lineBuf[j] !== 0x22) {
+          if (lineBuf[j] === 0x5c) return undefined;
+          j++;
+        }
+        if (j >= end) return undefined;
+        const keyLen = j - keyStart;
+        const isIdKey = keyLen === 2 && lineBuf[keyStart] === 0x69 && lineBuf[keyStart + 1] === 0x64;
+        const isTypeKey = keyLen === 4
+          && lineBuf[keyStart] === 0x74 && lineBuf[keyStart + 1] === 0x79
+          && lineBuf[keyStart + 2] === 0x70 && lineBuf[keyStart + 3] === 0x65;
+        let k = j + 1;
+        while (k < end && isJsonWs(lineBuf[k]!)) k++;
+        if (k >= end || lineBuf[k] !== 0x3a) return undefined;
+        expectKey = false;
+        if (isIdKey || isTypeKey) {
+          k++;
+          while (k < end && isJsonWs(lineBuf[k]!)) k++;
+          if (k >= end || lineBuf[k] !== 0x22) return undefined;
+          const valStart = k + 1;
+          let v = valStart;
+          while (v < end && lineBuf[v] !== 0x22) {
+            const vb = lineBuf[v]!;
+            if (vb === 0x5c) return undefined;
+            if (isIdKey && !isEntryIdByte(vb)) return undefined;
+            v++;
+          }
+          if (v >= end) return undefined;
+          if (isIdKey) {
+            const valLen = v - valStart;
+            if (valLen === 0 || valLen > 64) return undefined;
+            id = lineBuf.subarray(valStart, v).toString("ascii");
+          } else if (
+            v - valStart === 7
+            && lineBuf.subarray(valStart, v).toString("ascii") === "session"
+          ) {
+            return undefined;
+          }
+          i = v;
+        } else {
+          i = k;
+        }
+        continue;
+      }
+      inString = true;
+      continue;
+    }
+    if (b === 0x7b) {
+      closers.push(0x7d);
+      expectKey = true;
+    } else if (b === 0x5b) {
+      closers.push(0x5d);
+      expectKey = false;
+    } else if (b === 0x7d || b === 0x5d) {
+      if (closers.pop() !== b) return undefined;
+      expectKey = false;
+    } else if (b === 0x2c) {
+      expectKey = closers.length === 1 && closers[0] === 0x7d;
+    } else if (closers.length === 1 && expectKey) {
+      return undefined;
+    }
+  }
+  return !inString && !escaped && closers.length === 0 ? id : undefined;
 }
 
 export async function appendSessionLifecycle(

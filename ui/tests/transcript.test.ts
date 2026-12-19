@@ -1,10 +1,18 @@
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AssistantBlock } from "../../shared/protocol";
+import type { AgentMessage, AssistantBlock } from "../../shared/protocol";
 import { startFirefox } from "../../web/tests/firefox";
-import { DOMPURIFY_CONFIG, groupAssistantBlocks, renderMarkdown } from "../transcript";
+import {
+  buildCompactionSummaryLinks,
+  classifyMarkdownLink,
+  DOMPURIFY_CONFIG,
+  groupAssistantBlocks,
+  NATIVE_SANITIZER_CONFIG,
+  renderMarkdown,
+  safeSetHTML,
+} from "../transcript";
 
 test("groupAssistantBlocks merges adjacent thinking blocks while preserving interleaved blocks", () => {
   const content: AssistantBlock[] = [
@@ -220,3 +228,92 @@ test("DOMPurify config preserves interactive markdown attributes and copy SVG wh
     await rm(temp, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("classifyMarkdownLink rejects host:port and ticket:id while allowing file:line paths", () => {
+  expect(classifyMarkdownLink("localhost:3000")).toBeUndefined();
+  expect(classifyMarkdownLink("JIRA:123")).toBeUndefined();
+  expect(classifyMarkdownLink("RFC:1234")).toBeUndefined();
+  expect(classifyMarkdownLink("javascript:123")).toBeUndefined();
+
+  expect(classifyMarkdownLink("src/app.ts:42")).toEqual({ kind: "file", href: "src/app.ts:42" });
+  expect(classifyMarkdownLink("foo.ts:10-20")).toEqual({ kind: "file", href: "foo.ts:10-20" });
+  expect(classifyMarkdownLink("dir/Makefile:5")).toEqual({ kind: "file", href: "dir/Makefile:5" });
+  expect(classifyMarkdownLink(".env:3")).toEqual({ kind: "file", href: ".env:3" });
+});
+
+test("renderMarkdown does not double-escape rejected links and stays XSS-safe", () => {
+  const amp = renderMarkdown("[a & b](javascript:void(0))").html;
+  expect(amp).toContain("a &amp; b");
+  expect(amp).not.toContain("&amp;amp;");
+
+  const entity = renderMarkdown("[a &amp; b](javascript:void(0))").html;
+  expect(entity).toContain("a &amp; b");
+  expect(entity).not.toContain("&amp;amp;");
+
+  const xss = renderMarkdown("[<script>alert(1)</script>](javascript:void(0))").html;
+  expect(xss).not.toContain("<script>");
+  expect(xss).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+});
+
+test("buildCompactionSummaryLinks assigns unique ids and maps each compactionPoint to its nearest preceding summary", () => {
+  const messages: AgentMessage[] = [
+    { role: "compactionPoint", tokensBefore: 500, timestamp: 0 },
+    { role: "compactionSummary", summary: "first", tokensBefore: 1000, timestamp: 1 },
+    { role: "compactionPoint", tokensBefore: 1000, timestamp: 2 },
+    { role: "compactionSummary", summary: "second", tokensBefore: 2000, timestamp: 3 },
+    { role: "compactionPoint", tokensBefore: 2000, timestamp: 4 },
+  ];
+  const { summaryIds, pointTargets } = buildCompactionSummaryLinks(messages, "pi-compaction-summary-test");
+  expect(summaryIds.get(1)).toBe("pi-compaction-summary-test-1");
+  expect(summaryIds.get(3)).toBe("pi-compaction-summary-test-3");
+  expect(summaryIds.get(1)).not.toBe(summaryIds.get(3));
+
+  expect(pointTargets.get(0)).toBeUndefined();
+  expect(pointTargets.get(2)).toBe("pi-compaction-summary-test-1");
+  expect(pointTargets.get(4)).toBe("pi-compaction-summary-test-3");
+});
+
+test("safeSetHTML uses native el.setHTML with NATIVE_SANITIZER_CONFIG when available", () => {
+  let received: { html: string; options?: { sanitizer?: unknown } } | undefined;
+  const el = {
+    isConnected: true,
+    setHTML(html: string, options?: { sanitizer?: unknown }) {
+      received = { html, options };
+    },
+  } as unknown as HTMLElement;
+
+  safeSetHTML(el, "<p>hello</p>");
+  expect(received).toEqual({
+    html: "<p>hello</p>",
+    options: { sanitizer: NATIVE_SANITIZER_CONFIG },
+  });
+});
+
+test("safeSetHTML falls back to safe plain text and cools down when dompurify import fails", async () => {
+  let importAttempts = 0;
+  mock.module("dompurify", () => {
+    importAttempts += 1;
+    throw new Error("404 chunk missing");
+  });
+
+  const el1 = {
+    isConnected: true,
+    innerHTML: "",
+    textContent: "",
+  } as unknown as HTMLElement;
+  safeSetHTML(el1, "<p>Safe <strong>text</strong></p><script>alert(1)</script><style>.x{color:red}</style>");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(el1.textContent).toBe("Safe text");
+  expect(el1.innerHTML).toBe("");
+  expect(importAttempts).toBe(1);
+
+  const el2 = {
+    isConnected: true,
+    innerHTML: "",
+    textContent: "",
+  } as unknown as HTMLElement;
+  safeSetHTML(el2, "<p>Second <em>chunk</em></p><script>bad()</script>");
+  expect(el2.textContent).toBe("Second chunk");
+  expect(el2.innerHTML).toBe("");
+  expect(importAttempts).toBe(1);
+});

@@ -4,7 +4,8 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringEnum, type TextContent } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext, ExtensionMode } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+type ExtensionMode = ExtensionContext["mode"];
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {

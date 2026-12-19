@@ -666,6 +666,9 @@ export const Composer = memo(function Composer({
   return (
     <>
       <div class="composer-wrap">
+        {draftMode && errorMsg && (
+          <div class="error-banner composer-error" role="alert">{errorMsg}</div>
+        )}
         <div class={`composer-card ${isDragOver ? "composer-dragover" : ""}`} onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
           {autocomplete.open && (
             <AutocompletePopup
@@ -711,7 +714,10 @@ export const Composer = memo(function Composer({
                   onInput={(ev) => { setDraftText(ev.currentTarget.value); if (!ev.isComposing) updateAutocomplete(ev.currentTarget); }}
                   onSelect={(ev) => autocomplete.updatePosition(ev.currentTarget)}
                   onClick={(ev) => autocomplete.updatePosition(ev.currentTarget)}
-                  onBlur={autocomplete.close}
+                  onBlur={(ev) => {
+                    if (ev.relatedTarget instanceof Element && ev.relatedTarget.closest(".composer-autocomplete")) return;
+                    autocomplete.close();
+                  }}
                   onCompositionStart={() => setComposing(true)}
                   onCompositionEnd={(ev) => { setComposing(false); updateAutocomplete(ev.currentTarget); }}
                   onKeyDown={handleKeyDown}

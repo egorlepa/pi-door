@@ -52,10 +52,10 @@ function formatBashShell(shellPath: string | undefined): string {
   return (cachedHasBinBash ??= fs.existsSync("/bin/bash")) ? "bash" : "bash or sh";
 }
 
-function formatShellInfo(shellPath: string | undefined, selectedTools: readonly string[]): string {
+function formatShellInfo(shellPath: string | undefined, hasBash: boolean, hasPowershell: boolean): string {
   const shells: string[] = [];
-  if (selectedTools.includes("bash")) shells.push(formatBashShell(shellPath));
-  if (selectedTools.includes("powershell")) shells.push("PowerShell");
+  if (hasBash) shells.push(formatBashShell(shellPath));
+  if (hasPowershell) shells.push("PowerShell");
   const toolLabel = shells.join(", ") || "no shell tool selected";
   let userShell = process.env.SHELL;
   if (!userShell) {
@@ -115,7 +115,27 @@ function formatGitResult(headPart: string, toplevel: string | undefined, cwd: st
   return `yes (${headPart}, root: ${IS_WIN ? toplevel.replace(/\\/g, "/") : toplevel})`;
 }
 
-function tryFastGitInfo(cwd: string): string | undefined {
+function hasCoreWorktree(gitDir: string): boolean {
+  let content: string;
+  try {
+    content = fs.readFileSync(path.join(gitDir, "config"), "utf8");
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  let inCore = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[")) {
+      inCore = /^\[core\]$/i.test(line);
+      continue;
+    }
+    if (inCore && /^worktree\s*=/i.test(line)) return true;
+  }
+  return false;
+}
+
+export function tryFastGitInfo(cwd: string): string | undefined {
   if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_CEILING_DIRECTORIES) return undefined;
   let dir: string;
   try { dir = fs.realpathSync(cwd); } catch { return undefined; }
@@ -141,6 +161,8 @@ function tryFastGitInfo(cwd: string): string | undefined {
     if (parent === dir) return "no";
     dir = parent;
   }
+
+  if (hasCoreWorktree(gitDir)) return undefined;
 
   let head: string;
   try { head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim(); } catch { return undefined; }
@@ -171,30 +193,44 @@ function formatLocalDate(now: Date): string {
   return `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())} (${off >= 0 ? "+" : "-"}${p(Math.floor(abs / 60))}:${p(abs % 60)})`;
 }
 
-function buildEnvironmentSection(cwd: string, mode: string, shellPath: string | undefined, selectedTools: readonly string[]): string {
-  return [
-    `- Platform: ${os.platform()} (${os.arch()})`,
-    `- OS: ${getOsInfo()}`,
-    `- Shell: ${formatShellInfo(shellPath, selectedTools)}`,
-    `- Mode: ${mode}`,
-    `- Git: ${formatGitInfo(cwd)}`,
-    `- Date: ${formatLocalDate(new Date())}`,
-  ].join("\n");
-}
-
 export default function environmentExtension(pi: ExtensionAPI) {
-  let cachedKey: string | undefined;
+  let cachedBaseKey: string | undefined;
+  let cachedPlatform: string | undefined;
+  let cachedOs: string | undefined;
+  let cachedGit: string | undefined;
+  let cachedDate: string | undefined;
+  let cachedSectionKey: string | undefined;
   let cachedSection: string | undefined;
 
-  pi.on("session_start", () => { cachedKey = cachedSection = undefined; });
+  pi.on("session_start", () => {
+    cachedBaseKey = cachedPlatform = cachedOs = cachedGit = cachedDate = undefined;
+    cachedSectionKey = cachedSection = undefined;
+  });
 
   pi.on("before_agent_start", (event, ctx) => {
     const shellPath = pi.getSettings().shellPath;
     const selectedTools = event.systemPromptOptions.selectedTools;
-    const key = `${ctx.cwd}\0${ctx.mode}\0${shellPath ?? ""}\0${selectedTools.join("\x01")}`;
-    if (cachedKey !== key || cachedSection === undefined) {
-      cachedKey = key;
-      cachedSection = buildEnvironmentSection(ctx.cwd, ctx.mode, shellPath, selectedTools);
+    const hasBash = selectedTools.includes("bash");
+    const hasPowershell = selectedTools.includes("powershell");
+    const baseKey = `${ctx.cwd}\0${ctx.mode}`;
+    if (cachedBaseKey !== baseKey || cachedGit === undefined || cachedDate === undefined) {
+      cachedBaseKey = baseKey;
+      cachedPlatform = `${os.platform()} (${os.arch()})`;
+      cachedOs = getOsInfo();
+      cachedGit = formatGitInfo(ctx.cwd);
+      cachedDate = formatLocalDate(new Date());
+    }
+    const sectionKey = `${baseKey}\0${shellPath ?? ""}\0${hasBash ? 1 : 0}\0${hasPowershell ? 1 : 0}`;
+    if (cachedSectionKey !== sectionKey || cachedSection === undefined) {
+      cachedSectionKey = sectionKey;
+      cachedSection = [
+        `- Platform: ${cachedPlatform}`,
+        `- OS: ${cachedOs}`,
+        `- Shell: ${formatShellInfo(shellPath, hasBash, hasPowershell)}`,
+        `- Mode: ${ctx.mode}`,
+        `- Git: ${cachedGit}`,
+        `- Date: ${cachedDate}`,
+      ].join("\n");
     }
     event.systemPromptOptions.sections.environment = cachedSection;
     if (ctx.mode === "rpc" && !process.env.PI_AGENT_BUS_PARENT) {

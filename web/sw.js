@@ -28,28 +28,33 @@ function orderByVisibility(clients) {
 
 async function playNotificationSound(clients) {
   if (!clients.length || typeof MessageChannel === "undefined") return false;
-  const ordered = orderByVisibility(clients);
+  const visible = clients.filter((client) => client.visibilityState === "visible");
+  const ordered = visible.length > 0 ? visible : clients;
   const deadline = Date.now() + 450;
   for (const client of ordered) {
     const remaining = deadline - Date.now();
     if (remaining <= 20) break;
+    const clientTimeoutMs = Math.min(300, remaining);
+    const clientDeadline = Date.now() + clientTimeoutMs;
     const played = await new Promise((resolve) => {
       const channel = new MessageChannel();
-      const timer = setTimeout(() => {
-        channel.port1.close();
-        resolve(false);
-      }, Math.min(300, remaining));
-      channel.port1.onmessage = (msgEvent) => {
+      let settled = false;
+      let timer;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        channel.port1.close();
-        resolve(Boolean(msgEvent.data && msgEvent.data.played));
+        try { channel.port1.close(); } catch {}
+        resolve(result);
+      };
+      timer = setTimeout(() => finish(false), clientTimeoutMs);
+      channel.port1.onmessage = (msgEvent) => {
+        finish(Boolean(msgEvent.data && msgEvent.data.played));
       };
       try {
-        client.postMessage({ type: "play_notification_sound" }, [channel.port2]);
+        client.postMessage({ type: "play_notification_sound", deadline: clientDeadline }, [channel.port2]);
       } catch {
-        clearTimeout(timer);
-        channel.port1.close();
-        resolve(false);
+        finish(false);
       }
     });
     if (played) return true;

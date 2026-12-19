@@ -7,7 +7,7 @@ import type { SessionSummary } from "../../shared/client";
 import type { ServerEvent } from "../../shared/protocol";
 import { startWeb } from "../server";
 import { startFirefox, waitFor } from "./firefox";
-import { getSessionDirForCwd } from "../sessions";
+import { appendSessionLifecycle, getSessionDirForCwd } from "../sessions";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 
@@ -616,3 +616,26 @@ test("browser closes active session on composer archive and model self-archive, 
     await rm(temp, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("appendSessionLifecycle ignores nested ids on large lines and crash-truncated trailing lines", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-lifecycle-id-"));
+  try {
+    const file = join(temp, "session.jsonl");
+    const padding = "x".repeat(12_000);
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: "2026-01-01T00:00:00.000Z", cwd: temp }),
+      JSON.stringify({ tool: { id: "nested-wrong" }, id: "real-top-id", type: "message", message: { role: "assistant", content: padding } }),
+      '{"type":"message","message":{"id":"nested-truncated"}',
+    ];
+    await writeFile(file, lines.join("\n"), "utf8");
+
+    const appended = await appendSessionLifecycle(file, { state: "archived", by: "user", reason: "done", at: 1700000000000 });
+    expect(appended).toBe(true);
+    const written = (await readFile(file, "utf8")).trimEnd().split("\n");
+    const last = JSON.parse(written.at(-1)!) as { type: string; parentId: string | null };
+    expect(last.type).toBe("custom");
+    expect(last.parentId).toBe("real-top-id");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});

@@ -80,7 +80,7 @@ export interface FolderSearchResponse {
   truncated: boolean;
 }
 
-const stripTrailingSep = (value: string) =>
+export const stripTrailingSep = (value: string): string =>
   value.length > 1 ? value.replace(/[\\/]+$/, "") || "/" : value;
 
 export function pathBasename(pathValue: string): string {

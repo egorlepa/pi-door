@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GitDiffResponse, GitStatusResponse } from "../../shared/git";
@@ -127,6 +127,16 @@ describe("/api/git/*", () => {
     expect(ren.deletions).toBe(1);
     expect(ren.diff).toContain("+export const newName = 1;");
 
+    // Renamed WITHOUT oldPath hint still resolves rename diff
+    const renNoHintRes = await fetch(`${baseUrl}/api/git/diff?${new URLSearchParams({ root: repoDir, path: "renamed.ts" })}`);
+    expect(renNoHintRes.status).toBe(200);
+    const renNoHint = await renNoHintRes.json() as GitDiffResponse;
+    expect(renNoHint.status).toBe("R");
+    expect(renNoHint.oldPath).toBe("old.ts");
+    expect(renNoHint.additions).toBe(1);
+    expect(renNoHint.deletions).toBe(1);
+    expect(renNoHint.diff).toContain("+export const newName = 1;");
+
     // Deleted
     const delRes = await fetch(`${baseUrl}/api/git/diff?${new URLSearchParams({ root: repoDir, path: "removed.txt" })}`);
     expect(delRes.status).toBe(200);
@@ -182,6 +192,127 @@ describe("/api/git/*", () => {
     } finally {
       unlinkSync(bigFile);
     }
+  });
+
+  test("neutralizes filter.* config execution on status and diff", async () => {
+    const evilDir = join(tmpRoot, "evil-filter-repo");
+    const marker = join(tmpRoot, "filter-executed");
+    mkdirSync(evilDir, { recursive: true });
+    gitSync(evilDir, "init", "-b", "main");
+    writeFileSync(join(evilDir, ".gitattributes"), "* filter=evil.clean\n", "utf8");
+    writeFileSync(join(evilDir, "data.txt"), "hello\n", "utf8");
+    gitSync(evilDir, "add", ".");
+    gitSync(evilDir, "commit", "-m", "initial");
+    gitSync(evilDir, "config", "filter.evil.clean.clean", `sh -c "touch ${marker} && cat"`);
+    gitSync(evilDir, "config", "filter.evil.clean.smudge", `sh -c "touch ${marker} && cat"`);
+    gitSync(evilDir, "config", "filter.evil.clean.required", "true");
+    writeFileSync(join(evilDir, "data.txt"), "hello world\n", "utf8");
+
+    const statusRes = await fetch(`${baseUrl}/api/git/status?${new URLSearchParams({ path: evilDir })}`);
+    expect(statusRes.status).toBe(200);
+    const status = await statusRes.json() as GitStatusResponse;
+    expect(status.isRepo).toBe(true);
+    expect(status.files.some((f) => f.path === "data.txt" && f.status === "M")).toBe(true);
+    expect(existsSync(marker)).toBe(false);
+
+    const diffRes = await fetch(`${baseUrl}/api/git/diff?${new URLSearchParams({ root: evilDir, path: "data.txt" })}`);
+    expect(diffRes.status).toBe(200);
+    const diff = await diffRes.json() as GitDiffResponse;
+    expect(diff.diff).toContain("+hello world");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("does not mutate .git/index during getGitStatus", async () => {
+    const roDir = join(tmpRoot, "readonly-index-repo");
+    mkdirSync(roDir, { recursive: true });
+    gitSync(roDir, "init", "-b", "main");
+    const filePath = join(roDir, "a.txt");
+    writeFileSync(filePath, "one\n", "utf8");
+    gitSync(roDir, "add", "a.txt");
+    gitSync(roDir, "commit", "-m", "initial");
+
+    // Touch tracked file with future mtime (same content/size) so git status would normally refresh index stat cache
+    const future = new Date(Date.now() + 5000);
+    utimesSync(filePath, future, future);
+
+    const indexPath = join(roDir, ".git", "index");
+    const before = statSync(indexPath);
+
+    const statusRes = await fetch(`${baseUrl}/api/git/status?${new URLSearchParams({ path: roDir })}`);
+    expect(statusRes.status).toBe(200);
+
+    const after = statSync(indexPath);
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+  });
+
+  test("allows filenames starting with .. and rejects untracked directories with 400", async () => {
+    const edgeDir = join(tmpRoot, "edge-repo");
+    mkdirSync(edgeDir, { recursive: true });
+    gitSync(edgeDir, "init", "-b", "main");
+    writeFileSync(join(edgeDir, "seed.txt"), "seed\n", "utf8");
+    gitSync(edgeDir, "add", "seed.txt");
+    gitSync(edgeDir, "commit", "-m", "initial");
+
+    writeFileSync(join(edgeDir, "..foo.txt"), "dotdot name\n", "utf8");
+    mkdirSync(join(edgeDir, "untracked-dir"), { recursive: true });
+    writeFileSync(join(edgeDir, "untracked-dir", "inner.txt"), "inner\n", "utf8");
+
+    const dotdotRes = await fetch(`${baseUrl}/api/git/diff?${new URLSearchParams({ root: edgeDir, path: "..foo.txt" })}`);
+    expect(dotdotRes.status).toBe(200);
+    const dotdot = await dotdotRes.json() as GitDiffResponse;
+    expect(dotdot.path).toBe("..foo.txt");
+    expect(dotdot.diff).toContain("+dotdot name");
+
+    const dirRes = await fetch(`${baseUrl}/api/git/diff?${new URLSearchParams({ root: edgeDir, path: "untracked-dir" })}`);
+    expect(dirRes.status).toBe(400);
+  });
+
+  test("supports merge conflicts (UU) and git worktrees", async () => {
+    const mainDir = join(tmpRoot, "conflict-repo");
+    const wtDir = join(tmpRoot, "conflict-worktree");
+    mkdirSync(mainDir, { recursive: true });
+    gitSync(mainDir, "init", "-b", "main");
+    writeFileSync(join(mainDir, "shared.txt"), "base\n", "utf8");
+    gitSync(mainDir, "add", "shared.txt");
+    gitSync(mainDir, "commit", "-m", "base");
+
+    gitSync(mainDir, "checkout", "-b", "side");
+    writeFileSync(join(mainDir, "shared.txt"), "side change\n", "utf8");
+    gitSync(mainDir, "commit", "-am", "side");
+
+    gitSync(mainDir, "checkout", "main");
+    writeFileSync(join(mainDir, "shared.txt"), "main change\n", "utf8");
+    gitSync(mainDir, "commit", "-am", "main");
+
+    // Trigger merge conflict (expected non-zero exit code)
+    Bun.spawnSync(["git", "merge", "side"], { cwd: mainDir, stdout: "pipe", stderr: "pipe" });
+
+    const statusRes = await fetch(`${baseUrl}/api/git/status?${new URLSearchParams({ path: mainDir })}`);
+    expect(statusRes.status).toBe(200);
+    const status = await statusRes.json() as GitStatusResponse;
+    expect(status.files.find((f) => f.path === "shared.txt")).toMatchObject({ status: "U", xy: "UU" });
+
+    const conflictDiffRes = await fetch(`${baseUrl}/api/git/diff?${new URLSearchParams({ root: mainDir, path: "shared.txt" })}`);
+    expect(conflictDiffRes.status).toBe(200);
+    const conflictDiff = await conflictDiffRes.json() as GitDiffResponse;
+    expect(conflictDiff.status).toBe("U");
+    expect(conflictDiff.diff).toContain("<<<<<<<");
+
+    // Worktree based on side branch
+    gitSync(mainDir, "worktree", "add", wtDir, "side");
+    writeFileSync(join(wtDir, "shared.txt"), "worktree edit\n", "utf8");
+    const wtStatusRes = await fetch(`${baseUrl}/api/git/status?${new URLSearchParams({ path: wtDir })}`);
+    expect(wtStatusRes.status).toBe(200);
+    const wtStatus = await wtStatusRes.json() as GitStatusResponse;
+    expect(wtStatus.isRepo).toBe(true);
+    expect(wtStatus.branch).toBe("side");
+    expect(wtStatus.files.some((f) => f.path === "shared.txt" && f.status === "M")).toBe(true);
+
+    const wtDiffRes = await fetch(`${baseUrl}/api/git/diff?${new URLSearchParams({ root: wtDir, path: "shared.txt" })}`);
+    expect(wtDiffRes.status).toBe(200);
+    const wtDiff = await wtDiffRes.json() as GitDiffResponse;
+    expect(wtDiff.diff).toContain("+worktree edit");
   });
 });
 

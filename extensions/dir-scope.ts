@@ -1,14 +1,12 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir, parseArgs, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { errMessage, isPathInsideDir, resolveUserPath } from "./lib/utils.ts";
 
 const DEFAULT_MCP_EXPOSURE = "deferred";
 
 interface DirScope {
   root: string;
-  label?: string;
-  preset?: boolean;
   skills?: string[];
   agents?: string[];
   mcpFiles?: string[];
@@ -18,35 +16,23 @@ interface DirScope {
 interface CachedScopes {
   filePath: string;
   mtimeMs: number;
+  ctimeMs: number;
+  ino: number;
   size: number;
   baseDir: string;
-  entries: { scope: DirScope; realRoot: string }[];
+  entries: { scope: DirScope; resolvedRoot: string }[];
   error?: string;
-}
-
-function resolveUserPath(p: string, baseDir: string): string {
-  const expanded =
-    p === "~"
-      ? os.homedir()
-      : p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))
-        ? path.join(os.homedir(), p.slice(2))
-        : p;
-  return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseDir, expanded);
-}
-
-function isInsideOrEqual(target: string, root: string): boolean {
-  const rel = path.relative(root, target);
-  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function canonicalScopePath(absolutePath: string): string {
   try { return fs.realpathSync(absolutePath); } catch { return absolutePath; }
 }
 
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
 let cachedScopes: CachedScopes | undefined;
-let lastMatch: { loaded: CachedScopes; cwd: string; scopes: DirScope[] } | undefined;
+
+export function resetDirScopeCache(): void {
+  cachedScopes = undefined;
+}
 
 function loadScopes(): CachedScopes {
   const baseDir = getAgentDir();
@@ -55,16 +41,31 @@ function loadScopes(): CachedScopes {
   try {
     stat = fs.statSync(filePath);
   } catch (err) {
-    cachedScopes = lastMatch = undefined;
-    const error = (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : `${filePath}: ${errText(err)}`;
-    return { filePath, mtimeMs: -1, size: -1, baseDir, entries: [], error };
+    cachedScopes = undefined;
+    const error = (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : `${filePath}: ${errMessage(err)}`;
+    return { filePath, mtimeMs: -1, ctimeMs: -1, ino: -1, size: -1, baseDir, entries: [], error };
   }
 
-  if (cachedScopes && cachedScopes.filePath === filePath && cachedScopes.mtimeMs === stat.mtimeMs && cachedScopes.size === stat.size) {
+  if (
+    cachedScopes &&
+    cachedScopes.filePath === filePath &&
+    cachedScopes.mtimeMs === stat.mtimeMs &&
+    cachedScopes.ctimeMs === stat.ctimeMs &&
+    cachedScopes.ino === stat.ino &&
+    cachedScopes.size === stat.size
+  ) {
     return cachedScopes;
   }
 
-  const next: CachedScopes = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, baseDir, entries: [] };
+  const next: CachedScopes = {
+    filePath,
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    ino: stat.ino,
+    size: stat.size,
+    baseDir,
+    entries: [],
+  };
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as { scopes?: DirScope[] };
     if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.scopes)) {
@@ -72,27 +73,25 @@ function loadScopes(): CachedScopes {
     } else {
       for (const scope of parsed.scopes) {
         if (scope && typeof scope.root === "string" && scope.root.trim() !== "") {
-          next.entries.push({ scope, realRoot: canonicalScopePath(resolveUserPath(scope.root, baseDir)) });
+          next.entries.push({ scope, resolvedRoot: resolveUserPath(scope.root, baseDir) });
         }
       }
     }
   } catch (err) {
-    next.error = `${filePath}: ${errText(err)}`;
+    next.error = `${filePath}: ${errMessage(err)}`;
   }
 
   cachedScopes = next;
-  lastMatch = undefined;
   return next;
 }
 
 function matchingScopes(cwd: string): { scopes: DirScope[]; baseDir: string; error?: string } {
   const loaded = loadScopes();
-  if (!lastMatch || lastMatch.loaded !== loaded || lastMatch.cwd !== cwd) {
-    const resolvedCwd = canonicalScopePath(path.resolve(cwd));
-    const scopes = loaded.entries.filter((e) => isInsideOrEqual(resolvedCwd, e.realRoot)).map((e) => e.scope);
-    lastMatch = { loaded, cwd, scopes };
-  }
-  return { scopes: lastMatch.scopes, baseDir: loaded.baseDir, error: loaded.error };
+  const resolvedCwd = canonicalScopePath(path.resolve(cwd));
+  const scopes = loaded.entries
+    .filter((e) => isPathInsideDir(resolvedCwd, canonicalScopePath(e.resolvedRoot), true))
+    .map((e) => e.scope);
+  return { scopes, baseDir: loaded.baseDir, error: loaded.error };
 }
 
 function readMcpServers(filePath: string, baseDir: string): { servers: Record<string, Record<string, unknown>>; error?: string } {
@@ -101,7 +100,7 @@ function readMcpServers(filePath: string, baseDir: string): { servers: Record<st
     if (lstat.isSymbolicLink()) {
       const realTarget = fs.realpathSync(filePath);
       const allowed = [canonicalScopePath(path.dirname(filePath)), canonicalScopePath(baseDir)];
-      if (!allowed.some((parent) => isInsideOrEqual(realTarget, parent))) {
+      if (!allowed.some((parent) => isPathInsideDir(realTarget, parent, true))) {
         return { servers: {}, error: `${filePath}: refused symlink escaping its configured directory (${realTarget})` };
       }
     } else if (!lstat.isFile()) {
@@ -139,6 +138,7 @@ export default function dirScopeExtension(pi: ExtensionAPI) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    resetDirScopeCache();
     for (const name of registeredMcp) {
       try { pi.unregisterMcpServer(name); } catch { /* ignore if already unregistered */ }
     }
@@ -166,7 +166,7 @@ export default function dirScopeExtension(pi: ExtensionAPI) {
         pi.registerMcpServer(name, cfg as Parameters<typeof pi.registerMcpServer>[1]);
         registeredMcp.add(name);
       } catch (err) {
-        if (ctx.hasUI) ctx.ui.notify(`dir-scope: failed to register MCP "${name}": ${errText(err)}`, "warning");
+        if (ctx.hasUI) ctx.ui.notify(`dir-scope: failed to register MCP "${name}": ${errMessage(err)}`, "warning");
       }
     }
   });

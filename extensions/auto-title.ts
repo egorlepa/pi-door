@@ -2,11 +2,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type ModelThinkingLevel, type ThinkingLevel, uuidv7 } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { readBoundedInt } from "./lib/utils.ts";
 
 const CONFIG_FILENAME = "auto-title.json";
 const PROMPT_FILENAME = "auto-title.md";
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_MAX_PROMPT_CHARS = 1000;
+const MAX_PROMPT_CHARS = 100_000;
 const DEFAULT_MAX_TOKENS = 128;
 const DEFAULT_REASONING_MAX_TOKENS = 1024;
 const MAX_TITLE_CHARS = 80;
@@ -105,10 +108,9 @@ export default function autoTitleExtension(pi: ExtensionAPI) {
     if (!rawPrompt) return;
 
     const epoch = sessionEpoch;
-    const maxPromptChars = typeof cfg.maxPromptChars === "number" && cfg.maxPromptChars > 0
-      ? Math.trunc(cfg.maxPromptChars) : DEFAULT_MAX_PROMPT_CHARS;
+    const maxPromptChars = readBoundedInt(cfg.maxPromptChars, DEFAULT_MAX_PROMPT_CHARS, 1, MAX_PROMPT_CHARS);
     const clippedPrompt = clipPrompt(rawPrompt, maxPromptChars).replace(/<\/user_message>/gi, "<\\/user_message>");
-    const timeoutMs = typeof cfg.timeoutMs === "number" && cfg.timeoutMs > 0 ? cfg.timeoutMs : DEFAULT_TIMEOUT_MS;
+    const timeoutMs = readBoundedInt(cfg.timeoutMs, DEFAULT_TIMEOUT_MS, 1, MAX_TIMEOUT_MS);
     const reasoning = model.reasoning && typeof cfg.thinking === "string" && VALID_THINKING_LEVELS.has(cfg.thinking as ThinkingLevel)
       ? (cfg.thinking as ThinkingLevel) : undefined;
     const systemPrompt = readSystemPrompt();

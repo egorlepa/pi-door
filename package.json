@@ -12,8 +12,8 @@
     "pi-package"
   ],
   "scripts": {
-    "typecheck": "tsc -p ui/tsconfig.json --noEmit",
-    "test": "bun --tsconfig-override=ui/tsconfig.json test shared/tests ui/tests web/tests"
+    "typecheck": "tsc -p ui/tsconfig.json --noEmit && bun extensions/tests/run.ts --typecheck",
+    "test": "bun --tsconfig-override=ui/tsconfig.json test shared/tests ui/tests web/tests && bun extensions/tests/run.ts --test"
   },
   "dependencies": {
     "dompurify": "^3.5.1",

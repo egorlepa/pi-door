@@ -43,7 +43,11 @@
 /* === Base & Reset === */
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html[data-booting] #workspace { visibility: hidden; }
+@keyframes pi-boot-fallback { to { visibility: visible; } }
+html[data-booting] #workspace {
+  visibility: hidden;
+  animation: pi-boot-fallback 0s linear 4s forwards;
+}
 a { color: var(--pi-link-fg); }
 button, input, select, textarea { font: inherit; }
 
@@ -630,6 +634,7 @@ html, body {
 
 /* === Composer === */
 .composer-wrap { flex-shrink: 0; padding: 6px 28px 12px; background: var(--pi-bg); }
+.composer-error { width: 100%; max-width: 860px; margin: 0 auto 8px; }
 .composer-card {
   position: relative; width: 100%; max-width: 860px; margin: 0 auto; border-radius: 10px;
   border: 1px solid var(--pi-input-border); background: var(--pi-input-bg);
@@ -1098,6 +1103,15 @@ dialog.lightbox {
   }
 }
 
+@media (hover: none), (pointer: coarse) {
+  .session-list-item:has(.session-list-archive-btn) .session-list-row { padding-inline-end: 4px; }
+  .session-list-archive-btn {
+    position: static; display: inline-flex; flex: none; margin-inline-end: 4px;
+    width: 32px; height: 32px; min-inline-size: 32px; min-block-size: 32px;
+    background: transparent; opacity: 0.72;
+  }
+}
+
 @media (pointer: coarse) {
   .queued-cancel, .agents-close, .icon-btn, .code-copy-btn, .assistant-message-actions button { min-inline-size: 32px; min-block-size: 32px; }
   .attachment-remove::after { inset: -7px; }
@@ -1360,6 +1374,13 @@ dialog.lightbox {
       & .popover-menu {
         width: min(calc(100dvw - 16px), 380px); max-width: calc(100dvw - 16px);
         max-height: min(360px, max(100px, calc(var(--chat-viewport-height, 100dvh) - 160px)));
+      }
+      @supports (position-area: block-start) {
+        & dialog.popover-menu[popover] {
+          inset-inline: 8px; margin-inline: auto;
+          position-area: block-start span-all;
+          position-try-fallbacks: flip-block;
+        }
       }
     }
     & .toolbar-right { flex: 0 0 auto; gap: 4px; }

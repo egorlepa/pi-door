@@ -22,6 +22,8 @@ export interface SessionNotification { sessionId: string; title: string; kind: "
 export interface StoredImage { mimeType: string; bytes: Buffer; }
 
 const SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/avif"]);
+const MAX_STORED_IMAGES = 128;
+const MAX_STORED_IMAGE_BYTES = 64 * 1024 * 1024;
 const TOOL_EVENTS = new Set(["tool_execution_start", "tool_execution_update", "tool_execution_end"]);
 const UI_EVENTS = new Set([
   "agent_start", "agent_settled", "turn_start", "message_start", "message_update", "message_end",
@@ -54,6 +56,7 @@ export class WebSession {
   private readonly rpc: PiRpcClient;
   private readonly subscribers = new Set<Send>();
   private readonly images = new Map<string, StoredImage>();
+  private storedImageBytes = 0;
   private readonly imageUrlPrefix: string;
   private readonly activeTools = new Map<string, RpcRecord>();
   private readonly statuses = new Map<string, ExtensionUiStatus>();
@@ -169,7 +172,13 @@ export class WebSession {
   }
   get canEvict(): boolean { return this.subscribers.size === 0 && this.inFlightActions === 0 && this.isIdle; }
   get canReload(): boolean { return this.inFlightActions === 0 && this.isIdle; }
-  getImage(hash: string): StoredImage | undefined { return this.images.get(hash); }
+  getImage(hash: string): StoredImage | undefined {
+    const entry = this.images.get(hash);
+    if (!entry) return undefined;
+    this.images.delete(hash);
+    this.images.set(hash, entry);
+    return entry;
+  }
 
   markArchivedByServer(reason?: string): void {
     this.closingByServer = true;
@@ -191,7 +200,21 @@ export class WebSession {
     const mimeType = lowered === "image/jpg" ? "image/jpeg" : lowered;
     const bytes = Buffer.from(image.data, "base64");
     const hash = createHash("sha256").update(mimeType).update("\0").update(bytes).digest("hex").slice(0, 32);
-    if (!this.images.has(hash)) this.images.set(hash, { mimeType, bytes });
+    const existing = this.images.get(hash);
+    if (existing) {
+      this.images.delete(hash);
+      this.images.set(hash, existing);
+    } else {
+      this.images.set(hash, { mimeType, bytes });
+      this.storedImageBytes += bytes.byteLength;
+      while (this.images.size > 1 && (this.images.size > MAX_STORED_IMAGES || this.storedImageBytes > MAX_STORED_IMAGE_BYTES)) {
+        const oldestKey = this.images.keys().next().value;
+        if (oldestKey === undefined || oldestKey === hash) break;
+        const oldest = this.images.get(oldestKey);
+        this.images.delete(oldestKey);
+        if (oldest) this.storedImageBytes -= oldest.bytes.byteLength;
+      }
+    }
     return { type: "image", mimeType, data: "", url: `${this.imageUrlPrefix}${hash}` };
   }
 

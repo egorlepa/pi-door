@@ -270,6 +270,7 @@ export function mountProjects(
     selectedScopePath = normalizeComparePath(path);
     remember(selectedScopePath);
     draftError.textContent = "";
+    emitDraft({ type: "error", message: "" });
     renderDraftControls();
     if (focusPrompt) focusDraftEditor();
   }
@@ -591,6 +592,7 @@ export function mountProjects(
     const cwd = effectiveScopePath();
     creating = true;
     draftError.textContent = "";
+    if (!options.clientId) emitDraft({ type: "error", message: "" });
     actionStatus.textContent = "Starting Pi…";
     renderDraftControls();
     newButton.disabled = true;
@@ -617,8 +619,12 @@ export function mountProjects(
       void refresh();
     } catch (cause) {
       const message = errMsg(cause);
-      if (options.clientId) emitDraft({ type: "send_result", clientId: options.clientId, ok: false, error: message });
-      else draftError.textContent = message;
+      if (options.clientId) {
+        draftError.textContent = "";
+        emitDraft({ type: "send_result", clientId: options.clientId, ok: false, error: message });
+      } else {
+        draftError.textContent = message;
+      }
       finish();
     }
   }

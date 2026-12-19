@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { EventEmitter } from "node:events";
+import { lruSet } from "./fs-utils";
 
 const MAX_RPC_LINE_BYTES = 32 * 1024 * 1024;
 const MAX_STDERR_BYTES = 64 * 1024;
@@ -39,6 +40,7 @@ const fallbackBinDirs = (): string[] => {
   return [path.join(home, ".local", "bin"), path.join(home, ".bun", "bin"), path.join(home, ".cache", ".bun", "bin")];
 };
 
+const DEFAULT_BINARY_CACHE_MAX = 64;
 const defaultBinaryCache = new Map<string, string>();
 
 export function resolvePiBinary(explicitPath?: string, cwd = process.cwd()): string {
@@ -56,7 +58,7 @@ export function resolvePiBinary(explicitPath?: string, cwd = process.cwd()): str
   for (const dir of [...pathEnv.split(path.delimiter).filter(Boolean), ...fallbackBinDirs()]) {
     const file = path.resolve(cwd, dir, binName);
     if (isExecutable(file)) {
-      defaultBinaryCache.set(cacheKey, file);
+      lruSet(defaultBinaryCache, cacheKey, file, DEFAULT_BINARY_CACHE_MAX);
       return file;
     }
   }

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import type {
   FileContentResponse, FileSearchResponse, FileSearchResult, FileTreeEntry, FileTreeResponse, FileWatchEvent,
 } from "../shared/files";
-import { expandHome, mapWithConcurrency } from "./fs-utils";
+import { expandHome, getAgentDir, mapWithConcurrency, trimIncompleteTrailingUtf8 } from "./fs-utils";
 
 export class FileRequestError extends Error {
   constructor(message: string, readonly status = 400) {
@@ -56,6 +56,17 @@ const EXTRA_MIME: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+const CREDENTIAL_FILES = new Set(["auth.json", "mcp-auth.json", "models-store.json"]);
+
+async function assertNotCredentialFile(resolvedPath: string): Promise<void> {
+  const agentDir = getAgentDir();
+  const realAgentDir = await realpath(agentDir).catch(() => resolve(agentDir));
+  const realTarget = await realpath(resolvedPath).catch(() => resolvedPath);
+  if (dirname(realTarget) === realAgentDir && CREDENTIAL_FILES.has(basename(realTarget))) {
+    throw new FileRequestError("Access to credential file is denied.", 403);
+  }
+}
+
 function mapFsError(error: unknown, fallbackMessage: string): FileRequestError {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ENOENT" || code === "ENOTDIR") return new FileRequestError("File or directory not found.", 404);
@@ -65,15 +76,15 @@ function mapFsError(error: unknown, fallbackMessage: string): FileRequestError {
 }
 
 export function resolveUserFilePath(rawPath: string, baseDir?: string): string {
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0") || /[\x00-\x1f\x7f]/.test(trimmed)) {
+  if (!rawPath || !rawPath.trim() || /[\x00-\x1f\x7f]/.test(rawPath)) {
     throw new FileRequestError("Invalid file path.");
   }
 
-  let candidate = trimmed;
-  if (/^file:/i.test(candidate)) {
+  let candidate = rawPath;
+  const fileUrlCandidate = rawPath.trimStart();
+  if (/^file:/i.test(fileUrlCandidate)) {
     try {
-      const parsed = new URL(candidate);
+      const parsed = new URL(fileUrlCandidate.trim());
       if (parsed.protocol !== "file:") throw new FileRequestError("Unsupported URL scheme.");
       if (parsed.hostname && parsed.hostname.toLowerCase() !== "localhost") {
         throw new FileRequestError("Remote file URLs are not supported.");
@@ -90,7 +101,7 @@ export function resolveUserFilePath(rawPath: string, baseDir?: string): string {
   if (isAbsolute(candidate)) return resolve(candidate);
 
   if (!baseDir?.trim()) throw new FileRequestError("Relative path requires a base directory.");
-  const expandedBase = expandHome(baseDir.trim());
+  const expandedBase = expandHome(baseDir);
   if (!isAbsolute(expandedBase)) throw new FileRequestError("Base directory must be absolute.");
   return resolve(expandedBase, candidate);
 }
@@ -107,26 +118,6 @@ function isProbablyBinary(bytes: Uint8Array): boolean {
   return controlCount / len > 0.1;
 }
 
-function trimIncompleteTrailingUtf8(bytes: Uint8Array): Uint8Array {
-  const len = bytes.length;
-  if (len === 0) return bytes;
-  let i = len - 1;
-  let continuations = 0;
-  while (i >= 0 && continuations < 3 && (bytes[i]! & 0xc0) === 0x80) {
-    continuations++;
-    i--;
-  }
-  if (i < 0) return bytes;
-  const lead = bytes[i]!;
-  let expected = 1;
-  if ((lead & 0x80) === 0) expected = 1;
-  else if ((lead & 0xe0) === 0xc0) expected = 2;
-  else if ((lead & 0xf0) === 0xe0) expected = 3;
-  else if ((lead & 0xf8) === 0xf0) expected = 4;
-  else return bytes;
-  return continuations + 1 < expected ? bytes.subarray(0, i) : bytes;
-}
-
 function detectMime(filePath: string, isBinary: boolean): string {
   const ext = extname(filePath).toLowerCase();
   if (Object.hasOwn(RASTER_IMAGE_MIME, ext)) return RASTER_IMAGE_MIME[ext]!;
@@ -135,7 +126,7 @@ function detectMime(filePath: string, isBinary: boolean): string {
 }
 
 function sanitizeDownloadName(name: string): string {
-  return name.replace(/["\\\r\n/]/g, "_") || "file";
+  return name.replace(/[^\x20-\x7e]|["\\;\r\n/]/g, "_") || "file";
 }
 
 export async function listFileTree(rawDir: string, includeHidden: boolean): Promise<FileTreeResponse> {
@@ -203,11 +194,11 @@ export async function searchWorkspaceFiles(
   signal?: AbortSignal,
 ): Promise<FileSearchResponse> {
   if (rawQuery.length > MAX_SEARCH_QUERY_LENGTH) throw new FileRequestError("Search query is too long.");
-  const resolvedInput = resolveUserFilePath(rawRoot);
-  let root: string;
+  const root = resolveUserFilePath(rawRoot);
+  let realRoot: string;
   try {
-    root = await realpath(resolvedInput);
-    const st = await stat(root);
+    realRoot = await realpath(root);
+    const st = await stat(realRoot);
     if (!st.isDirectory()) throw new FileRequestError("Search root is not a directory.", 400);
   } catch (error) {
     if (error instanceof FileRequestError) throw error;
@@ -220,18 +211,25 @@ export async function searchWorkspaceFiles(
   const queryWantsHidden = includeHidden || tokens.some((t) => t.startsWith(".") || t.includes("/."));
   const deadline = Date.now() + SEARCH_TIMEOUT_MS;
 
+  const visitedDirs = new Set<string>([realRoot]);
   const queue: Array<{ abs: string; rel: string; depth: number }> = [{ abs: root, rel: "", depth: 0 }];
+  let queueIdx = 0;
   const matches: Array<{ score: number; result: FileSearchResult }> = [];
   let visited = 0;
   let truncated = false;
 
-  while (queue.length > 0) {
+  while (queueIdx < queue.length) {
     if (signal?.aborted) break;
     if (Date.now() > deadline || visited >= MAX_SEARCH_VISITED) {
       truncated = true;
       break;
     }
-    const current = queue.shift()!;
+    const current = queue[queueIdx++]!;
+    if (current.depth > 0) {
+      const realDir = await realpath(current.abs).catch(() => undefined);
+      if (!realDir || visitedDirs.has(realDir)) continue;
+      visitedDirs.add(realDir);
+    }
     let dirents;
     try { dirents = await readdir(current.abs, { withFileTypes: true }); }
     catch { continue; }
@@ -278,6 +276,7 @@ export async function searchWorkspaceFiles(
 
 export async function readFilePreview(rawPath: string, baseDir?: string): Promise<FileContentResponse> {
   const resolved = resolveUserFilePath(rawPath, baseDir);
+  await assertNotCredentialFile(resolved);
   let st;
   try { st = await stat(resolved); }
   catch (error) { throw mapFsError(error, "Could not open file."); }
@@ -356,6 +355,7 @@ export async function openRawFileResponse(
   baseHeaders: Record<string, string>,
 ): Promise<Response> {
   const resolved = resolveUserFilePath(rawPath, baseDir);
+  await assertNotCredentialFile(resolved);
   let st;
   try { st = await stat(resolved); }
   catch (error) { throw mapFsError(error, "Could not open file."); }
@@ -373,7 +373,6 @@ export async function openRawFileResponse(
     "Content-Security-Policy": "default-src 'none'; sandbox",
     "X-Content-Type-Options": "nosniff",
     "Content-Type": mimeType,
-    "Content-Length": String(st.size),
   };
 
   if (download || !isPreviewableImage) {
@@ -385,11 +384,28 @@ export async function openRawFileResponse(
 }
 
 const MAX_WATCHED_DIRS = 64;
+const MAX_GLOBAL_WATCHED_DIRS = 256;
 const WATCH_DEBOUNCE_MS = 120;
 
 interface WatchedDirBucket {
   treeDirs: Set<string>;
   filesByBase: Map<string, Set<string>>;
+}
+
+interface DirSubscriber {
+  bucket: WatchedDirBucket;
+  notify: (bucket: WatchedDirBucket, eventType: string, filename: string | null) => void;
+}
+
+interface SharedDirWatcher {
+  watcher: FSWatcher;
+  subscribers: Set<DirSubscriber>;
+}
+
+const globalWatchers = new Map<string, SharedDirWatcher>();
+
+export function getActiveWatchedDirCount(): number {
+  return globalWatchers.size;
 }
 
 function tryRealpath(p: string): string {
@@ -399,8 +415,8 @@ function tryRealpath(p: string): string {
 
 /**
  * Watches a bounded set of non-recursive directories and specific files (via their parent directories)
- * using OS filesystem notifications. Watching parent directories catches in-place edits, atomic
- * write+rename replacements, deletions, and recreations without losing the inode watch.
+ * using OS filesystem notifications. Physical directory watchers are deduplicated across all
+ * concurrent subscribers and capped process-wide.
  */
 export function subscribeFileWatch(
   rawDirs: readonly string[],
@@ -455,7 +471,28 @@ export function subscribeFileWatch(
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
   const dirtyDirs = new Set<string>();
   const dirtyFiles = new Set<string>();
-  const watchers: FSWatcher[] = [];
+  const subscriptions: Array<[string, DirSubscriber]> = [];
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (flushTimer !== undefined) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+    }
+    dirtyDirs.clear();
+    dirtyFiles.clear();
+    for (const [physicalDir, sub] of subscriptions) {
+      const entry = globalWatchers.get(physicalDir);
+      if (!entry) continue;
+      entry.subscribers.delete(sub);
+      if (entry.subscribers.size === 0) {
+        globalWatchers.delete(physicalDir);
+        try { entry.watcher.close(); } catch { /* ignore */ }
+      }
+    }
+    subscriptions.length = 0;
+  };
 
   const flush = () => {
     flushTimer = undefined;
@@ -466,7 +503,11 @@ export function subscribeFileWatch(
     };
     dirtyDirs.clear();
     dirtyFiles.clear();
-    emit(payload);
+    try {
+      emit(payload);
+    } catch {
+      cleanup();
+    }
   };
 
   const scheduleFlush = () => {
@@ -474,52 +515,62 @@ export function subscribeFileWatch(
     flushTimer = setTimeout(flush, WATCH_DEBOUNCE_MS);
   };
 
-  for (const [physicalDir, bucket] of buckets) {
-    try {
-      const watcher = fsWatch(physicalDir, { persistent: false }, (eventType, filename) => {
-        if (closed) return;
-        let changed = false;
-        if (bucket.treeDirs.size > 0 && eventType === "rename") {
-          for (const dir of bucket.treeDirs) dirtyDirs.add(dir);
+  const notify = (bucket: WatchedDirBucket, eventType: string, filename: string | null) => {
+    if (closed) return;
+    let changed = false;
+    if (bucket.treeDirs.size > 0 && eventType === "rename") {
+      for (const dir of bucket.treeDirs) dirtyDirs.add(dir);
+      changed = true;
+    }
+    if (bucket.filesByBase.size > 0) {
+      if (filename && filename.length > 0) {
+        const matched = bucket.filesByBase.get(filename);
+        if (matched) {
+          for (const f of matched) dirtyFiles.add(f);
           changed = true;
         }
-        if (bucket.filesByBase.size > 0) {
-          if (typeof filename === "string" && filename.length > 0) {
-            const matched = bucket.filesByBase.get(filename);
-            if (matched) {
-              for (const f of matched) dirtyFiles.add(f);
-              changed = true;
-            }
-          } else {
-            for (const set of bucket.filesByBase.values()) {
-              for (const f of set) dirtyFiles.add(f);
-            }
-            changed = true;
-          }
+      } else {
+        for (const set of bucket.filesByBase.values()) {
+          for (const f of set) dirtyFiles.add(f);
         }
-        if (changed) scheduleFlush();
-      });
-      watcher.on("error", () => {
-        try { watcher.close(); } catch { /* ignore */ }
-      });
-      watchers.push(watcher);
-    } catch {
-      /* Ignore unreadable or vanished directory. */
+        changed = true;
+      }
     }
+    if (changed) scheduleFlush();
+  };
+
+  for (const [physicalDir, bucket] of buckets) {
+    let entry = globalWatchers.get(physicalDir);
+    if (!entry) {
+      if (globalWatchers.size >= MAX_GLOBAL_WATCHED_DIRS) continue;
+      try {
+        const watcher = fsWatch(physicalDir, { persistent: false }, (eventType, filename) => {
+          const current = globalWatchers.get(physicalDir);
+          if (!current) return;
+          const name = typeof filename === "string" && filename.length > 0 ? filename : null;
+          for (const s of [...current.subscribers]) {
+            s.notify(s.bucket, eventType, name);
+          }
+        });
+        entry = { watcher, subscribers: new Set() };
+        const createdEntry = entry;
+        watcher.on("error", () => {
+          const current = globalWatchers.get(physicalDir);
+          if (current === createdEntry) {
+            globalWatchers.delete(physicalDir);
+          }
+          try { watcher.close(); } catch { /* ignore */ }
+        });
+        globalWatchers.set(physicalDir, entry);
+      } catch {
+        /* Ignore unreadable or vanished directory. */
+        continue;
+      }
+    }
+    const sub: DirSubscriber = { bucket, notify };
+    entry.subscribers.add(sub);
+    subscriptions.push([physicalDir, sub]);
   }
 
-  return () => {
-    if (closed) return;
-    closed = true;
-    if (flushTimer !== undefined) {
-      clearTimeout(flushTimer);
-      flushTimer = undefined;
-    }
-    dirtyDirs.clear();
-    dirtyFiles.clear();
-    for (const watcher of watchers) {
-      try { watcher.close(); } catch { /* ignore */ }
-    }
-    watchers.length = 0;
-  };
+  return cleanup;
 }

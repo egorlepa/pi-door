@@ -9,6 +9,7 @@ import {
   type Skill,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { escapeXmlAttr, xmlAttrs } from "./lib/utils.ts";
 
 const SKILL_TOOL_NAME = "skill";
 const SKILL_COMMAND_PREFIX = "/skill:";
@@ -58,8 +59,21 @@ function sameSkills(a: readonly Skill[], b: readonly Skill[]): boolean {
   });
 }
 
+function dedupeFirstByName(skills: readonly Skill[]): Skill[] {
+  const seen = new Set<string>();
+  const out: Skill[] = [];
+  for (const skill of skills) {
+    if (seen.has(skill.name)) continue;
+    seen.add(skill.name);
+    out.push(skill);
+  }
+  return out;
+}
+
 function isSkillAlreadyInContext(ctx: ExtensionContext, name: string, filePath: string, formattedText: string): boolean {
   const alreadyNotice = formatAlreadyInContext(name);
+  const escapedName = escapeXmlAttr(name);
+  const escapedFilePath = escapeXmlAttr(filePath);
   const { messages } = ctx.sessionManager.buildSessionProjection();
   for (let i = messages.length - 1; i >= 0; i--) {
     const prev = messages[i];
@@ -77,8 +91,8 @@ function isSkillAlreadyInContext(ctx: ExtensionContext, name: string, filePath: 
       const userText = extractUserText(prev.content);
       if (!userText || !userText.startsWith("<skill ")) continue;
       const parsed = parseSkillBlock(userText);
-      if (!parsed || parsed.name !== name || parsed.content === alreadyNotice) continue;
-      return parsed.location === filePath && parsed.content === formattedText;
+      if (!parsed || parsed.name !== escapedName || parsed.content === alreadyNotice) continue;
+      return parsed.location === escapedFilePath && parsed.content === formattedText;
     }
   }
   return false;
@@ -138,7 +152,7 @@ export default function skillToolExtension(pi: ExtensionAPI) {
       ? formatAlreadyInContext(skill.name)
       : formatted;
     const args = (match[2] ?? "").trim();
-    const block = `<skill name="${skill.name}" location="${skill.filePath}">\n${content}\n</skill>`;
+    const block = `<skill ${xmlAttrs([["name", skill.name], ["location", skill.filePath]])}>\n${content}\n</skill>`;
     return { action: "transform", text: args ? `${block}\n\n${args}` : block };
   });
 
@@ -201,7 +215,7 @@ export default function skillToolExtension(pi: ExtensionAPI) {
     if (!catalogInitialized || !sameSkills(discovered, lastDiscovered)) {
       catalogInitialized = true;
       lastDiscovered = discovered;
-      visibleSkills = discovered.filter((s) => !s.disableModelInvocation);
+      visibleSkills = dedupeFirstByName(discovered.filter((s) => !s.disableModelInvocation));
       skillsByName = new Map(visibleSkills.map((s) => [s.name, s]));
       cachedSection = visibleSkills.length > 0 ? formatSkillsSection(visibleSkills) : undefined;
     }

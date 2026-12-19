@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { startWeb } from "../server";
+import { getSessionDirForCwd } from "../sessions";
 import { openResilientEventSource, type EventSourceLike, type ReconnectReason } from "../sse";
 
 class FakeEventSource implements EventSourceLike {
@@ -196,3 +201,68 @@ test("server emits named ping heartbeats alongside data events", async () => {
     await web.close();
   }
 });
+
+test("server delivers initial SSE payload larger than 5 MiB without disconnecting (raw and gzip)", async () => {
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-sse-large-"));
+  const agentDir = join(temp, "agent");
+  const cwd = join(temp, "repo");
+  const sessionId = "large-sse-session";
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  let web: Awaited<ReturnType<typeof startWeb>> | undefined;
+  try {
+    await mkdir(cwd, { recursive: true });
+    const sessionDir = getSessionDirForCwd(cwd);
+    await mkdir(sessionDir, { recursive: true });
+    const sessionFile = join(sessionDir, `${sessionId}.jsonl`);
+    // Incompressible payload > 4 MiB even after gzip compression.
+    const bigText = randomBytes(4 * 1024 * 1024 + 512 * 1024).toString("base64");
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: "2026-01-01T00:00:00.000Z", cwd }),
+      JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: [{ type: "text", text: bigText }], timestamp: 1700000000000 } }),
+      JSON.stringify({ type: "custom", customType: "pi-door:lifecycle", data: { state: "archived", by: "user", at: 1700000001000 }, id: "lc1", parentId: "m1", timestamp: "2026-01-01T00:00:02.000Z" }),
+    ];
+    await writeFile(sessionFile, `${lines.join("\n")}\n`, "utf8");
+
+    web = await startWeb({ port: 0, heartbeatIntervalMs: 60_000 });
+    for (const encoding of ["identity", "gzip"] as const) {
+      const controller = new AbortController();
+      try {
+        const response = await fetch(`${web.url}/api/sessions/${sessionId}/events`, {
+          headers: { "Accept-Encoding": encoding },
+          signal: controller.signal,
+        });
+        expect(response.ok).toBe(true);
+        if (encoding === "gzip") expect(response.headers.get("content-encoding")).toBe("gzip");
+        else expect(response.headers.get("content-encoding")).toBeNull();
+
+        const reader = response.body!.getReader();
+        const decoder = new TextDecoder();
+        let raw = "";
+        let eventTypes: string[] = [];
+        const deadline = Date.now() + 15_000;
+        while (eventTypes.length < 2 && Date.now() < deadline) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          raw += decoder.decode(value, { stream: true });
+          const frames = raw.split("\n\n");
+          raw = frames.pop() ?? "";
+          for (const frame of frames) {
+            const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
+            if (!dataLine) continue;
+            const parsed = JSON.parse(dataLine.slice(6)) as { type?: string };
+            if (parsed.type) eventTypes.push(parsed.type);
+          }
+        }
+        expect(eventTypes).toEqual(["init", "session_meta"]);
+      } finally {
+        controller.abort();
+      }
+    }
+  } finally {
+    await web?.close();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 30_000);

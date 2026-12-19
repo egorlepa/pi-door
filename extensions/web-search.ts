@@ -101,13 +101,16 @@ const createTimeoutSignal = (parent: AbortSignal | undefined, timeoutMs: number)
 const sanitizeDiagnostic = (text: string, maxChars = 300) =>
   text.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxChars);
 
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (
-    !host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
-    host === "::1" || host === "::" || host.startsWith("fc") || host.startsWith("fd") ||
-    host.startsWith("fe80:") || host.startsWith("::ffff:")
-  ) return true;
+export function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  if (host.includes(":")) {
+    return (
+      host === "::1" || host === "::" ||
+      host.startsWith("fc") || host.startsWith("fd") ||
+      host.startsWith("fe80:") || host.startsWith("::ffff:")
+    );
+  }
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!ipv4) return false;
   const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];

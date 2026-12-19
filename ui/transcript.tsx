@@ -73,7 +73,7 @@ const SANITIZER_ATTRIBUTES = [
   "aria-label", "aria-hidden", "data-pi-copy-id", "data-pi-file-id", "data-pi-ext-id", "width", "height", "viewBox",
   "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "x", "y", "rx", "d",
 ] as const;
-const NATIVE_SANITIZER_CONFIG = {
+export const NATIVE_SANITIZER_CONFIG = {
   elements: [...HTML_ALLOWED_ELEMENTS, ...SVG_ALLOWED_ELEMENTS.map((name) => ({ name, namespace: SVG_NS }))],
   attributes: [...SANITIZER_ATTRIBUTES],
 };
@@ -87,11 +87,22 @@ export const DOMPURIFY_CONFIG = {
   KEEP_CONTENT: false,
 };
 
+const DOMPURIFY_RETRY_COOLDOWN_MS = 30_000;
 type SanitizerElement = Element & { setHTML?: (input: string, options?: { sanitizer?: unknown }) => void };
 type DomPurifyLike = { sanitize(dirty: string, cfg: typeof DOMPURIFY_CONFIG): string };
 let cachedDomPurify: DomPurifyLike | null = null;
 let domPurifyPromise: Promise<DomPurifyLike | null> | null = null;
+let domPurifyFailedAt = 0;
 const elementRenderSeq = new WeakMap<HTMLElement, number>();
+
+function extractSafePlainText(html: string): string {
+  if (typeof DOMParser !== "undefined") {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    doc.querySelectorAll("script, style").forEach((node) => node.remove());
+    return doc.body?.textContent ?? "";
+  }
+  return html.replace(/<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>/gi, "").replace(/<[^>]*>/g, "");
+}
 
 export function safeSetHTML(el: HTMLElement, html: string): void {
   const seq = (elementRenderSeq.get(el) ?? 0) + 1;
@@ -104,11 +115,27 @@ export function safeSetHTML(el: HTMLElement, html: string): void {
     el.innerHTML = cachedDomPurify.sanitize(html, DOMPURIFY_CONFIG);
     return;
   }
+  if (domPurifyFailedAt > 0 && Date.now() - domPurifyFailedAt < DOMPURIFY_RETRY_COOLDOWN_MS) {
+    el.textContent = extractSafePlainText(html);
+    return;
+  }
   domPurifyPromise ??= import("dompurify")
-    .then((mod) => cachedDomPurify = mod.default)
-    .catch(() => { domPurifyPromise = null; return null; });
+    .then((mod) => {
+      domPurifyFailedAt = 0;
+      cachedDomPurify = mod.default;
+      return cachedDomPurify;
+    })
+    .catch(() => {
+      domPurifyFailedAt = Date.now();
+      domPurifyPromise = null;
+      return null;
+    });
   void domPurifyPromise.then((purify) => {
-    if (!purify || elementRenderSeq.get(el) !== seq || !el.isConnected) return;
+    if (elementRenderSeq.get(el) !== seq || !el.isConnected) return;
+    if (!purify) {
+      el.textContent = extractSafePlainText(html);
+      return;
+    }
     el.innerHTML = purify.sanitize(html, DOMPURIFY_CONFIG);
   });
 }
@@ -143,7 +170,7 @@ export function classifyMarkdownLink(rawHref: string): { kind: "external" | "fil
       try { return new URL(href).protocol === "file:" ? { kind: "file", href } : undefined; }
       catch { return undefined; }
     }
-    if (!/^[^:/?#]+:\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/.test(href)) return undefined;
+    if (!/^(?:[^:/?#]+\/[^:?#]+|[^:/?#]*\.[^:/?#]+):\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/.test(href)) return undefined;
   }
   return { kind: "file", href };
 }
@@ -164,7 +191,7 @@ export function renderMarkdown(md: string): {
     `[image: ${escapeHtml(tokens ? renderer.parser.parseInline(tokens, renderer.parser.textRenderer) : text)}]`;
   renderer.link = ({ href, title, tokens }) => {
     const link = classifyMarkdownLink(href);
-    if (!link) return escapeHtml(renderer.parser.parseInline(tokens, renderer.parser.textRenderer));
+    if (!link) return renderer.parser.parseInline(tokens);
     const id = String(++nextMarkdownId);
     const isFile = link.kind === "file";
     (isFile ? fileLinks : externalLinks).set(id, link.href);
@@ -774,13 +801,33 @@ const MessageFiles = ({ files }: { files: readonly AttachedFileBlock[] }) => fil
   </div>
 );
 
+export function buildCompactionSummaryLinks(messages: readonly AgentMessage[], baseId: string): {
+  summaryIds: Map<number, string>;
+  pointTargets: Map<number, string>;
+} {
+  const summaryIds = new Map<number, string>();
+  const pointTargets = new Map<number, string>();
+  let latestSummaryId: string | undefined;
+  for (let i = 0; i < messages.length; i++) {
+    const role = messages[i]?.role;
+    if (role === "compactionSummary") {
+      const id = `${baseId}-${i}`;
+      summaryIds.set(i, id);
+      latestSummaryId = id;
+    } else if (role === "compactionPoint" && latestSummaryId) {
+      pointTargets.set(i, latestSummaryId);
+    }
+  }
+  return { summaryIds, pointTargets };
+}
+
 function MessageItemView({
   msg, models, toolRuns, activeBackgroundTasks, onPreviewImage,
-  summaryRevealNonce, compactionSummaryId, hasCompactionSummary, onJumpToSummary,
+  summaryRevealNonce, compactionSummaryId, targetSummaryId, onJumpToSummary,
 }: {
   msg: AgentMessage; models: readonly PiModel[]; toolRuns: ToolRuns; activeBackgroundTasks: ActiveBackgroundTasks;
-  onPreviewImage: OpenImagePreview; summaryRevealNonce: number; compactionSummaryId: string;
-  hasCompactionSummary: boolean; onJumpToSummary: () => void;
+  onPreviewImage: OpenImagePreview; summaryRevealNonce: number; compactionSummaryId?: string;
+  targetSummaryId?: string; onJumpToSummary: (targetId: string) => void;
 }) {
   if (msg.role === "system" || msg.role === "toolResult") return null;
   if (msg.role === "modelChange") {
@@ -821,8 +868,8 @@ function MessageItemView({
     const label = msg.tokensBefore > 0 ? `Context compacted (${formatTokens(msg.tokensBefore)} tokens)` : "Context compacted";
     return (
       <div class="compaction-point-divider" role="separator" aria-label={label}>
-        {hasCompactionSummary ? (
-          <button type="button" class="compaction-point-link" title="Jump to compaction summary" onClick={onJumpToSummary}>
+        {targetSummaryId ? (
+          <button type="button" class="compaction-point-link" title="Jump to compaction summary" onClick={() => onJumpToSummary(targetSummaryId)}>
             <span class="compaction-point-label">{label}</span><span class="compaction-point-jump" aria-hidden="true">Summary ↑</span>
           </button>
         ) : <span class="compaction-point-label">{label}</span>}
@@ -875,7 +922,7 @@ const MessageItem = memo(MessageItemView, (prev, next) => {
   if (prev.msg !== next.msg || prev.onPreviewImage !== next.onPreviewImage) return false;
   if (prev.msg.role === "modelChange") return prev.models === next.models;
   if (prev.msg.role === "compactionSummary") return prev.summaryRevealNonce === next.summaryRevealNonce && prev.compactionSummaryId === next.compactionSummaryId;
-  if (prev.msg.role === "compactionPoint") return prev.hasCompactionSummary === next.hasCompactionSummary && prev.onJumpToSummary === next.onJumpToSummary;
+  if (prev.msg.role === "compactionPoint") return prev.targetSummaryId === next.targetSummaryId && prev.onJumpToSummary === next.onJumpToSummary;
   if (prev.msg.role !== "assistant") return true;
   if (prev.toolRuns === next.toolRuns && prev.activeBackgroundTasks === next.activeBackgroundTasks) return true;
   return prev.msg.content.every((b) => {
@@ -890,11 +937,24 @@ const MessageItem = memo(MessageItemView, (prev, next) => {
 
 const MessageHistory = memo(function MessageHistory(props: {
   messages: AgentMessage[]; models: readonly PiModel[]; toolRuns: ToolRuns; activeBackgroundTasks: ActiveBackgroundTasks;
-  onPreviewImage: OpenImagePreview; summaryRevealNonce: number; compactionSummaryId: string;
-  hasCompactionSummary: boolean; onJumpToSummary: () => void;
+  onPreviewImage: OpenImagePreview; revealRequest: { id: string; nonce: number } | null;
+  summaryIds: Map<number, string>; pointTargets: Map<number, string>; onJumpToSummary: (targetId: string) => void;
 }) {
-  const { messages, ...rest } = props;
-  return <>{messages.map((msg, i) => <MessageItem key={`${msg.timestamp}-${i}`} msg={msg} {...rest} />)}</>;
+  const { messages, revealRequest, summaryIds, pointTargets, ...rest } = props;
+  return (
+    <>
+      {messages.map((msg, i) => {
+        const compactionSummaryId = summaryIds.get(i);
+        const summaryRevealNonce = compactionSummaryId && revealRequest?.id === compactionSummaryId ? revealRequest.nonce : 0;
+        return (
+          <MessageItem
+            key={`${msg.timestamp}-${i}`} msg={msg} compactionSummaryId={compactionSummaryId}
+            summaryRevealNonce={summaryRevealNonce} targetSummaryId={pointTargets.get(i)} {...rest}
+          />
+        );
+      })}
+    </>
+  );
 });
 
 export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgrammaticScroll, onPreviewImage }: {
@@ -904,19 +964,19 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
   const client = useSessionClient();
   const { loaded, messages, models, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
   const activeBackgroundTasks = useMemo(() => new Map(backgroundTasks.map((t) => [t.id, t])), [backgroundTasks]);
-  const compactionSummaryId = `pi-compaction-summary-${useId()}`;
-  const hasCompactionSummary = useMemo(() => messages.some((m) => m.role === "compactionSummary"), [messages]);
-  const [summaryRevealNonce, setSummaryRevealNonce] = useState(0);
+  const compactionBaseId = `pi-compaction-summary-${useId()}`;
+  const { summaryIds, pointTargets } = useMemo(() => buildCompactionSummaryLinks(messages, compactionBaseId), [messages, compactionBaseId]);
+  const [revealRequest, setRevealRequest] = useState<{ id: string; nonce: number } | null>(null);
   const summaryScrollId = useRef(0);
 
-  const handleJumpToSummary = useCallback(() => {
+  const handleJumpToSummary = useCallback((targetId: string) => {
     onBeforeProgrammaticScroll();
-    setSummaryRevealNonce((n) => n + 1);
+    setRevealRequest((prev) => ({ id: targetId, nonce: (prev?.nonce ?? 0) + 1 }));
     const scrollId = ++summaryScrollId.current;
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
     requestAnimationFrame(() => {
       if (scrollId !== summaryScrollId.current) return;
-      const escapedId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(compactionSummaryId) : compactionSummaryId;
+      const escapedId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(targetId) : targetId;
       const target = innerRef.current?.querySelector<HTMLElement>(`#${escapedId}`);
       if (!target) return;
       void scrollIntoViewAsync(target, { behavior: reducedMotion ? "auto" : "smooth", block: "start" }, scrollContainerRef.current).then(() => {
@@ -930,18 +990,18 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
         }
       });
     });
-  }, [compactionSummaryId, innerRef, onBeforeProgrammaticScroll, scrollContainerRef]);
+  }, [innerRef, onBeforeProgrammaticScroll, scrollContainerRef]);
 
   const activityLabel = getActivityLabel(state);
   return (
     <div class="messages-inner" ref={innerRef}>
       <TranscriptConnectors innerRef={innerRef} />
-      {!loaded && <div class="empty-hint">Loading session...</div>}
+      {!loaded && !errorMsg && !exited && <div class="empty-hint">Loading session...</div>}
       {loaded && messages.length === 0 && !streamingMsg && !pendingSend && <div class="empty-hint">Type a prompt below to start.</div>}
       <MessageHistory
         messages={messages} models={models} toolRuns={toolRuns} activeBackgroundTasks={activeBackgroundTasks}
-        onPreviewImage={onPreviewImage} summaryRevealNonce={summaryRevealNonce} compactionSummaryId={compactionSummaryId}
-        hasCompactionSummary={hasCompactionSummary} onJumpToSummary={handleJumpToSummary}
+        onPreviewImage={onPreviewImage} revealRequest={revealRequest} summaryIds={summaryIds}
+        pointTargets={pointTargets} onJumpToSummary={handleJumpToSummary}
       />
       {streamingMsg && (
         <AssistantMessageView msg={streamingMsg} toolRuns={toolRuns} activeBackgroundTasks={activeBackgroundTasks} onPreviewImage={onPreviewImage} streaming />

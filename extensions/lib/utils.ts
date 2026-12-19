@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 
@@ -6,8 +7,10 @@ const CONTROL_CHARS_LABEL_RE = /[\r\n\t\x00-\x1f\x7f-\x9f]+/g;
 const CONTROL_CHARS_DISPLAY_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
 
 export const errMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-export const clip = (text: string, maxLen: number): string =>
-  text.length <= maxLen ? text : `${text.slice(0, maxLen - 3)}...`;
+export const clip = (text: string, maxLen: number): string => {
+  if (text.length <= maxLen) return text;
+  return maxLen <= 3 ? text.slice(0, Math.max(0, maxLen)) : `${text.slice(0, maxLen - 3)}...`;
+};
 
 export function escapeXmlAttr(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -46,6 +49,18 @@ export function utf8CompleteLength(buf: Buffer): number {
 export function safeUnlink(filePath: string): void {
   try { fs.unlinkSync(filePath); } catch { /* ignore missing or busy */ }
 }
+
+export const expandHome = (p: string): string =>
+  p === "~"
+    ? os.homedir()
+    : p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))
+      ? path.join(os.homedir(), p.slice(2))
+      : p;
+
+export const resolveUserPath = (p: string, baseDir: string): string => {
+  const expanded = expandHome(p);
+  return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseDir, expanded);
+};
 
 export function isPathInsideDir(targetPath: string, dir: string, allowEqual = false): boolean {
   const rel = path.relative(path.resolve(dir), path.resolve(targetPath));

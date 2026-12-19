@@ -49,7 +49,7 @@ export function shortModelName(model?: string): string {
   return model.split("/").at(-1) || model;
 }
 
-export function sameModelRef(a?: { provider?: string; modelId?: string }, b?: { provider?: string; modelId?: string }): boolean {
+function sameModelRef(a?: { provider?: string; modelId?: string }, b?: { provider?: string; modelId?: string }): boolean {
   if (!a?.modelId || !b?.modelId || a.modelId !== b.modelId) return false;
   return a.provider && b.provider ? a.provider === b.provider : true;
 }

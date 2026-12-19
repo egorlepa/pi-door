@@ -1,6 +1,7 @@
 import { webApi } from "../shared/client";
 
 const SOUND_RETRY_COOLDOWN_MS = 60_000;
+const SOUND_LOAD_WAIT_MS = 150;
 const PUSH_STATE_KEY = "pi-door.push-subscribed";
 const PUSH_FINGERPRINT_KEY = "pi-door.push-fingerprint";
 const errMsg = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -24,8 +25,10 @@ function writeStorage(key: string, value: string | undefined): void {
 }
 
 function stopAudio(audio: HTMLAudioElement): void {
-  audio.pause();
-  audio.currentTime = 0;
+  try {
+    audio.pause();
+    audio.currentTime = 0;
+  } catch { /* ignore audio state errors */ }
 }
 
 function loadNotificationSound(): Promise<string | null> {
@@ -44,17 +47,29 @@ function loadNotificationSound(): Promise<string | null> {
   return notificationSoundLoad;
 }
 
-async function playNotificationSound(): Promise<boolean> {
-  if (notificationSoundUrl === undefined) { void loadNotificationSound(); return false; }
+async function playNotificationSound(deadline?: number): Promise<boolean> {
+  if (deadline !== undefined && Date.now() > deadline) return false;
+  if (notificationSoundUrl === undefined) {
+    const load = loadNotificationSound();
+    const waitMs = deadline !== undefined ? Math.max(0, Math.min(SOUND_LOAD_WAIT_MS, deadline - Date.now())) : SOUND_LOAD_WAIT_MS;
+    if (waitMs <= 0) return false;
+    let loadTimer: ReturnType<typeof setTimeout> | undefined;
+    const loaded = await Promise.race([
+      load,
+      new Promise<undefined>((resolve) => { loadTimer = setTimeout(() => resolve(undefined), waitMs); }),
+    ]).finally(() => clearTimeout(loadTimer));
+    if (loaded === undefined) return false;
+  }
+  if (deadline !== undefined && Date.now() > deadline) return false;
   const url = notificationSoundUrl;
   if (!url || typeof Audio === "undefined") return false;
   const audio = notificationAudio ??= new Audio(url);
   const attempt = ++playAttempt;
-  stopAudio(audio);
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let playPromise: Promise<void> | undefined;
   try {
+    stopAudio(audio);
     playPromise = audio.play();
     await Promise.race([
       playPromise,
@@ -108,7 +123,17 @@ export function initPushNotifications(hasNotificationSound?: boolean): void {
   navigator.serviceWorker.addEventListener("message", (event: MessageEvent) => {
     if (event.data?.type !== "play_notification_sound") return;
     const port = event.ports[0];
-    void playNotificationSound().then((played) => port?.postMessage({ played }));
+    const rawDeadline = event.data?.deadline;
+    const deadline = typeof rawDeadline === "number" && Number.isFinite(rawDeadline) ? rawDeadline : undefined;
+    const respond = (played: boolean) => {
+      try { port?.postMessage({ played }); } catch { /* port closed */ }
+      finally { try { port?.close(); } catch { /* port closed */ } }
+    };
+    if (deadline !== undefined && Date.now() > deadline) {
+      respond(false);
+      return;
+    }
+    void playNotificationSound(deadline).then(respond, () => respond(false));
   });
 
   const registrationPromise = navigator.serviceWorker

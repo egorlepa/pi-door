@@ -57,7 +57,9 @@ export function readJsonObject(filePath: string): Record<string, unknown> | unde
     const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
   } catch (err) {
-    console.warn(`Ignoring malformed ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    const reason = err instanceof SyntaxError ? "invalid JSON" : (code ?? "read failed");
+    console.warn(`Ignoring malformed ${filePath}: ${reason}`);
   }
   return undefined;
 }
@@ -80,6 +82,26 @@ export function extractEnabledModelPatterns(settings: Record<string, unknown> | 
 
 export const readEnabledModelPatterns = (): string[] | null =>
   extractEnabledModelPatterns(readCachedJsonObject(path.join(getAgentDir(), "settings.json")).data);
+
+export function trimIncompleteTrailingUtf8(bytes: Uint8Array): Uint8Array {
+  const len = bytes.length;
+  if (len === 0) return bytes;
+  let i = len - 1;
+  let continuations = 0;
+  while (i >= 0 && continuations < 3 && (bytes[i]! & 0xc0) === 0x80) {
+    continuations++;
+    i--;
+  }
+  if (i < 0) return bytes;
+  const lead = bytes[i]!;
+  let expected = 1;
+  if ((lead & 0x80) === 0) expected = 1;
+  else if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  else return bytes;
+  return continuations + 1 < expected ? bytes.subarray(0, i) : bytes;
+}
 
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],

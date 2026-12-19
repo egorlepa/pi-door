@@ -44,6 +44,10 @@ const STATIC_ASSET_SPECS: ReadonlyArray<[string, string, Record<string, string>?
 ];
 const MAX_BOOTSTRAP_SNAPSHOT_FILE_BYTES = 512 * 1024;
 const MAX_BOOTSTRAP_JSON_BYTES = 1024 * 1024;
+const MAX_ARCHIVED_SNAPSHOT_FILE_BYTES = 32 * 1024 * 1024;
+const SSE_HIGH_WATER_MARK_BYTES = 4 * 1024 * 1024;
+const SSE_INIT_MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
+const SSE_INIT_MIN_DESIRED_SIZE = SSE_HIGH_WATER_MARK_BYTES - SSE_INIT_MAX_BUFFERED_BYTES;
 const COMPRESSIBLE_ASSET_PATHS = new Set(["/manifest.json", "/sw.js", "/icons/icon.svg"]);
 const SESSION_PAGE_RE = /^\/sessions\/([A-Za-z0-9_-]{1,128})$/;
 const SESSION_API_RE = /^\/api\/sessions\/([^/]+)\/(?:(events|action|archive|reopen|seen|snapshot)|images\/([0-9a-f]{32}))$/;
@@ -74,6 +78,30 @@ const errMessage = (error: unknown): string => error instanceof Error ? error.me
 const escapeHtml = (text: string): string => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const serializeBootstrapJson = (data: WebBootstrapData): string =>
   JSON.stringify(data).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+
+function exceedsJsonSizeEstimate(value: unknown, limit: number): boolean {
+  let bytes = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === null || current === undefined) bytes += 4;
+    else if (typeof current === "string") bytes += current.length + 2;
+    else if (typeof current === "number" || typeof current === "boolean") bytes += 8;
+    else if (Array.isArray(current)) {
+      bytes += current.length + 2;
+      for (let i = 0; i < current.length; i++) stack.push(current[i]);
+    } else if (typeof current === "object") {
+      bytes += 2;
+      for (const key in current as Record<string, unknown>) {
+        bytes += key.length + 4;
+        stack.push((current as Record<string, unknown>)[key]);
+        if (bytes > limit) return true;
+      }
+    }
+    if (bytes > limit) return true;
+  }
+  return false;
+}
 const makeAsset = (body: ByteBody, contentType: string, immutable = false): PreparedAsset => ({
   body, gzip: gzipBytes(body), ...(immutable ? { immutable: true } : { hash: contentHash(body) }),
   headers: { ...HEADERS, "Content-Type": contentType },
@@ -221,6 +249,8 @@ async function listFolders(input: string, complete: boolean): Promise<FolderList
 
 const FOLDER_SEARCH_MAX_QUERY_LENGTH = 200;
 const FOLDER_SEARCH_MAX_VISITED = 500;
+const FOLDER_SEARCH_MAX_CHILDREN_PER_DIR = 500;
+const FOLDER_SEARCH_MAX_INSPECTED = 2000;
 const FOLDER_SEARCH_MAX_RESULTS = 25;
 const FOLDER_SEARCH_SKIP_DIRS = new Set([
   "node_modules", ".git", "target", "dist", "build", "vendor",
@@ -270,6 +300,7 @@ async function searchFolders(query: string, extraRoots: readonly string[], signa
   const scanned = new Set<string>();
   const seenCandidates = new Set<string>();
   const matches: Array<{ entry: FolderEntry; score: number; depth: number }> = [];
+  let inspectedCount = 0;
   let truncated = false;
 
   const scanDirectory = async (task: Task) => {
@@ -280,7 +311,13 @@ async function searchFolders(query: string, extraRoots: readonly string[], signa
     const entries = await readdir(realDir, { withFileTypes: true }).catch(() => undefined);
     if (!entries) return [];
     const filtered = entries.filter((e) => (includeHidden || !e.name.startsWith(".")) && !FOLDER_SEARCH_SKIP_DIRS.has(e.name));
-    const inspected = await mapWithConcurrency(filtered, FOLDER_IO_CONCURRENCY, async (entry) => {
+    const remainingBudget = FOLDER_SEARCH_MAX_INSPECTED - inspectedCount;
+    if (remainingBudget <= 0) { truncated = true; return []; }
+    const childLimit = Math.min(FOLDER_SEARCH_MAX_CHILDREN_PER_DIR, remainingBudget);
+    const batch = filtered.length > childLimit ? filtered.slice(0, childLimit) : filtered;
+    if (filtered.length > childLimit) truncated = true;
+    inspectedCount += batch.length;
+    const inspected = await mapWithConcurrency(batch, FOLDER_IO_CONCURRENCY, async (entry) => {
       const isSymlink = entry.isSymbolicLink();
       if (!entry.isDirectory() && !(isSymlink && await isDirPath(join(realDir, entry.name)))) return undefined;
       const { realChild, entry: dirEntry } = await inspectDirChild(realDir, entry.name, isSymlink, scopesByPath);
@@ -293,7 +330,7 @@ async function searchFolders(query: string, extraRoots: readonly string[], signa
     for (let head = 0; head < queue.length;) {
       if (signal?.aborted) return false;
       const remaining = FOLDER_SEARCH_MAX_VISITED - scanned.size;
-      if (remaining <= 0) { truncated = true; return true; }
+      if (remaining <= 0 || inspectedCount >= FOLDER_SEARCH_MAX_INSPECTED) { truncated = true; return true; }
       const wave = queue.slice(head, head + Math.min(FOLDER_IO_CONCURRENCY, remaining));
       head += wave.length;
       for (const inspected of await mapWithConcurrency(wave, FOLDER_IO_CONCURRENCY, scanDirectory)) {
@@ -328,7 +365,7 @@ async function searchFolders(query: string, extraRoots: readonly string[], signa
 }
 
 async function readBody(request: Request): Promise<Record<string, unknown>> {
-  if (request.headers.get("content-type")?.split(";", 1)[0] !== "application/json") {
+  if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
     throw new RequestError("Expected a JSON request.", 415);
   }
   let body: unknown;
@@ -433,9 +470,6 @@ export async function startWeb(options: Options) {
   const isRegularFile = async (filePath?: string) => Boolean(filePath && (await stat(filePath).catch(() => undefined))?.isFile());
 
   const notifySession = (event: SessionNotification) => {
-    if ((event.kind === "done" || event.kind === "error") && sessions.get(event.sessionId)?.currentLifecycle !== "archived" && sessions.has(event.sessionId)) {
-      setRememberedAttention(event.sessionId, event.kind);
-    }
     void pushService.notify({
       title: event.title, body: event.body, url: `/sessions/${event.sessionId}`,
       tag: `pi-door:${event.sessionId}`, sessionId: event.sessionId, kind: event.kind,
@@ -726,6 +760,7 @@ export async function startWeb(options: Options) {
       start(controller) {
         let closed = false;
         let controllerClosed = false;
+        let initializing = true;
         let unsubscribe: (() => void) | undefined;
         const gzip = useGzip ? createGzip({ flush: zlibConstants.Z_SYNC_FLUSH, memLevel: 4, windowBits: 13 }) : undefined;
         const closeController = () => {
@@ -749,10 +784,24 @@ export async function startWeb(options: Options) {
         const finish = () => disconnect(true, false);
         const abortDisconnect = () => disconnect(true, true);
         cleanup = () => disconnect(false, true);
+        const hasCapacity = (byteLength = 0): boolean => {
+          const desired = controller.desiredSize;
+          if (desired === null) return false;
+          return initializing ? desired - byteLength >= SSE_INIT_MIN_DESIRED_SIZE : desired > 0;
+        };
         const enqueueChunk = (chunk: Uint8Array) => {
           if (controllerClosed) return;
-          if ((controller.desiredSize ?? 0) <= 0) { disconnect(true, true); return; }
-          controller.enqueue(chunk);
+          if (!hasCapacity(chunk.byteLength)) {
+            if (closed) closeController();
+            else disconnect(true, true);
+            return;
+          }
+          try {
+            controller.enqueue(chunk);
+          } catch {
+            if (closed) closeController();
+            else disconnect(true, true);
+          }
         };
         if (gzip) {
           gzip.on("data", (chunk: Buffer) => enqueueChunk(chunk));
@@ -761,9 +810,12 @@ export async function startWeb(options: Options) {
         }
         const push = (data: string) => {
           if (closed) return;
-          if ((controller.desiredSize ?? 0) <= 0) { disconnect(true, true); return; }
-          if (gzip) gzip.write(data);
-          else enqueueChunk(encoder.encode(data));
+          if (gzip) {
+            if (!hasCapacity(0)) { disconnect(true, true); return; }
+            gzip.write(data);
+          } else {
+            enqueueChunk(encoder.encode(data));
+          }
         };
         const heartbeat = setInterval(() => push("event: ping\ndata: \n\n"), heartbeatIntervalMs);
         request.signal.addEventListener("abort", abortDisconnect, { once: true });
@@ -772,9 +824,11 @@ export async function startWeb(options: Options) {
         push(": connected\n\n");
         unsubscribe = subscribe((message) => push(`data: ${JSON.stringify(message)}\n\n`));
         if (closed) unsubscribe();
+        else if (gzip) gzip.flush(zlibConstants.Z_SYNC_FLUSH, () => { initializing = false; });
+        else initializing = false;
       },
       cancel() { cleanup(); },
-    }, { highWaterMark: 4 * 1024 * 1024, size: (chunk) => chunk?.byteLength ?? 0 });
+    }, { highWaterMark: SSE_HIGH_WATER_MARK_BYTES, size: (chunk) => chunk?.byteLength ?? 0 });
     return new Response(stream, {
       headers: {
         ...HEADERS, "Content-Type": "text/event-stream", "X-Accel-Buffering": "no", "Vary": "Accept-Encoding",
@@ -830,12 +884,38 @@ export async function startWeb(options: Options) {
   const archivedEnvelope = (record: Pick<SessionSummary, "id" | "cwd" | "sessionFile">, snapshot: ArchivedSessionSnapshot, scopes: ScopesResponse) =>
     buildSessionEnvelope(record, snapshot, scopes, { lifecycle: "archived", state: snapshot.state, models: [], thinkingLevels: [] });
 
-  const buildArchivedSessionEvents = async (record: Pick<SessionSummary, "id" | "cwd" | "title" | "sessionFile" | "archiveReason">, scopes: ScopesResponse) =>
-    archivedEnvelope(record, await readArchivedSessionSnapshot(record.sessionFile, { id: record.id, title: record.title, archiveReason: record.archiveReason, lifecycle: "archived" }), scopes);
+  const buildArchivedSessionEvents = async (record: Pick<SessionSummary, "id" | "cwd" | "title" | "sessionFile" | "archiveReason">, scopes: ScopesResponse): Promise<ServerEvent[]> => {
+    const info = record.sessionFile ? await stat(record.sessionFile).catch(() => undefined) : undefined;
+    if (info && info.size > MAX_ARCHIVED_SNAPSHOT_FILE_BYTES) {
+      const title = record.title || "Untitled session";
+      const notice = `Archived session file is too large to load (${Math.ceil(info.size / (1024 * 1024))} MiB, limit ${MAX_ARCHIVED_SNAPSHOT_FILE_BYTES / (1024 * 1024)} MiB).`;
+      const fallback: ArchivedSessionSnapshot = {
+        state: {
+          thinkingLevel: "", isStreaming: false, isCompacting: false,
+          sessionFile: record.sessionFile, sessionId: record.id, sessionName: title, messageCount: 0, pendingMessageCount: 0,
+        },
+        messages: [],
+        title,
+        lifecycle: "archived",
+        ...(record.archiveReason ? { archiveReason: record.archiveReason } : {}),
+      };
+      return [...archivedEnvelope(record, fallback, scopes), { type: "error", message: notice }];
+    }
+    return archivedEnvelope(record, await readArchivedSessionSnapshot(record.sessionFile, { id: record.id, title: record.title, archiveReason: record.archiveReason, lifecycle: "archived" }), scopes);
+  };
 
-  const buildBootstrapSessionEvents = async (sessionId: string, record: SessionSummary | undefined, scopes: ScopesResponse): Promise<ServerEvent[] | undefined> => {
+  const buildBootstrapSessionEvents = async (
+    sessionId: string,
+    record: SessionSummary | undefined,
+    scopes: ScopesResponse,
+    forBootstrap = false,
+  ): Promise<ServerEvent[] | undefined> => {
     const live = sessions.get(sessionId);
-    if (live && !live.stopped) return live.initialEvents().filter((e) => e.type !== "ui_dialog");
+    if (live && !live.stopped) {
+      const liveEvents = live.initialEvents().filter((e) => e.type !== "ui_dialog");
+      if (forBootstrap && exceedsJsonSizeEstimate(liveEvents, MAX_BOOTSTRAP_JSON_BYTES)) return undefined;
+      return liveEvents;
+    }
     if (!record) return undefined;
     if (!record.sessionFile) return record.lifecycle === "archived" ? buildArchivedSessionEvents(record, scopes) : undefined;
     const info = await stat(record.sessionFile).catch(() => undefined);
@@ -873,7 +953,7 @@ export async function startWeb(options: Options) {
       const record = sessions.get(pageSessionId)?.summary() ?? allSessions.find((item) => item.id === pageSessionId);
       if (record) {
         pageTitle = `${record.title} - Pi Door`;
-        const sessionEvents = await buildBootstrapSessionEvents(pageSessionId, record, scopes);
+        const sessionEvents = await buildBootstrapSessionEvents(pageSessionId, record, scopes, true);
         if (sessionEvents?.length) bootstrap.sessionEvents = sessionEvents;
       } else status = 404;
     } else {

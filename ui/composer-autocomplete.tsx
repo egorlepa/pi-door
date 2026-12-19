@@ -82,8 +82,8 @@ export function AutocompletePopup({ listId, options, activeIndex, onActivate, on
             aria-selected={index === activeIndex}
             class={`popover-item ${index === activeIndex ? "autocomplete-active" : ""}`}
             onMouseEnter={() => onActivate(index)}
-            onMouseDown={(ev) => {
-              if (ev.button !== 0) return;
+            onPointerDown={(ev) => {
+              if (ev.pointerType === "mouse" && ev.button !== 0) return;
               ev.preventDefault();
               onSelect(index);
             }}

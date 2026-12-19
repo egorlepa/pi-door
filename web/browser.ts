@@ -54,7 +54,9 @@ function safeSameOriginPath(raw: string): string | undefined {
 function parseRoute(input: string | URL | Location): AppRoute {
   const url = input instanceof URL ? input : new URL(typeof input === "string" ? input : input.href, location.origin);
   const parts = url.pathname.split("/");
-  const routeId = parts.length === 3 && parts[1] === "sessions" ? parts[2] : undefined;
+  const routeId = parts[1] === "sessions" && (parts.length === 3 || (parts.length === 4 && parts[3] === ""))
+    ? parts[2]
+    : undefined;
   if (isSessionId(routeId)) return { sessionId: routeId, newDraft: false };
   const folder = url.searchParams.get("folder")?.trim() || undefined;
   return { sessionId: undefined, newDraft: url.searchParams.get("new") === "1" || Boolean(folder), folder };
@@ -70,7 +72,6 @@ interface OpenChatOptions {
   onClosed: (view: SessionView) => void;
   onOpenFile: (href: string, cwd?: string) => void;
   onCwdChange: (id: string, cwd?: string) => void;
-  onDisposed: (id: string) => void;
   onAgentActivity?: () => void;
 }
 
@@ -80,6 +81,7 @@ interface SessionView {
   readonly container: HTMLDivElement;
   readonly disposed: boolean;
   canKeepWarm(summary: SessionSummary | undefined): boolean;
+  canPreserveDraft(): boolean;
   activate(summary?: SessionSummary): void;
   deactivate(): void;
   reconnect(): void;
@@ -195,10 +197,12 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   });
 
   const markNotFound = () => {
+    if (notFound) return;
     notFound = true;
     events?.pause();
     dialogs.reset();
     connection.textContent = "Session not found";
+    respond({ type: "error", message: "Session not found." });
   };
 
   const requestSnapshot = (onOk?: (res: Response) => void | Promise<void>) => {
@@ -225,7 +229,6 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     listeners.clear();
     mountedApp.unmount();
     container.remove();
-    options.onDisposed(id);
   };
 
   const closeSession = () => {
@@ -237,26 +240,28 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     if (wasActive) options.onNavigate("/", { replace: true });
   };
 
+  const applySnapshotResponse = async (res: Response) => {
+    const body = await res.json() as { events?: ServerEvent[] };
+    if (disposed || !active || receivedLiveEvent || !body.events?.length) return;
+    for (const ev of body.events) {
+      if (ev.type === "session_meta") applySessionMeta(ev.session);
+      else if (isSessionUiMessage(ev)) {
+        if (ev.type === "init") {
+          hasLoadedData = true;
+          lastLifecycle = ev.lifecycle ?? "active";
+          connection.textContent = connectionStatus();
+          if (lastLifecycle !== "archived") markSeen();
+        }
+        respond(ev);
+      }
+    }
+  };
+
   const fetchSnapshot = (summary?: SessionSummary) => {
     if (hasLoadedData || disposed || !active || receivedLiveEvent) return;
     const isCold = !summary || (summary.lifecycle !== "archived" && (summary.status === "saved" || summary.status === "stopped"));
     if (!isCold) return;
-    requestSnapshot(async (res) => {
-      const body = await res.json() as { events?: ServerEvent[] };
-      if (disposed || !active || receivedLiveEvent || !body.events?.length) return;
-      for (const ev of body.events) {
-        if (ev.type === "session_meta") applySessionMeta(ev.session);
-        else if (isSessionUiMessage(ev)) {
-          if (ev.type === "init") {
-            hasLoadedData = true;
-            lastLifecycle = ev.lifecycle ?? "active";
-            connection.textContent = connectionStatus();
-            if (lastLifecycle !== "archived") markSeen();
-          }
-          respond(ev);
-        }
-      }
-    });
+    requestSnapshot(applySnapshotResponse);
   };
 
   const connect = (summary?: SessionSummary) => {
@@ -272,15 +277,21 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
         if (notFound) { connection.textContent = "Session not found"; return; }
         if (source.readyState === EventSource.CLOSED) {
           connection.textContent = "Session unavailable";
-          if (!hasLoadedData) requestSnapshot();
+          if (!hasLoadedData) requestSnapshot(applySnapshotResponse);
         } else {
           connection.textContent = "Reconnecting…";
         }
       },
       onMessage(event) {
         if (disposed || !active) return;
+        let message: ServerEvent;
+        try {
+          message = JSON.parse(event.data) as ServerEvent;
+        } catch {
+          return;
+        }
+        if (!message || typeof message !== "object" || typeof message.type !== "string") return;
         if (!receivedLiveEvent) { receivedLiveEvent = true; abortSnapshot(); }
-        const message = JSON.parse(event.data) as ServerEvent;
         if (message.type === "session_meta") { applySessionMeta(message.session); return; }
         if (message.type === "ui_dialog") { dialogs.open(message.dialog); return; }
         if (message.type === "ui_dialog_closed") { dialogs.close(message.id); return; }
@@ -370,6 +381,12 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     get cwd() { return cachedMeta?.cwd; },
     get disposed() { return disposed; },
     canKeepWarm: (summary) => !disposed && !stopped && lastLifecycle !== "archived" && isWarmableSession(summary),
+    canPreserveDraft() {
+      if (disposed || stopped || lastLifecycle === "archived") return false;
+      const textarea = container.querySelector<HTMLTextAreaElement>("textarea.prompt-input");
+      if (textarea && textarea.value.trim().length > 0) return true;
+      return container.querySelector(".attachments-strip") !== null;
+    },
     activate(summary) {
       if (disposed) return;
       active = true;
@@ -465,8 +482,19 @@ function touchChatCache(id: string, view: SessionView): void {
 }
 
 function evictCachedChat(id: string): void {
-  dropCached(id);
-  if (activeChat?.id === id) { activeChat.dispose(); activeChat = undefined; }
+  const wasActive = activeChat?.id === id;
+  const activeRef = wasActive ? activeChat : undefined;
+  if (wasActive) {
+    activeChat = undefined;
+    fileWorkspace.setSession(undefined, undefined);
+  }
+  const cached = chatCache.get(id);
+  if (cached) {
+    chatCache.delete(id);
+    cached.dispose();
+  }
+  if (activeRef && activeRef !== cached) activeRef.dispose();
+  fileWorkspace.dropSession(id);
 }
 
 element<HTMLButtonElement>("reconnect-session").addEventListener("click", () => activeChat?.reconnect());
@@ -475,7 +503,8 @@ function releaseActiveChat(): void {
   const current = activeChat;
   if (!current) return;
   activeChat = undefined;
-  if (current.canKeepWarm(projects?.getSession(current.id))) current.deactivate();
+  const summary = projects?.getSession(current.id);
+  if (current.canKeepWarm(summary) || (!summary && current.canPreserveDraft())) current.deactivate();
   else { current.dispose(); chatCache.delete(current.id); }
 }
 
@@ -484,7 +513,12 @@ function syncChatCache(sessions: readonly SessionSummary[]): void {
   const liveIds = new Set<string>();
   for (const item of sessions) if (isWarmableSession(item)) liveIds.add(item.id);
   for (const [id, chat] of chatCache) {
-    if (chat !== activeChat && !chat.canKeepWarm(byId.get(id))) dropCached(id);
+    const summary = byId.get(id);
+    if (!summary && !chat.disposed && (chat === activeChat || chat.canPreserveDraft())) {
+      liveIds.add(id);
+      continue;
+    }
+    if (chat !== activeChat && !chat.canKeepWarm(summary)) dropCached(id);
   }
   fileWorkspace.pruneSessions(liveIds);
 }
@@ -515,10 +549,10 @@ function applyRoute(route: AppRoute, options?: { initialBootstrap?: WebBootstrap
               activeChat = undefined;
               fileWorkspace.setSession(undefined, undefined);
             }
+            fileWorkspace.dropSession(closed.id);
           },
           onOpenFile: (href, cwd) => fileWorkspace.openReference(href, cwd),
           onCwdChange: (sid, cwd) => fileWorkspace.updateCwd(sid, cwd),
-          onDisposed: (sid) => fileWorkspace.dropSession(sid),
           onAgentActivity: () => fileWorkspace.scheduleGitRefresh(),
         });
         activeChat = next;

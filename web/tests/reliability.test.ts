@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerEvent } from "../../shared/protocol";
 import { startWeb } from "../server";
+import { WebSession } from "../session";
 
 function mockModelServer() {
   let requests = 0;
@@ -982,3 +983,52 @@ test("SSE gzip, image externalization, thinkingSignature stripping, and live com
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
+
+test("WebSession.images enforces LRU count and byte caps while keeping the newest image", () => {
+  const session = Object.create(WebSession.prototype) as {
+    images: Map<string, { mimeType: string; bytes: Buffer }>;
+    storedImageBytes: number;
+    imageUrlPrefix: string;
+    storeImage: (image: { type: "image"; mimeType: string; data: string }) => { type: "image"; mimeType: string; data: string; url?: string };
+    getImage: (hash: string) => { mimeType: string; bytes: Buffer } | undefined;
+  };
+  session.images = new Map();
+  session.storedImageBytes = 0;
+  session.imageUrlPrefix = "/api/sessions/test/images/";
+
+  const hashOf = (url?: string) => url!.slice(session.imageUrlPrefix.length);
+  const hashes: string[] = [];
+  for (let i = 0; i < 130; i++) {
+    const res = session.storeImage({ type: "image", mimeType: "image/png", data: Buffer.from(`img-${i}`).toString("base64") });
+    hashes.push(hashOf(res.url));
+  }
+  expect(session.images.size).toBe(128);
+  expect(session.getImage(hashes[0]!)).toBeUndefined();
+  expect(session.getImage(hashes[1]!)).toBeUndefined();
+  // Touch oldest remaining entry (hashes[2]) so hashes[3] is evicted next.
+  expect(session.getImage(hashes[2]!)).toBeDefined();
+  const next = hashOf(session.storeImage({ type: "image", mimeType: "image/png", data: Buffer.from("img-130").toString("base64") }).url);
+  expect(session.images.size).toBe(128);
+  expect(session.getImage(hashes[2]!)).toBeDefined();
+  expect(session.getImage(hashes[3]!)).toBeUndefined();
+  expect(session.getImage(next)).toBeDefined();
+
+  // Byte cap (64 MiB): 3 x 25 MiB evicts the oldest so only 2 remain.
+  const byteSession = Object.create(WebSession.prototype) as typeof session;
+  byteSession.images = new Map();
+  byteSession.storedImageBytes = 0;
+  byteSession.imageUrlPrefix = "/api/sessions/test/images/";
+  const makeBig = (fill: number, size: number) => Buffer.alloc(size, fill).toString("base64");
+  const big1 = hashOf(byteSession.storeImage({ type: "image", mimeType: "image/png", data: makeBig(1, 25 * 1024 * 1024) }).url);
+  const big2 = hashOf(byteSession.storeImage({ type: "image", mimeType: "image/png", data: makeBig(2, 25 * 1024 * 1024) }).url);
+  const big3 = hashOf(byteSession.storeImage({ type: "image", mimeType: "image/png", data: makeBig(3, 25 * 1024 * 1024) }).url);
+  expect(byteSession.images.size).toBe(2);
+  expect(byteSession.getImage(big1)).toBeUndefined();
+  expect(byteSession.getImage(big2)).toBeDefined();
+  expect(byteSession.getImage(big3)).toBeDefined();
+
+  // A single image larger than the cap is still kept.
+  const huge = hashOf(byteSession.storeImage({ type: "image", mimeType: "image/png", data: makeBig(4, 70 * 1024 * 1024) }).url);
+  expect(byteSession.images.size).toBe(1);
+  expect(byteSession.getImage(huge)).toBeDefined();
+});
