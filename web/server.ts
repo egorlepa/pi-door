@@ -25,14 +25,15 @@ interface Options {
   stateDir?: string; port?: number; piPath?: string; lanHost?: string; allowedHosts?: string[];
   idleTimeoutMs?: number; emptyIdleTimeoutMs?: number; scavengeIntervalMs?: number; heartbeatIntervalMs?: number;
   tlsCert?: string; tlsKey?: string; pushFile?: string; pushSender?: PushSender;
+  buildAssets?: () => Promise<SharedWebAssets>;
 }
 interface StartingWorker { ready: Promise<WebSession>; stop?: () => Promise<void>; }
 type ByteBody = Uint8Array<ArrayBuffer>;
-interface PreparedAsset { body: ByteBody; gzip?: ByteBody; hash?: string; immutable?: boolean; headers: Record<string, string>; }
-interface SharedWebAssets { javascriptAsset: PreparedAsset; staticAssets: Map<string, PreparedAsset>; templateParts: string[]; }
+export interface PreparedAsset { body: ByteBody; gzip?: ByteBody; hash?: string; immutable?: boolean; headers: Record<string, string>; }
+export interface SharedWebAssets { javascriptAsset: PreparedAsset; staticAssets: Map<string, PreparedAsset>; templateParts: string[]; }
 class RequestError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 
-const HTML = Bun.file(new URL("./workspace.html", import.meta.url));
+const MAX_RETAINED_CHUNKS = 64;
 const STATIC_ASSET_SPECS: ReadonlyArray<[string, string, Record<string, string>?]> = [
   ["/manifest.json", "application/manifest+json; charset=utf-8"],
   ["/sw.js", "text/javascript; charset=utf-8", { "Cache-Control": "no-cache", "Service-Worker-Allowed": "/" }],
@@ -114,44 +115,57 @@ function splitTemplate(source: string): string[] {
   return [...parts, rest];
 }
 
+async function buildWebAssets(): Promise<SharedWebAssets> {
+  const [jsBundle, cssBundle, rawHtml, staticEntries] = await Promise.all([
+    Bun.build({
+      entrypoints: [fileURLToPath(new URL("./browser.ts", import.meta.url))],
+      target: "browser", minify: true, splitting: true, publicPath: "/assets/",
+      naming: { entry: "browser.[ext]", chunk: "chunk-[hash].[ext]" },
+    }),
+    Bun.build({ entrypoints: [fileURLToPath(new URL("./app.css", import.meta.url))], minify: true }),
+    Bun.file(new URL("./workspace.html", import.meta.url)).text(),
+    Promise.all(STATIC_ASSET_SPECS.map(async ([assetPath, contentType, extra]) => {
+      const file = Bun.file(new URL(`.${assetPath}`, import.meta.url));
+      const body = new Uint8Array(await file.arrayBuffer());
+      return [assetPath, {
+        body,
+        ...(COMPRESSIBLE_ASSET_PATHS.has(assetPath) ? { gzip: gzipBytes(body) } : {}),
+        hash: contentHash(body),
+        headers: { ...HEADERS, "Content-Type": contentType, ...extra },
+      }] as const;
+    })),
+  ]);
+  if (!jsBundle.success || jsBundle.outputs.length === 0) throw new Error(jsBundle.logs.map(String).join("\n") || "Browser build failed.");
+  if (!cssBundle.success || !cssBundle.outputs[0]) throw new Error(cssBundle.logs.map(String).join("\n") || "CSS build failed.");
+  const staticAssets = new Map<string, PreparedAsset>(staticEntries);
+  const cssAsset = makeAsset(new Uint8Array(await cssBundle.outputs[0].arrayBuffer()), "text/css; charset=utf-8");
+  staticAssets.set("/app.css", cssAsset);
+  let javascriptAsset: PreparedAsset | undefined;
+  for (const output of jsBundle.outputs) {
+    const name = basename(output.path);
+    const bytes = new Uint8Array(await output.arrayBuffer());
+    if (output.kind === "entry-point" || name === "browser.js") javascriptAsset = makeAsset(bytes, "text/javascript; charset=utf-8");
+    else staticAssets.set(`/assets/${name}`, makeAsset(bytes, name.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8", true));
+  }
+  if (!javascriptAsset) throw new Error("Browser build did not emit an entry point.");
+  const versionedHtml = rawHtml.replace(`href="/app.css"`, `href="/app.css?v=${cssAsset.hash}"`).replace(`src="/browser.js"`, `src="/browser.js?v=${javascriptAsset.hash}"`);
+  return { javascriptAsset, staticAssets, templateParts: splitTemplate(versionedHtml) };
+}
+
+function mergeRetainedChunks(previous: SharedWebAssets, next: SharedWebAssets): SharedWebAssets {
+  const staticAssets = new Map<string, PreparedAsset>();
+  const retained: Array<[string, PreparedAsset]> = [];
+  for (const [assetPath, asset] of previous.staticAssets) {
+    if (asset.immutable && !next.staticAssets.has(assetPath)) retained.push([assetPath, asset]);
+  }
+  for (const [assetPath, asset] of retained.slice(-MAX_RETAINED_CHUNKS)) staticAssets.set(assetPath, asset);
+  for (const [assetPath, asset] of next.staticAssets) staticAssets.set(assetPath, asset);
+  return { javascriptAsset: next.javascriptAsset, staticAssets, templateParts: next.templateParts };
+}
+
 let sharedAssetsPromise: Promise<SharedWebAssets> | undefined;
 function getSharedWebAssets(): Promise<SharedWebAssets> {
-  return sharedAssetsPromise ??= (async () => {
-    const [jsBundle, cssBundle, rawHtml, staticEntries] = await Promise.all([
-      Bun.build({
-        entrypoints: [fileURLToPath(new URL("./browser.ts", import.meta.url))],
-        target: "browser", minify: true, splitting: true, publicPath: "/assets/",
-        naming: { entry: "browser.[ext]", chunk: "chunk-[hash].[ext]" },
-      }),
-      Bun.build({ entrypoints: [fileURLToPath(new URL("./app.css", import.meta.url))], minify: true }),
-      HTML.text(),
-      Promise.all(STATIC_ASSET_SPECS.map(async ([assetPath, contentType, extra]) => {
-        const file = Bun.file(new URL(`.${assetPath}`, import.meta.url));
-        const body = new Uint8Array(await file.arrayBuffer());
-        return [assetPath, {
-          body,
-          ...(COMPRESSIBLE_ASSET_PATHS.has(assetPath) ? { gzip: gzipBytes(body) } : {}),
-          hash: contentHash(body),
-          headers: { ...HEADERS, "Content-Type": contentType, ...extra },
-        }] as const;
-      })),
-    ]);
-    if (!jsBundle.success || jsBundle.outputs.length === 0) throw new Error(jsBundle.logs.map(String).join("\n") || "Browser build failed.");
-    if (!cssBundle.success || !cssBundle.outputs[0]) throw new Error(cssBundle.logs.map(String).join("\n") || "CSS build failed.");
-    const staticAssets = new Map<string, PreparedAsset>(staticEntries);
-    const cssAsset = makeAsset(new Uint8Array(await cssBundle.outputs[0].arrayBuffer()), "text/css; charset=utf-8");
-    staticAssets.set("/app.css", cssAsset);
-    let javascriptAsset: PreparedAsset | undefined;
-    for (const output of jsBundle.outputs) {
-      const name = basename(output.path);
-      const bytes = new Uint8Array(await output.arrayBuffer());
-      if (output.kind === "entry-point" || name === "browser.js") javascriptAsset = makeAsset(bytes, "text/javascript; charset=utf-8");
-      else staticAssets.set(`/assets/${name}`, makeAsset(bytes, name.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8", true));
-    }
-    if (!javascriptAsset) throw new Error("Browser build did not emit an entry point.");
-    const versionedHtml = rawHtml.replace(`href="/app.css"`, `href="/app.css?v=${cssAsset.hash}"`).replace(`src="/browser.js"`, `src="/browser.js?v=${javascriptAsset.hash}"`);
-    return { javascriptAsset, staticAssets, templateParts: splitTemplate(versionedHtml) };
-  })().catch((err) => { sharedAssetsPromise = undefined; throw err; });
+  return sharedAssetsPromise ??= buildWebAssets().catch((err) => { sharedAssetsPromise = undefined; throw err; });
 }
 
 function acceptsGzip(request: Request): boolean {
@@ -459,7 +473,38 @@ export async function startWeb(options: Options) {
     });
   };
 
-  const { javascriptAsset, staticAssets, templateParts } = await getSharedWebAssets();
+  let assets = await (options.buildAssets ? options.buildAssets() : getSharedWebAssets());
+  let assetReload: Promise<void> | undefined;
+  let assetReloadQueued = false;
+
+  const reloadAssets = (): Promise<void> => {
+    if (closing) return Promise.resolve();
+    if (assetReload) {
+      assetReloadQueued = true;
+      return assetReload;
+    }
+    const build = options.buildAssets ?? buildWebAssets;
+    assetReload = (async () => {
+      let lastError: unknown;
+      let hadError = false;
+      do {
+        assetReloadQueued = false;
+        if (closing) return;
+        try {
+          const rebuilt = await build();
+          if (closing) return;
+          assets = mergeRetainedChunks(assets, rebuilt);
+          if (!options.buildAssets) sharedAssetsPromise = Promise.resolve(assets);
+          hadError = false;
+        } catch (error) {
+          lastError = error;
+          hadError = true;
+        }
+      } while (assetReloadQueued && !closing);
+      if (hadError) throw lastError;
+    })().finally(() => { assetReload = undefined; });
+    return assetReload;
+  };
 
   const servePreparedAsset = (request: Request, url: URL, asset: PreparedAsset): Response => {
     const immutable = asset.immutable || Boolean(asset.hash && url.searchParams.get("v") === asset.hash);
@@ -951,6 +996,7 @@ export async function startWeb(options: Options) {
       delete bootstrap.sessionEvents;
       serialized = serializeBootstrapJson(bootstrap);
     }
+    const { templateParts } = assets;
     const pageHtml = templateParts[0]! + `<title>${escapeHtml(pageTitle)}</title>` + templateParts[1]!
       + `<script id="pi-bootstrap" type="application/json">${serialized}</script>\n  <script type="module" blocking="render"`
       + templateParts[2]! + (workspaceClass ? `<div id="workspace" class="${workspaceClass}">` : `<div id="workspace">`)
@@ -993,8 +1039,8 @@ export async function startWeb(options: Options) {
       const { method } = request;
       if (method === "GET") {
         if (isPageRoute) return await renderPage(request, url, pageMatch?.[1]);
-        if (path === "/browser.js") return servePreparedAsset(request, url, javascriptAsset);
-        const asset = staticAssets.get(path);
+        if (path === "/browser.js") return servePreparedAsset(request, url, assets.javascriptAsset);
+        const asset = assets.staticAssets.get(path);
         if (asset) return servePreparedAsset(request, url, asset);
         if (path === "/api/push/vapid-key") return json({ publicKey: await runPush(() => pushService.publicKey, 500) });
         if (path === "/api/sessions") return json({ sessions: await listSessions() });
@@ -1183,6 +1229,7 @@ export async function startWeb(options: Options) {
   return {
     url: server.url,
     get lanUrl() { return lan?.url; },
+    reloadAssets,
     close() {
       return closing ??= Promise.resolve().then(async () => {
         clearTimeout(lanRetry);
@@ -1225,7 +1272,17 @@ if (import.meta.main) {
   });
   console.log(`Pi Door Web is listening at ${service.url}`);
   if (service.lanUrl) console.log(`Pi Door Web is also listening at ${service.lanUrl}`);
-  const stop = async () => { await service.close(); };
+  const reload = () => {
+    void service.reloadAssets().then(
+      () => console.log("Pi Door Web reloaded static assets."),
+      (error) => console.error(`Pi Door Web asset reload failed; keeping previous assets: ${errMessage(error)}`),
+    );
+  };
+  const stop = async () => {
+    process.off("SIGHUP", reload);
+    await service.close();
+  };
+  process.on("SIGHUP", reload);
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
 }
