@@ -593,7 +593,7 @@ const bootstrap = readBootstrap();
 const initialRoute = parseRoute(location);
 try {
   projects = mountProjects(initialRoute, bootstrap, navigate, syncChatCache, evictCachedChat);
-  initPushNotifications(bootstrap?.hasNotificationSound);
+  initPushNotifications();
   if (initialRoute.sessionId) applyRoute(initialRoute, { initialBootstrap: bootstrap, isInitial: true });
 } finally {
   delete document.documentElement.dataset.booting;

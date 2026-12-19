@@ -60,7 +60,6 @@ Pi writes new histories in its native session directory. The catalogue also open
 | `PI_DOOR_WEB_ALLOWED_HOSTS` | Optional comma-separated Host/Origin aliases accepted on the LAN listener (for example, a VPN NAT alias). |
 | `PI_DOOR_WEB_TLS_CERT` | Optional PEM certificate file enabling HTTPS on the LAN listener (requires `PI_DOOR_WEB_LAN_HOST` and `PI_DOOR_WEB_TLS_KEY`). |
 | `PI_DOOR_WEB_TLS_KEY` | Optional PEM private key file for the LAN HTTPS listener. |
-| `PI_DOOR_WEB_NOTIFICATION_SOUND` | Optional audio file served at `/notification-sound` for browser push notifications (disabled when unset, or set `off`/`none`). |
 | `PI_DOOR_WEB_PI` | Optional explicit path to the Pi executable. |
 | `PI_DOOR_WEB_STATE_DIR` | Previous web prototype directory for reading existing histories and storing `push.json`. Defaults to `$XDG_STATE_HOME/pi-door-web` or `~/.local/state/pi-door-web`. |
 | `PI_DOOR_WEB_IDLE_MINUTES` | Minutes before the scavenger unloads a detached idle session process. Defaults to `10`; set `0` to disable. |

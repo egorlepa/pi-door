@@ -1,16 +1,8 @@
 import { webApi } from "../shared/client";
 
-const SOUND_RETRY_COOLDOWN_MS = 60_000;
-const SOUND_LOAD_WAIT_MS = 150;
 const PUSH_STATE_KEY = "pi-door.push-subscribed";
 const PUSH_FINGERPRINT_KEY = "pi-door.push-fingerprint";
 const errMsg = (error: unknown): string => error instanceof Error ? error.message : String(error);
-
-let notificationSoundUrl: string | null | undefined;
-let notificationSoundLoad: Promise<string | null> | undefined;
-let notificationSoundRetryAfter = 0;
-let notificationAudio: HTMLAudioElement | undefined;
-let playAttempt = 0;
 
 function readStorage(key: string): string | undefined {
   try { return localStorage.getItem(key) || undefined; }
@@ -22,71 +14,6 @@ function writeStorage(key: string, value: string | undefined): void {
     if (value !== undefined) localStorage.setItem(key, value);
     else localStorage.removeItem(key);
   } catch { /* ignore storage errors */ }
-}
-
-function stopAudio(audio: HTMLAudioElement): void {
-  try {
-    audio.pause();
-    audio.currentTime = 0;
-  } catch { /* ignore audio state errors */ }
-}
-
-function loadNotificationSound(): Promise<string | null> {
-  if (notificationSoundUrl !== undefined) return Promise.resolve(notificationSoundUrl);
-  if (Date.now() < notificationSoundRetryAfter) return Promise.resolve(null);
-  notificationSoundLoad ??= fetch("/notification-sound", { cache: "no-store" })
-    .then(async (response) => {
-      if (response.status === 404) return (notificationSoundUrl = null);
-      if (!response.ok) { notificationSoundRetryAfter = Date.now() + SOUND_RETRY_COOLDOWN_MS; return null; }
-      const blob = await response.blob();
-      if (!blob.size) return (notificationSoundUrl = null);
-      return (notificationSoundUrl = URL.createObjectURL(blob));
-    })
-    .catch(() => { notificationSoundRetryAfter = Date.now() + SOUND_RETRY_COOLDOWN_MS; return null; })
-    .finally(() => { if (notificationSoundUrl === undefined) notificationSoundLoad = undefined; });
-  return notificationSoundLoad;
-}
-
-async function playNotificationSound(deadline?: number): Promise<boolean> {
-  if (deadline !== undefined && Date.now() > deadline) return false;
-  if (notificationSoundUrl === undefined) {
-    const load = loadNotificationSound();
-    const waitMs = deadline !== undefined ? Math.max(0, Math.min(SOUND_LOAD_WAIT_MS, deadline - Date.now())) : SOUND_LOAD_WAIT_MS;
-    if (waitMs <= 0) return false;
-    let loadTimer: ReturnType<typeof setTimeout> | undefined;
-    const loaded = await Promise.race([
-      load,
-      new Promise<undefined>((resolve) => { loadTimer = setTimeout(() => resolve(undefined), waitMs); }),
-    ]).finally(() => clearTimeout(loadTimer));
-    if (loaded === undefined) return false;
-  }
-  if (deadline !== undefined && Date.now() > deadline) return false;
-  const url = notificationSoundUrl;
-  if (!url || typeof Audio === "undefined") return false;
-  const audio = notificationAudio ??= new Audio(url);
-  const attempt = ++playAttempt;
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let playPromise: Promise<void> | undefined;
-  try {
-    stopAudio(audio);
-    playPromise = audio.play();
-    await Promise.race([
-      playPromise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => { timedOut = true; reject(new Error("timeout")); }, 250);
-      }),
-    ]);
-    return true;
-  } catch {
-    if (timedOut) {
-      if (attempt === playAttempt) stopAudio(audio);
-      playPromise?.then(() => { if (attempt === playAttempt) stopAudio(audio); }, () => {});
-    }
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function base64UrlToBytes(base64Url: string): Uint8Array<ArrayBuffer> {
@@ -116,25 +43,8 @@ async function clearSubscription(sub: PushSubscription | null, throwOnUnsubError
   writeStorage(PUSH_FINGERPRINT_KEY, undefined);
 }
 
-export function initPushNotifications(hasNotificationSound?: boolean): void {
-  if (hasNotificationSound === false) notificationSoundUrl = null;
+export function initPushNotifications(): void {
   if (!window.isSecureContext || !("serviceWorker" in navigator)) return;
-
-  navigator.serviceWorker.addEventListener("message", (event: MessageEvent) => {
-    if (event.data?.type !== "play_notification_sound") return;
-    const port = event.ports[0];
-    const rawDeadline = event.data?.deadline;
-    const deadline = typeof rawDeadline === "number" && Number.isFinite(rawDeadline) ? rawDeadline : undefined;
-    const respond = (played: boolean) => {
-      try { port?.postMessage({ played }); } catch { /* port closed */ }
-      finally { try { port?.close(); } catch { /* port closed */ } }
-    };
-    if (deadline !== undefined && Date.now() > deadline) {
-      respond(false);
-      return;
-    }
-    void playNotificationSound(deadline).then(respond, () => respond(false));
-  });
 
   const registrationPromise = navigator.serviceWorker
     .register("/sw.js", { scope: "/" })
@@ -146,7 +56,6 @@ export function initPushNotifications(hasNotificationSound?: boolean): void {
   if (!button || !("PushManager" in window) || !("Notification" in window)) return;
 
   let subscribed = Notification.permission === "granted" && readStorage(PUSH_STATE_KEY) === "1";
-  if (subscribed) void loadNotificationSound();
   let cachedSub: PushSubscription | null | undefined;
   let busy = false;
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -189,7 +98,6 @@ export function initPushNotifications(hasNotificationSound?: boolean): void {
             writeStorage(PUSH_FINGERPRINT_KEY, fp);
           }
           nextSubscribed = true;
-          void loadNotificationSound();
         } else {
           await clearSubscription(existing);
           cachedSub = null;
@@ -239,7 +147,6 @@ export function initPushNotifications(hasNotificationSound?: boolean): void {
       subscribed = true;
       writeStorage(PUSH_STATE_KEY, "1");
       writeStorage(PUSH_FINGERPRINT_KEY, subscriptionFingerprint(subJson, publicKey));
-      void loadNotificationSound();
       showStatus("Notifications enabled.");
     } catch (error) {
       showStatus(errMsg(error));

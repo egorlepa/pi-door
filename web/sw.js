@@ -26,42 +26,6 @@ function orderByVisibility(clients) {
   );
 }
 
-async function playNotificationSound(clients) {
-  if (!clients.length || typeof MessageChannel === "undefined") return false;
-  const visible = clients.filter((client) => client.visibilityState === "visible");
-  const ordered = visible.length > 0 ? visible : clients;
-  const deadline = Date.now() + 450;
-  for (const client of ordered) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 20) break;
-    const clientTimeoutMs = Math.min(300, remaining);
-    const clientDeadline = Date.now() + clientTimeoutMs;
-    const played = await new Promise((resolve) => {
-      const channel = new MessageChannel();
-      let settled = false;
-      let timer;
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        try { channel.port1.close(); } catch {}
-        resolve(result);
-      };
-      timer = setTimeout(() => finish(false), clientTimeoutMs);
-      channel.port1.onmessage = (msgEvent) => {
-        finish(Boolean(msgEvent.data && msgEvent.data.played));
-      };
-      try {
-        client.postMessage({ type: "play_notification_sound", deadline: clientDeadline }, [channel.port2]);
-      } catch {
-        finish(false);
-      }
-    });
-    if (played) return true;
-  }
-  return false;
-}
-
 self.addEventListener("push", (event) => {
   let data = { title: "Pi Door", body: "Session update", url: "/", tag: "pi-door" };
   if (event.data) {
@@ -79,19 +43,16 @@ self.addEventListener("push", (event) => {
     }
   }
 
-  event.waitUntil((async () => {
-    const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    const playedInClient = await playNotificationSound(clients);
-    await self.registration.showNotification(data.title, {
+  event.waitUntil(
+    self.registration.showNotification(data.title, {
       body: data.body,
       icon: "/icons/icon-192.png",
       badge: "/icons/badge-96.png",
       tag: data.tag,
       renotify: true,
-      silent: playedInClient,
       data: { url: data.url },
-    });
-  })());
+    }),
+  );
 });
 
 self.addEventListener("notificationclick", (event) => {

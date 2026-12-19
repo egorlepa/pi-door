@@ -738,42 +738,6 @@ test("PushService keeps committed subscriptions intact when persistence fails an
   }
 });
 
-test("web server serves optional /notification-sound asset and allows media-src in CSP", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-door-sound-test-"));
-  const soundPath = join(dir, "complete.oga");
-  const sampleBytes = Buffer.from("OggS-test-audio");
-  await writeFile(soundPath, sampleBytes);
-
-  let withSound: Awaited<ReturnType<typeof startWeb>> | undefined;
-  let withoutSound: Awaited<ReturnType<typeof startWeb>> | undefined;
-  let defaultSound: Awaited<ReturnType<typeof startWeb>> | undefined;
-  try {
-    withSound = await startWeb({ stateDir: join(dir, "with"), port: 0, notificationSound: soundPath });
-    withoutSound = await startWeb({ stateDir: join(dir, "without"), port: 0, notificationSound: "off" });
-    defaultSound = await startWeb({ stateDir: join(dir, "default"), port: 0 });
-
-    const htmlRes = await fetch(withSound.url);
-    expect(htmlRes.headers.get("content-security-policy") ?? "").toContain("media-src 'self' blob:");
-
-    const soundRes = await fetch(new URL("/notification-sound", withSound.url));
-    expect(soundRes.status).toBe(200);
-    expect(soundRes.headers.get("content-type")).toBe("audio/ogg");
-    expect(Buffer.from(await soundRes.arrayBuffer())).toEqual(sampleBytes);
-
-    const disabledRes = await fetch(new URL("/notification-sound", withoutSound.url));
-    expect(disabledRes.status).toBe(404);
-
-    const defaultRes = await fetch(new URL("/notification-sound", defaultSound.url));
-    expect(defaultRes.status).toBe(404);
-
-    await expect(startWeb({ stateDir: join(dir, "missing"), port: 0, notificationSound: join(dir, "missing.oga") }))
-      .rejects.toThrow("PI_DOOR_WEB_NOTIFICATION_SOUND does not exist");
-  } finally {
-    await Promise.all([withSound?.close(), withoutSound?.close(), defaultSound?.close()]);
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 interface MockSwClient {
   url: string;
   visibilityState: "visible" | "hidden";
@@ -831,101 +795,41 @@ async function createSwHarness(clients: MockSwClient[]) {
   };
 }
 
-test("service worker always shows push notifications and coordinates sound with open tabs", async () => {
-  // 1. Focused visible client on the same session still notifies and plays custom sound.
-  const playedMessages: unknown[] = [];
-  const focusedSw = await createSwHarness([{
+test("service worker always shows native push notifications without custom sound messages", async () => {
+  const clientMessages: unknown[] = [];
+  const openTabSw = await createSwHarness([{
     url: "https://pi-door.test/sessions/s1",
     visibilityState: "visible",
     focused: true,
-    postMessage: (data, transfer) => {
-      playedMessages.push(data);
-      (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: true });
+    postMessage: (data) => { clientMessages.push(data); },
+  }]);
+  await openTabSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
+  expect(clientMessages).toEqual([]);
+  expect(openTabSw.notifications).toEqual([{
+    title: "Pi",
+    options: {
+      body: "Ready",
+      icon: "/icons/icon-192.png",
+      badge: "/icons/badge-96.png",
+      tag: "pi-door:s1",
+      renotify: true,
+      data: { url: "/sessions/s1" },
     },
   }]);
-  await focusedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
-  expect(playedMessages).toEqual([{ type: "play_notification_sound", deadline: expect.any(Number) }]);
-  expect(focusedSw.notifications).toHaveLength(1);
-  expect(focusedSw.notifications[0]?.options.silent).toBe(true);
 
-  // 2. Unfocused visible client on the same session also shows silent notification when tab plays custom sound.
-  const unfocusedMessages: unknown[] = [];
-  const unfocusedSw = await createSwHarness([{
-    url: "https://pi-door.test/sessions/s1",
-    visibilityState: "visible",
-    focused: false,
-    postMessage: (data, transfer) => {
-      unfocusedMessages.push(data);
-      (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: true });
-    },
-  }]);
-  await unfocusedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
-  expect(unfocusedMessages).toEqual([{ type: "play_notification_sound", deadline: expect.any(Number) }]);
-  expect(unfocusedSw.notifications).toHaveLength(1);
-  expect(unfocusedSw.notifications[0]?.options.silent).toBe(true);
-
-  // 3. When tab cannot play sound (autoplay blocked / missing file), fall back to OS sound (silent: false).
-  const blockedSw = await createSwHarness([{
-    url: "https://pi-door.test/",
-    visibilityState: "hidden",
-    focused: false,
-    postMessage: (_data, transfer) => {
-      (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: false });
-    },
-  }]);
-  await blockedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
-  expect(blockedSw.notifications).toHaveLength(1);
-  expect(blockedSw.notifications[0]?.options.silent).toBe(false);
-
-  // 4. Slow / unresponsive client times out and falls back to OS sound (silent: false).
-  const slowSw = await createSwHarness([{
-    url: "https://pi-door.test/",
-    visibilityState: "hidden",
-    focused: false,
-    postMessage: () => {
-      // Intentionally never reply on MessagePort to exercise the timeout fallback.
-    },
-  }]);
-  await slowSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
-  expect(slowSw.notifications).toHaveLength(1);
-  expect(slowSw.notifications[0]?.options.silent).toBe(false);
-
-  // 4b. When visible clients exist, hidden clients are skipped and deadline is passed.
-  let hiddenCalled = false;
-  let visiblePayload: { type?: string; deadline?: number } | undefined;
-  const mixedBefore = Date.now();
-  const mixedSw = await createSwHarness([
-    {
-      url: "https://pi-door.test/",
-      visibilityState: "hidden",
-      focused: false,
-      postMessage: (_data, transfer) => {
-        hiddenCalled = true;
-        (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: true });
-      },
-    },
-    {
-      url: "https://pi-door.test/sessions/s1",
-      visibilityState: "visible",
-      focused: false,
-      postMessage: (data, transfer) => {
-        visiblePayload = data as { type?: string; deadline?: number };
-        (transfer?.[0] as MessagePort | undefined)?.postMessage({ played: false });
-      },
-    },
-  ]);
-  await mixedSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
-  expect(hiddenCalled).toBe(false);
-  expect(visiblePayload?.type).toBe("play_notification_sound");
-  expect(typeof visiblePayload?.deadline).toBe("number");
-  expect(visiblePayload!.deadline!).toBeGreaterThanOrEqual(mixedBefore);
-  expect(mixedSw.notifications[0]?.options.silent).toBe(false);
-
-  // 5. With no open tabs, fall back immediately to OS sound (silent: false).
   const noClientSw = await createSwHarness([]);
-  await noClientSw.dispatchPush({ title: "Pi", body: "Ready", url: "/sessions/s1", tag: "pi-door:s1" });
-  expect(noClientSw.notifications).toHaveLength(1);
-  expect(noClientSw.notifications[0]?.options.silent).toBe(false);
+  await noClientSw.dispatchPush({ title: "Pi", body: "Ready", url: "https://evil.example/phish", tag: "pi-door:s1" });
+  expect(noClientSw.notifications).toEqual([{
+    title: "Pi",
+    options: {
+      body: "Ready",
+      icon: "/icons/icon-192.png",
+      badge: "/icons/badge-96.png",
+      tag: "pi-door:s1",
+      renotify: true,
+      data: { url: "/" },
+    },
+  }]);
 });
 
 test("service worker notificationclick navigates existing open tab in-place instead of opening a new window", async () => {

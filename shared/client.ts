@@ -57,7 +57,6 @@ export interface WebBootstrapData {
   models?: DraftModelsResponse;
   queryFolder?: string;
   sessionEvents?: ServerEvent[];
-  hasNotificationSound?: boolean;
 }
 
 export interface FolderEntry {
