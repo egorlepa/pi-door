@@ -1,123 +1,36 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { ScopesResponse, SessionSummary } from "../../shared/client";
-import type { ServerEvent } from "../../shared/protocol";
 import { loadScopesCatalog, resolveSessionScope } from "../scopes";
 import { getSessionMetadata } from "../sessions";
 import { startWeb } from "../server";
 import { startFirefox, waitFor } from "./firefox";
-
-const REPO_ROOT = resolve(import.meta.dir, "../..");
-
-const post = (url: URL, path: string, body: object = {}) => fetch(new URL(path, url), {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(body),
-});
+import {
+  REPO_ROOT,
+  connect,
+  createMockModelServer,
+  post,
+  withAgentEnv,
+  writeAgentConfig,
+} from "./rpc-harness";
 
 async function setupAgentDir(config: string, baseUrl: URL, extraExtensions: string[] = []): Promise<void> {
-  await mkdir(join(config, "extensions"), { recursive: true });
-  await writeFile(join(config, "models.json"), JSON.stringify({
-    providers: {
-      fixture: {
-        baseUrl: baseUrl.href,
-        api: "openai-completions",
-        apiKey: "test",
-        models: [
-          { id: "fixture", name: "Fixture", reasoning: false },
-          { id: "fixture-think", name: "Fixture Think", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" } },
-          { id: "hidden-model", name: "Hidden" },
-        ],
-      },
-    },
-  }));
-  await writeFile(join(config, "settings.json"), JSON.stringify({
-    defaultProvider: "fixture",
-    defaultModel: "fixture",
-    defaultThinkingLevel: "off",
-    enableInstallTelemetry: false,
-    enabledModels: ["fixture/fixture", "fixture/fixture-think"],
-    packages: [],
-    extensions: [join(REPO_ROOT, "extensions", "session-lifecycle.ts"), ...extraExtensions],
-  }));
-}
-
-function scriptedModelServer(replyText = "Fixture reply.") {
-  let hold = false;
-  let releaseHold: (() => void) | undefined;
-  let num = 0;
-  const encoder = new TextEncoder();
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      if (!new URL(request.url).pathname.endsWith("/chat/completions")) {
-        return new Response(null, { status: 404 });
-      }
-      await request.json();
-      const id = ++num;
-      return new Response(new ReadableStream<Uint8Array>({
-        async start(controller) {
-          const chunk = (delta: object, finish_reason: string | null = null) =>
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-              id: `inbox-${id}`,
-              object: "chat.completion.chunk",
-              created: 1,
-              model: "fixture",
-              choices: [{ index: 0, delta, finish_reason }],
-            })}\n\n`));
-          chunk({ role: "assistant" });
-          if (hold) {
-            chunk({ content: "Hold..." });
-            await new Promise<void>((resolve) => { releaseHold = resolve; });
-          }
-          chunk({ content: replyText });
-          chunk({}, "stop");
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
-        },
-      }), { headers: { "Content-Type": "text/event-stream" } });
+  await writeAgentConfig(config, {
+    baseUrl: baseUrl.href,
+    models: [
+      { id: "fixture", name: "Fixture", reasoning: false },
+      { id: "fixture-think", name: "Fixture Think", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" } },
+      { id: "hidden-model", name: "Hidden" },
+    ],
+    settings: {
+      enableInstallTelemetry: false,
+      enabledModels: ["fixture/fixture", "fixture/fixture-think"],
+      packages: [],
+      extensions: [join(REPO_ROOT, "extensions", "session-lifecycle.ts"), ...extraExtensions],
     },
   });
-  return {
-    server,
-    setHold(value: boolean) { hold = value; },
-    release() { releaseHold?.(); releaseHold = undefined; },
-  };
-}
-
-async function connect(url: URL, id: string) {
-  const response = await fetch(new URL(`api/sessions/${id}/events`, url));
-  expect(response.status).toBe(200);
-  const reader = response.body!.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  return {
-    async until(match: (message: ServerEvent) => boolean, timeoutMs = 15_000) {
-      const timeout = setTimeout(() => void reader.cancel(), timeoutMs);
-      try {
-        for (;;) {
-          const end = buffer.indexOf("\n\n");
-          if (end >= 0) {
-            const frame = buffer.slice(0, end);
-            buffer = buffer.slice(end + 2);
-            if (!frame.startsWith("data: ")) continue;
-            const message = JSON.parse(frame.slice(6)) as ServerEvent;
-            if (match(message)) return message;
-            continue;
-          }
-          const { done, value } = await reader.read();
-          if (done) throw new Error("SSE stream ended before expected event.");
-          buffer += decoder.decode(value, { stream: true });
-        }
-      } finally {
-        clearTimeout(timeout);
-      }
-    },
-    close: () => reader.cancel(),
-  };
 }
 
 test("loadScopesCatalog parses labels, ignores / by default, handles preset:false, and resolves longest prefix", async () => {
@@ -127,14 +40,12 @@ test("loadScopesCatalog parses labels, ignores / by default, handles preset:fals
   const nestedRepo = join(workRoot, "api-service");
   const hiddenScope = join(temp, "internal");
   const outsideRepo = join(temp, "standalone");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-
   try {
     await mkdir(config, { recursive: true });
     await mkdir(nestedRepo, { recursive: true });
     await mkdir(hiddenScope, { recursive: true });
     await mkdir(outsideRepo, { recursive: true });
-    process.env.PI_CODING_AGENT_DIR = config;
+    await withAgentEnv(config, async () => {
 
     await writeFile(join(config, "scopes.json"), JSON.stringify({
       scopes: [
@@ -167,9 +78,8 @@ test("loadScopesCatalog parses labels, ignores / by default, handles preset:fals
     await writeFile(join(config, "scopes.json"), "{ invalid json");
     const fallback = loadScopesCatalog();
     expect(fallback.presets.map((p) => p.label)).toEqual(["General"]);
+    });
   } finally {
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 });
@@ -180,8 +90,7 @@ test("POST /api/sessions supports initial prompt, default cwd, attention persist
   const workDir = join(temp, "work");
   const repoDir = join(workDir, "alpha");
   const dialogExt = join(temp, "dialog-ext.ts");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = scriptedModelServer("Spawned answer.");
+  const model = createMockModelServer({ defaultReply: () => ({ text: "Spawned answer." }) });
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
 
   try {
@@ -212,13 +121,12 @@ test("POST /api/sessions supports initial prompt, default cwd, attention persist
     await writeFile(join(config, "scopes.json"), JSON.stringify({
       scopes: [{ root: workDir, label: "Work" }],
     }));
-    process.env.PI_CODING_AGENT_DIR = config;
-
+    await withAgentEnv(config, async () => {
     app = await startWeb({
       stateDir: join(temp, "state"),
       port: 0,
-      idleTimeoutMs: 600,
-      scavengeIntervalMs: 100,
+      idleTimeoutMs: 250,
+      scavengeIntervalMs: 50,
     });
 
     const scopesRes = await fetch(new URL("api/scopes", app.url));
@@ -290,6 +198,25 @@ test("POST /api/sessions supports initial prompt, default cwd, attention persist
     const afterSeen = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
     expect(afterSeen.sessions.find((s) => s.id === spawned.id)?.attention).toBeUndefined();
 
+    // 4b. Reopening an evicted unread session before /seen preserves attention until /seen, then clears it cleanly.
+    const evictedGeneral = await waitFor(async () => {
+      const cat = (await (await fetch(new URL("api/sessions", app!.url))).json()) as { sessions: SessionSummary[] };
+      const row = cat.sessions.find((s) => s.id === general.id);
+      return row?.status === "saved" && row.attention === "done" ? row : undefined;
+    }, "general session evicted with unread done attention");
+    expect(evictedGeneral.attention).toBe("done");
+    const generalStream = await connect(app.url, general.id);
+    await generalStream.until((msg) => msg.type === "init");
+    const liveGeneral = ((await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] })
+      .sessions.find((s) => s.id === general.id);
+    expect(liveGeneral?.status).toBe("idle");
+    expect(liveGeneral?.attention).toBe("done");
+    expect((await post(app.url, `api/sessions/${general.id}/seen`, {})).status).toBe(200);
+    const seenGeneral = ((await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] })
+      .sessions.find((s) => s.id === general.id);
+    expect(seenGeneral?.attention).toBeUndefined();
+    await generalStream.close();
+
     // 5. Dialog attention takes priority and does NOT clear on /seen until answered.
     const stream = await connect(app.url, spawned.id);
     await stream.until((msg) => msg.type === "init");
@@ -323,24 +250,23 @@ test("POST /api/sessions supports initial prompt, default cwd, attention persist
     }, "dialog attention cleared after response");
     expect((await askPromise).status).toBe(200);
     await stream.close();
+    });
   } finally {
     await app?.close();
     model.server.stop(true);
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 30_000);
 
-test("unified web inbox renders cross-scope sessions, spawns via draft composer with model/thinking, clears unread on open, and switches draft on mobile", async () => {
+test("unified web inbox renders cross-scope sessions, spawns via draft composer with model/thinking, clears unread on open, switches draft on mobile, and evicts idle cached views", async () => {
   const temp = await mkdtemp(join(tmpdir(), "pi-door-inbox-browser-"));
   const config = join(temp, "agent");
   const workDir = join(temp, "work");
   const repoA = join(workDir, "service-a");
   const personalDir = join(temp, "personal");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = scriptedModelServer("Inbox E2E reply.");
+  const model = createMockModelServer({ defaultReply: () => ({ text: "Inbox E2E reply." }) });
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
+  let evictApp: Awaited<ReturnType<typeof startWeb>> | undefined;
   let browser: Awaited<ReturnType<typeof startFirefox>> | undefined;
 
   try {
@@ -355,8 +281,7 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
         { root: personalDir, label: "Personal" },
       ],
     }));
-    process.env.PI_CODING_AGENT_DIR = config;
-
+    await withAgentEnv(config, async () => {
     app = await startWeb({ stateDir: join(temp, "state"), port: 0 });
     browser = await startFirefox(temp);
 
@@ -629,82 +554,63 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
       "mobile back returns to inbox",
     );
     await mobileTab.close();
-  } finally {
-    await browser?.close();
-    await app?.close();
-    model.server.stop(true);
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
-    await rm(temp, { recursive: true, force: true });
-  }
-}, 45_000);
+    await app.close();
+    app = undefined;
 
-test("warm cached session views evict automatically when server idles them to saved", async () => {
-  const temp = await mkdtemp(join(tmpdir(), "pi-door-warm-cache-"));
-  const config = join(temp, "agent");
-  const project = join(temp, "project");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = scriptedModelServer("Warm cache reply.");
-  let app: Awaited<ReturnType<typeof startWeb>> | undefined;
-  let browser: Awaited<ReturnType<typeof startFirefox>> | undefined;
-  try {
-    await mkdir(project, { recursive: true });
-    await setupAgentDir(config, model.server.url);
-    process.env.PI_CODING_AGENT_DIR = config;
-
-    app = await startWeb({
-      stateDir: join(temp, "state"),
+    // Warm cached session views evict automatically when server idles them to saved (reusing the same Firefox instance).
+    evictApp = await startWeb({
+      stateDir: join(temp, "state-evict"),
       port: 0,
       idleTimeoutMs: 600,
       scavengeIntervalMs: 100,
     });
-    browser = await startFirefox(temp);
-
-    const sessA = (await (await post(app.url, "api/sessions", { cwd: project, prompt: "Prompt A" })).json()) as SessionSummary;
-    const sessB = (await (await post(app.url, "api/sessions", { cwd: project, prompt: "Prompt B" })).json()) as SessionSummary;
+    const evictProject = join(temp, "evict-project");
+    await mkdir(evictProject, { recursive: true });
+    const sessA = (await (await post(evictApp.url, "api/sessions", { cwd: evictProject, prompt: "Prompt A" })).json()) as SessionSummary;
+    const sessB = (await (await post(evictApp.url, "api/sessions", { cwd: evictProject, prompt: "Prompt B" })).json()) as SessionSummary;
     await waitFor(async () => {
-      const cat = (await (await fetch(new URL("api/sessions", app!.url))).json()) as { sessions: SessionSummary[] };
+      const cat = (await (await fetch(new URL("api/sessions", evictApp!.url))).json()) as { sessions: SessionSummary[] };
       const a = cat.sessions.find((s) => s.id === sessA.id);
       const b = cat.sessions.find((s) => s.id === sessB.id);
       return a?.attention === "done" && b?.attention === "done" ? true : undefined;
-    }, "both sessions finished");
+    }, "both eviction sessions finished");
 
-    const tab = await browser.tab({ width: 1200, height: 800 });
-    await tab.navigate(new URL(`/sessions/${sessA.id}`, app.url));
+    const evictTab = await browser.tab({ width: 1200, height: 800 });
+    await evictTab.navigate(new URL(`/sessions/${sessA.id}`, evictApp.url));
     await waitFor(
-      () => tab.evaluate<boolean>(`document.getElementById("app").textContent.includes("Prompt A")`).then((ok) => ok || undefined),
+      () => evictTab.evaluate<boolean>(`document.getElementById("app").textContent.includes("Prompt A")`).then((ok) => ok || undefined),
       "session A loaded",
     );
 
     // Switch to session B: session A stays warm in #chat-cache and closes its SSE so server idle eviction can proceed.
-    await tab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessB.id}"]').click()`);
+    await evictTab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessB.id}"]').click()`);
     await waitFor(
-      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessB.id}" && document.getElementById("app").textContent.includes("Prompt B") && document.querySelector('#chat-cache .chat-view[data-session-id="${sessA.id}"]') !== null`).then((ok) => ok || undefined),
+      () => evictTab.evaluate<boolean>(`location.pathname === "/sessions/${sessB.id}" && document.getElementById("app").textContent.includes("Prompt B") && document.querySelector('#chat-cache .chat-view[data-session-id="${sessA.id}"]') !== null`).then((ok) => ok || undefined),
       "session B active and session A cached",
     );
 
     // Once server idle-evicts session A (status -> saved), client automatically disposes A from #chat-cache.
     await waitFor(
-      () => tab.evaluate<boolean>(`document.querySelector('#chat-cache .chat-view[data-session-id="${sessA.id}"]') === null`).then((ok) => ok || undefined),
+      () => evictTab.evaluate<boolean>(`document.querySelector('#chat-cache .chat-view[data-session-id="${sessA.id}"]') === null`).then((ok) => ok || undefined),
       "session A evicted from #chat-cache after server idle timeout",
     );
 
     // Session B (still active with live SSE) remains mounted in #app.
-    expect(await tab.evaluate<boolean>(`document.querySelector('#app .chat-view[data-session-id="${sessB.id}"]') !== null`)).toBe(true);
+    expect(await evictTab.evaluate<boolean>(`document.querySelector('#app .chat-view[data-session-id="${sessB.id}"]') !== null`)).toBe(true);
 
     // Reopening session A after server eviction reloads cleanly without errors.
-    await tab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessA.id}"]').click()`);
+    await evictTab.evaluate(`document.querySelector('button.session-list-row[data-session-id="${sessA.id}"]').click()`);
     await waitFor(
-      () => tab.evaluate<boolean>(`location.pathname === "/sessions/${sessA.id}" && document.getElementById("app").textContent.includes("Prompt A") && document.querySelector("#app .error-banner") === null`).then((ok) => ok || undefined),
+      () => evictTab.evaluate<boolean>(`location.pathname === "/sessions/${sessA.id}" && document.getElementById("app").textContent.includes("Prompt A") && document.querySelector("#app .error-banner") === null`).then((ok) => ok || undefined),
       "session A reopened cleanly after eviction",
     );
-    await tab.close();
+    await evictTab.close();
+    });
   } finally {
     await browser?.close();
+    await evictApp?.close();
     await app?.close();
     model.server.stop(true);
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 45_000);

@@ -2,25 +2,18 @@ import { describe, expect, test } from "bun:test";
 import { parseGitBranchHeader, parseGitPorcelain, parseUnifiedDiff } from "../git";
 
 describe("parseGitBranchHeader", () => {
-  test("parses branch with upstream and ahead/behind counts", () => {
-    expect(parseGitBranchHeader("## main...origin/main [ahead 2, behind 1]")).toEqual({
-      branch: "main",
-      ahead: 2,
-      behind: 1,
-    });
-    expect(parseGitBranchHeader("## feat/git-ui...origin/feat/git-ui [ahead 3]")).toEqual({
-      branch: "feat/git-ui",
-      ahead: 3,
-    });
-    expect(parseGitBranchHeader("## main...origin/main")).toEqual({
-      branch: "main",
-    });
-  });
-
-  test("parses unborn and detached headers", () => {
-    expect(parseGitBranchHeader("## No commits yet on main")).toEqual({ branch: "main" });
-    expect(parseGitBranchHeader("## Initial commit on dev")).toEqual({ branch: "dev" });
-    expect(parseGitBranchHeader("## HEAD (no branch)")).toEqual({ detached: true });
+  test("parses upstream tracking, ahead/behind, unborn, and detached headers", () => {
+    const cases = [
+      ["## main...origin/main [ahead 2, behind 1]", { branch: "main", ahead: 2, behind: 1 }],
+      ["## feat/git-ui...origin/feat/git-ui [ahead 3]", { branch: "feat/git-ui", ahead: 3 }],
+      ["## main...origin/main", { branch: "main" }],
+      ["## No commits yet on main", { branch: "main" }],
+      ["## Initial commit on dev", { branch: "dev" }],
+      ["## HEAD (no branch)", { detached: true }],
+    ] as const;
+    for (const [header, expected] of cases) {
+      expect(parseGitBranchHeader(header)).toEqual(expected);
+    }
   });
 });
 

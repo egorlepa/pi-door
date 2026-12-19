@@ -7,53 +7,31 @@ test("format and parse attached text files round-trip cleanly", () => {
     { name: "config.json", content: "{\"ok\": true}" },
   ]);
 
-  const parsed = parseAttachedFiles(formatted);
-  expect(parsed.text).toBe("Summarize these");
-  expect(parsed.files).toEqual([
-    { name: "notes.md", content: "# Title\n\nContains </attached_file> literally." },
-    { name: "config.json", content: "{\"ok\": true}" },
-  ]);
-});
-
-test("parseAttachedFiles leaves plain text untouched", () => {
-  const plain = "Just a normal prompt with <code>tags</code>";
-  expect(parseAttachedFiles(plain)).toEqual({ text: plain, files: [] });
-});
-
-test("formatAttachedFile handles file-only message without extra blank lines", () => {
-  const msg = formatMessageWithAttachedFiles("", [{ name: "README.md", content: "hello" }]);
-  expect(msg).toBe(formatAttachedFile({ name: "README.md", content: "hello" }));
-  expect(parseAttachedFiles(msg)).toEqual({ text: "", files: [{ name: "README.md", content: "hello" }] });
-});
-
-test("parseSkillBlock extracts expanded pi skill blocks with and without trailing args", () => {
-  const skillOnly = `<skill name="die" location="/home/u/.pi/agent/skills/die/SKILL.md">
-References are relative to /home/u/.pi/agent/skills/die.
-
-Close out the session.
-</skill>`;
-
-  expect(parseSkillBlock(skillOnly)).toEqual({
-    skill: {
-      name: "die",
-      location: "/home/u/.pi/agent/skills/die/SKILL.md",
-      content: "References are relative to /home/u/.pi/agent/skills/die.\n\nClose out the session.",
-    },
-    text: "",
+  expect(parseAttachedFiles(formatted)).toEqual({
+    text: "Summarize these",
+    files: [
+      { name: "notes.md", content: "# Title\n\nContains </attached_file> literally." },
+      { name: "config.json", content: "{\"ok\": true}" },
+    ],
   });
 
-  const withArgs = `${skillOnly}\n\nskip docs`;
-  expect(parseSkillBlock(withArgs)).toEqual({
-    skill: {
-      name: "die",
-      location: "/home/u/.pi/agent/skills/die/SKILL.md",
-      content: "References are relative to /home/u/.pi/agent/skills/die.\n\nClose out the session.",
-    },
-    text: "skip docs",
-  });
+  const fileOnly = formatMessageWithAttachedFiles("", [{ name: "README.md", content: "hello" }]);
+  expect(fileOnly).toBe(formatAttachedFile({ name: "README.md", content: "hello" }));
+  expect(parseAttachedFiles(fileOnly)).toEqual({ text: "", files: [{ name: "README.md", content: "hello" }] });
 });
 
-test("parseSkillBlock ignores non-leading or malformed skill tags", () => {
+test("parseSkillBlock handles valid, trailing-arg, non-leading, and malformed blocks", () => {
+  const content = "References are relative to /home/u/.pi/agent/skills/die.\n\nClose out the session.";
+  const skillOnly = `<skill name="die" location="/home/u/.pi/agent/skills/die/SKILL.md">\n${content}\n</skill>`;
+  const expectedSkill = {
+    name: "die",
+    location: "/home/u/.pi/agent/skills/die/SKILL.md",
+    content,
+  };
+
+  expect(parseSkillBlock(skillOnly)).toEqual({ skill: expectedSkill, text: "" });
+  expect(parseSkillBlock(`${skillOnly}\n\nskip docs`)).toEqual({ skill: expectedSkill, text: "skip docs" });
+
   const midText = `Check this:\n<skill name="die" location="/tmp/SKILL.md">\nbody\n</skill>`;
   expect(parseSkillBlock(midText)).toEqual({ skill: null, text: midText });
 

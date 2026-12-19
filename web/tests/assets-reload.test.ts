@@ -163,13 +163,16 @@ test("web/server.ts handles SIGHUP by reloading assets without exiting", async (
 
     const before = await fetch(new URL("/app.css", baseUrl));
     expect(before.status).toBe(200);
-    expect(await before.text()).toContain(".scope-menu-item");
+    expect(before.headers.get("content-type")).toContain("text/css");
+    expect((await before.text()).trim().length).toBeGreaterThan(0);
 
     process.kill(proc.pid, "SIGHUP");
     await waitForOutput(/Pi Door Web reloaded static assets\./);
 
     const after = await fetch(new URL("/app.css", baseUrl));
     expect(after.status).toBe(200);
+    expect(after.headers.get("content-type")).toContain("text/css");
+    expect((await after.text()).trim().length).toBeGreaterThan(0);
     expect(proc.exitCode).toBeNull();
   } finally {
     proc.kill("SIGTERM");

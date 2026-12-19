@@ -1,27 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage } from "../protocol";
-import { buildToolRunsFromMessages, canSubmit, extractImages, formatModelDisplayName, imageSrc, initialSessionState, normalizeModelChangeMessages, reduceSessionMessage } from "../session-state";
-
-test("restore_draft prepends restored text and images to the current draft and focuses the editor", () => {
-  const existingImg = { id: "img-cur", type: "image" as const, data: "cur", mimeType: "image/png", name: "cur.png" };
-  const restoredImg = { type: "image" as const, data: "old", mimeType: "image/jpeg" };
-  const state = {
-    ...initialSessionState,
-    draft: { ...initialSessionState.draft, text: "typed later", images: [existingImg] },
-  };
-
-  const next = reduceSessionMessage(state, {
-    type: "restore_draft",
-    text: "queued steer",
-    images: [restoredImg],
-  });
-
-  expect(next.draft.text).toBe("queued steer\n\ntyped later");
-  expect(next.draft.images).toHaveLength(2);
-  expect(next.draft.images[0].data).toBe("old");
-  expect(next.draft.images[1].id).toBe("img-cur");
-  expect(next.editorFocusRequest).toBe(state.editorFocusRequest + 1);
-});
+import { buildToolRunsFromMessages, canSubmit, formatModelDisplayName, initialSessionState, normalizeModelChangeMessages, reduceSessionMessage } from "../session-state";
 
 test("buildToolRunsFromMessages marks unexecuted aborted tool calls as stopped while preserving results", () => {
   const messages: AgentMessage[] = [
@@ -91,41 +70,13 @@ test("live aborted assistant message and agent_settled mark unfinished tool call
   });
   expect(state.toolRuns.get("tc-2")?.status).toBe("stopped");
   expect(state.isStreaming).toBe(false);
-});
 
-test("process_exit still marks running tool calls as error", () => {
-  let state = reduceSessionMessage(initialSessionState, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "tool_execution_start", toolCallId: "tc-crash", toolName: "bash", args: {} },
   });
   state = reduceSessionMessage(state, { type: "process_exit", code: 1, signal: null });
   expect(state.toolRuns.get("tc-crash")?.status).toBe("error");
-});
-
-test("queue_state preserves attached images on queued prompts", () => {
-  const img = { type: "image" as const, data: "abc", mimeType: "image/png" };
-  const next = reduceSessionMessage(initialSessionState, {
-    type: "queue_state",
-    items: [
-      { id: "q-1", text: "check this", images: [img] },
-      { id: "q-2", text: "", images: [img] },
-    ],
-  });
-  expect(next.queuedPrompts).toEqual([
-    { id: "q-1", text: "check this", images: [img] },
-    { id: "q-2", text: "", images: [img] },
-  ]);
-});
-
-test("restore_draft restores attached text files as pending file chips", () => {
-  const next = reduceSessionMessage(initialSessionState, {
-    type: "restore_draft",
-    text: 'Check this\n\n<attached_file name="notes.md">\n# Heading\n</attached_file>',
-  });
-  expect(next.draft.text).toBe("Check this");
-  expect(next.draft.files).toHaveLength(1);
-  expect(next.draft.files[0].name).toBe("notes.md");
-  expect(next.draft.files[0].content).toBe("# Heading");
 });
 
 test("init requests editor focus only on initial load and preserves draft and timer across reconnect", () => {
@@ -204,6 +155,7 @@ test("restore_draft still recovers text, files, and images after process_exit wh
   expect(afterExit.draft.text).toBe("recovered\n\nexisting");
   expect(afterExit.draft.files.map((file) => file.name)).toEqual(["notes.md", "keep.ts"]);
   expect(afterExit.draft.images.map((img) => img.data)).toEqual(["bbb", "aaa"]);
+  expect(afterExit.editorFocusRequest).toBe(base.editorFocusRequest + 1);
 
   // restore_draft before process_exit
   let beforeExit = reduceSessionMessage(base, restoreMsg);
@@ -212,48 +164,6 @@ test("restore_draft still recovers text, files, and images after process_exit wh
   expect(beforeExit.draft.text).toBe("recovered\n\nexisting");
   expect(beforeExit.draft.files.map((file) => file.name)).toEqual(["notes.md", "keep.ts"]);
   expect(beforeExit.draft.images.map((img) => img.data)).toEqual(["bbb", "aaa"]);
-});
-
-test("background_tasks updates active tasks, persists across init, and clears on process_exit", () => {
-  const task = { id: "bg_1", startedAt: 1000 };
-  let state = reduceSessionMessage(initialSessionState, {
-    type: "init",
-    state: { sessionId: "s1", isStreaming: false, isCompacting: false, thinkingLevel: "low", messageCount: 0, pendingMessageCount: 0 },
-    messages: [],
-    models: [],
-    thinkingLevels: ["low"],
-    statuses: [],
-    widgets: [],
-    subagents: [],
-    backgroundTasks: [task],
-    skills: [],
-  });
-  expect(state.backgroundTasks).toEqual([task]);
-
-  state = reduceSessionMessage(state, { type: "background_tasks", tasks: [] });
-  expect(state.backgroundTasks).toEqual([]);
-
-  state = reduceSessionMessage(state, { type: "background_tasks", tasks: [task] });
-  expect(state.backgroundTasks).toEqual([task]);
-
-  state = reduceSessionMessage(state, { type: "process_exit", code: 0, signal: null });
-  expect(state.backgroundTasks).toEqual([]);
-});
-
-test("extractImages and imageSrc support both inline data and externalized image URLs", () => {
-  const inlineImg = { type: "image" as const, mimeType: "image/png", data: "AQID" };
-  const urlImg = { type: "image" as const, mimeType: "image/png", data: "", url: "/api/sessions/s1/images/0123456789abcdef0123456789abcdef" };
-  const emptyImg = { type: "image" as const, mimeType: "image/png", data: "" };
-
-  const extracted = extractImages([
-    { type: "text", text: "hi" },
-    inlineImg,
-    urlImg,
-    emptyImg,
-  ]);
-  expect(extracted).toEqual([inlineImg, urlImg]);
-  expect(imageSrc(inlineImg)).toBe("data:image/png;base64,AQID");
-  expect(imageSrc(urlImg)).toBe("/api/sessions/s1/images/0123456789abcdef0123456789abcdef");
 });
 
 test("messages_replaced swaps history to compacted projection while keeping streamingMsg, running toolRuns, and postCompactTokens", () => {

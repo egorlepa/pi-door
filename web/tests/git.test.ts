@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { GitDiffResponse, GitStatusResponse } from "../../shared/git";
 import { MAX_GIT_DIFF_BYTES } from "../git";
 import { startWeb } from "../server";
-import { startFirefox, waitFor } from "./firefox";
+import { startFirefox, writeArchivedSessionFixture } from "./firefox";
 
 function gitSync(cwd: string, ...args: string[]): string {
   const proc = Bun.spawnSync(["git", ...args], {
@@ -318,38 +318,7 @@ describe("/api/git/*", () => {
 
 test("headless browser: top-bar git pill, changes list, diff viewer, and tree status badge", async () => {
   const sid = "git-ui-session";
-  const sessDir = join(stateDir, sid);
-  mkdirSync(sessDir, { recursive: true });
-  const now = Date.now();
-  writeFileSync(join(sessDir, "session.json"), JSON.stringify({ id: sid, cwd: repoDir, createdAt: now }));
-  const jsonl = [
-    JSON.stringify({ type: "session", version: 3, id: sid, timestamp: new Date(now).toISOString(), cwd: repoDir }),
-    JSON.stringify({
-      type: "message",
-      id: "m1",
-      parentId: null,
-      timestamp: new Date(now + 1).toISOString(),
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Check git changes" }],
-        api: "openai-completions",
-        provider: "fixture",
-        model: "fixture",
-        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-        stopReason: "stop",
-        timestamp: now + 1,
-      },
-    }),
-    JSON.stringify({
-      type: "custom",
-      customType: "pi-door:lifecycle",
-      id: "lc1",
-      parentId: "m1",
-      timestamp: new Date(now + 2).toISOString(),
-      data: { lifecycle: "archived" },
-    }),
-  ].join("\n") + "\n";
-  writeFileSync(join(sessDir, `2026-12-19T12-00-00-000Z_${sid}.jsonl`), jsonl, "utf8");
+  writeArchivedSessionFixture(stateDir, sid, repoDir, "Check git changes");
 
   const browserDir = mkdtempSync(join(tmpdir(), "pi-door-git-ff-"));
   const firefox = await startFirefox(browserDir);
@@ -357,50 +326,47 @@ test("headless browser: top-bar git pill, changes list, diff viewer, and tree st
     const tab = await firefox.tab({ width: 1440, height: 900 });
     await tab.navigate(`${baseUrl}/sessions/${sid}`);
 
-    const waitBool = (expr: string, label: string) =>
-      waitFor(async () => (await tab.evaluate<boolean>(expr)) ? true : undefined, label);
-
     // 1. Top bar displays branch and change count
-    await waitBool(
+    await tab.waitBool(
       `!document.getElementById("session-git").hidden && document.getElementById("session-git-branch").textContent === "main" && document.getElementById("session-git-count").textContent === "6"`,
       "top-bar git pill shows main and 6 changes",
     );
 
     // 2. Clicking top-bar git pill opens explorer directly on Changes tab
     await tab.evaluate(`document.getElementById("session-git").click()`);
-    await waitBool(
+    await tab.waitBool(
       `!document.getElementById("explorer-panel").hidden && document.querySelectorAll(".fe-change-item").length === 6`,
       "changes tab shows 6 changed files",
     );
 
     // 3. Clicking modified app.ts opens Diff view with +2 -1 stats and highlighted lines
     await tab.evaluate(`[...document.querySelectorAll(".fe-change-item")].find((el) => el.textContent.includes("app.ts")).click()`);
-    await waitBool(
+    await tab.waitBool(
       `Boolean(document.querySelector(".fv-diff-scroll")) && document.querySelector(".fv-stat-add")?.textContent === "+2" && document.querySelector(".fv-stat-del")?.textContent === "-1"`,
       "diff view rendered for app.ts",
     );
 
     // 4. Clicking line number 2 on new side jumps to File view with line 2 highlighted
     await tab.evaluate(`[...document.querySelectorAll(".fv-diff-ln-new.is-clickable")].find((el) => el.textContent.trim() === "2").click()`);
-    await waitBool(
+    await tab.waitBool(
       `Boolean(document.querySelector(".fv-line[data-line='2'].is-highlighted")) && document.querySelector(".fv-line[data-line='2'] .fv-code")?.textContent.includes("export const b = 22;")`,
       "jumped from diff line 2 to file view",
     );
 
     // 5. Switching back to Diff via toolbar button works
     await tab.evaluate(`[...document.querySelectorAll(".fv-mode-btn")].find((el) => el.textContent === "Diff").click()`);
-    await waitBool(`Boolean(document.querySelector(".fv-diff-scroll"))`, "switched back to Diff mode");
+    await tab.waitBool(`Boolean(document.querySelector(".fv-diff-scroll"))`, "switched back to Diff mode");
 
     // 6. Clicking deleted file opens diff cleanly without 404 error card
     await tab.evaluate(`[...document.querySelectorAll(".fe-change-item")].find((el) => el.textContent.includes("removed.txt")).click()`);
-    await waitBool(
+    await tab.waitBool(
       `Boolean(document.querySelector(".fv-meta-deleted")) && Boolean(document.querySelector(".fv-diff-del")?.textContent.includes("goodbye"))`,
       "deleted file diff rendered cleanly",
     );
 
     // 7. Switching Explorer to Files tab shows git status badges on tree items
     await tab.evaluate(`[...document.querySelectorAll(".fe-tab")].find((el) => el.textContent === "Files").click()`);
-    await waitBool(
+    await tab.waitBool(
       `[...document.querySelectorAll(".fe-row")].some((el) => el.querySelector(".fe-name")?.textContent === "untracked.ts" && el.querySelector(".fe-git-badge")?.textContent === "?")`,
       "file tree displays git status badge for untracked.ts",
     );
@@ -410,7 +376,7 @@ test("headless browser: top-bar git pill, changes list, diff viewer, and tree st
     await Bun.sleep(250);
     gitSync(repoDir, "add", "-A");
     gitSync(repoDir, "commit", "-m", "clean up working tree");
-    await waitBool(
+    await tab.waitBool(
       `document.getElementById("session-git-count").hidden && Boolean(document.querySelector(".fe-empty")?.textContent.includes("Working tree clean"))`,
       "live git commit clears count badge and shows clean working tree",
     );

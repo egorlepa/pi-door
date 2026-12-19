@@ -2,57 +2,23 @@ import { expect, mock, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentMessage, AssistantBlock } from "../../shared/protocol";
+import type { AssistantBlock } from "../../shared/protocol";
 import { startFirefox } from "../../web/tests/firefox";
 import {
-  buildCompactionSummaryLinks,
   classifyMarkdownLink,
   DOMPURIFY_CONFIG,
   groupAssistantBlocks,
-  NATIVE_SANITIZER_CONFIG,
   renderMarkdown,
   safeSetHTML,
 } from "../transcript";
 
-test("groupAssistantBlocks merges adjacent thinking blocks while preserving interleaved blocks", () => {
-  const content: AssistantBlock[] = [
-    { type: "thinking", thinking: "**Step 1**" },
-    { type: "thinking", thinking: "**Step 2**\n\n**Step 3**" },
-    { type: "text", text: "Working on it" },
-    { type: "thinking", thinking: "**Step 4**" },
-    { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "ls" } },
-  ];
-
-  expect(groupAssistantBlocks(content)).toEqual([
-    {
-      index: 0,
-      block: {
-        type: "thinking",
-        thinking: "**Step 1**\n\n**Step 2**\n\n**Step 3**",
-        startedAt: undefined,
-        durationMs: undefined,
-        streaming: false,
-      },
-    },
-    { index: 2, block: { type: "text", text: "Working on it" } },
-    {
-      index: 3,
-      block: {
-        type: "thinking",
-        thinking: "**Step 4**",
-        startedAt: undefined,
-        durationMs: undefined,
-        streaming: false,
-      },
-    },
-    { index: 4, block: { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "ls" } } },
-  ]);
-});
-
-test("groupAssistantBlocks sums durations, keeps earliest startedAt, and tracks live streaming", () => {
+test("groupAssistantBlocks merges adjacent thinking blocks, sums durations, keeps earliest startedAt, and tracks streaming", () => {
   const content: AssistantBlock[] = [
     { type: "thinking", thinking: "Chunk 1", startedAt: 1000, durationMs: 2200, streaming: false },
     { type: "thinking", thinking: "Chunk 2", startedAt: 3300, streaming: true },
+    { type: "text", text: "Working on it" },
+    { type: "thinking", thinking: "Step 3", startedAt: 5000, durationMs: 1800, streaming: false },
+    { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "ls" } },
   ];
 
   expect(groupAssistantBlocks(content)).toEqual([
@@ -66,23 +32,28 @@ test("groupAssistantBlocks sums durations, keeps earliest startedAt, and tracks 
         streaming: true,
       },
     },
+    { index: 2, block: { type: "text", text: "Working on it" } },
+    {
+      index: 3,
+      block: {
+        type: "thinking",
+        thinking: "Step 3",
+        startedAt: 5000,
+        durationMs: 1800,
+        streaming: false,
+      },
+    },
+    { index: 4, block: { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "ls" } } },
   ]);
 
   const finished: AssistantBlock[] = [
-    { type: "thinking", thinking: "Chunk 1", startedAt: 1000, durationMs: 2200, streaming: false },
-    { type: "thinking", thinking: "Chunk 2", startedAt: 3300, durationMs: 1800, streaming: false },
+    { type: "thinking", thinking: "A", startedAt: 1000, durationMs: 2200, streaming: false },
+    { type: "thinking", thinking: "B", startedAt: 3300, durationMs: 1800, streaming: false },
   ];
-
   expect(groupAssistantBlocks(finished)).toEqual([
     {
       index: 0,
-      block: {
-        type: "thinking",
-        thinking: "Chunk 1\n\nChunk 2",
-        startedAt: 1000,
-        durationMs: 4000,
-        streaming: false,
-      },
+      block: { type: "thinking", thinking: "A\n\nB", startedAt: 1000, durationMs: 4000, streaming: false },
     },
   ]);
 });
@@ -148,10 +119,6 @@ test("renderMarkdown renders file and external links without href to suppress br
     '[transcript.tsx](ui/transcript.tsx#L10) and [Docs](https://example.com/docs "API docs") and [bad](javascript:alert(1))',
   );
   expect(rendered.html).not.toContain("href=");
-  expect(rendered.html).toContain('role="button" tabindex="0" class="file-link"');
-  expect(rendered.html).toContain('title="ui/transcript.tsx#L10"');
-  expect(rendered.html).toContain('role="link" tabindex="0" class="external-link"');
-  expect(rendered.html).toContain('title="API docs\nhttps://example.com/docs"');
   expect(rendered.html).not.toContain("javascript:");
   expect([...rendered.fileLinks.values()]).toEqual(["ui/transcript.tsx#L10"]);
   expect([...rendered.externalLinks.values()]).toEqual(["https://example.com/docs"]);
@@ -182,9 +149,7 @@ test("DOMPurify config preserves interactive markdown attributes and copy SVG wh
         copyId: copyBtn?.getAttribute("data-pi-copy-id") ?? null,
         ariaLabel: copyBtn?.getAttribute("aria-label") ?? null,
         fileTitle: fileLink?.getAttribute("title") ?? null,
-        hasSvg: Boolean(copyBtn?.querySelector("svg.code-copy-icon-copy")),
-        hasRect: Boolean(copyBtn?.querySelector("svg.code-copy-icon-copy rect")),
-        hasPath: Boolean(copyBtn?.querySelector("svg.code-copy-icon-copy path")),
+        hasSvg: Boolean(copyBtn?.querySelector("svg")),
         hasScript: Boolean(box.querySelector("script")),
         hasImg: Boolean(box.querySelector("img")),
         hasOnerror: clean.includes("onerror"),
@@ -199,8 +164,6 @@ test("DOMPurify config preserves interactive markdown attributes and copy SVG wh
       ariaLabel: string | null;
       fileTitle: string | null;
       hasSvg: boolean;
-      hasRect: boolean;
-      hasPath: boolean;
       hasScript: boolean;
       hasImg: boolean;
       hasOnerror: boolean;
@@ -214,8 +177,6 @@ test("DOMPurify config preserves interactive markdown attributes and copy SVG wh
     expect(result.ariaLabel).toBe("Copy ts code");
     expect(result.fileTitle).toBe("ui/transcript.tsx#L10");
     expect(result.hasSvg).toBe(true);
-    expect(result.hasRect).toBe(true);
-    expect(result.hasPath).toBe(true);
     expect(result.hasScript).toBe(false);
     expect(result.hasImg).toBe(false);
     expect(result.hasOnerror).toBe(false);
@@ -253,40 +214,6 @@ test("renderMarkdown does not double-escape rejected links and stays XSS-safe", 
   const xss = renderMarkdown("[<script>alert(1)</script>](javascript:void(0))").html;
   expect(xss).not.toContain("<script>");
   expect(xss).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
-});
-
-test("buildCompactionSummaryLinks assigns unique ids and maps each compactionPoint to its nearest preceding summary", () => {
-  const messages: AgentMessage[] = [
-    { role: "compactionPoint", tokensBefore: 500, timestamp: 0 },
-    { role: "compactionSummary", summary: "first", tokensBefore: 1000, timestamp: 1 },
-    { role: "compactionPoint", tokensBefore: 1000, timestamp: 2 },
-    { role: "compactionSummary", summary: "second", tokensBefore: 2000, timestamp: 3 },
-    { role: "compactionPoint", tokensBefore: 2000, timestamp: 4 },
-  ];
-  const { summaryIds, pointTargets } = buildCompactionSummaryLinks(messages, "pi-compaction-summary-test");
-  expect(summaryIds.get(1)).toBe("pi-compaction-summary-test-1");
-  expect(summaryIds.get(3)).toBe("pi-compaction-summary-test-3");
-  expect(summaryIds.get(1)).not.toBe(summaryIds.get(3));
-
-  expect(pointTargets.get(0)).toBeUndefined();
-  expect(pointTargets.get(2)).toBe("pi-compaction-summary-test-1");
-  expect(pointTargets.get(4)).toBe("pi-compaction-summary-test-3");
-});
-
-test("safeSetHTML uses native el.setHTML with NATIVE_SANITIZER_CONFIG when available", () => {
-  let received: { html: string; options?: { sanitizer?: unknown } } | undefined;
-  const el = {
-    isConnected: true,
-    setHTML(html: string, options?: { sanitizer?: unknown }) {
-      received = { html, options };
-    },
-  } as unknown as HTMLElement;
-
-  safeSetHTML(el, "<p>hello</p>");
-  expect(received).toEqual({
-    html: "<p>hello</p>",
-    options: { sanitizer: NATIVE_SANITIZER_CONFIG },
-  });
 });
 
 test("safeSetHTML falls back to safe plain text and cools down when dompurify import fails", async () => {

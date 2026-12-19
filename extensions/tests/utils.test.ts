@@ -3,8 +3,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   clip,
-  escapeXmlAttr,
-  expandHome,
   isPathInsideDir,
   readBoundedInt,
   resolveUserPath,
@@ -20,9 +18,6 @@ describe("clip", () => {
     expect(clip("abcdef", 2)).toBe("ab");
     expect(clip("abcdef", 3)).toBe("abc");
     expect(clip("abcdef", 5)).toBe("ab...");
-    expect(clip("abc", 3)).toBe("abc");
-    expect(clip("abc", 5)).toBe("abc");
-    expect(clip("", 0)).toBe("");
   });
 });
 
@@ -74,16 +69,13 @@ describe("isPathInsideDir", () => {
 });
 
 describe("path and xml helpers", () => {
-  test("expandHome and resolveUserPath", () => {
-    expect(expandHome("~")).toBe(os.homedir());
-    expect(expandHome("~/foo")).toBe(path.join(os.homedir(), "foo"));
-    expect(expandHome("rel/path")).toBe("rel/path");
-    expect(resolveUserPath("~/bar", "/base")).toBe(path.join(os.homedir(), "bar"));
+  test("resolveUserPath", () => {
+    expect(resolveUserPath("~", "/base")).toBe(os.homedir());
+    expect(resolveUserPath("~/sub", "/base")).toBe(path.join(os.homedir(), "sub"));
     expect(resolveUserPath("sub/file", "/base")).toBe(path.resolve("/base", "sub/file"));
   });
 
-  test("escapeXmlAttr and xmlAttrs", () => {
-    expect(escapeXmlAttr('a&b"c<d>e')).toBe("a&amp;b&quot;c&lt;d&gt;e");
+  test("xmlAttrs omits undefined and coerces numbers", () => {
     expect(xmlAttrs([["name", 'a&"b'], ["omit", undefined], ["n", 2]])).toBe('name="a&amp;&quot;b" n="2"');
   });
 

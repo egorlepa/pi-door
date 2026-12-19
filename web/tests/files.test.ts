@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { FileContentResponse, FileSearchResponse, FileTreeResponse, FileWatchEvent } from "../../shared/files";
 import { getActiveWatchedDirCount, MAX_FILE_PREVIEW_BYTES, resolveUserFilePath, subscribeFileWatch } from "../files";
 import { startWeb } from "../server";
+import { startFirefox, waitFor, writeArchivedSessionFixture } from "./firefox";
 
 let rootDir = "";
 let stateDir = "";
@@ -48,7 +49,7 @@ afterAll(async () => {
 });
 
 describe("/api/files/*", () => {
-  test("lists directory with dirs first, symlink handling, and hidden toggle", async () => {
+  test("lists directory with dirs first, symlink handling, hidden toggle, and error statuses", async () => {
     const res = await fetch(`${baseUrl}/api/files/tree?${new URLSearchParams({ path: rootDir })}`);
     expect(res.status).toBe(200);
     const body = await res.json() as FileTreeResponse;
@@ -65,24 +66,45 @@ describe("/api/files/*", () => {
     const hiddenBody = await withHidden.json() as FileTreeResponse;
     expect(hiddenBody.entries.map((e) => e.name)).toContain(".env");
     expect(hiddenBody.entries.map((e) => e.name)).toContain(".git");
-  });
 
-  test("returns 404 for missing tree path and 400 for file path", async () => {
     const missing = await fetch(`${baseUrl}/api/files/tree?${new URLSearchParams({ path: join(rootDir, "nope") })}`);
     expect(missing.status).toBe(404);
     const notDir = await fetch(`${baseUrl}/api/files/tree?${new URLSearchParams({ path: join(rootDir, "README.md") })}`);
     expect(notDir.status).toBe(400);
   });
 
-  test("searches workspace files skipping node_modules and .git", async () => {
+  test("searches workspace files skipping node_modules and .git and preserves symlinked root paths", async () => {
     const res = await fetch(`${baseUrl}/api/files/search?${new URLSearchParams({ root: rootDir, q: "util" })}`);
     expect(res.status).toBe(200);
     const body = await res.json() as FileSearchResponse;
     expect(body.results.map((r) => r.relativePath)).toEqual(["src/nested/util.ts"]);
 
-    const skipped = await fetch(`${baseUrl}/api/files/search?${new URLSearchParams({ root: rootDir, q: "index.js" })}`);
-    const skippedBody = await skipped.json() as FileSearchResponse;
-    expect(skippedBody.results).toEqual([]);
+    const skippedNodeModules = await fetch(`${baseUrl}/api/files/search?${new URLSearchParams({ root: rootDir, q: "index.js" })}`);
+    const skippedNodeModulesBody = await skippedNodeModules.json() as FileSearchResponse;
+    expect(skippedNodeModulesBody.results).toEqual([]);
+
+    const skippedGit = await fetch(`${baseUrl}/api/files/search?${new URLSearchParams({ root: rootDir, q: "HEAD" })}`);
+    const skippedGitBody = await skippedGit.json() as FileSearchResponse;
+    expect(skippedGitBody.results).toEqual([]);
+
+    const wsLink = join(stateDir, "ws-link");
+    symlinkSync(rootDir, wsLink);
+    try {
+      const [treeRes, searchRes] = await Promise.all([
+        fetch(`${baseUrl}/api/files/tree?${new URLSearchParams({ path: wsLink })}`),
+        fetch(`${baseUrl}/api/files/search?${new URLSearchParams({ root: wsLink, q: "README.md" })}`),
+      ]);
+      expect(treeRes.status).toBe(200);
+      expect(searchRes.status).toBe(200);
+      const tree = await treeRes.json() as FileTreeResponse;
+      const search = await searchRes.json() as FileSearchResponse;
+      const treeReadme = tree.entries.find((e) => e.name === "README.md");
+      expect(search.root).toBe(wsLink);
+      expect(treeReadme).toBeDefined();
+      expect(search.results[0]?.path).toBe(treeReadme!.path);
+    } finally {
+      unlinkSync(wsLink);
+    }
   });
 
   test("reads text, relative path with base, directory, svg, raster image, binary, and large truncated UTF-8", async () => {
@@ -155,27 +177,6 @@ describe("/api/files/*", () => {
     }
   });
 
-  test("searchWorkspaceFiles returns logical paths for symlinked workspace root", async () => {
-    const wsLink = join(stateDir, "ws-link");
-    symlinkSync(rootDir, wsLink);
-    try {
-      const [treeRes, searchRes] = await Promise.all([
-        fetch(`${baseUrl}/api/files/tree?${new URLSearchParams({ path: wsLink })}`),
-        fetch(`${baseUrl}/api/files/search?${new URLSearchParams({ root: wsLink, q: "README.md" })}`),
-      ]);
-      expect(treeRes.status).toBe(200);
-      expect(searchRes.status).toBe(200);
-      const tree = await treeRes.json() as FileTreeResponse;
-      const search = await searchRes.json() as FileSearchResponse;
-      const treeReadme = tree.entries.find((e) => e.name === "README.md");
-      expect(search.root).toBe(wsLink);
-      expect(treeReadme).toBeDefined();
-      expect(search.results[0]?.path).toBe(treeReadme!.path);
-    } finally {
-      unlinkSync(wsLink);
-    }
-  });
-
   test("blocks reading pi credential files on content and raw endpoints", async () => {
     const agentDir = mkdtempSync(join(tmpdir(), "pi-door-cred-agent-"));
     const authPath = join(agentDir, "auth.json");
@@ -238,42 +239,9 @@ describe("/api/files/*", () => {
   });
 });
 
-import { startFirefox, waitFor } from "./firefox";
-
 test("headless browser: file links, explorer tree, search, markdown preview, and viewer tabs", async () => {
   const sid = "files-e2e-session";
-  const sessDir = join(stateDir, sid);
-  mkdirSync(sessDir, { recursive: true });
-  const now = Date.now();
-  writeFileSync(join(sessDir, "session.json"), JSON.stringify({ id: sid, cwd: rootDir, createdAt: now }));
-  const jsonl = [
-    JSON.stringify({ type: "session", version: 3, id: sid, timestamp: new Date(now).toISOString(), cwd: rootDir }),
-    JSON.stringify({
-      type: "message",
-      id: "m1",
-      parentId: null,
-      timestamp: new Date(now + 1).toISOString(),
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Check [app.ts:2](src/app.ts#L2) and [nested/](src/nested/)." }],
-        api: "openai-completions",
-        provider: "fixture",
-        model: "fixture",
-        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-        stopReason: "stop",
-        timestamp: now + 1,
-      },
-    }),
-    JSON.stringify({
-      type: "custom",
-      customType: "pi-door:lifecycle",
-      id: "lc1",
-      parentId: "m1",
-      timestamp: new Date(now + 2).toISOString(),
-      data: { lifecycle: "archived" },
-    }),
-  ].join("\n") + "\n";
-  writeFileSync(join(sessDir, `2026-12-19T12-00-00-000Z_${sid}.jsonl`), jsonl, "utf8");
+  writeArchivedSessionFixture(stateDir, sid, rootDir, "Check [app.ts:2](src/app.ts#L2) and [nested/](src/nested/).");
 
   const browserDir = mkdtempSync(join(tmpdir(), "pi-door-files-ff-"));
   const firefox = await startFirefox(browserDir);
@@ -281,22 +249,19 @@ test("headless browser: file links, explorer tree, search, markdown preview, and
     const tab = await firefox.tab({ width: 1440, height: 900 });
     await tab.navigate(`${baseUrl}/sessions/${sid}`);
 
-    const waitBool = (expr: string, label: string) =>
-      waitFor(async () => (await tab.evaluate<boolean>(expr)) ? true : undefined, label);
-
     // Wait for transcript file links to render
-    await waitBool(`document.querySelectorAll("a.file-link").length >= 2`, "transcript file links");
+    await tab.waitBool(`document.querySelectorAll("a.file-link").length >= 2`, "transcript file links");
 
     // 1. Clicking a file link with #L2 opens the file viewer and highlights line 2
     await tab.evaluate(`document.querySelectorAll("a.file-link")[0].click()`);
-    await waitBool(`Boolean(document.querySelector(".fv-line[data-line='2'].is-highlighted"))`, "app.ts line 2 highlighted in viewer");
+    await tab.waitBool(`Boolean(document.querySelector(".fv-line[data-line='2'].is-highlighted"))`, "app.ts line 2 highlighted in viewer");
     const line2Text = await tab.evaluate<string>(`document.querySelector(".fv-line[data-line='2'] .fv-code").textContent`);
     expect(line2Text).toContain("export const b = 2;");
 
     // 2. Clicking a directory link in chat opens Explorer without shifting or shrinking Inbox
     const inboxBefore = await tab.evaluate<string>(`JSON.stringify((() => { const r = document.getElementById("project-panel").getBoundingClientRect(); return { left: Math.round(r.left), width: Math.round(r.width) }; })())`);
     await tab.evaluate(`document.querySelectorAll("a.file-link")[1].click()`);
-    await waitBool(
+    await tab.waitBool(
       `!document.getElementById("explorer-panel").hidden && [...document.querySelectorAll(".fe-row .fe-name")].some((el) => el.textContent === "nested")`,
       "explorer opened with nested dir revealed",
     );
@@ -307,14 +272,14 @@ test("headless browser: file links, explorer tree, search, markdown preview, and
 
     // 3. Clicking README.md in Explorer opens a second tab in Markdown Preview mode
     await tab.evaluate(`[...document.querySelectorAll(".fe-row")].find((el) => el.querySelector(".fe-name")?.textContent === "README.md").click()`);
-    await waitBool(
+    await tab.waitBool(
       `document.querySelectorAll(".fv-tab-item").length === 2 && Boolean(document.querySelector(".fv-markdown-inner h1"))`,
       "README.md preview rendered in second tab",
     );
 
     // 4. Switching README.md to Raw shows code lines
     await tab.evaluate(`[...document.querySelectorAll(".fv-mode-btn")].find((el) => el.textContent === "Raw").click()`);
-    await waitBool(`Boolean(document.querySelector(".fv-code-lines"))`, "README.md raw mode rendered");
+    await tab.waitBool(`Boolean(document.querySelector(".fv-code-lines"))`, "README.md raw mode rendered");
 
     // 5. Searching in Explorer finds nested util.ts and opens a 3rd tab
     await tab.evaluate(`(() => {
@@ -322,12 +287,12 @@ test("headless browser: file links, explorer tree, search, markdown preview, and
       input.value = "util";
       input.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
-    await waitBool(
+    await tab.waitBool(
       `[...document.querySelectorAll(".fe-search-item")].some((el) => el.textContent.includes("util.ts"))`,
       "search result util.ts",
     );
     await tab.evaluate(`document.querySelector(".fe-search-item").click()`);
-    await waitBool(
+    await tab.waitBool(
       `document.querySelectorAll(".fv-tab-item").length === 3 && Boolean(document.querySelector(".fv-code-lines")?.textContent.includes("export const u = 3;"))`,
       "util.ts opened in 3rd tab",
     );
@@ -335,35 +300,35 @@ test("headless browser: file links, explorer tree, search, markdown preview, and
     // 5b. Live FS watch: editing open file and creating/deleting file in watched dir updates UI automatically
     // Switch back to app.ts tab first
     await tab.evaluate(`[...document.querySelectorAll(".fv-tab-btn")].find((el) => el.textContent.includes("app.ts")).click()`);
-    await waitBool(`Boolean(document.querySelector(".fv-code-lines")?.textContent.includes("export const b = 2;"))`, "switched back to app.ts");
+    await tab.waitBool(`Boolean(document.querySelector(".fv-code-lines")?.textContent.includes("export const b = 2;"))`, "switched back to app.ts");
     // Clear search so Explorer shows live tree
     await tab.evaluate(`document.querySelector(".fe-search-clear")?.click()`);
-    await waitBool(`[...document.querySelectorAll(".fe-row .fe-name")].some((el) => el.textContent === "README.md")`, "tree restored");
+    await tab.waitBool(`[...document.querySelectorAll(".fe-row .fe-name")].some((el) => el.textContent === "README.md")`, "tree restored");
     // Wait briefly for debounced watch stream to subscribe
     await Bun.sleep(250);
 
     // Modify open app.ts on disk -> viewer updates live
     writeFileSync(join(rootDir, "src", "app.ts"), "export const a = 1;\nexport const b = 222;\n", "utf8");
-    await waitBool(`Boolean(document.querySelector(".fv-code-lines")?.textContent.includes("export const b = 222;"))`, "live edit reflected in file viewer");
+    await tab.waitBool(`Boolean(document.querySelector(".fv-code-lines")?.textContent.includes("export const b = 222;"))`, "live edit reflected in file viewer");
 
     // Create and then delete a file in rootDir -> explorer updates live
     const liveFile = join(rootDir, "live-created.ts");
     writeFileSync(liveFile, "export const live = true;\n", "utf8");
-    await waitBool(`[...document.querySelectorAll(".fe-row .fe-name")].some((el) => el.textContent === "live-created.ts")`, "live created file appeared in explorer");
+    await tab.waitBool(`[...document.querySelectorAll(".fe-row .fe-name")].some((el) => el.textContent === "live-created.ts")`, "live created file appeared in explorer");
 
     unlinkSync(liveFile);
-    await waitBool(`![...document.querySelectorAll(".fe-row .fe-name")].some((el) => el.textContent === "live-created.ts")`, "live deleted file removed from explorer");
+    await tab.waitBool(`![...document.querySelectorAll(".fe-row .fe-name")].some((el) => el.textContent === "live-created.ts")`, "live deleted file removed from explorer");
 
     // 5c. Reloading the page (F5) restores explorer open state and open file tabs from sessionStorage
     await tab.navigate(`${baseUrl}/sessions/${sid}`);
-    await waitBool(
+    await tab.waitBool(
       `!document.getElementById("explorer-panel").hidden && document.querySelectorAll(".fv-tab-item").length === 3 && Boolean(document.querySelector(".fv-code-lines")?.textContent.includes("export const b = 222;"))`,
       "explorer and 3 open tabs restored after page reload",
     );
 
     // 6. Closing viewer hides #file-viewer-panel cleanly
     await tab.evaluate(`document.querySelector(".fv-window-actions button[aria-label='Close file viewer']").click()`);
-    await waitBool(`document.getElementById("file-viewer-panel").hidden`, "file viewer hidden after close");
+    await tab.waitBool(`document.getElementById("file-viewer-panel").hidden`, "file viewer hidden after close");
   } finally {
     await firefox.close();
     rmSync(browserDir, { recursive: true, force: true });

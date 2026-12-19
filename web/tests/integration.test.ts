@@ -2,78 +2,21 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ServerEvent } from "../../shared/protocol";
 import { startWeb } from "../server";
 import { getSessionDirForCwd } from "../sessions";
 import { startFirefox, waitFor } from "./firefox";
+import {
+  connect,
+  createMockModelServer,
+  post,
+  rpcEvent,
+  withAgentEnv,
+  writeAgentConfig,
+} from "./rpc-harness";
 
-function modelServer() {
-  const firstResponse = Promise.withResolvers<void>();
-  let requests = 0;
-  const encoder = new TextEncoder();
-  const server = Bun.serve({
-    hostname: "127.0.0.1", port: 0,
-    async fetch(request) {
-      if (!new URL(request.url).pathname.endsWith("/chat/completions")) return new Response(null, { status: 404 });
-      await request.json();
-      const number = ++requests;
-      return new Response(new ReadableStream<Uint8Array>({
-        async start(controller) {
-          const chunk = (delta: object, finish_reason: string | null = null) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-            id: `local-${number}`, object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason }],
-          })}\n\n`));
-          chunk({ role: "assistant" });
-          if (number === 1) {
-            chunk({ content: "First fragment." });
-            await firstResponse.promise;
-            chunk({ content: " Last fragment." });
-          } else {
-            chunk({ content: "💨" });
-          }
-          chunk({}, "stop");
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
-        },
-      }), { headers: { "Content-Type": "text/event-stream" } });
-    },
-  });
-  return { server, finishFirst: () => firstResponse.resolve() };
-}
-
-const rpcEvent = (message: ServerEvent, type: string) => message.type === "rpc_event" && message.event.type === type;
-const post = (url: URL, path: string, body: object, headers?: Record<string, string>) => fetch(new URL(path, url), {
+const postWithHeaders = (url: URL, path: string, body: object, headers: Record<string, string>) => fetch(new URL(path, url), {
   method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
 });
-
-async function connect(url: URL, id: string) {
-  const response = await fetch(new URL(`api/sessions/${id}/events`, url));
-  expect(response.status).toBe(200);
-  const reader = response.body!.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  return {
-    async until(match: (message: ServerEvent) => boolean) {
-      const timeout = setTimeout(() => void reader.cancel(), 9_000);
-      try {
-        for (;;) {
-          const end = buffer.indexOf("\n\n");
-          if (end >= 0) {
-            const frame = buffer.slice(0, end);
-            buffer = buffer.slice(end + 2);
-            if (!frame.startsWith("data: ")) continue;
-            const message = JSON.parse(frame.slice(6)) as ServerEvent;
-            if (match(message)) return message;
-            continue;
-          }
-          const { done, value } = await reader.read();
-          if (done) throw new Error("The live stream ended before the expected message.");
-          buffer += decoder.decode(value, { stream: true });
-        }
-      } finally { clearTimeout(timeout); }
-    },
-    close: () => reader.cancel(),
-  };
-}
 
 test("real Pi runs in chosen folder, replays live output, steers, and restores saved history", async () => {
   const temp = await mkdtemp(join(tmpdir(), "pi-door-web-test-"));
@@ -82,12 +25,20 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
   const alias = join(temp, "alias");
   const otherProject = join(temp, "other project");
   const stateDir = join(temp, "state");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = modelServer();
+  const model = createMockModelServer({
+    turns: [
+      { hold: true, chunks: ["First fragment.", " Last fragment."] },
+      { text: "💨" },
+    ],
+  });
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let firefox: Awaited<ReturnType<typeof startFirefox>> | undefined;
   try {
-    await mkdir(join(config, "extensions"), { recursive: true });
+    await writeAgentConfig(config, {
+      baseUrl: new URL("v1", model.server.url).href,
+      models: [{ id: "fixture" }],
+      settings: { defaultProjectTrust: "ask" },
+    });
     await writeFile(join(config, "extensions", "status-fixture.ts"), `
       export default function (pi) {
         pi.registerCommand("fixture-confirm", { handler: async (_args, ctx) => {
@@ -107,13 +58,7 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
     await symlink(workspace, alias, "dir");
     await writeFile(join(workspace, ".pi", "extensions", "trust-fixture.ts"),
       `import { writeFileSync } from 'node:fs'; export default function() { writeFileSync('extension-ran', 'true'); }`);
-    await writeFile(join(config, "models.json"), JSON.stringify({ providers: {
-      fixture: { baseUrl: new URL("v1", model.server.url).href, api: "openai-completions", apiKey: "local-fixture", models: [{ id: "fixture" }] },
-    } }));
-    await writeFile(join(config, "settings.json"), JSON.stringify({
-      defaultProvider: "fixture", defaultModel: "fixture", defaultThinkingLevel: "off", defaultProjectTrust: "ask",
-    }));
-    process.env.PI_CODING_AGENT_DIR = config;
+    await withAgentEnv(config, async () => {
     const legacyId = "00000000-0000-4000-8000-000000000001";
     const nativeId = "00000000-0000-4000-8000-000000000002";
     const nativeDir = getSessionDirForCwd(workspace);
@@ -135,7 +80,7 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
     if (lanUrl) {
       expect(await (await fetch(new URL("api/sessions", lanUrl))).json()).toEqual(catalogue);
       expect((await fetch(lanUrl, { headers: { Host: "unexpected.test" } })).status).toBe(403);
-      expect((await post(lanUrl, "api/sessions", { cwd: workspace }, { Origin: url.origin })).status).toBe(403);
+      expect((await postWithHeaders(lanUrl, "api/sessions", { cwd: workspace }, { Origin: url.origin })).status).toBe(403);
     }
     expect(catalogue.sessions.map(({ id }: { id: string }) => id).sort()).toEqual([legacyId, nativeId]);
     for (const [id, text] of [[legacyId, "Prototype history"], [nativeId, "Native history"]]) {
@@ -144,7 +89,7 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
       await connection.close();
     }
     expect((await fetch(url)).headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
-    expect((await post(url, "api/sessions", { cwd: workspace }, { Origin: "https://example.test" })).status).toBe(403);
+    expect((await postWithHeaders(url, "api/sessions", { cwd: workspace }, { Origin: "https://example.test" })).status).toBe(403);
     expect((await post(url, "api/sessions", { cwd: "relative/path" })).status).toBe(400);
     expect((await post(url, "api/sessions", { cwd: join(config, "models.json") })).status).toBe(400);
     expect((await post(url, "api/sessions", { cwd: join(temp, "missing") })).status).toBe(400);
@@ -248,7 +193,7 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
     if (queued.type !== "queue_state") throw new Error("Expected two queued prompts.");
     const unwanted = queued.items.find((item) => item.text === "Remove this queued message");
     expect((await post(url, action, { type: "cancel_steer", id: unwanted?.id })).status).toBe(200);
-    model.finishFirst();
+    model.release();
     await reconnected.until((message) => rpcEvent(message, "message_end") && JSON.stringify(message).includes("First fragment. Last fragment."));
     await reconnected.until((message) => rpcEvent(message, "message_end") && JSON.stringify(message).includes("💨"));
     await reconnected.until((message) => rpcEvent(message, "agent_settled"));
@@ -289,13 +234,12 @@ test("real Pi runs in chosen folder, replays live output, steers, and restores s
       { role: "assistant", content: [{ type: "text", text: "💨" }] },
     ] });
     await resumed.close();
+    });
   } finally {
-    model.finishFirst();
+    model.release();
     await firefox?.close();
     await app?.close();
     await model.server.stop(true);
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 35_000);

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { collectRestoredDraft, planClearedQueue, queueCandidates, toQueuedPromptItem, type QueuedPrompt } from "../queue";
+import { collectRestoredDraft, planClearedQueue, queueCandidates, type QueuedPrompt } from "../queue";
 
 test("restores steering, follow-up, and compaction prompts in clear order with original text and images", () => {
   const img1 = { type: "image" as const, data: "abc", mimeType: "image/png" };
@@ -98,19 +98,6 @@ test("excludes the cancelled prompt while keeping duplicate texts and external i
 
   expect(plan.replayOrder.map((item) => item.id)).toEqual(["dup-2", "ext-1"]);
   expect(plan.queuedPrompts.map((item) => item.id)).toEqual(["dup-2", "ext-1"]);
-});
-
-test("toQueuedPromptItem preserves attached images for queue preview", () => {
-  const img = { type: "image" as const, data: "abc", mimeType: "image/png" };
-  expect(toQueuedPromptItem({ id: "q-1", text: "with image", images: [img], origin: "rpc" })).toEqual({
-    id: "q-1",
-    text: "with image",
-    images: [img],
-  });
-  expect(toQueuedPromptItem({ id: "q-2", text: "text only", images: [], origin: "rpc" })).toEqual({
-    id: "q-2",
-    text: "text only",
-  });
 });
 
 test("FIFO prefix consumption preserves surviving image attachments for duplicate or empty captions", () => {

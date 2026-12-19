@@ -1,3 +1,4 @@
+import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -8,14 +9,54 @@ interface BiDiResponse {
   result?: any;
 }
 
-export async function waitFor<T>(operation: () => Promise<T | undefined>, label: string): Promise<T> {
-  const deadline = Date.now() + 8_000;
+export async function waitFor<T>(
+  operation: () => Promise<T | undefined>,
+  label: string,
+  timeoutMs = 8_000,
+  intervalMs = 50,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
   do {
     const value = await operation();
     if (value !== undefined) return value;
-    await Bun.sleep(50);
+    await Bun.sleep(intervalMs);
   } while (Date.now() < deadline);
   throw new Error(`Timed out waiting for ${label}.`);
+}
+
+export function writeArchivedSessionFixture(stateDir: string, id: string, cwd: string, assistantText: string): void {
+  const sessDir = join(stateDir, id);
+  mkdirSync(sessDir, { recursive: true });
+  const now = Date.now();
+  writeFileSync(join(sessDir, "session.json"), JSON.stringify({ id, cwd, createdAt: now }));
+  const jsonl = [
+    JSON.stringify({ type: "session", version: 3, id, timestamp: new Date(now).toISOString(), cwd }),
+    JSON.stringify({
+      type: "message",
+      id: "m1",
+      parentId: null,
+      timestamp: new Date(now + 1).toISOString(),
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: assistantText }],
+        api: "openai-completions",
+        provider: "fixture",
+        model: "fixture",
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop",
+        timestamp: now + 1,
+      },
+    }),
+    JSON.stringify({
+      type: "custom",
+      customType: "pi-door:lifecycle",
+      id: "lc1",
+      parentId: "m1",
+      timestamp: new Date(now + 2).toISOString(),
+      data: { lifecycle: "archived" },
+    }),
+  ].join("\n") + "\n";
+  writeFileSync(join(sessDir, `2026-12-19T12-00-00-000Z_${id}.jsonl`), jsonl, "utf8");
 }
 
 export async function startFirefox(directory: string) {
@@ -60,14 +101,17 @@ export async function startFirefox(directory: string) {
       async tab(viewport = { width: 390, height: 700 }) {
         const { context } = await command("browsingContext.create", { type: "tab" });
         await command("browsingContext.setViewport", { context, viewport });
+        const evaluate = async <T>(expression: string): Promise<T> => {
+          const result = await command("script.evaluate", { expression, target: { context }, awaitPromise: true });
+          if (result.type !== "success") throw new Error(result.exceptionDetails?.text ?? "Firefox script failed.");
+          return result.result.value as T;
+        };
         return {
           navigate: (url: URL | string) => command("browsingContext.navigate", { context, url: String(url), wait: "complete" }),
           close: () => command("browsingContext.close", { context }),
-          async evaluate<T>(expression: string): Promise<T> {
-            const result = await command("script.evaluate", { expression, target: { context }, awaitPromise: true });
-            if (result.type !== "success") throw new Error(result.exceptionDetails?.text ?? "Firefox script failed.");
-            return result.result.value as T;
-          },
+          evaluate,
+          waitBool: (expression: string, label: string, timeoutMs = 8_000) =>
+            waitFor(async () => (await evaluate<boolean>(expression)) ? true : undefined, label, timeoutMs),
         };
       },
       close,

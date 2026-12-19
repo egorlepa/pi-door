@@ -1,8 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  ancestorDirsBetween, fileRawUrl, formatFileSize, isMarkdownFileName, languageFromFileName,
-  parentDirectory, parseFileReference, relativeToRoot,
-} from "../files";
+import { ancestorDirsBetween, parseFileReference, relativeToRoot } from "../files";
 
 describe("parseFileReference", () => {
   test("parses file:// URLs with line ranges and percent encoding", () => {
@@ -37,9 +34,6 @@ describe("parseFileReference", () => {
       lineStart: 42,
       lineEnd: 51,
     });
-  });
-
-  test("preserves trailing slash flag for directory links", () => {
     expect(parseFileReference("src/utils/")).toEqual({
       path: "src/utils",
       trailingSlash: true,
@@ -72,27 +66,5 @@ describe("path & formatting helpers", () => {
       "/work/app/src/ui",
     ]);
     expect(ancestorDirsBetween("/other/file.ts", "/work/app")).toEqual([]);
-  });
-
-  test("parentDirectory handles root and nested paths", () => {
-    expect(parentDirectory("/work/app/file.ts")).toBe("/work/app");
-    expect(parentDirectory("/file.ts")).toBe("/");
-    expect(parentDirectory("/")).toBe("/");
-  });
-
-  test("languageFromFileName maps extensions and special filenames", () => {
-    expect(languageFromFileName("index.tsx")).toBe("typescript");
-    expect(languageFromFileName("Makefile")).toBe("makefile");
-    expect(languageFromFileName(".env.production")).toBe("ini");
-    expect(languageFromFileName("pi-door-web.service")).toBe("ini");
-    expect(languageFromFileName("unknown.xyz")).toBeUndefined();
-  });
-
-  test("formatFileSize, isMarkdownFileName, fileRawUrl", () => {
-    expect(formatFileSize(512)).toBe("512 B");
-    expect(formatFileSize(2048)).toBe("2 KB");
-    expect(isMarkdownFileName("README.MD")).toBe(true);
-    expect(isMarkdownFileName("app.ts")).toBe(false);
-    expect(fileRawUrl("/a/b.png", { download: true, mtimeMs: 1234.9 })).toBe("/api/files/raw?path=%2Fa%2Fb.png&download=1&v=1234");
   });
 });

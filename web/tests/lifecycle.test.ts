@@ -1,135 +1,32 @@
 import { expect, test } from "bun:test";
-import { createDecipheriv, createECDH, hkdfSync, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { SessionSummary } from "../../shared/client";
-import type { ServerEvent } from "../../shared/protocol";
 import { startWeb } from "../server";
 import { startFirefox, waitFor } from "./firefox";
 import { appendSessionLifecycle, getSessionDirForCwd } from "../sessions";
-
-const REPO_ROOT = resolve(import.meta.dir, "../..");
-
-const post = (url: URL, path: string, body: object = {}) => fetch(new URL(path, url), {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(body),
-});
-
-async function connect(url: URL, id: string) {
-  const response = await fetch(new URL(`api/sessions/${id}/events`, url));
-  expect(response.status).toBe(200);
-  const reader = response.body!.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const seen: ServerEvent[] = [];
-  return {
-    seen,
-    async until(match: (message: ServerEvent) => boolean, timeoutMs = 15_000) {
-      const timeout = setTimeout(() => void reader.cancel(), timeoutMs);
-      try {
-        for (;;) {
-          const end = buffer.indexOf("\n\n");
-          if (end >= 0) {
-            const frame = buffer.slice(0, end);
-            buffer = buffer.slice(end + 2);
-            if (!frame.startsWith("data: ")) continue;
-            const message = JSON.parse(frame.slice(6)) as ServerEvent;
-            seen.push(message);
-            if (match(message)) return message;
-            continue;
-          }
-          const { done, value } = await reader.read();
-          if (done) throw new Error("SSE stream ended before expected event.");
-          buffer += decoder.decode(value, { stream: true });
-        }
-      } finally {
-        clearTimeout(timeout);
-      }
-    },
-    close: () => reader.cancel(),
-  };
-}
-
-function scriptedModelServer(turns: Array<{
-  hold?: boolean;
-  toolCall?: { id: string; name: string; args: Record<string, unknown> };
-  text?: string;
-}>) {
-  let index = 0;
-  let releaseHold: (() => void) | undefined;
-  const encoder = new TextEncoder();
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      if (!new URL(request.url).pathname.endsWith("/chat/completions")) {
-        return new Response(null, { status: 404 });
-      }
-      await request.json();
-      const turn = turns[Math.min(index++, turns.length - 1)] ?? { text: "ok" };
-      const num = index;
-      return new Response(new ReadableStream<Uint8Array>({
-        async start(controller) {
-          const chunk = (delta: object, finish_reason: string | null = null) =>
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-              id: `life-${num}`,
-              object: "chat.completion.chunk",
-              created: 1,
-              model: "fixture",
-              choices: [{ index: 0, delta, finish_reason }],
-            })}\n\n`));
-          chunk({ role: "assistant" });
-          if (turn.hold) {
-            chunk({ content: "Working..." });
-            await new Promise<void>((resolve) => { releaseHold = resolve; });
-          }
-          if (turn.toolCall) {
-            chunk({
-              tool_calls: [{
-                index: 0,
-                id: turn.toolCall.id,
-                type: "function",
-                function: { name: turn.toolCall.name, arguments: JSON.stringify(turn.toolCall.args) },
-              }],
-            });
-            chunk({}, "tool_calls");
-          } else {
-            chunk({ content: turn.text ?? "Done." });
-            chunk({}, "stop");
-          }
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
-        },
-      }), { headers: { "Content-Type": "text/event-stream" } });
-    },
-  });
-  return {
-    server,
-    release: () => { releaseHold?.(); releaseHold = undefined; },
-  };
-}
+import {
+  REPO_ROOT,
+  connect,
+  createMockModelServer,
+  createTestClientKeys,
+  decryptPushPayload,
+  post,
+  withAgentEnv,
+  writeAgentConfig,
+} from "./rpc-harness";
 
 async function setupAgentDir(config: string, modelUrl: URL, withExtensions = true) {
-  await mkdir(join(config, "extensions"), { recursive: true });
-  await writeFile(join(config, "models.json"), JSON.stringify({
-    providers: {
-      fixture: {
-        baseUrl: `${modelUrl.origin}/v1`,
-        api: "openai-completions",
-        apiKey: "fixture-key",
-        models: [{ id: "fixture", name: "Fixture" }],
-      },
+  await writeAgentConfig(config, {
+    baseUrl: `${modelUrl.origin}/v1`,
+    models: [{ id: "fixture", name: "Fixture" }],
+    settings: {
+      quietStartup: true,
+      hideThinkingBlock: true,
+      tools: ["read", "bash", "edit", "write", "tool_search"],
     },
-  }));
-  await writeFile(join(config, "settings.json"), JSON.stringify({
-    defaultProvider: "fixture",
-    defaultModel: "fixture",
-    quietStartup: true,
-    hideThinkingBlock: true,
-    tools: ["read", "bash", "edit", "write", "tool_search"],
-  }));
+  });
   if (withExtensions) {
     await symlink(join(REPO_ROOT, "extensions/tool-search.ts"), join(config, "extensions/tool-search.ts"));
     await symlink(join(REPO_ROOT, "extensions/session-lifecycle.ts"), join(config, "extensions/session-lifecycle.ts"));
@@ -140,14 +37,13 @@ test("legacy JSONL defaults to archived, opens read-only without spawning pi, an
   const temp = await mkdtemp(join(tmpdir(), "pi-door-life-legacy-"));
   const config = join(temp, "agent");
   const project = join(temp, "project");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = scriptedModelServer([{ text: "Reopened reply" }]);
+  const model = createMockModelServer({ turns: [{ text: "Reopened reply" }] });
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let stream: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     await mkdir(project, { recursive: true });
     await setupAgentDir(config, model.server.url, true);
-    process.env.PI_CODING_AGENT_DIR = config;
+    await withAgentEnv(config, async () => {
 
     const sessionId = "aaaaaaaa-1111-4222-8333-444444444444";
     const sessionDir = getSessionDirForCwd(project);
@@ -210,9 +106,13 @@ test("legacy JSONL defaults to archived, opens read-only without spawning pi, an
     // Archive unloaded/live session via endpoint and verify clean transition.
     const archRes = await post(app.url, `api/sessions/${sessionId}/archive`, { reason: "Done manually" });
     expect(archRes.status).toBe(200);
-    const lifeEv = await stream.until((m) => m.type === "session_lifecycle");
+    let sawProcessExit = false;
+    const lifeEv = await stream.until((m) => {
+      if (m.type === "process_exit") sawProcessExit = true;
+      return m.type === "session_lifecycle";
+    }, 15_000);
     expect(lifeEv).toEqual({ type: "session_lifecycle", lifecycle: "archived", reason: "Done manually" });
-    expect(stream.seen.some((m) => m.type === "process_exit")).toBe(false);
+    expect(sawProcessExit).toBe(false);
 
     const list3 = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
     const found3 = list3.sessions.find((s) => s.id === sessionId);
@@ -233,12 +133,11 @@ test("legacy JSONL defaults to archived, opens read-only without spawning pi, an
     const list4 = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
     expect(list4.sessions.find((s) => s.id === activeUnloadedId)?.lifecycle).toBe("archived");
     expect(list4.sessions.find((s) => s.id === activeUnloadedId)?.archiveReason).toBe("Tidied up");
+    });
   } finally {
     await stream?.close();
     await app?.close();
     model.server.stop(true);
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 30_000);
@@ -247,55 +146,34 @@ test("model self-archives via session_archive tool with enriched notification, c
   const temp = await mkdtemp(join(tmpdir(), "pi-door-life-self-"));
   const config = join(temp, "agent");
   const project = join(temp, "project");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = scriptedModelServer([
-    { toolCall: { id: "tc-load", name: "tool_search", args: { names: ["session_archive"] } } },
-    { toolCall: { id: "tc-arch", name: "session_archive", args: { reason: "All tests green and landed" } } },
-    { text: "Handoff complete. Everything landed cleanly." },
-    { hold: true, text: "Held reply" },
-  ]);
-  const ecdh = createECDH("prime256v1");
-  ecdh.generateKeys();
-  const auth = randomBytes(16);
+  const model = createMockModelServer({
+    turns: [
+      { toolCall: { id: "tc-load", name: "tool_search", args: { names: ["session_archive"] } } },
+      { toolCall: { id: "tc-arch", name: "session_archive", args: { reason: "All tests green and landed" } } },
+      { text: "Handoff complete. Everything landed cleanly." },
+      { hold: true, text: "Held reply" },
+    ],
+  });
+  const client = createTestClientKeys();
   const receivedPush: Array<{ kind: string; body: string; url: string }> = [];
-  const decryptPush = (encryptedBody: Uint8Array): string => {
-    const body = Buffer.from(encryptedBody);
-    const salt = body.subarray(0, 16);
-    const headerEnd = 21 + body.readUInt8(20);
-    const asPublic = body.subarray(21, headerEnd);
-    const ciphertext = body.subarray(headerEnd, body.length - 16);
-    const authTag = body.subarray(body.length - 16);
-    const shared = ecdh.computeSecret(asPublic);
-    const keyInfo = Buffer.concat([Buffer.from("WebPush: info\0"), ecdh.getPublicKey(), asPublic]);
-    const ikm = Buffer.from(hkdfSync("sha256", shared, auth, keyInfo, 32));
-    const cek = Buffer.from(hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16));
-    const nonce = Buffer.from(hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: nonce\0"), 12));
-    const decipher = createDecipheriv("aes-128-gcm", cek, nonce);
-    decipher.setAuthTag(authTag);
-    const padded = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    let end = padded.length - 1;
-    while (end >= 0 && padded[end] === 0x00) end--;
-    return padded.subarray(0, end).toString("utf8");
-  };
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let stream: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     await mkdir(project, { recursive: true });
     await setupAgentDir(config, model.server.url, true);
-    process.env.PI_CODING_AGENT_DIR = config;
-
+    await withAgentEnv(config, async () => {
     app = await startWeb({
       stateDir: join(temp, "state"),
       port: 0,
       pushFile: join(temp, "push.json"),
       pushSender: async (req) => {
-        receivedPush.push(JSON.parse(decryptPush(req.body)));
+        receivedPush.push(JSON.parse(decryptPushPayload(req.body, client.privateKey, client.auth).toString("utf8")));
         return { status: 201 };
       },
     });
     const subRes = await post(app.url, "api/push/subscribe", {
       endpoint: "https://updates.push.services.mozilla.com/wpush/v2/lifecycle-test",
-      keys: { p256dh: ecdh.getPublicKey().toString("base64url"), auth: auth.toString("base64url") },
+      keys: { p256dh: client.publicKeyB64, auth: client.authB64 },
     });
     expect(subRes.status).toBe(200);
     const createRes = await post(app.url, "api/sessions", { cwd: project });
@@ -315,7 +193,11 @@ test("model self-archives via session_archive tool with enriched notification, c
     expect(sendRes.status).toBe(200);
 
     // Expect clean session_lifecycle transition and enriched archive notification via push (not generic "Response ready").
-    const lifeEv = await stream.until((m) => m.type === "session_lifecycle");
+    let sawProcessExit = false;
+    const lifeEv = await stream.until((m) => {
+      if (m.type === "process_exit") sawProcessExit = true;
+      return m.type === "session_lifecycle";
+    }, 15_000);
     const archivePush = await waitFor(async () => receivedPush[0], "archive push notification");
     expect(archivePush).toMatchObject({
       kind: "done",
@@ -327,7 +209,7 @@ test("model self-archives via session_archive tool with enriched notification, c
       lifecycle: "archived",
       reason: "All tests green and landed",
     });
-    expect(stream.seen.some((m) => m.type === "process_exit")).toBe(false);
+    expect(sawProcessExit).toBe(false);
 
     // Session should now be archived and unloaded on disk.
     const list1 = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
@@ -357,16 +239,15 @@ test("model self-archives via session_archive tool with enriched notification, c
 
     const forced = await post(app.url, `api/sessions/${created.id}/archive`, { force: true, reason: "Force closed" });
     expect(forced.status).toBe(200);
-    const forcedEv = await stream.until((m) => m.type === "session_lifecycle" && m.reason === "Force closed");
+    const forcedEv = await stream.until((m) => m.type === "session_lifecycle" && m.reason === "Force closed", 15_000);
     expect(forcedEv.type).toBe("session_lifecycle");
     model.release();
+    });
   } finally {
     model.release();
     await stream?.close();
     await app?.close();
     model.server.stop(true);
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 30_000);
@@ -375,21 +256,22 @@ test("/archive command archives cleanly and session_archive refuses active backg
   const temp = await mkdtemp(join(tmpdir(), "pi-door-life-guard-"));
   const config = join(temp, "agent");
   const project = join(temp, "project");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = scriptedModelServer([
-    { toolCall: { id: "tc-load-bg", name: "tool_search", args: { names: ["monitor", "session_archive"] } } },
-    { toolCall: { id: "tc-mon", name: "monitor", args: { command: "sleep 30", description: "long watcher" } } },
-    { toolCall: { id: "tc-arch-no-force", name: "session_archive", args: { reason: "Should be blocked" } } },
-    { toolCall: { id: "tc-arch-force", name: "session_archive", args: { reason: "Forced shutdown", force: true } } },
-    { text: "Forced archive complete." },
-  ]);
+  const model = createMockModelServer({
+    turns: [
+      { toolCall: { id: "tc-load-bg", name: "tool_search", args: { names: ["monitor", "session_archive"] } } },
+      { toolCall: { id: "tc-mon", name: "monitor", args: { command: "sleep 30", description: "long watcher" } } },
+      { toolCall: { id: "tc-arch-no-force", name: "session_archive", args: { reason: "Should be blocked" } } },
+      { toolCall: { id: "tc-arch-force", name: "session_archive", args: { reason: "Forced shutdown", force: true } } },
+      { text: "Forced archive complete." },
+    ],
+  });
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let stream: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     await mkdir(project, { recursive: true });
     await setupAgentDir(config, model.server.url, true);
     await symlink(join(REPO_ROOT, "extensions/background.ts"), join(config, "extensions/background.ts"));
-    process.env.PI_CODING_AGENT_DIR = config;
+    await withAgentEnv(config, async () => {
 
     app = await startWeb({ stateDir: join(temp, "state"), port: 0 });
     const created = (await (await post(app.url, "api/sessions", { cwd: project })).json()) as SessionSummary;
@@ -439,12 +321,11 @@ test("/archive command archives cleanly and session_archive refuses active backg
       lifecycle: "archived",
       reason: "Quick wrap",
     });
+    });
   } finally {
     await stream?.close();
     await app?.close();
     model.server.stop(true);
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 30_000);
@@ -453,18 +334,16 @@ test("empty sessions stay hidden from catalog until first message and evict quic
   const temp = await mkdtemp(join(tmpdir(), "pi-door-life-empty-"));
   const config = join(temp, "agent");
   const project = join(temp, "project");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = scriptedModelServer([{ text: "First reply." }]);
+  const model = createMockModelServer({ turns: [{ text: "First reply." }] });
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let streamA: Awaited<ReturnType<typeof connect>> | undefined;
   let streamB: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     await mkdir(project, { recursive: true });
     await setupAgentDir(config, model.server.url, false);
-    process.env.PI_CODING_AGENT_DIR = config;
-
+    await withAgentEnv(config, async () => {
     // Even with normal idle eviction disabled (idleTimeoutMs: 0), abandoned empty sessions must still evict quickly.
-    app = await startWeb({ stateDir: join(temp, "state"), port: 0, idleTimeoutMs: 0, emptyIdleTimeoutMs: 250 });
+    app = await startWeb({ stateDir: join(temp, "state"), port: 0, idleTimeoutMs: 0, emptyIdleTimeoutMs: 120 });
 
     const createdA = (await (await post(app.url, "api/sessions", { cwd: project })).json()) as SessionSummary;
     const listAfterCreate = (await (await fetch(new URL("api/sessions", app.url))).json()) as { sessions: SessionSummary[] };
@@ -473,7 +352,7 @@ test("empty sessions stay hidden from catalog until first message and evict quic
     // Connecting keeps the empty session alive past emptyIdleTimeoutMs; /reload keeps it hidden from catalog.
     streamA = await connect(app.url, createdA.id);
     await streamA.until((m) => m.type === "init");
-    await Bun.sleep(350);
+    await Bun.sleep(160);
     const reloadRes = await post(app.url, `api/sessions/${createdA.id}/action`, {
       type: "send",
       message: "/reload",
@@ -487,14 +366,14 @@ test("empty sessions stay hidden from catalog until first message and evict quic
     // Reconnecting within emptyIdleTimeoutMs keeps the empty session alive.
     await streamA.close();
     streamA = undefined;
-    await Bun.sleep(80);
+    await Bun.sleep(40);
     streamA = await connect(app.url, createdA.id);
     await streamA.until((m) => m.type === "init");
 
     // Closing the last subscriber evicts the abandoned empty session after emptyIdleTimeoutMs.
     await streamA.close();
     streamA = undefined;
-    await Bun.sleep(400);
+    await Bun.sleep(220);
     const probe = await fetch(new URL(`api/sessions/${createdA.id}/events`, app.url));
     expect(probe.status).toBe(404);
 
@@ -516,13 +395,12 @@ test("empty sessions stay hidden from catalog until first message and evict quic
     const promoted = listAfterSend.sessions.find((s) => s.id === createdB.id);
     expect(promoted?.lifecycle).toBe("active");
     expect(promoted?.status).toBe("idle");
+    });
   } finally {
     await streamA?.close();
     await streamB?.close();
     await app?.close();
     model.server.stop(true);
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 30_000);
@@ -531,19 +409,20 @@ test("browser closes active session on composer archive and model self-archive, 
   const temp = await mkdtemp(join(tmpdir(), "pi-door-life-browser-"));
   const config = join(temp, "agent");
   const project = join(temp, "project");
-  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = scriptedModelServer([
-    { text: "Ready to archive" },
-    { toolCall: { id: "tc-load-ui", name: "tool_search", args: { names: ["session_archive"] } } },
-    { toolCall: { id: "tc-arch-ui", name: "session_archive", args: { reason: "Clean handoff" } } },
-    { text: "Everything landed." },
-  ]);
+  const model = createMockModelServer({
+    turns: [
+      { text: "Ready to archive" },
+      { toolCall: { id: "tc-load-ui", name: "tool_search", args: { names: ["session_archive"] } } },
+      { toolCall: { id: "tc-arch-ui", name: "session_archive", args: { reason: "Clean handoff" } } },
+      { text: "Everything landed." },
+    ],
+  });
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let browser: Awaited<ReturnType<typeof startFirefox>> | undefined;
   try {
     await mkdir(project, { recursive: true });
     await setupAgentDir(config, model.server.url, true);
-    process.env.PI_CODING_AGENT_DIR = config;
+    await withAgentEnv(config, async () => {
 
     app = await startWeb({ stateDir: join(temp, "state"), port: 0 });
     browser = await startFirefox(temp);
@@ -607,12 +486,11 @@ test("browser closes active session on composer archive and model self-archive, 
     await tab.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
     expect(await tab.evaluate<string>(`location.pathname`)).toBe(`/sessions/${sessionB.id}`);
     await tab.close();
+    });
   } finally {
     await browser?.close();
     await app?.close();
     model.server.stop(true);
-    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 45_000);

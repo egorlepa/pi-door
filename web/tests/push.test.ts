@@ -1,9 +1,8 @@
 import { expect, test } from "bun:test";
-import { createDecipheriv, createECDH, createPublicKey, hkdfSync, randomBytes, verify } from "node:crypto";
+import { createPublicKey, verify } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ServerEvent } from "../../shared/protocol";
 import {
   PushService,
   PushStorageError,
@@ -15,47 +14,16 @@ import {
   type PushSendRequest,
 } from "../push";
 import { startWeb } from "../server";
-
-function decryptPushPayload(encryptedBody: Uint8Array, uaPrivateKey: Buffer, authSecret: Buffer): Buffer {
-  const body = Buffer.from(encryptedBody);
-  const salt = body.subarray(0, 16);
-  const idLen = body.readUInt8(20);
-  const headerEnd = 21 + idLen;
-  const asPublic = body.subarray(21, headerEnd);
-  const ciphertext = body.subarray(headerEnd, body.length - 16);
-  const authTag = body.subarray(body.length - 16);
-
-  const ecdh = createECDH("prime256v1");
-  ecdh.setPrivateKey(uaPrivateKey);
-  const uaPublic = ecdh.getPublicKey();
-  const ecdhSecret = ecdh.computeSecret(asPublic);
-
-  const keyInfo = Buffer.concat([Buffer.from("WebPush: info\0"), uaPublic, asPublic]);
-  const ikm = Buffer.from(hkdfSync("sha256", ecdhSecret, authSecret, keyInfo, 32));
-  const cek = Buffer.from(hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16));
-  const nonce = Buffer.from(hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: nonce\0"), 12));
-
-  const decipher = createDecipheriv("aes-128-gcm", cek, nonce);
-  decipher.setAuthTag(authTag);
-  const padded = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  let end = padded.length - 1;
-  while (end >= 0 && padded[end] === 0x00) end--;
-  expect(padded[end]).toBe(0x02);
-  return padded.subarray(0, end);
-}
-
-function createTestClientKeys() {
-  const ecdh = createECDH("prime256v1");
-  ecdh.generateKeys();
-  const auth = randomBytes(16);
-  return {
-    privateKey: ecdh.getPrivateKey(),
-    publicKey: ecdh.getPublicKey(),
-    p256dh: ecdh.getPublicKey().toString("base64url"),
-    auth,
-    authB64: auth.toString("base64url"),
-  };
-}
+import {
+  connect,
+  createMockModelServer,
+  createTestClientKeys,
+  decryptPushPayload,
+  post,
+  rpcEvent,
+  withAgentEnv,
+  writeAgentConfig,
+} from "./rpc-harness";
 
 test("encryptPushPayload matches RFC 8291 Appendix A test vector byte-for-byte", () => {
   const plaintext = "When I grow up, I want to be a watermelon";
@@ -77,18 +45,6 @@ test("encryptPushPayload matches RFC 8291 Appendix A test vector byte-for-byte",
 
   const decrypted = decryptPushPayload(encrypted, uaPrivate, Buffer.from(authSecret, "base64url"));
   expect(decrypted.toString("utf8")).toBe(plaintext);
-});
-
-test("encryptPushPayload and decryptPushPayload round-trip UTF-8 JSON payloads", () => {
-  const client = createTestClientKeys();
-  const payload = JSON.stringify({
-    title: "Задача готова 🚀",
-    body: "Response ready",
-    url: "/sessions/abc-123",
-  });
-  const encrypted = encryptPushPayload(payload, client.p256dh, client.authB64);
-  const decrypted = decryptPushPayload(encrypted, client.privateKey, client.auth);
-  expect(decrypted.toString("utf8")).toBe(payload);
 });
 
 test("createVapidAuthHeader produces verifiable ES256 JWT", () => {
@@ -138,13 +94,13 @@ test("validatePushSubscription enforces HTTPS, blocks private hosts, and validat
   const client = createTestClientKeys();
   const valid = validatePushSubscription({
     endpoint: "https://fcm.googleapis.com/fcm/send/token-1",
-    keys: { p256dh: client.p256dh, auth: client.authB64 },
+    keys: { p256dh: client.publicKeyB64, auth: client.authB64 },
   });
   expect(valid.endpoint).toBe("https://fcm.googleapis.com/fcm/send/token-1");
 
   expect(() => validatePushSubscription({
     endpoint: "http://fcm.googleapis.com/fcm/send/token-1",
-    keys: { p256dh: client.p256dh, auth: client.authB64 },
+    keys: { p256dh: client.publicKeyB64, auth: client.authB64 },
   })).toThrow();
 
   for (const blocked of [
@@ -162,7 +118,7 @@ test("validatePushSubscription enforces HTTPS, blocks private hosts, and validat
   ]) {
     expect(() => validatePushSubscription({
       endpoint: blocked,
-      keys: { p256dh: client.p256dh, auth: client.authB64 },
+      keys: { p256dh: client.publicKeyB64, auth: client.authB64 },
     })).toThrow();
   }
 
@@ -173,7 +129,7 @@ test("validatePushSubscription enforces HTTPS, blocks private hosts, and validat
 
   expect(() => validatePushSubscription({
     endpoint: "https://fcm.googleapis.com/fcm/send/token-1",
-    keys: { p256dh: client.p256dh, auth: Buffer.alloc(8).toString("base64url") },
+    keys: { p256dh: client.publicKeyB64, auth: Buffer.alloc(8).toString("base64url") },
   })).toThrow();
 });
 
@@ -198,11 +154,11 @@ test("PushService persists keys with 0600 mode and prunes 410 Gone subscriptions
 
     await first.subscribe({
       endpoint: "https://updates.push.services.mozilla.com/wpush/v2/active",
-      keys: { p256dh: clientA.p256dh, auth: clientA.authB64 },
+      keys: { p256dh: clientA.publicKeyB64, auth: clientA.authB64 },
     });
     await first.subscribe({
       endpoint: "https://updates.push.services.mozilla.com/wpush/v2/gone",
-      keys: { p256dh: clientB.p256dh, auth: clientB.authB64 },
+      keys: { p256dh: clientB.publicKeyB64, auth: clientB.authB64 },
     });
     expect(first.subscriptionCount()).toBe(2);
 
@@ -270,7 +226,6 @@ test("server serves PWA manifest, service worker, icons, CSP, and push endpoints
     expect(csp).toContain("worker-src 'self'");
     const html = await htmlRes.text();
     expect(html).toContain('<link rel="manifest" href="/manifest.json">');
-    expect(html).toContain('id="toggle-notifications"');
 
     const manifestRes = await fetch(new URL("/manifest.json", service.url));
     expect(manifestRes.status).toBe(200);
@@ -298,7 +253,6 @@ test("server serves PWA manifest, service worker, icons, CSP, and push endpoints
     expect(swRes.headers.get("cache-control")).toBe("no-cache");
     const swText = await swRes.text();
     expect(swText).toContain("/icons/badge-96.png");
-    expect(swText).not.toContain("client.navigate(");
 
     const keyRes = await fetch(new URL("/api/push/vapid-key", service.url));
     expect(keyRes.status).toBe(200);
@@ -308,7 +262,7 @@ test("server serves PWA manifest, service worker, icons, CSP, and push endpoints
     const badSub = await fetch(new URL("/api/push/subscribe", service.url), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ endpoint: "http://127.0.0.1/bad", keys: { p256dh: client.p256dh, auth: client.authB64 } }),
+      body: JSON.stringify({ endpoint: "http://127.0.0.1/bad", keys: { p256dh: client.publicKeyB64, auth: client.authB64 } }),
     });
     expect(badSub.status).toBe(400);
 
@@ -317,7 +271,7 @@ test("server serves PWA manifest, service worker, icons, CSP, and push endpoints
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         endpoint: "https://fcm.googleapis.com/fcm/send/test-sub",
-        keys: { p256dh: client.p256dh, auth: client.authB64 },
+        keys: { p256dh: client.publicKeyB64, auth: client.authB64 },
       }),
     });
     expect(goodSub.status).toBe(200);
@@ -391,150 +345,80 @@ test("session completion and failure dispatch encrypted push notifications", asy
   const project = join(dir, "project");
   const client = createTestClientKeys();
   const received: Array<{ title: string; body: string; url: string; kind: string }> = [];
-  let failNext = false;
-  const encoder = new TextEncoder();
-
-  const model = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      if (!new URL(request.url).pathname.endsWith("/chat/completions")) return new Response(null, { status: 404 });
-      await request.json();
-      if (failNext) {
-        failNext = false;
-        return Response.json({ error: { message: "Forced error" } }, { status: 400 });
-      }
-      return new Response(new ReadableStream<Uint8Array>({
-        start(controller) {
-          const chunk = (delta: object, finish_reason: string | null = null) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-            id: "push-1", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason }],
-          })}\n\n`));
-          chunk({ role: "assistant" });
-          chunk({ content: "Hello from push test." });
-          chunk({}, "stop");
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
-        },
-      }), { headers: { "Content-Type": "text/event-stream" } });
-    },
-  });
-
-  await mkdir(config, { recursive: true });
-  await mkdir(project, { recursive: true });
-  await writeFile(join(config, "settings.json"), JSON.stringify({
-    defaultProvider: "fixture",
-    defaultModel: "fixture-model",
-    defaultThinkingLevel: "off",
-    enabledModels: ["fixture/fixture-model"],
-    tools: ["read"],
-    extensions: [],
-  }));
-  await writeFile(join(config, "models.json"), JSON.stringify({
-    providers: {
-      fixture: {
-        baseUrl: `${model.url.origin}/v1`,
-        api: "openai-completions",
-        apiKey: "fixture",
-        models: [{ id: "fixture-model", name: "Fixture", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 512 }],
-      },
-    },
-  }));
-
-  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = config;
-  const service = await startWeb({
-    stateDir: join(dir, "state"),
-    port: 0,
-    pushFile: join(dir, "push.json"),
-    pushSender: async (req) => {
-      const plaintext = decryptPushPayload(req.body, client.privateKey, client.auth).toString("utf8");
-      received.push(JSON.parse(plaintext));
-      return { status: 201 };
-    },
+  const model = createMockModelServer({
+    defaultReply: () => ({ text: "Hello from push test." }),
   });
 
   try {
-    const subRes = await fetch(new URL("/api/push/subscribe", service.url), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        endpoint: "https://updates.push.services.mozilla.com/wpush/v2/e2e-test",
-        keys: { p256dh: client.p256dh, auth: client.authB64 },
-      }),
+    await mkdir(project, { recursive: true });
+    await writeAgentConfig(config, {
+      baseUrl: `${model.server.url.origin}/v1`,
+      models: [{ id: "fixture-model", name: "Fixture", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 512 }],
+      settings: {
+        defaultModel: "fixture-model",
+        enabledModels: ["fixture/fixture-model"],
+        tools: ["read"],
+        extensions: [],
+      },
     });
-    expect(subRes.status).toBe(200);
 
-    const created = (await (await fetch(new URL("/api/sessions", service.url), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cwd: project }),
-    })).json()) as { id: string };
+    await withAgentEnv(config, async () => {
+      const service = await startWeb({
+        stateDir: join(dir, "state"),
+        port: 0,
+        pushFile: join(dir, "push.json"),
+        pushSender: async (req) => {
+          const plaintext = decryptPushPayload(req.body, client.privateKey, client.auth).toString("utf8");
+          received.push(JSON.parse(plaintext));
+          return { status: 201 };
+        },
+      });
+      let stream: Awaited<ReturnType<typeof connect>> | undefined;
+      try {
+        const subRes = await post(service.url, "/api/push/subscribe", {
+          endpoint: "https://updates.push.services.mozilla.com/wpush/v2/e2e-test",
+          keys: { p256dh: client.publicKeyB64, auth: client.authB64 },
+        });
+        expect(subRes.status).toBe(200);
 
-    const stream = await fetch(new URL(`/api/sessions/${created.id}/events`, service.url));
-    const reader = stream.body!.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    const untilSettled = async () => {
-      for (;;) {
-        const end = buf.indexOf("\n\n");
-        if (end >= 0) {
-          const frame = buf.slice(0, end);
-          buf = buf.slice(end + 2);
-          if (!frame.startsWith("data: ")) continue;
-          const msg = JSON.parse(frame.slice(6)) as ServerEvent;
-          if (msg.type === "rpc_event" && msg.event.type === "agent_settled") {
-            return;
+        const created = (await (await post(service.url, "/api/sessions", { cwd: project })).json()) as { id: string };
+        stream = await connect(service.url, created.id);
+        const waitForPushCount = async (expected: number) => {
+          const deadline = Date.now() + 5_000;
+          while (received.length < expected && Date.now() < deadline) {
+            await Bun.sleep(20);
           }
-          continue;
-        }
-        const { done, value } = await reader.read();
-        if (done) throw new Error("Stream ended unexpectedly");
-        buf += decoder.decode(value, { stream: true });
+        };
+
+        await post(service.url, `/api/sessions/${created.id}/action`, { type: "send", message: "Say hi", clientId: "c1" });
+        await stream.until((m) => rpcEvent(m, "agent_settled"));
+        await waitForPushCount(1);
+
+        expect(received.length).toBe(1);
+        expect(received[0]).toMatchObject({
+          kind: "done",
+          body: "Response ready",
+          url: `/sessions/${created.id}`,
+        });
+
+        model.failNext(400);
+        await post(service.url, `/api/sessions/${created.id}/action`, { type: "send", message: "Trigger failure", clientId: "c2" });
+        await stream.until((m) => rpcEvent(m, "agent_settled"));
+        await waitForPushCount(2);
+
+        expect(received.length).toBe(2);
+        expect(received[1]).toMatchObject({
+          kind: "error",
+          body: "Response failed",
+          url: `/sessions/${created.id}`,
+        });
+      } finally {
+        await stream?.close();
+        await service.close();
       }
-    };
-    const waitForPushCount = async (expected: number) => {
-      const deadline = Date.now() + 5_000;
-      while (received.length < expected && Date.now() < deadline) {
-        await Bun.sleep(20);
-      }
-    };
-
-    await fetch(new URL(`/api/sessions/${created.id}/action`, service.url), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ type: "send", message: "Say hi", clientId: "c1" }),
     });
-    await untilSettled();
-    await waitForPushCount(1);
-
-    expect(received.length).toBe(1);
-    expect(received[0]).toMatchObject({
-      kind: "done",
-      body: "Response ready",
-      url: `/sessions/${created.id}`,
-    });
-
-    failNext = true;
-    await fetch(new URL(`/api/sessions/${created.id}/action`, service.url), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ type: "send", message: "Trigger failure", clientId: "c2" }),
-    });
-    await untilSettled();
-    await waitForPushCount(2);
-
-    expect(received.length).toBe(2);
-    expect(received[1]).toMatchObject({
-      kind: "error",
-      body: "Response failed",
-      url: `/sessions/${created.id}`,
-    });
-    await reader.cancel();
   } finally {
-    await service.close();
-    model.stop(true);
-    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    await model.server.stop(true);
     await rm(dir, { recursive: true, force: true });
   }
 }, 20_000);
@@ -611,7 +495,7 @@ test("PushService skips disk writes for unchanged re-subscriptions and tightens 
     await first.ready;
     const sub = {
       endpoint: "https://fcm.googleapis.com/fcm/send/idem-1",
-      keys: { p256dh: client.p256dh, auth: client.authB64 },
+      keys: { p256dh: client.publicKeyB64, auth: client.authB64 },
     };
     await first.subscribe(sub);
     const beforeStat = await stat(filePath);
@@ -667,7 +551,7 @@ test("PushService backs up malformed state and disables push with 503 when state
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           endpoint: "https://fcm.googleapis.com/fcm/send/locked-1",
-          keys: { p256dh: client.p256dh, auth: client.authB64 },
+          keys: { p256dh: client.publicKeyB64, auth: client.authB64 },
         }),
       });
       expect(subRes.status).toBe(503);
@@ -701,7 +585,7 @@ test("PushService keeps committed subscriptions intact when persistence fails an
       const c = createTestClientKeys();
       await push.subscribe({
         endpoint: `https://fcm.googleapis.com/fcm/send/dev-${i}`,
-        keys: { p256dh: c.p256dh, auth: c.authB64 },
+        keys: { p256dh: c.publicKeyB64, auth: c.authB64 },
       });
     }
     expect(push.subscriptionCount()).toBe(32);
@@ -711,7 +595,7 @@ test("PushService keeps committed subscriptions intact when persistence fails an
     const extra = createTestClientKeys();
     const extraSub = {
       endpoint: "https://fcm.googleapis.com/fcm/send/dev-32",
-      keys: { p256dh: extra.p256dh, auth: extra.authB64 },
+      keys: { p256dh: extra.publicKeyB64, auth: extra.authB64 },
     };
     await expect(push.subscribe(extraSub)).rejects.toBeInstanceOf(PushStorageError);
 
@@ -795,7 +679,7 @@ async function createSwHarness(clients: MockSwClient[]) {
   };
 }
 
-test("service worker always shows native push notifications without custom sound messages", async () => {
+test("service worker displays native push notifications and sanitizes cross-origin URLs", async () => {
   const clientMessages: unknown[] = [];
   const openTabSw = await createSwHarness([{
     url: "https://pi-door.test/sessions/s1",

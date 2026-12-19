@@ -11,10 +11,14 @@ export interface MockPi {
   commands: Map<string, any>;
   eventBus: Map<string, Handler[]>;
   registeredMcp: Map<string, any>;
+  mcpServers: any[];
   activeTools: string[];
+  allTools: any[];
   settings: Record<string, any>;
   sessionName: string | undefined;
   skillCommands: any[];
+  entries: Array<{ customType: string; data: any }>;
+  sentMessages: Array<{ msg: any; opts: any }>;
   emit: (event: string, ...args: any[]) => Promise<any>;
   emitBus: (event: string, data: any) => void;
 }
@@ -33,10 +37,14 @@ export function createMockPi(): MockPi {
     commands,
     eventBus,
     registeredMcp,
+    mcpServers: [],
     activeTools: [],
+    allTools: [],
     settings: {},
     sessionName: undefined,
     skillCommands: [],
+    entries: [],
+    sentMessages: [],
     async emit(event: string, ...args: any[]) {
       let last: any;
       for (const fn of handlers.get(event) ?? []) {
@@ -73,20 +81,29 @@ export function createMockPi(): MockPi {
     },
     registerMessageRenderer() {},
     getActiveTools: () => state.activeTools,
-    getSettings: () => state.settings,
-    getCommands: () => state.skillCommands,
-    getSessionName: () => state.sessionName,
-    setSessionName(name: string) {
-      state.sessionName = name;
+    setActiveTools(names: string[]) {
+      state.activeTools = [...names];
     },
+    getAllTools: () => state.allTools,
+    getMcpServers: () => state.mcpServers,
     registerMcpServer(name: string, cfg: any) {
       registeredMcp.set(name, cfg);
     },
     unregisterMcpServer(name: string) {
       registeredMcp.delete(name);
     },
-    appendEntry() {},
-    sendMessage() {},
+    getSettings: () => state.settings,
+    getCommands: () => state.skillCommands,
+    getSessionName: () => state.sessionName,
+    setSessionName(name: string) {
+      state.sessionName = name;
+    },
+    appendEntry(customType: string, data: any) {
+      state.entries.push({ customType, data });
+    },
+    sendMessage(msg: any, opts?: any) {
+      state.sentMessages.push({ msg, opts });
+    },
   };
 
   return state;
@@ -110,14 +127,14 @@ export function withTempDir<T>(prefix: string, fn: (dir: string) => T): T {
 }
 
 export async function withTempAgentDir<T>(prefix: string, fn: (agentDir: string) => Promise<T> | T): Promise<T> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const prev = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = dir;
-  try {
-    return await fn(dir);
-  } finally {
-    if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prev;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  return withTempDir(prefix, async (dir) => {
+    const prev = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = dir;
+    try {
+      return await fn(dir);
+    } finally {
+      if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prev;
+    }
+  });
 }

@@ -34,7 +34,6 @@ describe("output-guard extension", () => {
         expect(typeof created).toBe("string");
         expect(created).not.toBe(outsideFile);
         expect(path.dirname(created)).toBe(os.tmpdir());
-        fs.rmSync(created, { force: true });
       } finally {
         if (prevTmpDir === undefined) delete process.env.TMPDIR;
         else process.env.TMPDIR = prevTmpDir;

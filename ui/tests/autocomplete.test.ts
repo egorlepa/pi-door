@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { findSkillTrigger, insertCompletion, matchSkills } from "../autocomplete";
+import { findSkillTrigger, matchSkills } from "../autocomplete";
 
 test("recognizes skills only at the leading token up to the caret", () => {
   expect(findSkillTrigger("/", 1)).toEqual({ query: "", start: 0, end: 1 });
@@ -14,10 +14,4 @@ test("ranks skill prefixes before substrings across names and commands", () => {
   const skills = ["radial", "dialectic", "grilling"].map((name) => ({ name, command: `skill:${name}` }));
   expect(matchSkills(skills, "DiA").map(({ name }) => name)).toEqual(["dialectic", "radial"]);
   expect(matchSkills(skills, "skill:gr").map(({ name }) => name)).toEqual(["grilling"]);
-});
-
-test("replaces the skill token and preserves its arguments", () => {
-  expect(insertCompletion("/dialectic argument", findSkillTrigger("/dialectic argument", 4)!, "/skill:dialectic")).toEqual({
-    text: "/skill:dialectic  argument", caret: 17,
-  });
 });

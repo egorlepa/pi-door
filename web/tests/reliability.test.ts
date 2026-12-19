@@ -5,93 +5,14 @@ import { join } from "node:path";
 import type { ServerEvent } from "../../shared/protocol";
 import { startWeb } from "../server";
 import { WebSession } from "../session";
-
-function mockModelServer() {
-  let requests = 0;
-  let hold: ReturnType<typeof Promise.withResolvers<void>> | undefined;
-  let failNextStatus: number | undefined;
-  const bodies: Array<Record<string, unknown>> = [];
-  const encoder = new TextEncoder();
-
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      if (!new URL(request.url).pathname.endsWith("/chat/completions")) return new Response(null, { status: 404 });
-      const body = (await request.json()) as Record<string, unknown>;
-      bodies.push(body);
-      const number = ++requests;
-      const failStatus = failNextStatus;
-      failNextStatus = undefined;
-      if (failStatus) {
-        if (hold) await hold.promise;
-        return Response.json({ error: { message: `Forced failure ${failStatus}` } }, { status: failStatus });
-      }
-      const gate = hold;
-      return new Response(new ReadableStream<Uint8Array>({
-        async start(controller) {
-          const chunk = (delta: object, finish_reason: string | null = null) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-            id: `rel-${number}`, object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason }],
-          })}\n\n`));
-          chunk({ role: "assistant" });
-          chunk({ content: `Reply ${number}.` });
-          if (gate) await gate.promise;
-          chunk({ content: " Done." });
-          chunk({}, "stop");
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
-        },
-      }), { headers: { "Content-Type": "text/event-stream" } });
-    },
-  });
-
-  return {
-    server,
-    get requests() { return requests; },
-    bodies,
-    holdNext() { hold = Promise.withResolvers<void>(); },
-    release() { hold?.resolve(); hold = undefined; },
-    failNext(status = 400) { failNextStatus = status; },
-  };
-}
-
-const post = (url: URL, path: string, body: object) => fetch(new URL(path, url), {
-  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-});
-
-async function connect(url: URL, id: string) {
-  const response = await fetch(new URL(`api/sessions/${id}/events`, url));
-  expect(response.status).toBe(200);
-  const reader = response.body!.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  return {
-    async until(match: (message: ServerEvent) => boolean, timeoutMs = 9_000) {
-      const timeout = setTimeout(() => void reader.cancel(), timeoutMs);
-      try {
-        for (;;) {
-          const end = buffer.indexOf("\n\n");
-          if (end >= 0) {
-            const frame = buffer.slice(0, end);
-            buffer = buffer.slice(end + 2);
-            if (!frame.startsWith("data: ")) continue;
-            const message = JSON.parse(frame.slice(6)) as ServerEvent;
-            if (match(message)) return message;
-            continue;
-          }
-          const next = await reader.read();
-          if (next.done) throw new Error("Stream ended before the expected event arrived.");
-          buffer += decoder.decode(next.value, { stream: true });
-        }
-      } finally {
-        clearTimeout(timeout);
-      }
-    },
-    close: () => reader.cancel(),
-  };
-}
-
-const rpcEvent = (message: ServerEvent, type: string) => message.type === "rpc_event" && message.event.type === type;
+import {
+  connect,
+  createMockModelServer,
+  post,
+  rpcEvent,
+  withAgentEnv,
+  writeAgentConfig,
+} from "./rpc-harness";
 
 function isAlive(pid: number): boolean {
   try {
@@ -104,24 +25,16 @@ function isAlive(pid: number): boolean {
 
 async function setupAgentDir(temp: string, modelUrl: URL) {
   const config = join(temp, "agent");
-  await mkdir(join(config, "extensions"), { recursive: true });
-  await writeFile(join(config, "models.json"), JSON.stringify({
-    providers: {
-      fixture: {
-        baseUrl: new URL("/v1", modelUrl).href,
-        api: "openai-completions",
-        apiKey: "fixture-token",
-        models: [{ id: "fixture", name: "Fixture", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 65536, maxTokens: 512 }],
-      },
-    },
-  }));
-  await writeFile(join(config, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "fixture", defaultThinkingLevel: "off", compaction: { enabled: false, keepRecentTokens: 1 } }));
+  await writeAgentConfig(config, {
+    baseUrl: new URL("/v1", modelUrl).href,
+    settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+  });
   await writeFile(join(config, "extensions", "fixture.ts"), [
     'import { spawn } from "node:child_process";',
     'import { writeFileSync } from "node:fs";',
     'export default function(pi) {',
     '  pi.on("session_start", async (_event, ctx) => {',
-    '    if (ctx.cwd.endsWith("/slow")) await new Promise((resolve) => setTimeout(resolve, 1500));',
+    '    if (ctx.cwd.endsWith("/slow")) await new Promise((resolve) => setTimeout(resolve, 600));',
     '  });',
     '  pi.registerCommand("fixture-confirm", {',
     '    description: "Open a confirmation dialog",',
@@ -173,14 +86,14 @@ async function setupAgentDir(temp: string, modelUrl: URL) {
 test("session actions: abort unblocks dialog, session_meta updates live, failed compaction discards queue, thinking persists", async () => {
   const temp = await mkdtemp(join(tmpdir(), "pi-door-rel-actions-"));
   const workspace = join(temp, "fast");
-  const model = mockModelServer();
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = createMockModelServer();
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let streamA: Awaited<ReturnType<typeof connect>> | undefined;
   let streamB: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     await mkdir(workspace, { recursive: true });
-    process.env.PI_CODING_AGENT_DIR = await setupAgentDir(temp, model.server.url);
+    const agentDir = await setupAgentDir(temp, model.server.url);
+    await withAgentEnv(agentDir, async () => {
     app = await startWeb({ port: 0 });
     const created = await (await post(app.url, "api/sessions", { cwd: workspace })).json();
     const action = `api/sessions/${created.id}/action`;
@@ -311,14 +224,13 @@ test("session actions: abort unblocks dialog, session_meta updates live, failed 
     await streamA.until((m) => rpcEvent(m, "agent_settled"));
     expect(model.requests).toBe(requestsBeforeStop + 1);
     model.release();
+    });
   } finally {
     model.release();
     await streamA?.close();
     await streamB?.close();
     await app?.close();
     await model.server.stop(true);
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
@@ -328,15 +240,15 @@ test("service lifecycle: slow worker does not block catalogue, resume reaps cras
   const fastDir = join(temp, "fast");
   const slowDir = join(temp, "slow");
   const pidFile = join(temp, "pids.json");
-  const model = mockModelServer();
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = createMockModelServer();
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let stream: Awaited<ReturnType<typeof connect>> | undefined;
   let childPid: number | undefined;
   try {
     await mkdir(fastDir, { recursive: true });
     await mkdir(slowDir, { recursive: true });
-    process.env.PI_CODING_AGENT_DIR = await setupAgentDir(temp, model.server.url);
+    const agentDir = await setupAgentDir(temp, model.server.url);
+    await withAgentEnv(agentDir, async () => {
 
     // 1. Unavailable LAN IP keeps loopback alive.
     app = await startWeb({ port: 0, lanHost: "192.0.2.1" });
@@ -368,16 +280,16 @@ test("service lifecycle: slow worker does not block catalogue, resume reaps cras
     await stream.close();
     stream = undefined;
 
-    // 3. Restart service so fast is saved-only, then start slowDir worker (1500ms delay) and verify catalogue + fastDir are unblocked.
+    // 3. Restart service so fast is saved-only, then start slowDir worker (600ms delay) and verify catalogue + fastDir are unblocked.
     await app.close();
     app = await startWeb({ port: 0 });
     const slowCreate = post(app.url, "api/sessions", { cwd: slowDir });
-    await Bun.sleep(100);
+    await Bun.sleep(50);
     const t0 = Date.now();
     const listRes = await fetch(new URL("api/sessions", app.url));
     const listMs = Date.now() - t0;
     expect(listRes.status).toBe(200);
-    expect(listMs).toBeLessThan(900);
+    expect(listMs).toBeLessThan(400);
     const slowRes = await slowCreate;
     expect(slowRes.status).toBe(201);
 
@@ -391,6 +303,7 @@ test("service lifecycle: slow worker does not block catalogue, resume reaps cras
     const stderr = await new Response(cli.stderr).text();
     expect(code).not.toBe(0);
     expect(stderr).toContain("Invalid PI_DOOR_WEB_PORT.");
+    });
   } finally {
     if (childPid && isAlive(childPid)) {
       try { process.kill(childPid, "SIGKILL"); } catch {}
@@ -398,8 +311,6 @@ test("service lifecycle: slow worker does not block catalogue, resume reaps cras
     await stream?.close();
     await app?.close();
     await model.server.stop(true);
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
@@ -437,8 +348,7 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
   const temp = await mkdtemp(join(tmpdir(), "pi-door-rel-idle-"));
   const workspace = join(temp, "fast");
   const pidFile = join(temp, "pi.pid");
-  const model = mockModelServer();
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = createMockModelServer();
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let stream: Awaited<ReturnType<typeof connect>> | undefined;
   const sessionStatus = async (id: string) => {
@@ -455,8 +365,9 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
   };
   try {
     await mkdir(workspace, { recursive: true });
-    process.env.PI_CODING_AGENT_DIR = await setupAgentDir(temp, model.server.url);
-    app = await startWeb({ port: 0, idleTimeoutMs: 250, scavengeIntervalMs: 50 });
+    const agentDir = await setupAgentDir(temp, model.server.url);
+    await withAgentEnv(agentDir, async () => {
+    app = await startWeb({ port: 0, idleTimeoutMs: 120, scavengeIntervalMs: 40 });
     const created = await (await post(app.url, "api/sessions", { cwd: workspace })).json();
     const action = `api/sessions/${created.id}/action`;
 
@@ -468,7 +379,7 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
     expect((await post(app.url, action, { type: "send", message: `/fixture-pid ${pidFile}`, clientId: "pid-1" })).status).toBe(200);
     const pid1 = Number((await readFile(pidFile, "utf8")).trim());
     expect(isAlive(pid1)).toBe(true);
-    await Bun.sleep(450);
+    await Bun.sleep(200);
     expect(await sessionStatus(created.id)).toBe("idle");
     expect(isAlive(pid1)).toBe(true);
 
@@ -491,7 +402,7 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
     expect((await post(app.url, action, { type: "send", message: "/fixture-bg on", clientId: "bg-on" })).status).toBe(200);
     await stream.close();
     stream = undefined;
-    await Bun.sleep(450);
+    await Bun.sleep(200);
     expect(await sessionStatus(created.id)).toBe("idle");
     expect(isAlive(pid1)).toBe(true);
 
@@ -499,7 +410,7 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
     expect((await post(app.url, action, { type: "send", message: "/fixture-subagent running", clientId: "sub-run" })).status).toBe(200);
     expect((await post(app.url, action, { type: "send", message: "/fixture-bg off", clientId: "bg-off" })).status).toBe(200);
     expect((await post(app.url, action, { type: "send", message: "/fixture-bg-data off", clientId: "bg-data-off" })).status).toBe(200);
-    await Bun.sleep(450);
+    await Bun.sleep(200);
     expect(await sessionStatus(created.id)).toBe("idle");
     expect(isAlive(pid1)).toBe(true);
 
@@ -507,7 +418,7 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
     model.holdNext();
     expect((await post(app.url, action, { type: "send", message: "/fixture-subagent idle", clientId: "sub-idle" })).status).toBe(200);
     expect((await post(app.url, action, { type: "send", message: "Still working", clientId: "idle-stream" })).status).toBe(200);
-    await Bun.sleep(450);
+    await Bun.sleep(200);
     expect(await sessionStatus(created.id)).toBe("running");
     expect(isAlive(pid1)).toBe(true);
     model.release();
@@ -535,13 +446,12 @@ test("idle scavenger evicts detached idle sessions while keeping subscribers, st
     });
     expect(await cli.exited).not.toBe(0);
     expect(await new Response(cli.stderr).text()).toContain("Invalid PI_DOOR_WEB_IDLE_MINUTES.");
+    });
   } finally {
     model.release();
     await stream?.close();
     await app?.close();
     await model.server.stop(true);
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
@@ -550,14 +460,13 @@ test("/reload restarts an idle session worker in place, preserves history and SS
   const temp = await mkdtemp(join(tmpdir(), "pi-door-rel-reload-"));
   const workspace = join(temp, "fast");
   const pidFile = join(temp, "pi.pid");
-  const model = mockModelServer();
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const model = createMockModelServer();
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let stream: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     await mkdir(workspace, { recursive: true });
     const agentDir = await setupAgentDir(temp, model.server.url);
-    process.env.PI_CODING_AGENT_DIR = agentDir;
+    await withAgentEnv(agentDir, async () => {
     app = await startWeb({ port: 0, idleTimeoutMs: 0 });
     const created = await (await post(app.url, "api/sessions", { cwd: workspace })).json();
     const action = `api/sessions/${created.id}/action`;
@@ -644,13 +553,12 @@ test("/reload restarts an idle session worker in place, preserves history and SS
     expect(dupRes.message).toEqual({ type: "send_result", clientId: "rel-ok", ok: true });
     expect((await post(app.url, action, { type: "send", message: `/fixture-pid ${pidFile}`, clientId: "rel-pid-3" })).status).toBe(200);
     expect(Number((await readFile(pidFile, "utf8")).trim())).toBe(pid2);
+    });
   } finally {
     model.release();
     await stream?.close();
     await app?.close();
     await model.server.stop(true);
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
@@ -661,73 +569,35 @@ test("stats_update refreshes mid-turn after assistant message_end and after set_
   const stateDir = join(temp, "state");
   await mkdir(project, { recursive: true });
 
-  const encoder = new TextEncoder();
-  let requests = 0;
-  const secondStepGate = Promise.withResolvers<void>();
-  const modelServer = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      if (!new URL(request.url).pathname.endsWith("/chat/completions")) return new Response(null, { status: 404 });
-      await request.json();
-      const step = ++requests;
-      return new Response(new ReadableStream<Uint8Array>({
-        async start(controller) {
-          const send = (payload: object) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-          if (step === 1) {
-            send({
-              id: "stats-1", object: "chat.completion.chunk", created: 1, model: "fixture",
-              choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: '{"command":"echo hi"}' } }] }, finish_reason: null }],
-            });
-            send({
-              id: "stats-1", object: "chat.completion.chunk", created: 1, model: "fixture",
-              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-              usage: { prompt_tokens: 1200, completion_tokens: 40, total_tokens: 1240 },
-            });
-          } else {
-            send({
-              id: `stats-${step}`, object: "chat.completion.chunk", created: 1, model: "fixture",
-              choices: [{ index: 0, delta: { role: "assistant", content: "Done." }, finish_reason: null }],
-            });
-            await secondStepGate.promise;
-            send({
-              id: `stats-${step}`, object: "chat.completion.chunk", created: 1, model: "fixture",
-              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-              usage: { prompt_tokens: 2400, completion_tokens: 50, total_tokens: 2450 },
-            });
-          }
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
-        },
-      }), { headers: { "Content-Type": "text/event-stream" } });
-    },
+  const model = createMockModelServer({
+    turns: [
+      {
+        toolCall: { id: "call_1", name: "bash", args: { command: "echo hi" } },
+        usage: { prompt_tokens: 1200, completion_tokens: 40, total_tokens: 1240 },
+      },
+      {
+        hold: true,
+        holdText: "Done.",
+        text: "",
+        usage: { prompt_tokens: 2400, completion_tokens: 50, total_tokens: 2450 },
+      },
+    ],
   });
 
   const agentDir = join(temp, "agent");
-  await mkdir(agentDir, { recursive: true });
-  await writeFile(join(agentDir, "models.json"), JSON.stringify({
-    providers: {
-      fixture: {
-        baseUrl: new URL("/v1", modelServer.url).href,
-        api: "openai-completions",
-        apiKey: "fixture-token",
-        models: [
-          { id: "fixture", name: "Fixture", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 65536, maxTokens: 512 },
-          { id: "fixture-large", name: "Fixture Large", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 131072, maxTokens: 512 },
-        ],
-      },
-    },
-  }));
-  await writeFile(join(agentDir, "settings.json"), JSON.stringify({
-    defaultProvider: "fixture", defaultModel: "fixture", defaultThinkingLevel: "off", compaction: { enabled: false },
-  }));
-
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
+  await writeAgentConfig(agentDir, {
+    baseUrl: new URL("/v1", model.server.url).href,
+    models: [
+      { id: "fixture", name: "Fixture", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 65536, maxTokens: 512 },
+      { id: "fixture-large", name: "Fixture Large", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 131072, maxTokens: 512 },
+    ],
+    settings: { compaction: { enabled: false } },
+  });
 
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let stream: Awaited<ReturnType<typeof connect>> | undefined;
   try {
+    await withAgentEnv(agentDir, async () => {
     app = await startWeb({ port: 0, stateDir });
     const created = await (await post(app.url, "api/sessions", { cwd: project })).json() as { id: string };
     const id = created.id;
@@ -764,8 +634,9 @@ test("stats_update refreshes mid-turn after assistant message_end and after set_
     expect(midStats.type === "stats_update" && midStats.stats.tokens.output).toBe(40);
     expect(midStats.type === "stats_update" && midStats.stats.contextUsage?.tokens).toBe(1240);
 
-    // Release step 2 and verify final stats_update captures the second step too.
-    secondStepGate.resolve();
+    // Wait until step 2 is actively held by the mock server before releasing it.
+    await stream.until((m) => rpcEvent(m, "message_update") && JSON.stringify(m).includes("Done."));
+    model.release();
     const finalStats = await stream.until((m) => m.type === "stats_update" && m.stats.tokens.input >= 3600);
     expect(finalStats.type === "stats_update" && finalStats.stats.tokens.output).toBe(90);
     expect(finalStats.type === "stats_update" && finalStats.stats.contextUsage?.tokens).toBe(2450);
@@ -774,21 +645,19 @@ test("stats_update refreshes mid-turn after assistant message_end and after set_
     expect((await post(app.url, action, { type: "set_model", provider: "fixture", modelId: "fixture-large" })).status).toBe(200);
     const switchedStats = await stream.until((m) => m.type === "stats_update" && m.stats.contextUsage?.contextWindow === 131072);
     expect(switchedStats.type === "stats_update" && switchedStats.stats.contextUsage?.contextWindow).toBe(131072);
+    });
   } finally {
-    secondStepGate.resolve();
+    model.release();
     await stream?.close();
     await app?.close();
-    await modelServer.stop(true);
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await model.server.stop(true);
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);
 
 test("SSE gzip, image externalization, thinkingSignature stripping, and live compaction sync", async () => {
   const temp = await mkdtemp(join(tmpdir(), "pi-door-opt-"));
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const model = mockModelServer();
+  const model = createMockModelServer();
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let browserStream: Awaited<ReturnType<typeof connect>> | undefined;
   let freshStream: Awaited<ReturnType<typeof connect>> | undefined;
@@ -802,7 +671,7 @@ test("SSE gzip, image externalization, thinkingSignature stripping, and live com
     const project = join(temp, "project");
     await mkdir(project, { recursive: true });
     const agentDir = await setupAgentDir(temp, model.server.url);
-    process.env.PI_CODING_AGENT_DIR = agentDir;
+    await withAgentEnv(agentDir, async () => {
 
     // Pre-seed a native JSONL session with images, thinkingSignature, multiple turns, and a later session_info entry.
     const sessionId = "11111111-2222-4333-8444-555555555555";
@@ -868,39 +737,9 @@ test("SSE gzip, image externalization, thinkingSignature stripping, and live com
     expect(listed.sessions.find((s) => s.id === sessionId)?.title).toBe("Optimized Session Title");
 
     // 2. Default browser SSE with Accept-Encoding: gzip compresses the stream, strips thinkingSignature, and externalizes images.
-    const gzipRes = await fetch(new URL(`api/sessions/${sessionId}/events`, app.url), {
-      headers: { "Accept-Encoding": "gzip" },
-    });
-    expect(gzipRes.status).toBe(200);
-    expect(gzipRes.headers.get("content-encoding")).toBe("gzip");
-    expect(gzipRes.headers.get("vary")).toBe("Accept-Encoding");
-    const gzipReader = gzipRes.body!.getReader();
-    const decoder = new TextDecoder();
-    let gzipBuf = "";
-    browserStream = {
-      async until(match: (message: ServerEvent) => boolean, timeoutMs = 9_000) {
-        const timeout = setTimeout(() => void gzipReader.cancel(), timeoutMs);
-        try {
-          for (;;) {
-            const end = gzipBuf.indexOf("\n\n");
-            if (end >= 0) {
-              const frame = gzipBuf.slice(0, end);
-              gzipBuf = gzipBuf.slice(end + 2);
-              if (!frame.startsWith("data: ")) continue;
-              const message = JSON.parse(frame.slice(6)) as ServerEvent;
-              if (match(message)) return message;
-              continue;
-            }
-            const next = await gzipReader.read();
-            if (next.done) throw new Error("Stream ended before the expected event arrived.");
-            gzipBuf += decoder.decode(next.value, { stream: true });
-          }
-        } finally {
-          clearTimeout(timeout);
-        }
-      },
-      close: () => gzipReader.cancel(),
-    };
+    browserStream = await connect(app.url, sessionId, { "Accept-Encoding": "gzip" });
+    expect(browserStream.response.headers.get("content-encoding")).toBe("gzip");
+    expect(browserStream.response.headers.get("vary")).toBe("Accept-Encoding");
 
     const browserInit = await browserStream.until((m) => m.type === "init");
     expect(browserInit.type).toBe("init");
@@ -973,13 +812,12 @@ test("SSE gzip, image externalization, thinkingSignature stripping, and live com
     expect(freshInit.type === "init" && freshInit.messages[0]?.role === "compactionSummary").toBe(true);
     expect(freshInit.type === "init" && freshInit.messages.at(-1)?.role === "compactionPoint").toBe(true);
     expect(JSON.stringify(freshInit)).not.toContain("OLD_TURN_ONE");
+    });
   } finally {
     await freshStream?.close();
     await browserStream?.close();
     await app?.close();
     await model.server.stop(true);
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(temp, { recursive: true, force: true });
   }
 }, 25_000);

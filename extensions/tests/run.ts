@@ -64,7 +64,7 @@ try {
 
   const cmd = mode === "--typecheck"
     ? [path.join(repoRoot, "node_modules/.bin/tsc"), "-p", tsconfigPath, "--noEmit"]
-    : [process.execPath, `--tsconfig-override=${tsconfigPath}`, "test", path.join(repoRoot, "extensions/tests")];
+    : [process.execPath, `--tsconfig-override=${tsconfigPath}`, "test", ...(process.argv.slice(3).length ? process.argv.slice(3) : [path.join(repoRoot, "extensions/tests")])];
 
   const proc = Bun.spawnSync(cmd, {
     cwd: repoRoot,
