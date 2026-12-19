@@ -157,6 +157,94 @@ export interface FolderListing {
   truncated: boolean;
 }
 
+export interface FolderSearchResponse {
+  query: string;
+  directories: FolderEntry[];
+  truncated: boolean;
+}
+
+export function isAbsoluteFolderInput(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed === "~"
+    || trimmed.startsWith("~/")
+    || trimmed.startsWith("~\\")
+    || trimmed.startsWith("/")
+    || /^[A-Za-z]:[\\/]/.test(trimmed)
+    || trimmed.startsWith("\\\\");
+}
+
+function isWordBoundaryChar(ch: string): boolean {
+  return ch === "-" || ch === "_" || ch === "/" || ch === "\\" || ch === "." || ch === " ";
+}
+
+function wordBoundaryMatchIndex(text: string, needle: string): number {
+  let from = 0;
+  while (from <= text.length - needle.length) {
+    const idx = text.indexOf(needle, from);
+    if (idx === -1) return -1;
+    if (idx === 0 || isWordBoundaryChar(text[idx - 1]!)) return idx;
+    from = idx + 1;
+  }
+  return -1;
+}
+
+function subsequenceSpan(text: string, needle: string): number | null {
+  let first = -1;
+  let pos = 0;
+  for (let i = 0; i < needle.length; i++) {
+    const idx = text.indexOf(needle[i]!, pos);
+    if (idx === -1) return null;
+    if (first === -1) first = idx;
+    pos = idx + 1;
+  }
+  return first === -1 ? 0 : (pos - 1) - first;
+}
+
+export function scoreScopeMatch(
+  query: string,
+  label: string,
+  fullPath: string,
+  shortenedPath?: string,
+): number | null {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return 0;
+
+  const labelLower = label.toLowerCase();
+  const shortLower = (shortenedPath ?? fullPath).toLowerCase();
+  const fullLower = fullPath.toLowerCase();
+
+  if (labelLower === needle) return 0;
+  if (labelLower.startsWith(needle)) {
+    return 10 + (labelLower.length - needle.length) * 0.001;
+  }
+  const boundaryIdx = wordBoundaryMatchIndex(labelLower, needle);
+  if (boundaryIdx >= 0) {
+    return 20 + boundaryIdx * 0.01 + labelLower.length * 0.001;
+  }
+  const labelSubIdx = labelLower.indexOf(needle);
+  if (labelSubIdx >= 0) {
+    return 30 + labelSubIdx * 0.01 + labelLower.length * 0.001;
+  }
+
+  const tokens = needle.split(/\s+/).filter(Boolean);
+  if (tokens.length > 0 && tokens.every((t) => labelLower.includes(t) || shortLower.includes(t) || fullLower.includes(t))) {
+    let labelHits = 0;
+    for (const t of tokens) {
+      if (labelLower.includes(t)) labelHits++;
+    }
+    return 40 + (tokens.length - labelHits) * 2 + shortLower.length * 0.001;
+  }
+
+  if (tokens.length === 1 && needle.length >= 2 && !needle.includes("/") && !needle.includes("\\")) {
+    const span = subsequenceSpan(labelLower, needle);
+    if (span !== null && span <= needle.length * 2 + 2) {
+      return 60 + span * 0.1 + labelLower.length * 0.001;
+    }
+  }
+
+  return null;
+}
+
 export class WebApiError extends Error {
   constructor(
     message: string,

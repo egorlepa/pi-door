@@ -184,7 +184,21 @@ test("POST /api/sessions supports initial prompt, default cwd, attention persist
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
 
   try {
-    await mkdir(repoDir, { recursive: true });
+    const groupDir = join(workDir, "team-a");
+    const nestedSvc = join(groupDir, "payments-svc");
+    const deepRepo = join(groupDir, "other", "payments-deep");
+    const insideGitSubdir = join(repoDir, "internal", "payments-inside-git");
+    const hiddenDir = join(workDir, ".secret-dir");
+    const ignoredModules = join(workDir, "node_modules", "payments-fake");
+    const siblingRoot = join(temp, "extra-root");
+    const siblingProj = join(siblingRoot, "payments-tool");
+    await mkdir(join(repoDir, ".git"), { recursive: true });
+    await mkdir(join(nestedSvc, ".git"), { recursive: true });
+    await mkdir(join(deepRepo, ".git"), { recursive: true });
+    await mkdir(insideGitSubdir, { recursive: true });
+    await mkdir(hiddenDir, { recursive: true });
+    await mkdir(ignoredModules, { recursive: true });
+    await mkdir(join(siblingProj, ".git"), { recursive: true });
     await writeFile(dialogExt, `export default function (pi) {
       pi.registerCommand("ask", {
         description: "Prompt confirm dialog",
@@ -210,6 +224,24 @@ test("POST /api/sessions supports initial prompt, default cwd, attention persist
     expect(scopesRes.status).toBe(200);
     const scopes = (await scopesRes.json()) as ScopesResponse;
     expect(scopes.presets.map((p) => p.label)).toEqual(["General", "Work"]);
+
+    // Folder search finds depth-1/depth-2 dirs under scopes + explicit root, skips node_modules & dotfiles by default.
+    const searchRes = await fetch(new URL(`api/folders?${new URLSearchParams([["search", "payments"], ["root", siblingRoot]])}`, app.url));
+    expect(searchRes.status).toBe(200);
+    const searchBody = (await searchRes.json()) as { directories: Array<{ name: string; path: string; isGit?: boolean }> };
+    const matchedPaths = searchBody.directories.map((d) => d.path);
+    expect(matchedPaths).toContain(await realpath(nestedSvc));
+    expect(matchedPaths).toContain(await realpath(deepRepo));
+    expect(matchedPaths).toContain(await realpath(siblingProj));
+    expect(matchedPaths.some((p) => p.includes("payments-inside-git"))).toBe(false);
+    expect(matchedPaths.some((p) => p.includes("node_modules"))).toBe(false);
+    expect(searchBody.directories.find((d) => d.name === "payments-svc")?.isGit).toBe(true);
+
+    const hiddenDefault = (await (await fetch(new URL("api/folders?search=secret-dir", app.url))).json()) as { directories: Array<{ name: string }> };
+    expect(hiddenDefault.directories.some((d) => d.name === ".secret-dir")).toBe(false);
+    const hiddenExplicit = (await (await fetch(new URL("api/folders?search=.secret", app.url))).json()) as { directories: Array<{ name: string }> };
+    expect(hiddenExplicit.directories.some((d) => d.name === ".secret-dir")).toBe(true);
+    expect((await fetch(new URL(`api/folders?search=${"a".repeat(201)}`, app.url))).status).toBe(400);
 
     const modelsRes = await fetch(new URL("api/models", app.url));
     expect(modelsRes.status).toBe(200);
@@ -311,7 +343,9 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
   let browser: Awaited<ReturnType<typeof startFirefox>> | undefined;
 
   try {
+    const repoB = join(workDir, "zeta-billing");
     await mkdir(join(repoA, ".git"), { recursive: true });
+    await mkdir(join(repoB, ".git"), { recursive: true });
     await mkdir(personalDir, { recursive: true });
     await setupAgentDir(config, model.server.url);
     await writeFile(join(config, "scopes.json"), JSON.stringify({
@@ -463,15 +497,67 @@ test("unified web inbox renders cross-scope sessions, spawns via draft composer 
       "folder tree picker closed",
     );
 
+    // Opening scope dropdown focuses the search input so typing filters scopes and searches folders on disk.
     await tab.evaluate(`document.getElementById("choose-scope").click()`);
     await waitFor(
-      () => tab.evaluate<boolean>(`[...document.querySelectorAll("#scope-menu .scope-menu-item")].some((el) => el.querySelector(".scope-menu-label")?.textContent === "Work")`).then((ok) => ok || undefined),
-      "scope menu reopened with Work",
+      () => tab.evaluate<boolean>(`document.activeElement?.id === "scope-search"`).then((ok) => ok || undefined),
+      "scope search input auto-focused on open",
     );
-    await tab.evaluate(`[...document.querySelectorAll("#scope-menu .scope-menu-item")].find((el) => el.querySelector(".scope-menu-label")?.textContent === "Work").click()`);
+    await tab.evaluate(`(() => {
+      const input = document.getElementById("scope-search");
+      input.value = "billing";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`[...document.querySelectorAll("#scope-menu-list .scope-menu-item")].some((el) => el.querySelector(".scope-menu-label")?.textContent === "zeta-billing" && el.querySelector(".scope-menu-badge")?.textContent === "git" && el.dataset.active === "true")`).then((ok) => ok || undefined),
+      "remote folder search found zeta-billing with git badge and active highlight",
+    );
+    await tab.evaluate(`document.getElementById("scope-search").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.getElementById("draft-scope-label")?.textContent === "zeta-billing"`).then((ok) => ok || undefined),
+      "Enter selected remote folder zeta-billing",
+    );
+
+    // Non-matching search shows empty state while keeping Browse folder available; Escape closes and restores focus.
+    await tab.evaluate(`document.getElementById("choose-scope").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.activeElement?.id === "scope-search"`).then((ok) => ok || undefined),
+      "scope search focused on reopen",
+    );
+    await tab.evaluate(`(() => {
+      const input = document.getElementById("scope-search");
+      input.value = "zzzz-definitely-missing";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.querySelector("#scope-menu-list .scope-menu-empty")?.textContent === "No matching scopes or folders" && document.querySelector("#scope-menu .scope-menu-browse")?.dataset.active === "true"`).then((ok) => ok || undefined),
+      "empty state rendered with Browse folder highlighted",
+    );
+    await tab.evaluate(`document.getElementById("scope-search").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.getElementById("choose-scope").getAttribute("aria-expanded") === "false" && document.activeElement?.id === "choose-scope"`).then((ok) => ok || undefined),
+      "Escape closed scope popover and restored focus",
+    );
+
+    // Typing a scope preset name filters immediately and Enter selects Work.
+    await tab.evaluate(`document.getElementById("choose-scope").click()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.activeElement?.id === "scope-search"`).then((ok) => ok || undefined),
+      "scope menu reopened for preset filter",
+    );
+    await tab.evaluate(`(() => {
+      const input = document.getElementById("scope-search");
+      input.value = "wor";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(
+      () => tab.evaluate<boolean>(`document.querySelector("#scope-menu-list .scope-menu-item[data-active='true'] .scope-menu-label")?.textContent === "Work"`).then((ok) => ok || undefined),
+      "filtered scope menu highlighted Work",
+    );
+    await tab.evaluate(`document.getElementById("scope-search").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))`);
     await waitFor(
       () => tab.evaluate<boolean>(`document.getElementById("draft-scope-label")?.textContent === "Work"`).then((ok) => ok || undefined),
-      "draft scope label updated to Work",
+      "draft scope label updated to Work via keyboard Enter",
     );
     // Pick a different model & thinking level right from the full draft composer!
     await waitFor(

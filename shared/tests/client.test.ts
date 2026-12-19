@@ -36,7 +36,7 @@ test("webApi preserves AbortError without rewriting it", async () => {
   await expect(webApi("http://localhost/test")).rejects.toThrow(abortError);
 });
 
-import { isAllowedExternalUrl, pathBasename, sessionScopeDisplay, shortenPath, sortInboxSessions, type SessionSummary } from "../client";
+import { isAbsoluteFolderInput, isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionScopeDisplay, shortenPath, sortInboxSessions, type SessionSummary } from "../client";
 
 function makeSession(overrides: Partial<SessionSummary> & { id: string }): SessionSummary {
   return {
@@ -107,4 +107,38 @@ test("isAllowedExternalUrl allows only http, https, and mailto URLs", () => {
   expect(isAllowedExternalUrl("file:///etc/passwd")).toBe(false);
   expect(isAllowedExternalUrl("#section")).toBe(false);
   expect(isAllowedExternalUrl("not a url")).toBe(false);
+});
+
+test("isAbsoluteFolderInput distinguishes paths from plain filter text", () => {
+  expect(isAbsoluteFolderInput("~")).toBe(true);
+  expect(isAbsoluteFolderInput("~/projects")).toBe(true);
+  expect(isAbsoluteFolderInput("/tmp/work")).toBe(true);
+  expect(isAbsoluteFolderInput("C:\\work")).toBe(true);
+  expect(isAbsoluteFolderInput("pi-door")).toBe(false);
+  expect(isAbsoluteFolderInput("work/api")).toBe(false);
+  expect(isAbsoluteFolderInput("")).toBe(false);
+});
+
+test("scoreScopeMatch ranks exact, prefix, word boundary, substring, multi-token path, and fuzzy matches", () => {
+  const exact = scoreScopeMatch("pi-door", "pi-door", "/home/u/projects/pi-door", "~/projects/pi-door");
+  const prefix = scoreScopeMatch("pi", "pi-door", "/home/u/projects/pi-door", "~/projects/pi-door");
+  const boundary = scoreScopeMatch("door", "pi-door", "/home/u/projects/pi-door", "~/projects/pi-door");
+  const substring = scoreScopeMatch("doo", "mydoor", "/home/u/mydoor", "~/mydoor");
+  const multiToken = scoreScopeMatch("work api", "api-svc", "/home/u/work_projects/api-svc", "~/work_projects/api-svc");
+  const fuzzy = scoreScopeMatch("pdr", "pi-door", "/home/u/projects/pi-door", "~/projects/pi-door");
+  const miss = scoreScopeMatch("zzz", "pi-door", "/home/u/projects/pi-door", "~/projects/pi-door");
+
+  expect(exact).toBe(0);
+  expect(prefix).not.toBeNull();
+  expect(boundary).not.toBeNull();
+  expect(substring).not.toBeNull();
+  expect(multiToken).not.toBeNull();
+  expect(fuzzy).not.toBeNull();
+  expect(miss).toBeNull();
+
+  expect(exact!).toBeLessThan(prefix!);
+  expect(prefix!).toBeLessThan(boundary!);
+  expect(boundary!).toBeLessThan(substring!);
+  expect(substring!).toBeLessThan(multiToken!);
+  expect(multiToken!).toBeLessThan(fuzzy!);
 });

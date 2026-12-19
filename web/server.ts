@@ -12,8 +12,11 @@ import {
   clampThinkingLevel,
   isSessionId,
   type DraftModelsResponse,
+  scoreScopeMatch,
+  shortenPath,
   type FolderEntry,
   type FolderListing,
+  type FolderSearchResponse,
   type ScopesResponse,
   type SessionAttention,
   type SessionRecord,
@@ -212,6 +215,183 @@ async function listFolders(input: string, complete: boolean): Promise<FolderList
     if (dirname(current) === current) break;
   }
   return { path, ancestors, directories, truncated };
+}
+
+const FOLDER_SEARCH_MAX_QUERY_LENGTH = 200;
+const FOLDER_SEARCH_MAX_VISITED = 500;
+const FOLDER_SEARCH_MAX_RESULTS = 25;
+const FOLDER_SEARCH_SKIP_DIRS = new Set([
+  "node_modules", ".git", "target", "dist", "build", "vendor",
+  "__pycache__", ".venv", "venv", ".next", ".nuxt", "coverage",
+]);
+
+function isFsRoot(dir: string): boolean {
+  return dirname(dir) === dir;
+}
+
+async function searchFolders(
+  query: string,
+  extraRoots: readonly string[],
+  signal?: AbortSignal,
+): Promise<FolderSearchResponse> {
+  if (query.length > FOLDER_SEARCH_MAX_QUERY_LENGTH) {
+    throw new RequestError("Search query is too long.");
+  }
+  const trimmed = query.trim();
+  if (!trimmed) return { query: "", directories: [], truncated: false };
+
+  const includeHidden = trimmed
+    .split(/\s+/)
+    .some((token) => token.startsWith(".") || token.includes("/.") || token.includes("\\."));
+
+  const catalog = loadScopesCatalog();
+  const scopesByPath = new Map(catalog.scopes.map((scope) => [scope.path, scope.label]));
+  const home = catalog.home;
+
+  const priorityQueue: Array<{ dir: string; depth: number; maxDepth: number }> = [];
+  const rootMaxDepth = new Map<string, number>();
+  const enqueuePriority = (dir: string, maxDepth: number) => {
+    if (!dir || isFsRoot(dir)) return;
+    const existing = rootMaxDepth.get(dir);
+    if (existing !== undefined) {
+      if (maxDepth > existing) {
+        rootMaxDepth.set(dir, maxDepth);
+        const item = priorityQueue.find((entry) => entry.dir === dir && entry.depth === 0);
+        if (item) item.maxDepth = maxDepth;
+      }
+      return;
+    }
+    rootMaxDepth.set(dir, maxDepth);
+    priorityQueue.push({ dir, depth: 0, maxDepth });
+  };
+
+  for (const scope of catalog.scopes) {
+    if (scope.path === home || isFsRoot(scope.path)) continue;
+    enqueuePriority(scope.path, 5);
+  }
+  for (const scope of catalog.scopes) {
+    if (scope.path === home || isFsRoot(scope.path)) continue;
+    const parent = dirname(scope.path);
+    if (parent !== home && !isFsRoot(parent)) enqueuePriority(parent, 4);
+  }
+  for (const rawRoot of extraRoots.slice(0, 8)) {
+    if (signal?.aborted) return { query: trimmed, directories: [], truncated: false };
+    const canonical = await canonicalDirectory(rawRoot).catch(() => undefined);
+    if (canonical && canonical !== home && !isFsRoot(canonical)) {
+      enqueuePriority(canonical, 3);
+    }
+  }
+
+  const homeQueue: Array<{ dir: string; depth: number; maxDepth: number }> = [];
+  if (home && !isFsRoot(home) && !rootMaxDepth.has(home)) {
+    homeQueue.push({ dir: home, depth: 0, maxDepth: 3 });
+  }
+
+  const scanned = new Set<string>();
+  const seenCandidates = new Set<string>();
+  const matches: Array<{ entry: FolderEntry; score: number; depth: number }> = [];
+  let truncated = false;
+
+  const drainQueue = async (queue: Array<{ dir: string; depth: number; maxDepth: number }>): Promise<boolean> => {
+    for (let head = 0; head < queue.length; head++) {
+      if (signal?.aborted) return false;
+      if (scanned.size >= FOLDER_SEARCH_MAX_VISITED) {
+        truncated = true;
+        return true;
+      }
+      const { dir, depth, maxDepth } = queue[head]!;
+      const realDir = await realpath(dir).catch(() => dir);
+      if (scanned.has(realDir)) continue;
+      scanned.add(realDir);
+
+      // Do not descend into subdirectories of a git repository root.
+      if (depth === 0 && await stat(join(realDir, ".git")).catch(() => undefined)) {
+        continue;
+      }
+
+      const entries = await readdir(realDir, { withFileTypes: true }).catch(() => undefined);
+      if (!entries) continue;
+
+      const childDirs: Array<{ name: string; path: string }> = [];
+      for (const entry of entries) {
+        const name = entry.name;
+        if (!includeHidden && name.startsWith(".")) continue;
+        if (FOLDER_SEARCH_SKIP_DIRS.has(name)) continue;
+        const childPath = join(realDir, name);
+        if (entry.isDirectory() || (entry.isSymbolicLink() && (await stat(childPath).catch(() => undefined))?.isDirectory())) {
+          childDirs.push({ name, path: childPath });
+        }
+      }
+
+      const inspected = await Promise.all(
+        childDirs.map(async (item) => {
+          const [gitStat, realChild] = await Promise.all([
+            stat(join(item.path, ".git")).catch(() => undefined),
+            realpath(item.path).catch(() => item.path),
+          ]);
+          return { ...item, isGit: Boolean(gitStat), realChild };
+        }),
+      );
+
+      for (const item of inspected) {
+        if (seenCandidates.has(item.realChild)) continue;
+        seenCandidates.add(item.realChild);
+
+        const scopeLabel = scopesByPath.get(item.realChild);
+        const shortPath = shortenPath(item.path, home);
+        const nameScore = scoreScopeMatch(trimmed, item.name, item.path, shortPath);
+        const labelScore = scopeLabel ? scoreScopeMatch(trimmed, scopeLabel, item.path, shortPath) : null;
+        const score = nameScore === null
+          ? labelScore
+          : labelScore === null
+            ? nameScore
+            : Math.min(nameScore, labelScore);
+
+        if (score !== null) {
+          matches.push({
+            entry: {
+              name: item.name,
+              path: item.path,
+              ...(item.isGit ? { isGit: true } : {}),
+              ...(scopeLabel ? { scopeLabel } : {}),
+            },
+            score,
+            depth: depth + 1,
+          });
+        }
+
+        if (depth + 1 < maxDepth && !item.isGit && !scanned.has(item.realChild)) {
+          queue.push({ dir: item.realChild, depth: depth + 1, maxDepth });
+        }
+      }
+    }
+    return true;
+  };
+
+  if (!(await drainQueue(priorityQueue))) {
+    return { query: trimmed, directories: [], truncated: false };
+  }
+  if (!truncated && !(await drainQueue(homeQueue))) {
+    return { query: trimmed, directories: [], truncated: false };
+  }
+
+  matches.sort((a, b) => {
+    const tierDiff = Math.floor(a.score / 10) - Math.floor(b.score / 10);
+    if (tierDiff !== 0) return tierDiff;
+    const gitDiff = (a.entry.isGit ? 0 : 1) - (b.entry.isGit ? 0 : 1);
+    if (gitDiff !== 0) return gitDiff;
+    if (a.score !== b.score) return a.score - b.score;
+    if (a.depth !== b.depth) return a.depth - b.depth;
+    if (a.entry.path.length !== b.entry.path.length) return a.entry.path.length - b.entry.path.length;
+    return a.entry.name.localeCompare(b.entry.name, undefined, { numeric: true });
+  });
+
+  if (matches.length > FOLDER_SEARCH_MAX_RESULTS) truncated = true;
+  return {
+    query: trimmed,
+    directories: matches.slice(0, FOLDER_SEARCH_MAX_RESULTS).map((m) => m.entry),
+    truncated,
+  };
 }
 
 async function readBody(request: Request): Promise<Record<string, unknown>> {
@@ -1129,6 +1309,10 @@ export async function startWeb(options: Options) {
         if (path === "/api/scopes") return json(loadScopesCatalog());
         if (path === "/api/models") return json(loadDraftModelsWithFallback());
         if (path === "/api/folders") {
+          const search = url.searchParams.get("search");
+          if (search !== null) {
+            return json(await searchFolders(search, url.searchParams.getAll("root").slice(0, 8), request.signal));
+          }
           const folder = url.searchParams.get("path") ?? "~";
           if (url.searchParams.get("select") === "1") return json({ path: await canonicalDirectory(folder) });
           return json(await listFolders(folder, url.searchParams.get("complete") === "1"));

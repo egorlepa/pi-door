@@ -47,14 +47,33 @@
           <button id="draft-open-empty" type="button" class="draft-secondary-btn" title="Open an empty session in this scope before sending">Open empty</button>
         </div>
         <div class="draft-scope-bar">
-          <button id="choose-scope" type="button" class="draft-scope-trigger" popovertarget="scope-menu" aria-haspopup="menu" aria-expanded="false" aria-controls="scope-menu">
+          <button id="choose-scope" type="button" class="draft-scope-trigger" popovertarget="scope-menu" aria-haspopup="dialog" aria-expanded="false" aria-controls="scope-menu">
             <svg class="draft-scope-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3.1l1.3 1.4h5.1A1.25 1.25 0 0 1 14 5.65v6.1A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
             </svg>
             <span id="draft-scope-label">General</span>
             <svg class="draft-scope-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <div id="scope-menu" popover="auto" class="scope-popover-menu" role="menu" aria-labelledby="choose-scope"></div>
+          <div id="scope-menu" popover="auto" class="scope-popover-menu" role="dialog" aria-label="Choose scope">
+            <div class="scope-menu-search">
+              <svg class="scope-menu-search-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/>
+                <path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+              </svg>
+              <input id="scope-search" type="text" class="scope-search-input" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="scope-menu-list" aria-label="Filter scopes and folders" placeholder="Search scopes, folders, or path…" autocapitalize="none" spellcheck="false" autocomplete="off" enterkeyhint="go">
+              <button id="scope-search-clear" type="button" class="scope-search-clear" aria-label="Clear search" hidden>
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>
+              </button>
+            </div>
+            <div id="scope-menu-list" class="scope-menu-list" role="listbox" aria-label="Scopes and folders"></div>
+            <div class="scope-menu-footer">
+              <div class="scope-menu-divider" role="separator"></div>
+              <button id="scope-menu-browse" type="button" class="scope-menu-item scope-menu-browse">Browse folder…</button>
+            </div>
+            <span id="scope-search-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
+          </div>
           <p id="draft-scope-path" class="draft-scope-path"></p>
         </div>
         <div id="draft-composer"></div>

@@ -3,13 +3,18 @@ import { mountSessionList } from "../ui/session-list";
 import type { HostToWebviewMessage, ImageContent, WebviewToHostMessage } from "../shared/protocol";
 import {
   clampThinkingLevel,
+  isAbsoluteFolderInput,
   normalizeComparePath,
+  scoreScopeMatch,
   sessionScopeDisplay,
   shortenPath,
   WebApiError,
   webApi,
   type DraftModelOption,
   type DraftModelsResponse,
+  type FolderEntry,
+  type FolderListing,
+  type FolderSearchResponse,
   type ScopePreset,
   type ScopesResponse,
   type SessionSummary,
@@ -139,6 +144,11 @@ export function mountProjects(
   const draftScopePath = document.querySelector<HTMLElement>("#draft-scope-path")!;
   const chooseScopeBtn = document.querySelector<HTMLButtonElement>("#choose-scope")!;
   const scopeMenu = document.querySelector<HTMLElement>("#scope-menu")!;
+  const scopeSearchInput = document.querySelector<HTMLInputElement>("#scope-search")!;
+  const scopeSearchClear = document.querySelector<HTMLButtonElement>("#scope-search-clear")!;
+  const scopeMenuList = document.querySelector<HTMLElement>("#scope-menu-list")!;
+  const scopeMenuBrowse = document.querySelector<HTMLButtonElement>("#scope-menu-browse")!;
+  const scopeSearchStatus = document.querySelector<HTMLElement>("#scope-search-status")!;
 
   let sessionId = initialRoute.sessionId;
   const initialQueryFolder = initialRoute.folder;
@@ -164,6 +174,17 @@ export function mountProjects(
   let error: string | undefined;
   let detachFallbackListeners: (() => void) | undefined;
   let lastCatalogRevision: number | undefined = bootstrap?.sessionsRevision;
+  let scopeQuery = "";
+  let scopeActiveIndex = -1;
+  let scopeRemoteEntries: FolderEntry[] = [];
+  let scopeRemoteExactPath: string | undefined;
+  let scopeRemoteLoading = false;
+  let scopeRemotePending = false;
+  let scopeRemoteError: string | undefined;
+  let scopeSearchDebounce: ReturnType<typeof setTimeout> | undefined;
+  let scopeSearchAbort: AbortController | undefined;
+  let scopeStatusTimer: ReturnType<typeof setTimeout> | undefined;
+  let scopeOpenedByTouch = false;
 
   const hasNativePopover = typeof scopeMenu.showPopover === "function";
   const draftListeners = new Set<(message: HostToWebviewMessage) => void>();
@@ -230,7 +251,7 @@ export function mountProjects(
     const clean = normalizeComparePath(path);
     try { localStorage.setItem(LAST_SCOPE_KEY, clean); } catch { /* Storage can be blocked. */ }
     if (remembered[0] === clean) return;
-    remembered = [clean, ...remembered.filter((item) => item !== clean)].slice(0, 8);
+    remembered = [clean, ...remembered.filter((item) => item !== clean)].slice(0, 24);
     try { localStorage.setItem(RECENT_KEY, JSON.stringify(remembered)); } catch { /* Storage can be blocked. */ }
   }
 
@@ -251,7 +272,7 @@ export function mountProjects(
     return folderName(clean);
   }
 
-  function allRecentFolders(): string[] {
+  function allRecentFolders(limit = 8): string[] {
     const seen = new Set<string>();
     const result: string[] = [];
     const add = (p: string) => {
@@ -262,7 +283,17 @@ export function mountProjects(
     };
     for (const p of remembered) add(p);
     for (const session of sessions) add(session.cwd);
-    return result.slice(0, 8);
+    return Number.isFinite(limit) ? result.slice(0, limit) : result;
+  }
+
+  function parentDirectory(value: string): string | undefined {
+    const clean = normalizeComparePath(value);
+    if (!clean || clean === "/" || clean === "~" || /^[A-Za-z]:\/$/.test(clean)) return undefined;
+    const sepIdx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+    if (sepIdx <= 0) return undefined;
+    const parent = clean.slice(0, sepIdx);
+    if (!parent || parent === "/" || /^[A-Za-z]:$/.test(parent)) return undefined;
+    return parent;
   }
 
   function stopFallbackPositioning(): void {
@@ -290,8 +321,39 @@ export function mountProjects(
     };
   }
 
+  function cancelScopeRemoteSearch(): void {
+    clearTimeout(scopeSearchDebounce);
+    scopeSearchDebounce = undefined;
+    scopeSearchAbort?.abort();
+    scopeSearchAbort = undefined;
+    scopeRemoteLoading = false;
+    scopeRemotePending = false;
+  }
+
+  function resetScopeMenuSearch(): void {
+    cancelScopeRemoteSearch();
+    clearTimeout(scopeStatusTimer);
+    scopeStatusTimer = undefined;
+    scopeQuery = "";
+    scopeActiveIndex = -1;
+    scopeRemoteEntries = [];
+    scopeRemoteExactPath = undefined;
+    scopeRemoteError = undefined;
+    scopeSearchInput.value = "";
+    scopeSearchClear.hidden = true;
+    scopeSearchInput.removeAttribute("aria-activedescendant");
+    scopeSearchStatus.textContent = "";
+  }
+
+  function isScopeMenuOpen(): boolean {
+    return hasNativePopover
+      ? scopeMenu.matches(":popover-open")
+      : scopeMenu.classList.contains("is-open-fallback");
+  }
+
   function closeScopeMenu(restoreFocus = false): void {
     stopFallbackPositioning();
+    resetScopeMenuSearch();
     if (hasNativePopover) {
       if (scopeMenu.matches(":popover-open")) {
         try { scopeMenu.hidePopover(); } catch { /* ignore */ }
@@ -306,17 +368,17 @@ export function mountProjects(
   function positionScopeMenuFallback(): void {
     if (supportsAnchorPositioning()) return;
     const rect = chooseScopeBtn.getBoundingClientRect();
-    const menuWidth = Math.min(300, window.innerWidth - 16);
-    const maxMenuHeight = Math.min(320, window.innerHeight - 24);
+    const menuWidth = Math.min(340, window.innerWidth - 16);
+    const maxMenuHeight = Math.min(380, window.innerHeight - 24);
     const spaceBelow = window.innerHeight - rect.bottom - 12;
     const spaceAbove = rect.top - 12;
-    const openAbove = spaceBelow < 180 && spaceAbove > spaceBelow;
+    const openAbove = spaceBelow < 200 && spaceAbove > spaceBelow;
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
     scopeMenu.style.position = "fixed";
     scopeMenu.style.margin = "0";
     scopeMenu.style.left = `${left}px`;
     scopeMenu.style.right = "auto";
-    scopeMenu.style.maxHeight = `${Math.max(120, Math.min(maxMenuHeight, openAbove ? spaceAbove : spaceBelow))}px`;
+    scopeMenu.style.maxHeight = `${Math.max(140, Math.min(maxMenuHeight, openAbove ? spaceAbove : spaceBelow))}px`;
     if (openAbove) {
       scopeMenu.style.top = "auto";
       scopeMenu.style.bottom = `${window.innerHeight - rect.top + 6}px`;
@@ -326,13 +388,31 @@ export function mountProjects(
     }
   }
 
+  function focusScopeSearchOnOpen(): void {
+    const skipAutoFocus = scopeOpenedByTouch;
+    scopeOpenedByTouch = false;
+    if (!skipAutoFocus) {
+      scopeSearchInput.focus({ preventScroll: true });
+    }
+  }
+
   function openScopeMenuFallback(): void {
-    renderScopeMenu();
+    resetScopeMenuSearch();
+    renderScopeMenuList(false);
     scopeMenu.classList.add("is-open-fallback");
     chooseScopeBtn.setAttribute("aria-expanded", "true");
     startFallbackPositioning();
-    const first = scopeMenu.querySelector<HTMLButtonElement>("button[role='menuitemradio'], button[role='menuitem']");
-    first?.focus();
+    focusScopeSearchOnOpen();
+  }
+
+  function openScopeMenu(): void {
+    if (hasNativePopover) {
+      if (!scopeMenu.matches(":popover-open")) {
+        try { scopeMenu.showPopover(); } catch { /* ignore */ }
+      }
+    } else if (!scopeMenu.classList.contains("is-open-fallback")) {
+      openScopeMenuFallback();
+    }
   }
 
   function selectScope(path: string, focusPrompt = false): void {
@@ -348,22 +428,163 @@ export function mountProjects(
   });
 
   function openFolderBrowser(): void {
+    const startProject = scopeRemoteExactPath ?? effectiveScopePath();
     closeScopeMenu(false);
     picker.open({
-      project: effectiveScopePath(),
+      project: startProject,
       recent: allRecentFolders(),
       presets: scopesCatalog.presets,
       home: scopesCatalog.home || undefined,
     });
   }
 
-  function renderScopeMenu(): void {
-    const current = normalizeComparePath(effectiveScopePath());
-    const presetPaths = new Set(scopesCatalog.presets.map((item) => item.path));
-    const recentExtra = allRecentFolders().filter((p) => !presetPaths.has(p)).slice(0, 5);
-    const nodes: HTMLElement[] = [];
+  function getNavigableScopeItems(): HTMLButtonElement[] {
+    return [
+      ...scopeMenuList.querySelectorAll<HTMLButtonElement>(".scope-menu-item"),
+      scopeMenuBrowse,
+    ];
+  }
 
-    const addSection = (headingText: string, items: Array<{ path: string; label: string; detail?: string }>) => {
+  function setActiveScopeIndex(index: number, scroll = true): void {
+    const items = getNavigableScopeItems();
+    for (const item of items) {
+      delete item.dataset.active;
+      if (item.getAttribute("role") === "option") {
+        item.setAttribute("aria-selected", "false");
+      }
+    }
+    if (index < 0 || index >= items.length) {
+      scopeActiveIndex = -1;
+      scopeSearchInput.removeAttribute("aria-activedescendant");
+      return;
+    }
+    scopeActiveIndex = index;
+    const active = items[index]!;
+    active.dataset.active = "true";
+    if (active.getAttribute("role") === "option") {
+      active.setAttribute("aria-selected", "true");
+    }
+    if (active.id) {
+      scopeSearchInput.setAttribute("aria-activedescendant", active.id);
+    }
+    if (scroll) {
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function announceScopeMatches(count: number, query: string): void {
+    clearTimeout(scopeStatusTimer);
+    if (!query) {
+      scopeSearchStatus.textContent = "";
+      return;
+    }
+    scopeStatusTimer = setTimeout(() => {
+      if (!isScopeMenuOpen()) return;
+      scopeSearchStatus.textContent = count === 0
+        ? "No matching scopes or folders"
+        : `${count} ${count === 1 ? "match" : "matches"}`;
+    }, 250);
+  }
+
+  function renderScopeMenuList(preserveActive = false): void {
+    const prevItems = preserveActive ? getNavigableScopeItems() : [];
+    const prevActive = preserveActive && scopeActiveIndex >= 0 ? prevItems[scopeActiveIndex] : undefined;
+    const prevHasOptions = prevItems.some((item) => item !== scopeMenuBrowse);
+    const prevActiveKey = prevActive?.dataset.path
+      ?? (prevActive === scopeMenuBrowse && prevHasOptions ? scopeMenuBrowse.id : undefined);
+
+    const current = normalizeComparePath(effectiveScopePath());
+    const trimmed = scopeQuery.trim();
+    const isFiltering = trimmed.length > 0;
+    const isPathQuery = isFiltering && isAbsoluteFolderInput(trimmed);
+
+    const presets = scopesCatalog.presets.length
+      ? scopesCatalog.presets
+      : [{ id: "~", path: "~", label: "General", isGeneral: true } satisfies ScopePreset];
+    const presetPaths = new Set(presets.map((item) => normalizeComparePath(item.path)));
+
+    interface MenuEntry {
+      path: string;
+      label: string;
+      detail?: string;
+      badge?: string;
+    }
+
+    const seenPaths = new Set<string>();
+    const toUnique = (items: MenuEntry[]): MenuEntry[] => {
+      const out: MenuEntry[] = [];
+      for (const item of items) {
+        const key = normalizeComparePath(item.path);
+        if (!key || seenPaths.has(key)) continue;
+        seenPaths.add(key);
+        out.push(item);
+      }
+      return out;
+    };
+
+    const allPresetEntries = presets.map((preset, idx) => {
+      const detail = preset.isGeneral ? "~" : shortenPath(preset.path, scopesCatalog.home);
+      return {
+        path: preset.path,
+        label: preset.label,
+        detail,
+        idx,
+      };
+    });
+
+    const recentSource = allRecentFolders(isFiltering ? Infinity : 8)
+      .filter((p) => !presetPaths.has(normalizeComparePath(p)));
+    const allRecentEntries = (isFiltering ? recentSource : recentSource.slice(0, 5)).map((p, idx) => ({
+      path: p,
+      label: folderName(p),
+      detail: shortenPath(p, scopesCatalog.home),
+      idx,
+    }));
+
+    let visiblePresets: MenuEntry[];
+    let visibleRecent: MenuEntry[];
+    let visibleRemote: MenuEntry[] = [];
+
+    if (!isFiltering) {
+      visiblePresets = toUnique(allPresetEntries);
+      visibleRecent = toUnique(allRecentEntries);
+    } else {
+      const rank = <T extends MenuEntry & { idx: number }>(list: T[]): MenuEntry[] =>
+        list
+          .map((item) => ({
+            item,
+            score: scoreScopeMatch(trimmed, item.label, item.path, item.detail),
+          }))
+          .filter((entry): entry is { item: T; score: number } => entry.score !== null)
+          .sort((a, b) => a.score - b.score || a.item.idx - b.item.idx)
+          .map((entry) => entry.item);
+
+      visiblePresets = toUnique(rank(allPresetEntries));
+      visibleRecent = toUnique(rank(allRecentEntries));
+
+      const remoteCandidates: MenuEntry[] = [];
+      if (isPathQuery && scopeRemoteExactPath) {
+        remoteCandidates.push({
+          path: scopeRemoteExactPath,
+          label: folderName(scopeRemoteExactPath),
+          detail: shortenPath(scopeRemoteExactPath, scopesCatalog.home),
+        });
+      }
+      for (const entry of scopeRemoteEntries) {
+        remoteCandidates.push({
+          path: entry.path,
+          label: entry.scopeLabel ?? entry.name,
+          detail: shortenPath(entry.path, scopesCatalog.home),
+          ...(entry.isGit ? { badge: "git" } : {}),
+        });
+      }
+      visibleRemote = toUnique(remoteCandidates);
+    }
+
+    const nodes: HTMLElement[] = [];
+    let optionCounter = 0;
+
+    const addSection = (headingText: string, items: MenuEntry[]) => {
       if (!items.length) return;
       const heading = document.createElement("div");
       heading.className = "scope-menu-heading";
@@ -373,19 +594,37 @@ export function mountProjects(
       for (const item of items) {
         const btn = document.createElement("button");
         btn.type = "button";
+        btn.id = `scope-opt-${optionCounter++}`;
         btn.className = "scope-menu-item";
-        btn.setAttribute("role", "menuitemradio");
-        btn.setAttribute("aria-checked", normalizeComparePath(item.path) === current ? "true" : "false");
+        btn.tabIndex = -1;
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", "false");
+        btn.dataset.path = normalizeComparePath(item.path);
+        if (normalizeComparePath(item.path) === current) {
+          btn.dataset.current = "true";
+        }
+        const row = document.createElement("span");
+        row.className = "scope-menu-row";
         const name = document.createElement("span");
         name.className = "scope-menu-label";
         name.textContent = item.label;
-        btn.append(name);
+        row.append(name);
+        if (item.badge) {
+          const badge = document.createElement("span");
+          badge.className = "scope-menu-badge";
+          badge.textContent = item.badge;
+          row.append(badge);
+        }
+        btn.append(row);
         if (item.detail) {
           const detail = document.createElement("span");
           detail.className = "scope-menu-detail";
           detail.textContent = item.detail;
           btn.append(detail);
         }
+        btn.addEventListener("mousedown", (event) => {
+          event.preventDefault();
+        });
         btn.addEventListener("click", () => {
           closeScopeMenu(false);
           selectScope(item.path, true);
@@ -394,41 +633,134 @@ export function mountProjects(
       }
     };
 
-    const presets = scopesCatalog.presets.length
-      ? scopesCatalog.presets
-      : [{ id: "~", path: "~", label: "General", isGeneral: true } satisfies ScopePreset];
+    addSection("Scopes", visiblePresets);
+    addSection("Recent folders", visibleRecent);
+    if (isFiltering) {
+      addSection("Folders", visibleRemote);
+    }
 
-    addSection(
-      "Scopes",
-      presets.map((preset) => ({
-        path: preset.path,
-        label: preset.label,
-        detail: preset.isGeneral ? "~" : shortenPath(preset.path, scopesCatalog.home),
-      })),
-    );
-    addSection(
-      "Recent folders",
-      recentExtra.map((p) => ({
-        path: p,
-        label: folderName(p),
-        detail: shortenPath(p, scopesCatalog.home),
-      })),
-    );
+    const totalMatches = visiblePresets.length + visibleRecent.length + visibleRemote.length;
+    if (isFiltering && totalMatches === 0) {
+      const empty = document.createElement("div");
+      empty.className = "scope-menu-empty";
+      empty.textContent = scopeRemoteLoading
+        ? "Searching folders…"
+        : (scopeRemoteError ?? "No matching scopes or folders");
+      nodes.push(empty);
+    }
 
-    const divider = document.createElement("div");
-    divider.className = "scope-menu-divider";
-    divider.setAttribute("role", "separator");
-    nodes.push(divider);
+    scopeMenuList.replaceChildren(...nodes);
 
-    const browse = document.createElement("button");
-    browse.type = "button";
-    browse.className = "scope-menu-item scope-menu-browse";
-    browse.setAttribute("role", "menuitem");
-    browse.textContent = "Browse folder…";
-    browse.addEventListener("click", openFolderBrowser);
-    nodes.push(browse);
+    const nextItems = getNavigableScopeItems();
+    let nextActiveIndex = -1;
+    if (preserveActive && prevActiveKey) {
+      nextActiveIndex = nextItems.findIndex(
+        (item) => item.dataset.path === prevActiveKey || item.id === prevActiveKey,
+      );
+    }
+    if (nextActiveIndex === -1 && isFiltering && nextItems.length > 0) {
+      nextActiveIndex = 0;
+    }
+    setActiveScopeIndex(nextActiveIndex, false);
+    if (!scopeRemoteLoading) {
+      announceScopeMatches(totalMatches, trimmed);
+    }
+  }
 
-    scopeMenu.replaceChildren(...nodes);
+  function collectSearchRoots(): string[] {
+    const roots = new Set<string>();
+    const homeNorm = scopesCatalog.home ? normalizeComparePath(scopesCatalog.home) : "";
+    for (const p of allRecentFolders(24)) {
+      const parent = parentDirectory(p);
+      if (!parent || parent === homeNorm) continue;
+      roots.add(parent);
+      if (roots.size >= 8) break;
+    }
+    return [...roots];
+  }
+
+  async function runScopeRemoteSearch(query: string): Promise<void> {
+    scopeSearchAbort?.abort();
+    const controller = new AbortController();
+    scopeSearchAbort = controller;
+    scopeRemoteLoading = true;
+    scopeRemotePending = false;
+    scopeRemoteError = undefined;
+    if (scopeMenuList.querySelectorAll(".scope-menu-item").length === 0) {
+      renderScopeMenuList(true);
+    }
+
+    try {
+      if (isAbsoluteFolderInput(query)) {
+        const params = new URLSearchParams({ path: query, complete: "1" });
+        const listing = await webApi<FolderListing>(`/api/folders?${params}`, undefined, controller.signal);
+        if (controller.signal.aborted || scopeQuery.trim() !== query) return;
+        scopeRemoteEntries = listing.directories;
+        scopeRemoteExactPath = listing.path;
+        scopeRemoteError = undefined;
+      } else {
+        const params = new URLSearchParams({ search: query });
+        for (const root of collectSearchRoots()) params.append("root", root);
+        const result = await webApi<FolderSearchResponse>(`/api/folders?${params}`, undefined, controller.signal);
+        if (controller.signal.aborted || scopeQuery.trim() !== query) return;
+        scopeRemoteEntries = result.directories;
+        scopeRemoteExactPath = undefined;
+        scopeRemoteError = undefined;
+      }
+    } catch (cause) {
+      if (controller.signal.aborted || scopeQuery.trim() !== query) return;
+      scopeRemoteEntries = [];
+      scopeRemoteExactPath = undefined;
+      scopeRemoteError = cause instanceof Error ? cause.message : String(cause);
+    } finally {
+      if (scopeSearchAbort === controller) {
+        scopeRemoteLoading = false;
+        renderScopeMenuList(true);
+      }
+    }
+  }
+
+  async function selectTypedScopePath(rawPath: string): Promise<void> {
+    cancelScopeRemoteSearch();
+    const controller = new AbortController();
+    scopeSearchAbort = controller;
+    scopeRemoteLoading = true;
+    scopeRemoteError = undefined;
+    renderScopeMenuList(true);
+    try {
+      const params = new URLSearchParams({ path: rawPath, select: "1" });
+      const selection = await webApi<Pick<FolderListing, "path">>(`/api/folders?${params}`, undefined, controller.signal);
+      if (controller.signal.aborted) return;
+      closeScopeMenu(false);
+      selectScope(selection.path, true);
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      scopeRemoteError = cause instanceof Error ? cause.message : String(cause);
+      scopeRemoteLoading = false;
+      renderScopeMenuList(true);
+    }
+  }
+
+  function handleScopeSearchInput(): void {
+    scopeQuery = scopeSearchInput.value;
+    scopeSearchClear.hidden = scopeQuery.length === 0;
+    cancelScopeRemoteSearch();
+    scopeRemoteEntries = [];
+    scopeRemoteExactPath = undefined;
+    scopeRemoteError = undefined;
+
+    const trimmed = scopeQuery.trim();
+    if (!trimmed) {
+      renderScopeMenuList(false);
+      return;
+    }
+
+    scopeRemotePending = true;
+    renderScopeMenuList(false);
+    scopeSearchDebounce = setTimeout(() => {
+      scopeSearchDebounce = undefined;
+      void runScopeRemoteSearch(trimmed);
+    }, 120);
   }
 
   function renderDraftControls(): void {
@@ -632,10 +964,39 @@ export function mountProjects(
     }
   }
 
+  chooseScopeBtn.addEventListener("pointerdown", (event) => {
+    scopeOpenedByTouch = event.pointerType === "touch";
+  });
+
+  chooseScopeBtn.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" && !isScopeMenuOpen()) {
+      event.preventDefault();
+      scopeOpenedByTouch = false;
+      openScopeMenu();
+    }
+  });
+
+  scopeMenuBrowse.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+  });
+  scopeMenuBrowse.addEventListener("click", openFolderBrowser);
+
+  scopeSearchInput.addEventListener("input", handleScopeSearchInput);
+
+  scopeSearchClear.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+  });
+  scopeSearchClear.addEventListener("click", () => {
+    scopeSearchInput.value = "";
+    handleScopeSearchInput();
+    scopeSearchInput.focus({ preventScroll: true });
+  });
+
   if (hasNativePopover) {
     scopeMenu.addEventListener("beforetoggle", (event) => {
       if ((event as ToggleEvent).newState === "open") {
-        renderScopeMenu();
+        resetScopeMenuSearch();
+        renderScopeMenuList(false);
       }
     });
     scopeMenu.addEventListener("toggle", (event) => {
@@ -643,10 +1004,10 @@ export function mountProjects(
       chooseScopeBtn.setAttribute("aria-expanded", open ? "true" : "false");
       if (open) {
         startFallbackPositioning();
-        const first = scopeMenu.querySelector<HTMLButtonElement>("button[role='menuitemradio'], button[role='menuitem']");
-        first?.focus();
+        focusScopeSearchOnOpen();
       } else {
         stopFallbackPositioning();
+        resetScopeMenuSearch();
       }
     });
   } else {
@@ -669,24 +1030,64 @@ export function mountProjects(
   }
 
   scopeMenu.addEventListener("keydown", (event) => {
-    const items = [...scopeMenu.querySelectorAll<HTMLButtonElement>("button[role='menuitemradio'], button[role='menuitem']")];
-    if (!items.length) return;
-    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.isComposing) return;
+    const items = getNavigableScopeItems();
     if (event.key === "ArrowDown") {
+      if (!items.length) return;
       event.preventDefault();
-      items[(index + 1 + items.length) % items.length]?.focus();
-    } else if (event.key === "ArrowUp") {
+      const next = scopeActiveIndex < 0 ? 0 : (scopeActiveIndex + 1) % items.length;
+      setActiveScopeIndex(next);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      if (!items.length) return;
       event.preventDefault();
-      items[(index - 1 + items.length) % items.length]?.focus();
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      items[0]?.focus();
-    } else if (event.key === "End") {
-      event.preventDefault();
-      items[items.length - 1]?.focus();
-    } else if (event.key === "Escape") {
+      const prev = scopeActiveIndex < 0 ? items.length - 1 : (scopeActiveIndex - 1 + items.length) % items.length;
+      setActiveScopeIndex(prev);
+      return;
+    }
+    if (event.key === "Enter") {
+      if (document.activeElement === scopeSearchClear || document.activeElement === scopeMenuBrowse) return;
+      const activeItem = scopeActiveIndex >= 0 ? items[scopeActiveIndex] : undefined;
+      const trimmed = scopeQuery.trim();
+      if (
+        isAbsoluteFolderInput(trimmed)
+        && (scopeRemotePending || scopeRemoteLoading)
+        && (!activeItem || activeItem === scopeMenuBrowse)
+      ) {
+        event.preventDefault();
+        void selectTypedScopePath(trimmed);
+        return;
+      }
+      if (activeItem) {
+        event.preventDefault();
+        activeItem.click();
+      }
+      return;
+    }
+    if (event.key === "Escape") {
       event.preventDefault();
       closeScopeMenu(true);
+      return;
+    }
+    if (
+      document.activeElement !== scopeSearchInput
+      && !event.ctrlKey
+      && !event.metaKey
+      && !event.altKey
+    ) {
+      if (event.key.length === 1) {
+        event.preventDefault();
+        scopeSearchInput.focus({ preventScroll: true });
+        scopeSearchInput.value += event.key;
+        scopeSearchInput.setSelectionRange(scopeSearchInput.value.length, scopeSearchInput.value.length);
+        handleScopeSearchInput();
+      } else if (event.key === "Backspace" && scopeSearchInput.value.length > 0) {
+        event.preventDefault();
+        scopeSearchInput.focus({ preventScroll: true });
+        scopeSearchInput.value = scopeSearchInput.value.slice(0, -1);
+        handleScopeSearchInput();
+      }
     }
   });
 

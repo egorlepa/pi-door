@@ -1,4 +1,5 @@
 import {
+  isAbsoluteFolderInput,
   normalizeComparePath,
   pathBasename,
   shortenPath,
@@ -61,16 +62,6 @@ function homeSvg(): SVGSVGElement {
     "M2.5 7.5 8 3l5.5 4.5",
     "M4 6.5V13h3v-3.5h2V13h3V6.5",
   ], 14);
-}
-
-function isAbsoluteInput(value: string): boolean {
-  const trimmed = value.trim();
-  return trimmed === "~"
-    || trimmed.startsWith("~/")
-    || trimmed.startsWith("~\\")
-    || trimmed.startsWith("/")
-    || /^[A-Za-z]:[\\/]/.test(trimmed)
-    || trimmed.startsWith("\\\\");
 }
 
 interface TreeNodeState {
@@ -456,7 +447,7 @@ export function createFolderPicker(onChoose: (path: string) => void) {
       renderTree();
       return;
     }
-    if (isAbsoluteInput(raw)) {
+    if (isAbsoluteFolderInput(raw)) {
       filterQuery = "";
       debounce = setTimeout(() => void load(raw, "complete"), 140);
     } else {
@@ -514,7 +505,7 @@ export function createFolderPicker(onChoose: (path: string) => void) {
     if (event.submitter instanceof HTMLButtonElement && event.submitter.formMethod === "dialog") return;
     event.preventDefault();
     const typed = input.value.trim();
-    const target = isAbsoluteInput(typed) ? typed : (selectedPath || currentRootPath || "~");
+    const target = isAbsoluteFolderInput(typed) ? typed : (selectedPath || currentRootPath || "~");
     void load(target, "choose");
   });
 
