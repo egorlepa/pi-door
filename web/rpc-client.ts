@@ -13,6 +13,7 @@ const isPosix = process.platform !== "win32";
 export interface PiRpcOptions {
   cwd: string;
   piPath?: string;
+  resolvedPiPath?: string;
   extraArgs?: string[];
 }
 
@@ -33,10 +34,12 @@ function isExecutable(file: string): boolean {
   }
 }
 
-function fallbackBinDirs(): string[] {
+const fallbackBinDirs = (): string[] => {
   const home = os.homedir();
   return [path.join(home, ".local", "bin"), path.join(home, ".bun", "bin"), path.join(home, ".cache", ".bun", "bin")];
-}
+};
+
+const defaultBinaryCache = new Map<string, string>();
 
 export function resolvePiBinary(explicitPath?: string, cwd = process.cwd()): string {
   const trimmed = explicitPath?.trim();
@@ -45,40 +48,34 @@ export function resolvePiBinary(explicitPath?: string, cwd = process.cwd()): str
     if (isExecutable(file)) return file;
     throw new Error(`Configured pi executable is not an executable file: ${file}`);
   }
-
+  const pathEnv = process.env.PATH ?? "";
+  const cacheKey = `${pathEnv}\0${os.homedir()}\0${cwd}`;
+  const cached = defaultBinaryCache.get(cacheKey);
+  if (cached && isExecutable(cached)) return cached;
   const binName = isPosix ? "pi" : "pi.exe";
-  const pathEntries = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
-  for (const dir of [...pathEntries, ...fallbackBinDirs()]) {
+  for (const dir of [...pathEnv.split(path.delimiter).filter(Boolean), ...fallbackBinDirs()]) {
     const file = path.resolve(cwd, dir, binName);
-    if (isExecutable(file)) return file;
+    if (isExecutable(file)) {
+      defaultBinaryCache.set(cacheKey, file);
+      return file;
+    }
   }
+  defaultBinaryCache.delete(cacheKey);
   throw new Error("Cannot find an executable pi. Install it or set PI_DOOR_WEB_PI to its location.");
 }
 
 function hasProcessGroup(pid: number): boolean {
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
+  try { process.kill(-pid, 0); return true; }
+  catch (err) { return (err as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
 function signalProcess(proc: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
   if (isPosix && proc.pid) {
-    try {
-      process.kill(-proc.pid, signal);
-      return;
-    } catch {
-      // Fall back to the direct child if the process group is unavailable.
-    }
+    try { process.kill(-proc.pid, signal); return; }
+    catch { /* fall back to direct child */ }
   }
   if (proc.exitCode === null && proc.signalCode === null) {
-    try {
-      proc.kill(signal);
-    } catch {
-      // The child may have exited between the check and the signal.
-    }
+    try { proc.kill(signal); } catch { /* already exited */ }
   }
 }
 
@@ -96,20 +93,15 @@ export class PiRpcClient extends EventEmitter {
   private disposal?: Promise<void>;
   private drainTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(private readonly options: PiRpcOptions) {
-    super();
-  }
+  constructor(private readonly options: PiRpcOptions) { super(); }
 
   start(): void {
     if (this.proc || this.exiting || this.disposed) return;
-
-    const args = ["--mode", "rpc"];
-    if (this.options.extraArgs) args.push(...this.options.extraArgs);
+    const args = ["--mode", "rpc", ...(this.options.extraArgs ?? [])];
     const mergedPath = [process.env.PATH, ...fallbackBinDirs()].filter(Boolean).join(path.delimiter);
-
     let proc: ChildProcessWithoutNullStreams;
     try {
-      const bin = resolvePiBinary(this.options.piPath, this.options.cwd);
+      const bin = this.options.resolvedPiPath ?? resolvePiBinary(this.options.piPath, this.options.cwd);
       proc = spawn(bin, args, {
         cwd: this.options.cwd,
         detached: isPosix,
@@ -122,29 +114,21 @@ export class PiRpcClient extends EventEmitter {
       return;
     }
     this.proc = proc;
-
     proc.stdout.on("data", (chunk: Buffer) => this.handleStdout(chunk));
     proc.stderr.on("data", (chunk: Buffer) => this.forwardStderr(chunk));
     proc.stdin.on("error", (err) => {
       if (this.exiting || this.disposed) return;
       this.exiting = true;
       this.reportError(err);
-      // A broken pipe can arrive before exit. Give stdout time to deliver final replies.
-      this.drainTimer = setTimeout(() => {
-        this.finishDrain(err);
-        this.dispose();
-      }, EXIT_DRAIN_MS);
+      // Broken pipe can precede exit; allow stdout to deliver final replies.
+      this.drainTimer = setTimeout(() => { this.finishDrain(err); this.dispose(); }, EXIT_DRAIN_MS);
     });
     proc.stdout.on("error", (err) => this.failTransport(err));
     proc.stderr.on("error", (err) => this.reportError(err));
     proc.on("error", (err) => this.failTransport(err));
-
     proc.on("exit", (code, signal) => {
       this.exiting = true;
-      if (this.drained) {
-        this.reportExit(code, signal);
-        return;
-      }
+      if (this.drained) { this.reportExit(code, signal); return; }
       clearTimeout(this.drainTimer);
       this.drainTimer = setTimeout(() => this.reportExit(code, signal), EXIT_DRAIN_MS);
     });
@@ -159,27 +143,21 @@ export class PiRpcClient extends EventEmitter {
     if (this.disposed || this.drained) return;
     let start = 0;
     while (start < chunk.length) {
-      const newline = chunk.indexOf(10, start);
-      const end = newline < 0 ? chunk.length : newline;
-      const part = chunk.subarray(start, end);
+      const nl = chunk.indexOf(10, start);
+      const part = chunk.subarray(start, nl < 0 ? chunk.length : nl);
       this.stdoutBytes += part.length;
       if (this.stdoutBytes > MAX_RPC_LINE_BYTES) {
         this.failTransport(new Error("pi RPC stdout line exceeded 32 MB"));
         return;
       }
-      if (newline < 0) {
-        this.stdoutParts.push(part);
-        return;
-      }
-      const bytes = this.stdoutParts.length === 0
-        ? part
-        : Buffer.concat([...this.stdoutParts, part], this.stdoutBytes);
+      if (nl < 0) { this.stdoutParts.push(part); return; }
+      const bytes = this.stdoutParts.length === 0 ? part : Buffer.concat([...this.stdoutParts, part], this.stdoutBytes);
       this.stdoutParts = [];
       this.stdoutBytes = 0;
       const line = bytes.toString("utf8").replace(/\r$/, "");
       if (line) this.handleLine(line);
       if (this.disposed) return;
-      start = newline + 1;
+      start = nl + 1;
     }
   }
 
@@ -195,36 +173,26 @@ export class PiRpcClient extends EventEmitter {
 
   private handleLine(line: string): void {
     let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      this.forwardStderr(Buffer.from(`Malformed RPC JSON: ${line.slice(0, 200)}\n`));
-      return;
-    }
+    try { parsed = JSON.parse(line); }
+    catch { this.forwardStderr(Buffer.from(`Malformed RPC JSON: ${line.slice(0, 200)}\n`)); return; }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     const record = parsed as Record<string, unknown>;
-    const type = record.type;
-    if (type === "response") {
+    if (record.type === "response") {
       const id = typeof record.id === "string" ? record.id : undefined;
       const req = id ? this.pending.get(id) : undefined;
       if (id && req) {
         this.pending.delete(id);
         clearTimeout(req.timer);
-        if (record.success === true) {
-          req.resolve(record.data);
-        } else {
-          const msg = typeof record.error === "string" ? record.error : `RPC ${req.command} failed`;
-          req.reject(new Error(msg));
-        }
+        if (record.success === true) req.resolve(record.data);
+        else req.reject(new Error(typeof record.error === "string" ? record.error : `RPC ${req.command} failed`));
       }
       return;
     }
-    this.emit(type === "extension_ui_request" ? type : "event", record);
+    this.emit(record.type === "extension_ui_request" ? "extension_ui_request" : "event", record);
   }
 
-  private getWritableStdin(): ChildProcessWithoutNullStreams["stdin"] | undefined {
-    if (this.disposed || this.exiting || !this.proc?.stdin.writable) return undefined;
-    return this.proc.stdin;
+  private getWritableStdin() {
+    return this.disposed || this.exiting || !this.proc?.stdin.writable ? undefined : this.proc.stdin;
   }
 
   sendRaw(payload: Record<string, unknown>): void {
@@ -245,19 +213,13 @@ export class PiRpcClient extends EventEmitter {
         reject(new Error(`RPC ${cmdName} timed out after ${timeoutMs / 1000}s`));
       }, timeoutMs);
       this.pending.set(id, { resolve: (data) => resolve(data as T), reject, command: cmdName, timer });
-      try {
-        this.sendRaw({ ...command, id });
-      } catch (err) {
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(err);
-      }
+      try { this.sendRaw({ ...command, id }); }
+      catch (err) { this.pending.delete(id); clearTimeout(timer); reject(err); }
     });
   }
 
   sendUiResponse(response: Record<string, unknown>): void {
-    if (!this.getWritableStdin()) return;
-    this.sendRaw({ type: "extension_ui_response", ...response });
+    if (this.getWritableStdin()) this.sendRaw({ type: "extension_ui_response", ...response });
   }
 
   private reportError(err: Error): void {
@@ -284,42 +246,35 @@ export class PiRpcClient extends EventEmitter {
     clearTimeout(this.drainTimer);
     this.stdoutParts = [];
     this.stdoutBytes = 0;
-    for (const req of this.pending.values()) {
-      clearTimeout(req.timer);
-      req.reject(err);
-    }
+    for (const req of this.pending.values()) { clearTimeout(req.timer); req.reject(err); }
     this.pending.clear();
   }
 
-  dispose(): void {
-    void this.disposeAsync();
-  }
+  dispose(): void { void this.disposeAsync(); }
 
-  disposeAsync(): Promise<void> {
-    return this.disposal ??= this.terminate();
-  }
+  disposeAsync(): Promise<void> { return this.disposal ??= this.terminate(); }
 
   private async terminate(): Promise<void> {
     this.disposed = true;
     this.finishDrain(new Error("PiRpcClient disposed"));
     const proc = this.proc;
     if (!proc) return;
-
     signalProcess(proc, "SIGTERM");
     proc.stdin.destroy();
-    const deadline = Date.now() + TERMINATION_GRACE_MS;
-    const isAlive = () => proc.pid !== undefined && (
-      (proc.exitCode === null && proc.signalCode === null) || (isPosix && hasProcessGroup(proc.pid))
-    );
-    while (isAlive() && Date.now() < deadline) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
-    }
-    if (isAlive()) {
+    const waitClose = (ms: number) => proc.exitCode !== null || proc.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          const done = () => { clearTimeout(timer); proc.off("close", done).off("exit", done); resolve(); };
+          const timer = setTimeout(done, ms);
+          proc.once("close", done).once("exit", done);
+        });
+    const hasLiveGroup = () => isPosix && proc.pid !== undefined && hasProcessGroup(proc.pid);
+    await waitClose(TERMINATION_GRACE_MS);
+    if (hasLiveGroup()) await new Promise<void>((r) => setTimeout(r, 100));
+    if ((proc.exitCode === null && proc.signalCode === null) || hasLiveGroup()) {
       signalProcess(proc, "SIGKILL");
-      const reapingDeadline = Date.now() + 250;
-      while (proc.exitCode === null && proc.signalCode === null && Date.now() < reapingDeadline) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 25));
-      }
+      await waitClose(250);
+      if (hasLiveGroup()) await new Promise<void>((r) => setTimeout(r, 25));
     }
     proc.stdout.destroy();
     proc.stderr.destroy();

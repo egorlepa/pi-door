@@ -1,17 +1,9 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { clampThinkingLevel, type DraftModelOption, type DraftModelsResponse } from "../shared/client";
-import { filterModelsByPatterns, getAgentDir } from "./sessions";
+import { extractEnabledModelPatterns, getAgentDir, readCachedJsonObject, sameStamp, type FileStamp } from "./fs-utils";
+import { filterModelsByPatterns } from "./sessions";
 
 const EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-
-interface FileStamp {
-  filePath: string;
-  exists: boolean;
-  ino: number;
-  mtimeMs: number;
-  size: number;
-}
 
 interface CachedModels {
   modelsStamp: FileStamp;
@@ -20,32 +12,6 @@ interface CachedModels {
 }
 
 let cache: CachedModels | undefined;
-
-function statFile(filePath: string): FileStamp {
-  try {
-    const st = fs.statSync(filePath);
-    if (st.isFile()) return { filePath, exists: true, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
-  } catch {
-    // Missing file is fine.
-  }
-  return { filePath, exists: false, ino: 0, mtimeMs: 0, size: 0 };
-}
-
-function sameStamp(a: FileStamp, b: FileStamp): boolean {
-  return a.filePath === b.filePath && a.exists === b.exists && a.ino === b.ino && a.mtimeMs === b.mtimeMs && a.size === b.size;
-}
-
-function readJsonObject(filePath: string): Record<string, unknown> | undefined {
-  try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch (err) {
-    console.warn(`Ignoring malformed ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  return undefined;
-}
 
 export function supportedThinkingLevels(raw: Record<string, unknown>): string[] {
   if (raw.reasoning !== true) return ["off"];
@@ -67,36 +33,29 @@ function perModelThinkingLevel(
 ): string | undefined {
   const table = settings?.modelThinkingLevels;
   if (!table || typeof table !== "object" || Array.isArray(table)) return undefined;
-  const record = table as Record<string, unknown>;
-  const full = record[`${provider}/${id}`];
-  if (typeof full === "string" && full.trim()) return full.trim();
-  return undefined;
+  const full = (table as Record<string, unknown>)[`${provider}/${id}`];
+  return typeof full === "string" && full.trim() ? full.trim() : undefined;
+}
+
+function trimmedString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
 export function loadDraftModels(): DraftModelsResponse {
   const agentDir = getAgentDir();
-  const modelsStamp = statFile(path.join(agentDir, "models.json"));
-  const settingsStamp = statFile(path.join(agentDir, "settings.json"));
+  const modelsEntry = readCachedJsonObject(path.join(agentDir, "models.json"));
+  const settingsEntry = readCachedJsonObject(path.join(agentDir, "settings.json"));
 
-  if (cache && sameStamp(cache.modelsStamp, modelsStamp) && sameStamp(cache.settingsStamp, settingsStamp)) {
+  if (cache && sameStamp(cache.modelsStamp, modelsEntry.stamp) && sameStamp(cache.settingsStamp, settingsEntry.stamp)) {
     return cache.response;
   }
 
-  const settings = settingsStamp.exists ? readJsonObject(settingsStamp.filePath) : undefined;
-  const modelsDoc = modelsStamp.exists ? readJsonObject(modelsStamp.filePath) : undefined;
-
-  const defaultProvider = typeof settings?.defaultProvider === "string" && settings.defaultProvider.trim()
-    ? settings.defaultProvider.trim()
-    : undefined;
-  const defaultModelId = typeof settings?.defaultModel === "string" && settings.defaultModel.trim()
-    ? settings.defaultModel.trim()
-    : undefined;
-  const rawDefaultThinkingLevel = typeof settings?.defaultThinkingLevel === "string" && settings.defaultThinkingLevel.trim()
-    ? settings.defaultThinkingLevel.trim()
-    : "off";
-  const enabledModels = Array.isArray(settings?.enabledModels)
-    ? settings.enabledModels.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-    : [];
+  const settings = settingsEntry.data;
+  const modelsDoc = modelsEntry.data;
+  const defaultProvider = trimmedString(settings?.defaultProvider);
+  const defaultModelId = trimmedString(settings?.defaultModel);
+  const rawDefaultThinkingLevel = trimmedString(settings?.defaultThinkingLevel) ?? "off";
+  const enabledModels = extractEnabledModelPatterns(settings);
 
   const all: DraftModelOption[] = [];
   const providers = modelsDoc?.providers;
@@ -108,9 +67,9 @@ export function loadDraftModels(): DraftModelsResponse {
       for (const entry of list) {
         if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
         const raw = entry as Record<string, unknown>;
-        const id = typeof raw.id === "string" ? raw.id.trim() : "";
+        const id = trimmedString(raw.id);
         if (!id) continue;
-        const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
+        const name = trimmedString(raw.name) ?? id;
         const reasoning = raw.reasoning === true;
         const contextWindow = typeof raw.contextWindow === "number" && Number.isFinite(raw.contextWindow)
           ? raw.contextWindow
@@ -138,7 +97,7 @@ export function loadDraftModels(): DraftModelsResponse {
   const defaultModel = defaultProvider && defaultModelId
     ? { provider: defaultProvider, id: defaultModelId }
     : undefined;
-  const filtered = filterModelsByPatterns(all, enabledModels.length > 0 ? enabledModels : null, defaultModel);
+  const filtered = filterModelsByPatterns(all, enabledModels, defaultModel);
   const defaultOption = defaultModel
     ? filtered.find((m) => m.provider === defaultModel.provider && m.id === defaultModel.id)
     : undefined;
@@ -152,6 +111,6 @@ export function loadDraftModels(): DraftModelsResponse {
     ...(defaultModel ? { defaultModel } : {}),
     defaultThinkingLevel,
   };
-  cache = { modelsStamp, settingsStamp, response };
+  cache = { modelsStamp: modelsEntry.stamp, settingsStamp: settingsEntry.stamp, response };
   return response;
 }

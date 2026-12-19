@@ -1,6 +1,7 @@
 import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { sessionScopeDisplay, sortInboxSessions, type SessionSummary } from "../shared/client";
+import { ArchiveIcon } from "./icons";
 
 interface SessionListData {
   items: SessionSummary[];
@@ -12,16 +13,6 @@ type SessionListProps = SessionListData & {
   open: (id: string) => void;
   archive: (item: SessionSummary) => void;
 };
-
-function ArchiveBoxIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect x="2" y="2.5" width="12" height="3" rx="0.75" stroke="currentColor" stroke-width="1.3" />
-      <path d="M3 5.5v7.25a.75.75 0 0 0 .75.75h8.5a.75.75 0 0 0 .75-.75V5.5" stroke="currentColor" stroke-width="1.3" />
-      <path d="M6.25 8.5h3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-    </svg>
-  );
-}
 
 const absoluteTimeFormatter = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
@@ -110,7 +101,7 @@ function renderRow(
             archive(item);
           }}
         >
-          <ArchiveBoxIcon />
+          <ArchiveIcon size={14} strokeWidth={1.3} />
         </button>
       )}
     </li>

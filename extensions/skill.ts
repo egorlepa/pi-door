@@ -12,115 +12,75 @@ import { Type } from "typebox";
 
 const SKILL_TOOL_NAME = "skill";
 const SKILL_COMMAND_PREFIX = "/skill:";
-const SKILL_COMMAND_NAME_PREFIX = "skill:";
 
-type SkillRef = {
-  name: string;
-  baseDir: string;
-  filePath: string;
-};
-
-type SkillResultDetails = {
-  name: string;
-  filePath: string;
-  alreadyInContext?: boolean;
-};
+type SkillRef = { name: string; baseDir: string; filePath: string };
+type SkillResultDetails = { name: string; filePath: string; alreadyInContext?: boolean };
 
 function formatSkillsSection(skills: readonly Skill[]): string {
-  const lines = [
+  return [
     "The following skills provide specialized instructions for specific tasks.",
     "Call the `skill` tool before acting when a matching skill's instructions are missing from the current context.",
     "",
-  ];
-  for (const skill of skills) {
-    const desc = skill.description.replace(/\s+/g, " ").trim();
-    lines.push(`- ${skill.name}: ${desc}`);
-  }
-  return lines.join("\n");
+    ...skills.map((skill) => `- ${skill.name}: ${skill.description.replace(/\s+/g, " ").trim()}`),
+  ].join("\n");
 }
 
-function formatSkillBody(baseDir: string, body: string): string {
-  const refNote = `> References are relative to \`${baseDir}\`. Use absolute paths in tool calls.`;
+function readFormattedSkill(skill: SkillRef): string {
+  const body = stripFrontmatter(fs.readFileSync(skill.filePath, "utf8")).trim();
+  const refNote = `> References are relative to \`${skill.baseDir}\`. Use absolute paths in tool calls.`;
   return body ? `${body}\n\n---\n\n${refNote}` : refNote;
 }
 
-function formatAlreadyInContext(name: string): string {
-  return `Skill "${name}" is already in the current context.`;
-}
-
-function formatSkillCommandBlock(skill: SkillRef, content: string, args: string): string {
-  const block = `<skill name="${skill.name}" location="${skill.filePath}">\n${content}\n</skill>`;
-  return args ? `${block}\n\n${args}` : block;
-}
-
-function parseSkillCommandInput(text: string): { name: string; args: string } | null {
-  if (!text.startsWith(SKILL_COMMAND_PREFIX)) return null;
-  const rest = text.slice(SKILL_COMMAND_PREFIX.length);
-  const match = /^(\S+)(?:[ \t\r\n]+([\s\S]*))?$/.exec(rest);
-  if (!match) return null;
-  return {
-    name: match[1],
-    args: (match[2] ?? "").trim(),
-  };
-}
+const formatAlreadyInContext = (name: string) => `Skill "${name}" is already in the current context.`;
 
 function findSkillForCommand(pi: ExtensionAPI, name: string): SkillRef | null {
-  const commandName = `${SKILL_COMMAND_NAME_PREFIX}${name}`;
-  const command = pi.getCommands().find(
-    (cmd) => cmd.source === "skill" && cmd.name === commandName,
-  );
-  const filePath = command?.sourceInfo.path;
-  if (!filePath) return null;
-  const baseDir = path.dirname(filePath);
-  return { name, filePath, baseDir };
+  const commandName = `skill:${name}`;
+  const filePath = pi.getCommands().find((cmd) => cmd.source === "skill" && cmd.name === commandName)?.sourceInfo.path;
+  return filePath ? { name, filePath, baseDir: path.dirname(filePath) } : null;
 }
 
 function extractUserText(content: string | readonly { type: string; text?: string }[]): string | null {
   if (typeof content === "string") return content;
-  const parts: string[] = [];
-  for (const block of content) {
-    if (block.type === "text" && typeof block.text === "string") {
-      parts.push(block.text);
-    }
-  }
+  const parts = content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text as string);
   return parts.length > 0 ? parts.join("\n") : null;
 }
 
-function isSkillAlreadyInContext(
-  ctx: ExtensionContext,
-  name: string,
-  filePath: string,
-  formattedText: string,
-): boolean {
+function sameSkills(a: readonly Skill[], b: readonly Skill[]): boolean {
+  return a.length === b.length && a.every((x, i) => {
+    const y = b[i];
+    return x === y || (
+      x.name === y.name &&
+      x.filePath === y.filePath &&
+      x.baseDir === y.baseDir &&
+      x.description === y.description &&
+      x.disableModelInvocation === y.disableModelInvocation
+    );
+  });
+}
+
+function isSkillAlreadyInContext(ctx: ExtensionContext, name: string, filePath: string, formattedText: string): boolean {
   const alreadyNotice = formatAlreadyInContext(name);
   const { messages } = ctx.sessionManager.buildSessionProjection();
-
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const previous = messages[index];
-
-    if (previous.role === "toolResult" && previous.toolName === SKILL_TOOL_NAME && !previous.isError) {
-      const previousDetails = previous.details as SkillResultDetails | undefined;
-      if (previousDetails?.name !== name || previousDetails.alreadyInContext) continue;
-
-      const [previousText] = previous.content;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const prev = messages[i];
+    if (prev.role === "toolResult" && prev.toolName === SKILL_TOOL_NAME && !prev.isError) {
+      const details = prev.details as SkillResultDetails | undefined;
+      if (details?.name !== name || details.alreadyInContext) continue;
       return (
-        previousDetails.filePath === filePath &&
-        previous.content.length === 1 &&
-        previousText?.type === "text" &&
-        previousText.text === formattedText
+        details.filePath === filePath &&
+        prev.content.length === 1 &&
+        prev.content[0]?.type === "text" &&
+        prev.content[0].text === formattedText
       );
     }
-
-    if (previous.role === "user") {
-      const userText = extractUserText(previous.content);
+    if (prev.role === "user") {
+      const userText = extractUserText(prev.content);
       if (!userText || !userText.startsWith("<skill ")) continue;
       const parsed = parseSkillBlock(userText);
       if (!parsed || parsed.name !== name || parsed.content === alreadyNotice) continue;
-
       return parsed.location === filePath && parsed.content === formattedText;
     }
   }
-
   return false;
 }
 
@@ -129,15 +89,10 @@ function reuseSkillResult(
   ctx: ExtensionContext,
 ) {
   if (result.toolName !== SKILL_TOOL_NAME || result.isError) return;
-
   const details = result.details as SkillResultDetails | undefined;
   if (!details?.name || !details.filePath || details.alreadyInContext) return;
-
-  const [text] = result.content;
-  if (result.content.length !== 1 || text?.type !== "text") return;
-
-  if (!isSkillAlreadyInContext(ctx, details.name, details.filePath, text.text)) return;
-
+  if (result.content.length !== 1 || result.content[0]?.type !== "text") return;
+  if (!isSkillAlreadyInContext(ctx, details.name, details.filePath, result.content[0].text)) return;
   return {
     content: [{ type: "text" as const, text: formatAlreadyInContext(details.name) }],
     details: { ...details, alreadyInContext: true },
@@ -146,55 +101,45 @@ function reuseSkillResult(
 
 export default function skillToolExtension(pi: ExtensionAPI) {
   let catalogInitialized = false;
+  let lastDiscovered: readonly Skill[] = [];
   let visibleSkills: Skill[] = [];
   let skillsByName = new Map<string, Skill>();
-
-  const updateCatalog = (skills: readonly Skill[]) => {
-    catalogInitialized = true;
-    visibleSkills = skills.filter((s) => !s.disableModelInvocation);
-    skillsByName = new Map(visibleSkills.map((s) => [s.name, s]));
-  };
+  let cachedSection: string | undefined;
+  const checkedLeafByToolCallId = new Map<string, string | null>();
+  const shouldHideTool = () => catalogInitialized && visibleSkills.length === 0;
 
   pi.events.on("pi-door:hidden-declarations", (data) => {
-    const addHidden = data as (toolName: string) => void;
-    if (catalogInitialized && visibleSkills.length === 0) {
-      addHidden(SKILL_TOOL_NAME);
-    }
+    if (shouldHideTool()) (data as (toolName: string) => void)(SKILL_TOOL_NAME);
   });
 
   pi.on("session_start", () => {
     catalogInitialized = false;
-    visibleSkills = [];
+    lastDiscovered = visibleSkills = [];
     skillsByName = new Map();
+    cachedSection = undefined;
+    checkedLeafByToolCallId.clear();
   });
 
   pi.on("input", (event, ctx) => {
-    if (event.source === "extension") return { action: "continue" };
-    if (!pi.getActiveTools().includes(SKILL_TOOL_NAME)) return { action: "continue" };
-
-    const parsed = parseSkillCommandInput(event.text);
-    if (!parsed) return { action: "continue" };
-
-    const skill = findSkillForCommand(pi, parsed.name);
+    if (event.source === "extension" || !event.text.startsWith(SKILL_COMMAND_PREFIX)) return { action: "continue" };
+    const match = /^(\S+)(?:[ \t\r\n]+([\s\S]*))?$/.exec(event.text.slice(SKILL_COMMAND_PREFIX.length));
+    if (!match || !pi.getActiveTools().includes(SKILL_TOOL_NAME)) return { action: "continue" };
+    const skill = findSkillForCommand(pi, match[1]);
     if (!skill) return { action: "continue" };
 
-    let raw: string;
+    let formatted: string;
     try {
-      raw = fs.readFileSync(skill.filePath, "utf8");
+      formatted = readFormattedSkill(skill);
     } catch {
       // Fall back to pi's built-in skill expansion so it emits the native error.
       return { action: "continue" };
     }
-
-    const formatted = formatSkillBody(skill.baseDir, stripFrontmatter(raw).trim());
     const content = isSkillAlreadyInContext(ctx, skill.name, skill.filePath, formatted)
       ? formatAlreadyInContext(skill.name)
       : formatted;
-
-    return {
-      action: "transform",
-      text: formatSkillCommandBlock(skill, content, parsed.args),
-    };
+    const args = (match[2] ?? "").trim();
+    const block = `<skill name="${skill.name}" location="${skill.filePath}">\n${content}\n</skill>`;
+    return { action: "transform", text: args ? `${block}\n\n${args}` : block };
   });
 
   pi.registerTool({
@@ -204,8 +149,7 @@ export default function skillToolExtension(pi: ExtensionAPI) {
     promptSnippet: "Load a skill's full instructions by exact name from <skills>",
     defaultActive: false,
     executionMode: "parallel",
-    prepareLoadout: () =>
-      catalogInitialized && visibleSkills.length === 0 ? { hiddenDeclarations: [SKILL_TOOL_NAME] } : {},
+    prepareLoadout: () => (shouldHideTool() ? { hiddenDeclarations: [SKILL_TOOL_NAME] } : {}),
     parameters: Type.Object({
       name: Type.String({
         description: "Exact skill name listed in <skills>",
@@ -219,61 +163,57 @@ export default function skillToolExtension(pi: ExtensionAPI) {
         const hint = available.length > 0 ? `Available skills: ${available.join(", ")}` : "No skills are available.";
         throw new Error(`Unknown skill "${requested}". ${hint}`);
       }
-
-      let raw: string;
       try {
-        raw = fs.readFileSync(skill.filePath, "utf8");
+        return {
+          content: [{ type: "text", text: readFormattedSkill(skill) }],
+          details: { name: skill.name, baseDir: skill.baseDir, filePath: skill.filePath, outputMimeType: "text/markdown" },
+        };
       } catch (err) {
-        throw new Error(
-          `Failed to read skill "${skill.name}" (${skill.filePath}): ${err instanceof Error ? err.message : String(err)}`,
-        );
+        throw new Error(`Failed to read skill "${skill.name}" (${skill.filePath}): ${err instanceof Error ? err.message : String(err)}`);
       }
-
-      const body = stripFrontmatter(raw).trim();
-      return {
-        content: [{ type: "text", text: formatSkillBody(skill.baseDir, body) }],
-        details: {
-          name: skill.name,
-          baseDir: skill.baseDir,
-          filePath: skill.filePath,
-          outputMimeType: "text/markdown",
-        },
-      };
     },
   });
 
   pi.on("tool_result", (event, ctx) => {
     if (event.parentToolCallId) return;
-    return reuseSkillResult(event, ctx);
+    const reused = reuseSkillResult(event, ctx);
+    if (reused) return reused;
+    if (event.toolName === SKILL_TOOL_NAME && !event.isError) {
+      checkedLeafByToolCallId.set(event.toolCallId, ctx.sessionManager.getLeafId());
+    }
   });
 
   pi.on("message_end", ({ message }, ctx) => {
     if (message.role !== "toolResult") return;
+    if (message.toolName === SKILL_TOOL_NAME) {
+      const checkedLeaf = checkedLeafByToolCallId.get(message.toolCallId);
+      checkedLeafByToolCallId.delete(message.toolCallId);
+      if (checkedLeaf !== undefined && checkedLeaf === ctx.sessionManager.getLeafId()) return;
+    }
     // Parallel tool results enter session history in source order after the batch completes.
     const reused = reuseSkillResult(message, ctx);
     if (reused) return { message: { ...message, ...reused } };
   });
 
   pi.on("before_agent_start", (event) => {
-    const activeTools = pi.getActiveTools();
-    if (!activeTools.includes(SKILL_TOOL_NAME)) {
-      return;
-    }
-
+    if (!pi.getActiveTools().includes(SKILL_TOOL_NAME)) return;
     const discovered = event.systemPromptOptions.skills ?? [];
-    updateCatalog(discovered);
-
+    if (!catalogInitialized || !sameSkills(discovered, lastDiscovered)) {
+      catalogInitialized = true;
+      lastDiscovered = discovered;
+      visibleSkills = discovered.filter((s) => !s.disableModelInvocation);
+      skillsByName = new Map(visibleSkills.map((s) => [s.name, s]));
+      cachedSection = visibleSkills.length > 0 ? formatSkillsSection(visibleSkills) : undefined;
+    }
     // Prevent pi from rendering the built-in <available_skills> (read-based) block.
     event.systemPromptOptions.skills = [];
-
-    if (visibleSkills.length === 0) {
+    if (shouldHideTool()) {
       delete event.systemPromptOptions.sections.skills;
       if (!event.systemPromptOptions.hiddenTools.includes(SKILL_TOOL_NAME)) {
         event.systemPromptOptions.hiddenTools.push(SKILL_TOOL_NAME);
       }
       return;
     }
-
-    event.systemPromptOptions.sections.skills = formatSkillsSection(visibleSkills);
+    event.systemPromptOptions.sections.skills = cachedSection!;
   });
 }

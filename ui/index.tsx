@@ -11,12 +11,29 @@ export interface MountedChat {
   setActive(active: boolean): void;
 }
 
-function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[] }) {
-  const { state, setDraftText, addFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState(initialMessages);
+function useComposerBinding(initialMessages?: readonly SessionUiMessage[]) {
+  const session = useSessionState(initialMessages);
   const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
-  const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
-  const closePreview = useCallback(() => setPreviewImage(null), []);
+  const onPreviewImage = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
+  const onClosePreview = useCallback(() => setPreviewImage(null), []);
+  return {
+    ...session,
+    composerProps: {
+      state: session.state,
+      setDraftText: session.setDraftText,
+      addFiles: session.addFiles,
+      removeImage: session.removeImage,
+      removeFile: session.removeFile,
+      onMcpAction: session.runMcpAction,
+      previewImage,
+      onPreviewImage,
+      onClosePreview,
+    },
+  };
+}
 
+function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[] }) {
+  const { state, submit, composerProps } = useComposerBinding(initialMessages);
   const active = useViewActive();
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -26,12 +43,12 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
   const lastScroll = useRef({ top: 0, height: 0, viewportHeight: 0 });
   const [showJump, setShowJump] = useState(false);
 
-  const pinToBottom = () => {
+  const pinToBottom = useCallback(() => {
     const list = listRef.current;
-    if (!list || !list.clientHeight) return;
+    if (!list?.clientHeight) return;
     list.scrollTop = list.scrollHeight;
     lastScroll.current = { top: list.scrollTop, height: list.scrollHeight, viewportHeight: list.clientHeight };
-  };
+  }, []);
 
   const handleWheel = (ev: WheelEvent) => {
     if (ev.deltaY >= 0 || !listRef.current?.scrollTop) return;
@@ -46,28 +63,22 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
   };
 
   const handleScroll = () => {
-    if (!activeRef.current) return;
     const list = listRef.current;
-    if (!list) return;
-    const previous = lastScroll.current;
+    if (!activeRef.current || !list?.clientHeight) return;
+    const prev = lastScroll.current;
     const { scrollHeight, scrollTop, clientHeight } = list;
-    if (clientHeight === 0) return;
-    const distFromBottom = scrollHeight - scrollTop - clientHeight;
-    const layoutChanged = scrollHeight !== previous.height || clientHeight !== previous.viewportHeight;
-    if (distFromBottom <= 2) {
-      stickToBottom.current = true;
-    } else if (!layoutChanged && scrollTop < previous.top - 2) {
-      stickToBottom.current = false;
-    }
-    setShowJump(!stickToBottom.current && distFromBottom > 2);
+    const dist = scrollHeight - scrollTop - clientHeight;
+    const layoutChanged = scrollHeight !== prev.height || clientHeight !== prev.viewportHeight;
+    if (dist <= 2) stickToBottom.current = true;
+    else if (!layoutChanged && scrollTop < prev.top - 2) stickToBottom.current = false;
+    setShowJump(!stickToBottom.current && dist > 2);
     lastScroll.current = { top: scrollTop, height: scrollHeight, viewportHeight: clientHeight };
   };
 
   useLayoutEffect(() => {
-    if (!active) return;
     const list = listRef.current;
     const inner = innerRef.current;
-    if (!list || !inner) return;
+    if (!active || !list || !inner) return;
     if (stickToBottom.current) {
       pinToBottom();
     } else if (lastScroll.current.height > 0 && list.scrollTop === 0 && lastScroll.current.top > 0) {
@@ -85,116 +96,55 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
     return () => observer.disconnect();
   }, [active]);
 
-  const detachFromBottom = useCallback(() => {
-    stickToBottom.current = false;
-  }, []);
-
-  const jumpToBottom = () => {
+  const detachFromBottom = useCallback(() => { stickToBottom.current = false; }, []);
+  const jumpToBottom = useCallback(() => {
     stickToBottom.current = true;
     pinToBottom();
     setShowJump(false);
-  };
-
-  const handleSubmit = () => {
-    if (submit()) jumpToBottom();
-  };
+  }, [pinToBottom]);
+  const handleSubmit = useCallback(() => { if (submit()) jumpToBottom(); }, [submit, jumpToBottom]);
 
   return (
     <div class="shell">
       <div class="transcript-pane">
-        <div class="messages" ref={listRef} onScroll={handleScroll} onWheel={handleWheel}
-          role="region" aria-label="Conversation" tabIndex={-1}>
-          <Transcript
-            state={state}
-            innerRef={innerRef}
-            scrollContainerRef={listRef}
-            onBeforeProgrammaticScroll={detachFromBottom}
-            onPreviewImage={openPreview}
-          />
+        <div class="messages" ref={listRef} onScroll={handleScroll} onWheel={handleWheel} role="region" aria-label="Conversation" tabIndex={-1}>
+          <Transcript state={state} innerRef={innerRef} scrollContainerRef={listRef} onBeforeProgrammaticScroll={detachFromBottom} onPreviewImage={composerProps.onPreviewImage} />
         </div>
         {showJump && (
           <button
-            type="button"
-            class="jump-to-bottom"
-            title="Jump to bottom"
-            aria-label="Jump to bottom"
-            onClick={() => {
-              jumpToBottom();
-              listRef.current?.focus({ preventScroll: true });
-            }}
+            type="button" class="jump-to-bottom" title="Jump to bottom" aria-label="Jump to bottom"
+            onClick={() => { jumpToBottom(); listRef.current?.focus({ preventScroll: true }); }}
           >
             <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <path
-                d="M4.5 5.5 10 10l5.5-4.5m-11 5L10 15l5.5-4.5"
-                stroke="currentColor"
-                stroke-width="1.6"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
+              <path d="M4.5 5.5 10 10l5.5-4.5m-11 5L10 15l5.5-4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </button>
         )}
       </div>
-      <Composer
-        state={state}
-        setDraftText={setDraftText}
-        addFiles={addFiles}
-        removeImage={removeImage}
-        removeFile={removeFile}
-        onSubmit={handleSubmit}
-        onMcpAction={runMcpAction}
-        previewImage={previewImage}
-        onPreviewImage={openPreview}
-        onClosePreview={closePreview}
-      />
+      <Composer {...composerProps} onSubmit={handleSubmit} />
     </div>
   );
 }
 
 function DraftApp({ initialMessages }: { initialMessages?: readonly SessionUiMessage[] }) {
-  const { state, setDraftText, addFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState(initialMessages);
-  const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
-  const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
-  const closePreview = useCallback(() => setPreviewImage(null), []);
-
-  return (
-    <Composer
-      state={state}
-      setDraftText={setDraftText}
-      addFiles={addFiles}
-      removeImage={removeImage}
-      removeFile={removeFile}
-      onSubmit={() => { submit(); }}
-      onMcpAction={runMcpAction}
-      previewImage={previewImage}
-      onPreviewImage={openPreview}
-      onClosePreview={closePreview}
-      draftMode
-    />
-  );
+  const { submit, composerProps } = useComposerBinding(initialMessages);
+  const handleSubmit = useCallback(() => { submit(); }, [submit]);
+  return <Composer {...composerProps} onSubmit={handleSubmit} draftMode />;
 }
 
-export function mountChat(
-  root: HTMLElement,
-  client: SessionClient,
-  initialMessages?: readonly SessionUiMessage[],
-): MountedChat {
+export function mountChat(root: HTMLElement, client: SessionClient, initialMessages?: readonly SessionUiMessage[]): MountedChat {
   let currentActive = true;
-  const renderMounted = (active: boolean) => {
-    render(
-      <SessionClientContext.Provider value={client}>
-        <ViewActiveContext.Provider value={active}>
-          <App initialMessages={initialMessages} />
-        </ViewActiveContext.Provider>
-      </SessionClientContext.Provider>,
-      root,
-    );
-  };
+  const renderMounted = (active: boolean) => render(
+    <SessionClientContext.Provider value={client}>
+      <ViewActiveContext.Provider value={active}>
+        <App initialMessages={initialMessages} />
+      </ViewActiveContext.Provider>
+    </SessionClientContext.Provider>,
+    root,
+  );
   renderMounted(currentActive);
   return {
-    unmount() {
-      render(null, root);
-    },
+    unmount() { render(null, root); },
     setActive(next: boolean) {
       if (next === currentActive) return;
       currentActive = next;
@@ -203,11 +153,7 @@ export function mountChat(
   };
 }
 
-export function mountDraftComposer(
-  root: HTMLElement,
-  client: SessionClient,
-  initialMessages?: readonly SessionUiMessage[],
-): () => void {
+export function mountDraftComposer(root: HTMLElement, client: SessionClient, initialMessages?: readonly SessionUiMessage[]): () => void {
   render(
     <SessionClientContext.Provider value={client}>
       <DraftApp initialMessages={initialMessages} />

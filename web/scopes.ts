@@ -2,27 +2,16 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ScopePreset, ScopesResponse } from "../shared/client";
-import { getAgentDir } from "./sessions";
+import { expandHome, getAgentDir, isFsRoot, lruSet, readCachedJsonObject, sameStamp, type FileStamp } from "./fs-utils";
 
 interface RawScope {
   root?: unknown;
   label?: unknown;
   preset?: unknown;
-  skills?: unknown;
-  agents?: unknown;
-  mcpFiles?: unknown;
-}
-
-interface RawScopesFile {
-  scopes?: unknown;
 }
 
 interface CachedScopes {
-  filePath: string;
-  exists: boolean;
-  ino: number;
-  mtimeMs: number;
-  size: number;
+  stamp: FileStamp;
   catalog: ScopesResponse;
 }
 
@@ -30,14 +19,6 @@ const CANONICAL_CACHE_TTL_MS = 5_000;
 
 let cache: CachedScopes | undefined;
 const canonicalCache = new Map<string, { value: string; expiresAt: number }>();
-
-function expandHome(value: string): string {
-  if (value === "~") return os.homedir();
-  if (value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))) {
-    return path.join(os.homedir(), value.slice(2));
-  }
-  return value;
-}
 
 function canonicalPath(value: string, useMemo = false): string {
   const resolved = path.resolve(value);
@@ -56,17 +37,9 @@ function canonicalPath(value: string, useMemo = false): string {
     return resolved;
   }
   if (useMemo) {
-    if (canonicalCache.size >= 512) {
-      const oldest = canonicalCache.keys().next().value;
-      if (oldest !== undefined) canonicalCache.delete(oldest);
-    }
-    canonicalCache.set(resolved, { value: result, expiresAt: now + CANONICAL_CACHE_TTL_MS });
+    lruSet(canonicalCache, resolved, { value: result, expiresAt: now + CANONICAL_CACHE_TTL_MS }, 512);
   }
   return result;
-}
-
-function isFilesystemRoot(p: string): boolean {
-  return path.parse(p).root === p;
 }
 
 function isPathInsideOrEqual(target: string, root: string): boolean {
@@ -76,11 +49,10 @@ function isPathInsideOrEqual(target: string, root: string): boolean {
 
 function defaultLabelFor(canonical: string, home: string): string {
   if (canonical === home) return "General";
-  const base = path.basename(canonical);
-  return base || canonical;
+  return path.basename(canonical) || canonical;
 }
 
-function buildCatalog(agentDir: string, rawFile: RawScopesFile | undefined): ScopesResponse {
+function buildCatalog(agentDir: string, rawFile: Record<string, unknown> | undefined): ScopesResponse {
   const home = canonicalPath(os.homedir());
   const byPath = new Map<string, { preset: ScopePreset; explicitPreset?: boolean }>();
 
@@ -91,18 +63,17 @@ function buildCatalog(agentDir: string, rawFile: RawScopesFile | undefined): Sco
     const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(agentDir, expanded);
     const canonical = canonicalPath(resolved);
     const explicitPreset = typeof raw.preset === "boolean" ? raw.preset : undefined;
-    if (isFilesystemRoot(canonical) && explicitPreset !== true) continue;
+    if (isFsRoot(canonical) && explicitPreset !== true) continue;
 
     const explicitLabel = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : undefined;
     const prev = byPath.get(canonical);
-    const next: ScopePreset = {
-      id: canonical,
-      path: canonical,
-      label: explicitLabel ?? prev?.preset.label ?? defaultLabelFor(canonical, home),
-      ...(canonical === home ? { isGeneral: true } : {}),
-    };
     byPath.set(canonical, {
-      preset: next,
+      preset: {
+        id: canonical,
+        path: canonical,
+        label: explicitLabel ?? prev?.preset.label ?? defaultLabelFor(canonical, home),
+        ...(canonical === home ? { isGeneral: true } : {}),
+      },
       explicitPreset: explicitPreset ?? prev?.explicitPreset,
     });
   }
@@ -112,13 +83,8 @@ function buildCatalog(agentDir: string, rawFile: RawScopesFile | undefined): Sco
     ? { ...homeEntry.preset, isGeneral: true }
     : { id: home, path: home, label: "General", isGeneral: true };
 
-  const scopes: ScopePreset[] = [];
-  const presets: ScopePreset[] = [];
-
-  if (homeEntry?.explicitPreset !== false) {
-    presets.push(generalPreset);
-  }
-  scopes.push(generalPreset);
+  const scopes: ScopePreset[] = [generalPreset];
+  const presets: ScopePreset[] = homeEntry?.explicitPreset !== false ? [generalPreset] : [];
 
   for (const [canonical, { preset, explicitPreset }] of byPath) {
     if (canonical === home) continue;
@@ -131,49 +97,11 @@ function buildCatalog(agentDir: string, rawFile: RawScopesFile | undefined): Sco
 
 export function loadScopesCatalog(): ScopesResponse {
   const agentDir = getAgentDir();
-  const filePath = path.join(agentDir, "scopes.json");
-  let exists = false;
-  let ino = 0;
-  let mtimeMs = 0;
-  let size = 0;
-  try {
-    const stat = fs.statSync(filePath);
-    if (stat.isFile()) {
-      exists = true;
-      ino = stat.ino;
-      mtimeMs = stat.mtimeMs;
-      size = stat.size;
-    }
-  } catch {
-    // Missing scopes.json is normal; General preset still applies.
-  }
-
-  if (
-    cache
-    && cache.filePath === filePath
-    && cache.exists === exists
-    && cache.ino === ino
-    && cache.mtimeMs === mtimeMs
-    && cache.size === size
-  ) {
-    return cache.catalog;
-  }
+  const entry = readCachedJsonObject(path.join(agentDir, "scopes.json"));
+  if (cache && sameStamp(cache.stamp, entry.stamp)) return cache.catalog;
   canonicalCache.clear();
-
-  let parsed: RawScopesFile | undefined;
-  if (exists) {
-    try {
-      const value: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      if (value && typeof value === "object" && !Array.isArray(value)) {
-        parsed = value as RawScopesFile;
-      }
-    } catch (err) {
-      console.warn(`Ignoring malformed ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  const catalog = buildCatalog(agentDir, parsed);
-  cache = { filePath, exists, ino, mtimeMs, size, catalog };
+  const catalog = buildCatalog(agentDir, entry.data);
+  cache = { stamp: entry.stamp, catalog };
   return catalog;
 }
 
@@ -191,13 +119,9 @@ export function resolveSessionScope(
   for (const scope of catalog.scopes) {
     if (scope.path === catalog.home) continue;
     if (!isPathInsideOrEqual(canonicalCwd, scope.path)) continue;
-    if (!best || scope.path.length > best.path.length) {
-      best = scope;
-    }
+    if (!best || scope.path.length > best.path.length) best = scope;
   }
-  if (best) {
-    return { scopeRoot: best.path, scopeLabel: best.label };
-  }
+  if (best) return { scopeRoot: best.path, scopeLabel: best.label };
 
   return {
     scopeRoot: canonicalCwd,

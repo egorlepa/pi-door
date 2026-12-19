@@ -1,4 +1,4 @@
-import { isAllowedExternalUrl } from "../shared/client";
+import { parseAllowedExternalUrl } from "../shared/client";
 
 export async function copyText(text: string): Promise<boolean> {
   if (navigator.clipboard?.writeText) {
@@ -48,14 +48,8 @@ export function saveMarkdown(text: string): void {
 }
 
 export function openExternalUrl(href: string): void {
-  const trimmed = href.trim();
-  if (!isAllowedExternalUrl(trimmed)) return;
-  let url: URL;
-  try {
-    url = new URL(trimmed);
-  } catch {
-    return;
-  }
+  const url = parseAllowedExternalUrl(href);
+  if (!url) return;
   if (url.protocol === "mailto:") {
     location.assign(url.href);
   } else {

@@ -20,11 +20,15 @@ function safeSameOriginPath(raw) {
   }
 }
 
+function orderByVisibility(clients) {
+  return [...clients].sort(
+    (a, b) => (b.visibilityState === "visible" ? 1 : 0) - (a.visibilityState === "visible" ? 1 : 0),
+  );
+}
+
 async function playNotificationSound(clients) {
   if (!clients.length || typeof MessageChannel === "undefined") return false;
-  const ordered = [...clients].sort((a, b) =>
-    (b.visibilityState === "visible" ? 1 : 0) - (a.visibilityState === "visible" ? 1 : 0),
-  );
+  const ordered = orderByVisibility(clients);
   const deadline = Date.now() + 450;
   for (const client of ordered) {
     const remaining = deadline - Date.now();
@@ -97,30 +101,25 @@ self.addEventListener("notificationclick", (event) => {
 
   event.waitUntil((async () => {
     const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    const ordered = [...clients].sort((a, b) =>
-      (b.visibilityState === "visible" ? 1 : 0) - (a.visibilityState === "visible" ? 1 : 0),
-    );
-    for (const client of ordered) {
+    let fallbackClient;
+    for (const client of orderByVisibility(clients)) {
+      if (!("focus" in client)) continue;
       try {
         const url = new URL(client.url);
-        if (url.origin === self.location.origin && url.pathname + url.search === targetCompare && "focus" in client) {
+        if (url.origin !== self.location.origin) continue;
+        if (url.pathname + url.search === targetCompare) {
           await client.focus();
           return;
         }
+        fallbackClient ??= client;
       } catch {
         // Ignore malformed client URLs.
       }
     }
-    for (const client of ordered) {
-      try {
-        if (new URL(client.url).origin === self.location.origin && "focus" in client) {
-          client.postMessage({ type: "navigate", url: targetPath });
-          await client.focus();
-          return;
-        }
-      } catch {
-        // Ignore malformed client URLs.
-      }
+    if (fallbackClient) {
+      fallbackClient.postMessage({ type: "navigate", url: targetPath });
+      await fallbackClient.focus();
+      return;
     }
     if (self.clients.openWindow) {
       await self.clients.openWindow(targetUrl);

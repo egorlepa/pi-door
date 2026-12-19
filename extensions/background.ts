@@ -3,7 +3,6 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import {
   type AgentToolResult,
   type AgentToolUpdateCallback,
@@ -22,6 +21,16 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import {
+  clip,
+  escapeXmlAttr,
+  readBoundedInt,
+  readBoundedNumber,
+  safeUnlink,
+  sliceUtf8Start,
+  utf8CompleteLength,
+  xmlAttrs,
+} from "./lib/utils.ts";
 
 const CONFIG_FILENAME = "background.json";
 const STATUS_KEY = "background";
@@ -37,26 +46,10 @@ const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
 const MAX_FINISHED_HISTORY = 50;
 const SHUTDOWN_CLEANUP_TIMEOUT_MS = 2000;
 const MONITOR_STDERR_RING_BYTES = 4096;
+const COMPACT_FLUSH_MAX_ATTEMPTS = 500;
+const DEFAULT_SYSTEM_HINT = "For live shell streams or polling external state, use `monitor`.";
 
-const DEFAULT_SYSTEM_HINT =
-  "For live shell streams or polling external state, use `monitor`.";
-
-interface BackgroundConfig {
-  autoBackgroundSeconds: number;
-  backgroundDefaultTimeoutSeconds: number;
-  startupGraceMs: number;
-  monitorDefaultTimeoutSeconds: number;
-  monitorMaxTimeoutSeconds: number;
-  monitorBatchMs: number;
-  monitorMaxEventBytes: number;
-  monitorFirehoseWindowMs: number;
-  monitorFirehoseMaxEvents: number;
-  notificationTailBytes: number;
-  maxLogBytes: number;
-  systemHint?: string | false;
-}
-
-const DEFAULT_CONFIG: BackgroundConfig = {
+const DEFAULT_CONFIG = {
   autoBackgroundSeconds: 60,
   backgroundDefaultTimeoutSeconds: 1800,
   startupGraceMs: 1000,
@@ -68,209 +61,129 @@ const DEFAULT_CONFIG: BackgroundConfig = {
   monitorFirehoseMaxEvents: 10,
   notificationTailBytes: 2048,
   maxLogBytes: 50 * 1024 * 1024,
+  systemHint: undefined as string | false | undefined,
 };
+type BackgroundConfig = typeof DEFAULT_CONFIG;
+type NumericConfigKey = Exclude<keyof BackgroundConfig, "systemHint" | "monitorDefaultTimeoutSeconds">;
+
+const CONFIG_BOUNDS: ReadonlyArray<readonly [NumericConfigKey, number, number, boolean]> = [
+  ["autoBackgroundSeconds", 0, MAX_TIMEOUT_SECONDS, false],
+  ["backgroundDefaultTimeoutSeconds", 0, MAX_TIMEOUT_SECONDS, false],
+  ["startupGraceMs", 0, 10_000, false],
+  ["monitorMaxTimeoutSeconds", 10, MAX_TIMEOUT_SECONDS, false],
+  ["monitorBatchMs", 50, 10_000, false],
+  ["monitorMaxEventBytes", 256, 65_536, true],
+  ["monitorFirehoseWindowMs", 1000, 600_000, false],
+  ["monitorFirehoseMaxEvents", 1, 1000, true],
+  ["notificationTailBytes", 256, 32_768, true],
+  ["maxLogBytes", 64 * 1024, 1024 * 1024 * 1024, true],
+];
 
 type ShellDetails = BashToolDetails & Record<string, unknown>;
-
 type TaskKind = "bash" | "monitor";
 type TaskEndReason = "completed" | "failed" | "timed_out" | "rate_limited" | "stopped" | "error";
 
 interface BackgroundEventDetails {
-  id: string;
-  kind: TaskKind;
-  event: "exit" | "stdout" | "ended";
-  description?: string;
-  command: string;
-  status?: TaskEndReason;
-  exitCode?: number | null;
-  elapsedSeconds: number;
-  logPath: string;
-  logCapped?: boolean;
-  logError?: string;
-  preview?: string;
-  summary?: string;
+  id: string; kind: TaskKind; event: "exit" | "stdout" | "ended";
+  description?: string; command: string; status?: TaskEndReason; exitCode?: number | null;
+  elapsedSeconds: number; logPath: string; logCapped?: boolean; logError?: string;
+  preview?: string; summary?: string;
 }
 
 interface FinishedTaskRecord {
-  id: string;
-  kind: TaskKind;
-  command: string;
-  description?: string;
-  logPath: string;
-  status: TaskEndReason;
-  logError?: string;
-  logCapped?: boolean;
-  exitCode: number | null;
-  elapsedSeconds: number;
-  finishedAt: number;
+  id: string; kind: TaskKind; command: string; description?: string; logPath: string;
+  status: TaskEndReason; logError?: string; logCapped?: boolean; exitCode: number | null; elapsedSeconds: number;
 }
 
-interface LiveTask {
-  id: string;
-  kind: TaskKind;
-  command: string;
-  description?: string;
-  cwd: string;
-  child: ChildProcess;
-  pid: number;
-  startedAt: number;
-  logPath: string;
-  log: TaskLog;
-  timeoutSeconds?: number;
-  deadlineAt?: number; // performance.now() timebase
+interface MonitorStdoutBuffer { chunks: Buffer[]; bytes: number; truncated: boolean; }
+interface ProcessLifecycleState { exited: boolean; exitCode: number | null; stdoutEnded: boolean; stderrEnded: boolean; }
+
+interface LiveTask extends ProcessLifecycleState {
+  id: string; kind: TaskKind; command: string; description?: string; cwd: string;
+  child: ChildProcess; pid: number; startedAt: number; logPath: string; log: TaskLog;
+  timeoutSeconds?: number; deadlineAt?: number;
   timeoutTimer?: ReturnType<typeof setTimeout>;
-  stoppedByUser: boolean;
-  ended: boolean;
-  endReason?: TaskEndReason;
-  // Rolling combined output tail for bash exit notifications
-  tailRing: Buffer[];
-  tailRingBytes: number;
-  tailRingLimit: number;
-  // Monitor-specific state
-  stdoutDecoder?: StringDecoder;
-  pendingStdoutBuf: Buffer[];
-  pendingStdoutBytes: number;
-  pendingStdoutTruncated: boolean;
   batchTimer?: ReturnType<typeof setTimeout>;
-  eventTimestamps: number[];
-  stderrRing: Buffer[];
-  stderrRingBytes: number;
-  // Live exit synchronization
-  exited: boolean;
-  exitCode: number | null;
-  stdoutEnded: boolean;
-  stderrEnded: boolean;
-  postExitTimer?: ReturnType<typeof setTimeout>;
-  cleanupListeners?: () => void;
-  finishing?: Promise<void>;
+  stoppedByUser: boolean; ended: boolean; endReason?: TaskEndReason;
+  tailRing: Buffer[]; tailRingBytes: number; tailRingLimit: number;
+  monitorBuf: MonitorStdoutBuffer; eventTimestamps: number[];
+  stderrRing: Buffer[]; stderrRingBytes: number;
+  cleanupListeners?: () => void; finishing?: Promise<void>;
 }
 
-function readBoundedNumber(value: unknown, fallback: number, min: number, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  if (value < min || value > max) return fallback;
-  return value;
-}
-
-function readBoundedInteger(value: unknown, fallback: number, min: number, max: number): number {
-  return Math.floor(readBoundedNumber(value, fallback, min, max));
-}
+const roundTenths = (ms: number): number => Math.round(ms / 100) / 10;
+const sanitizeOutput = (str: string): string => str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFF9-\uFFFB]/g, "");
+const oneLineClip = (text: string, maxLen = 80): string => clip(text.replace(/\s+/g, " ").trim(), maxLen);
+const formatXmlTag = (tag: string, attrs: ReadonlyArray<readonly [string, string | number | undefined]>, body: string) =>
+  `<${tag} ${xmlAttrs(attrs)}>\n${body.replace(/<\/(background-notification|monitor-event|monitor-ended)>/g, "&lt;/$1>")}\n</${tag}>`;
 
 function loadConfig(): BackgroundConfig {
   const configPath = path.join(getAgentDir(), CONFIG_FILENAME);
   if (!fs.existsSync(configPath)) return { ...DEFAULT_CONFIG };
   try {
     const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as Partial<BackgroundConfig>;
-    const monitorMaxTimeoutSeconds = readBoundedNumber(
-      raw.monitorMaxTimeoutSeconds,
-      DEFAULT_CONFIG.monitorMaxTimeoutSeconds,
-      10,
-      MAX_TIMEOUT_SECONDS,
+    const next: BackgroundConfig = { ...DEFAULT_CONFIG };
+    for (const [key, min, max, isInt] of CONFIG_BOUNDS) {
+      next[key] = isInt ? readBoundedInt(raw[key], DEFAULT_CONFIG[key], min, max) : readBoundedNumber(raw[key], DEFAULT_CONFIG[key], min, max);
+    }
+    next.monitorDefaultTimeoutSeconds = Math.min(
+      readBoundedNumber(raw.monitorDefaultTimeoutSeconds, DEFAULT_CONFIG.monitorDefaultTimeoutSeconds, 1, next.monitorMaxTimeoutSeconds),
+      next.monitorMaxTimeoutSeconds,
     );
-    const monitorDefaultTimeoutSeconds = Math.min(
-      readBoundedNumber(
-        raw.monitorDefaultTimeoutSeconds,
-        DEFAULT_CONFIG.monitorDefaultTimeoutSeconds,
-        1,
-        monitorMaxTimeoutSeconds,
-      ),
-      monitorMaxTimeoutSeconds,
-    );
-    return {
-      autoBackgroundSeconds: readBoundedNumber(
-        raw.autoBackgroundSeconds,
-        DEFAULT_CONFIG.autoBackgroundSeconds,
-        0,
-        MAX_TIMEOUT_SECONDS,
-      ),
-      backgroundDefaultTimeoutSeconds: readBoundedNumber(
-        raw.backgroundDefaultTimeoutSeconds,
-        DEFAULT_CONFIG.backgroundDefaultTimeoutSeconds,
-        0,
-        MAX_TIMEOUT_SECONDS,
-      ),
-      startupGraceMs: readBoundedNumber(raw.startupGraceMs, DEFAULT_CONFIG.startupGraceMs, 0, 10_000),
-      monitorDefaultTimeoutSeconds,
-      monitorMaxTimeoutSeconds,
-      monitorBatchMs: readBoundedNumber(raw.monitorBatchMs, DEFAULT_CONFIG.monitorBatchMs, 50, 10_000),
-      monitorMaxEventBytes: readBoundedInteger(
-        raw.monitorMaxEventBytes,
-        DEFAULT_CONFIG.monitorMaxEventBytes,
-        256,
-        65_536,
-      ),
-      monitorFirehoseWindowMs: readBoundedNumber(
-        raw.monitorFirehoseWindowMs,
-        DEFAULT_CONFIG.monitorFirehoseWindowMs,
-        1000,
-        600_000,
-      ),
-      monitorFirehoseMaxEvents: readBoundedInteger(
-        raw.monitorFirehoseMaxEvents, DEFAULT_CONFIG.monitorFirehoseMaxEvents, 1, 1000,
-      ),
-      notificationTailBytes: readBoundedInteger(
-        raw.notificationTailBytes,
-        DEFAULT_CONFIG.notificationTailBytes,
-        256,
-        32_768,
-      ),
-      maxLogBytes: readBoundedInteger(
-        raw.maxLogBytes,
-        DEFAULT_CONFIG.maxLogBytes,
-        64 * 1024,
-        1024 * 1024 * 1024,
-      ),
-      systemHint:
-        raw.systemHint === false || typeof raw.systemHint === "string"
-          ? raw.systemHint
-          : undefined,
-    };
-  } catch {
-    return { ...DEFAULT_CONFIG };
+    next.systemHint = raw.systemHint === false || typeof raw.systemHint === "string" ? raw.systemHint : undefined;
+    return next;
+  } catch { return { ...DEFAULT_CONFIG }; }
+}
+
+const resolveSystemHint = (c: BackgroundConfig): string | null =>
+  c.systemHint === false ? null : typeof c.systemHint === "string" ? c.systemHint.trim() || null : DEFAULT_SYSTEM_HINT;
+
+const createMonitorBuf = (): MonitorStdoutBuffer => ({ chunks: [], bytes: 0, truncated: false });
+
+function appendMonitorStdout(buf: MonitorStdoutBuffer, chunk: Buffer, maxBytes: number): void {
+  if (!chunk.length) return;
+  const cap = maxBytes + 1;
+  if (buf.bytes >= cap) { buf.truncated = true; return; }
+  const rem = cap - buf.bytes;
+  if (chunk.length > rem) { buf.chunks.push(chunk.subarray(0, rem)); buf.bytes += rem; buf.truncated = true; }
+  else { buf.chunks.push(chunk); buf.bytes += chunk.length; }
+}
+
+function drainMonitorStdout(buf: MonitorStdoutBuffer, maxBytes: number, keepIncompleteTail: boolean) {
+  const snapshot: MonitorStdoutBuffer = { chunks: buf.chunks, bytes: buf.bytes, truncated: buf.truncated };
+  buf.chunks = []; buf.bytes = 0; buf.truncated = false;
+  if (!snapshot.chunks.length) return { text: "", truncated: false, snapshot };
+  const raw = snapshot.chunks.length === 1 ? snapshot.chunks[0] : Buffer.concat(snapshot.chunks, snapshot.bytes);
+  const truncated = snapshot.truncated || raw.length > maxBytes;
+  let ready = raw;
+  if (!truncated && keepIncompleteTail) {
+    const completeLen = utf8CompleteLength(raw);
+    if (completeLen < raw.length) {
+      const carry = raw.subarray(completeLen);
+      buf.chunks = [carry]; buf.bytes = carry.length;
+      ready = raw.subarray(0, completeLen);
+    }
   }
+  if (!ready.length && !truncated) return { text: "", truncated: false, snapshot };
+  const text = sanitizeOutput(sliceUtf8Start(ready, maxBytes).replace(/\r\n/g, "\n")).trimEnd();
+  return { text, truncated, snapshot: { chunks: [raw], bytes: raw.length, truncated } };
 }
 
-function resolveSystemHint(config: BackgroundConfig): string | null {
-  if (config.systemHint === false) return null;
-  if (typeof config.systemHint === "string") {
-    const trimmed = config.systemHint.trim();
-    return trimmed || null;
-  }
-  return DEFAULT_SYSTEM_HINT;
-}
-
-function sanitizeOutput(str: string): string {
-  return str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFF9-\uFFFB]/g, "");
-}
-
-function escapeXmlAttr(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
-function escapeNotificationBody(text: string): string {
-  return text.replace(/<\/(background-notification|monitor-event|monitor-ended)>/g, "&lt;/$1>");
-}
-
-function sliceUtf8Head(buf: Buffer, maxBytes: number): string {
-  if (maxBytes <= 0 || buf.length === 0) return "";
-  if (buf.length <= maxBytes) return buf.toString("utf8");
-  let end = maxBytes;
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
-  return buf.subarray(0, end).toString("utf8");
-}
-
-function sliceUtf8Tail(buf: Buffer, maxBytes: number): string {
-  if (maxBytes <= 0 || buf.length === 0) return "";
+function sliceUtf8TailBuffer(buf: Buffer, maxBytes: number): Buffer {
+  if (maxBytes <= 0 || !buf.length) return Buffer.alloc(0);
   let start = Math.max(0, buf.length - maxBytes);
   while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
-  return buf.subarray(start).toString("utf8");
+  return start === 0 ? buf : buf.subarray(start);
 }
 
+const concatRing = (ring: Buffer[]): Buffer => !ring.length ? Buffer.alloc(0) : ring.length === 1 ? ring[0] : Buffer.concat(ring);
+const sliceUtf8Tail = (buf: Buffer, maxBytes: number): string => {
+  const sliced = sliceUtf8TailBuffer(buf, maxBytes);
+  return sliced.length ? sliced.toString("utf8") : "";
+};
+
 function appendToRing(ring: Buffer[], currentBytes: number, chunk: Buffer, limitBytes: number): number {
-  if (chunk.length === 0 || limitBytes <= 0) return currentBytes;
+  if (!chunk.length || limitBytes <= 0) return currentBytes;
   ring.push(chunk);
   let total = currentBytes + chunk.length;
   while (ring.length) {
@@ -278,20 +191,14 @@ function appendToRing(ring: Buffer[], currentBytes: number, chunk: Buffer, limit
     let skip = Math.min(first.length, Math.max(0, total - limitBytes));
     while (skip < first.length && (first[skip] & 0xc0) === 0x80) skip++;
     total -= skip;
-    if (skip < first.length) {
-      if (skip) ring[0] = first.subarray(skip);
-      break;
-    }
+    if (skip < first.length) { if (skip) ring[0] = first.subarray(skip); break; }
     ring.shift();
   }
   return total;
 }
 
-function ringToUtf8Tail(ring: Buffer[], maxBytes: number): string {
-  if (ring.length === 0) return "";
-  const combined = ring.length === 1 ? ring[0] : Buffer.concat(ring);
-  return sanitizeOutput(sliceUtf8Tail(combined, maxBytes));
-}
+const ringToUtf8Tail = (ring: Buffer[], maxBytes: number): string =>
+  ring.length ? sanitizeOutput(sliceUtf8Tail(concatRing(ring), maxBytes)) : "";
 
 function formatElapsed(ms: number): string {
   const secs = Math.max(0, ms) / 1000;
@@ -302,19 +209,15 @@ function formatElapsed(ms: number): string {
   return rem === 0 ? `${mins}m` : `${mins}m${rem}s`;
 }
 
-function truncateSingleLine(text: string, maxLen = 80): string {
-  const oneLine = text.replace(/\s+/g, " ").trim();
-  if (oneLine.length <= maxLen) return oneLine;
-  return `${oneLine.slice(0, maxLen - 3)}...`;
-}
+const formatTaskTiming = (task: LiveTask, now = Date.now(), nowPerf = performance.now()) => ({
+  elapsed: formatElapsed(now - task.startedAt),
+  remaining: task.deadlineAt !== undefined ? formatElapsed(Math.max(0, task.deadlineAt - nowPerf)) : undefined,
+});
 
 function resolveExitCode(code: number | null, signal: NodeJS.Signals | null): number {
   if (code !== null) return code;
-  if (signal) {
-    const sigNum = os.constants.signals[signal];
-    if (typeof sigNum === "number") return 128 + sigNum;
-  }
-  return 1;
+  const sigNum = signal ? os.constants.signals[signal] : undefined;
+  return typeof sigNum === "number" ? 128 + sigNum : 1;
 }
 
 function killProcessTree(child: ChildProcess, exited = false): boolean {
@@ -324,97 +227,42 @@ function killProcessTree(child: ChildProcess, exited = false): boolean {
   if (process.platform === "win32") {
     if (exited) return false;
     try {
-      const killer = spawn(
-        path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"),
-        ["/F", "/T", "/PID", String(pid)],
-        { stdio: "ignore", detached: true, windowsHide: true },
-      );
-      killer.once("error", () => {});
-    } catch {
-      // Ignore cleanup errors
-    }
+      spawn(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/F", "/T", "/PID", String(pid)],
+        { stdio: "ignore", detached: true, windowsHide: true }).once("error", () => {});
+    } catch { /* ignore cleanup errors */ }
     return false;
   }
-
-  if (process.platform === "darwin") {
-    try {
-      process.kill(-pid, "SIGSTOP");
-    } catch {
-      // Best-effort freeze before SIGKILL
-    }
-  }
-  try {
-    process.kill(-pid, "SIGKILL");
-    return true;
-  } catch {
+  if (process.platform === "darwin") { try { process.kill(-pid, "SIGSTOP"); } catch { /* best-effort */ } }
+  try { process.kill(-pid, "SIGKILL"); return true; }
+  catch {
     if (exited) return false;
-    try {
-      process.kill(pid, "SIGKILL");
-      return true;
-    } catch {
-      return false;
-    }
+    try { process.kill(pid, "SIGKILL"); return true; } catch { return false; }
   }
 }
 
 function buildShellEnv(ctx?: ExtensionContext): NodeJS.ProcessEnv {
   const binDir = path.join(getAgentDir(), "bin");
-  const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
   const currentPath = process.env[pathKey] ?? "";
-  const pathEntries = currentPath.split(path.delimiter).filter(Boolean);
-  const updatedPath = pathEntries.includes(binDir)
-    ? currentPath
-    : [binDir, currentPath].filter(Boolean).join(path.delimiter);
-
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    [pathKey]: updatedPath,
-  };
-  delete env.PI_SESSION_ID;
-  delete env.PI_SESSION_FILE;
-  delete env.PI_PROVIDER;
-  delete env.PI_MODEL;
-  delete env.PI_REASONING_LEVEL;
-
+  const updatedPath = currentPath.split(path.delimiter).filter(Boolean).includes(binDir)
+    ? currentPath : [binDir, currentPath].filter(Boolean).join(path.delimiter);
+  const env: NodeJS.ProcessEnv = { ...process.env, [pathKey]: updatedPath };
+  for (const k of ["PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"]) delete env[k];
   if (ctx) {
     env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
     const sessionFile = ctx.sessionManager.getSessionFile();
     if (sessionFile) env.PI_SESSION_FILE = sessionFile;
-    if (ctx.model) {
-      env.PI_PROVIDER = ctx.model.provider;
-      env.PI_MODEL = ctx.model.id;
-    }
-    if (ctx.thinkingLevel) {
-      env.PI_REASONING_LEVEL = ctx.thinkingLevel;
-    }
+    if (ctx.model) { env.PI_PROVIDER = ctx.model.provider; env.PI_MODEL = ctx.model.id; }
+    if (ctx.thinkingLevel) env.PI_REASONING_LEVEL = ctx.thinkingLevel;
   }
   return env;
 }
 
-function removeLog(filePath: string): void {
-  try {
-    fs.unlinkSync(filePath);
-  } catch {
-    // Best effort if a reader already removed the file or Windows still holds it.
-  }
-}
-
 class TaskLog {
-  bytesWritten = 0;
-  capped = false;
-  error?: Error;
-  backpressured = false;
+  bytesWritten = 0; capped = false; error?: Error; backpressured = false;
 
-  private constructor(
-    readonly path: string,
-    readonly stream: fs.WriteStream,
-    private readonly child: ChildProcess,
-    private readonly limit: number,
-  ) {
-    stream.on("error", (error) => {
-      this.error ??= error;
-      this.resume();
-    });
+  private constructor(readonly path: string, readonly stream: fs.WriteStream, private readonly child: ChildProcess, private readonly limit: number) {
+    stream.on("error", (err) => { this.error ??= err; this.resume(); });
     stream.on("drain", () => this.resume());
     stream.once("close", () => this.resume());
   }
@@ -423,19 +271,10 @@ class TaskLog {
     for (;;) {
       const filePath = makePath();
       let fd: number;
-      try {
-        fd = fs.openSync(filePath, "wx", 0o600);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-        throw error;
-      }
-      try {
-        return new TaskLog(filePath, fs.createWriteStream(filePath, { fd }), child, limit);
-      } catch (error) {
-        fs.closeSync(fd);
-        removeLog(filePath);
-        throw error;
-      }
+      try { fd = fs.openSync(filePath, "wx", 0o600); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code === "EEXIST") continue; throw err; }
+      try { return new TaskLog(filePath, fs.createWriteStream(filePath, { fd }), child, limit); }
+      catch (err) { fs.closeSync(fd); safeUnlink(filePath); throw err; }
     }
   }
 
@@ -464,38 +303,104 @@ class TaskLog {
         this.capped = true;
         this.write(`\n[log size limit (${formatSize(this.limit)}) reached; further output discarded]\n`);
       }
-    } catch (error) {
-      this.error ??= error as Error;
-      this.resume();
-    }
+    } catch (err) { this.error ??= err as Error; this.resume(); }
   }
 
-  get details() {
-    return {
-      ...(this.capped ? { logCapped: true } : {}),
-      ...(this.error ? { logError: this.error.message } : {}),
-    };
-  }
-
-  get note(): string {
-    return this.error ? `\n[Partial log: ${this.error.message}]` : "";
-  }
-
-  get partial(): boolean {
-    return this.capped || !!this.error;
-  }
-
-  get label(): string {
-    return this.partial ? "partial log" : "full log";
-  }
+  get details() { return { ...(this.capped ? { logCapped: true } : {}), ...(this.error ? { logError: this.error.message } : {}) }; }
+  get note(): string { return this.error ? `\n[Partial log: ${this.error.message}]` : ""; }
+  get partial(): boolean { return this.capped || !!this.error; }
+  get label(): string { return this.partial ? "partial log" : "full log"; }
 }
 
-function closeStream(stream: fs.WriteStream | undefined): Promise<void> {
-  if (!stream || stream.closed) return Promise.resolve();
-  return new Promise<void>((resolve) => {
+const closeStream = (stream: fs.WriteStream | undefined): Promise<void> =>
+  !stream || stream.closed ? Promise.resolve() : new Promise((resolve) => {
     stream.once("close", resolve);
     if (!stream.destroyed && !stream.writableEnded) stream.end();
   });
+
+function attachProcessLifecycle(
+  child: ChildProcess,
+  opts: {
+    initial?: ProcessLifecycleState;
+    onStdout: (chunk: Buffer) => void;
+    onStderr: (chunk: Buffer) => void;
+    onExit?: (code: number | null, state: ProcessLifecycleState) => void;
+    onError: (err: Error) => void;
+    onComplete: (state: ProcessLifecycleState) => void;
+    isBackpressured: () => boolean;
+    isActive: () => boolean;
+  },
+) {
+  const state: ProcessLifecycleState = opts.initial ?? {
+    exited: false, exitCode: null, stdoutEnded: child.stdout === null, stderrEnded: child.stderr === null,
+  };
+  let postExitTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const armGrace = () => {
+    if (postExitTimer) clearTimeout(postExitTimer);
+    postExitTimer = setTimeout(() => {
+      postExitTimer = undefined;
+      if (!opts.isActive()) return;
+      if (opts.isBackpressured()) armGrace(); else opts.onComplete(state);
+    }, EXIT_STDIO_GRACE_MS);
+  };
+  const maybeComplete = () => { if (state.exited && state.stdoutEnded && state.stderrEnded && opts.isActive()) opts.onComplete(state); };
+  const makeData = (cb: (chunk: Buffer) => void) => (chunk: Buffer) => {
+    if (!opts.isActive()) return;
+    cb(chunk);
+    if (state.exited && opts.isActive()) armGrace();
+  };
+  const onStdoutData = makeData(opts.onStdout);
+  const onStderrData = makeData(opts.onStderr);
+  const onStdoutEnd = () => { state.stdoutEnded = true; maybeComplete(); };
+  const onStderrEnd = () => { state.stderrEnded = true; maybeComplete(); };
+  const onExit = (code: number | null) => {
+    state.exited = true;
+    if (opts.onExit) opts.onExit(code, state); else state.exitCode = code;
+    maybeComplete();
+    if (opts.isActive()) armGrace();
+  };
+  const onClose = (code: number | null) => {
+    state.exited = true;
+    if (state.exitCode === null) state.exitCode = code;
+    if (opts.isActive()) opts.onComplete(state);
+  };
+  const onError = (err: Error) => { if (opts.isActive()) opts.onError(err); };
+
+  child.stdout?.on("data", onStdoutData);
+  child.stderr?.on("data", onStderrData);
+  child.stdout?.once("end", onStdoutEnd);
+  child.stderr?.once("end", onStderrEnd);
+  child.once("exit", onExit);
+  child.once("close", onClose);
+  child.once("error", onError);
+  if (state.exited && opts.isActive()) { maybeComplete(); if (opts.isActive()) armGrace(); }
+
+  return {
+    state,
+    detach: () => {
+      if (postExitTimer) { clearTimeout(postExitTimer); postExitTimer = undefined; }
+      child.stdout?.removeListener("data", onStdoutData);
+      child.stderr?.removeListener("data", onStderrData);
+      child.stdout?.removeListener("end", onStdoutEnd);
+      child.stderr?.removeListener("end", onStderrEnd);
+      child.removeListener("exit", onExit);
+      child.removeListener("close", onClose);
+      child.removeListener("error", onError);
+    },
+  };
+}
+
+let cachedShellPathKey: string | undefined;
+let cachedShellPathValue: string | undefined;
+let hasCachedShellPath = false;
+function resolveShellPath(shellPathSetting: string | undefined): string | undefined {
+  if (!hasCachedShellPath || shellPathSetting !== cachedShellPathKey) {
+    cachedShellPathKey = shellPathSetting;
+    cachedShellPathValue = SettingsManager.inMemory({ shellPath: shellPathSetting }).getShellPath();
+    hasCachedShellPath = true;
+  }
+  return cachedShellPathValue;
 }
 
 async function spawnShellProcess(
@@ -505,34 +410,16 @@ async function spawnShellProcess(
   settings: ReturnType<ExtensionAPI["getSettings"]>,
 ): Promise<ChildProcess & { pid: number }> {
   if (settings.shellCommandPrefix) command = `${settings.shellCommandPrefix}\n${command}`;
-  const shellPath = SettingsManager.inMemory({ shellPath: settings.shellPath }).getShellPath();
-  const shellConfig = getShellConfig(shellPath) as {
-    shell: string;
-    args: string[];
-    commandTransport?: string;
-  };
-  const commandFromStdin = shellConfig.commandTransport === "stdin";
-  const child = spawn(
-    shellConfig.shell,
-    commandFromStdin ? shellConfig.args : [...shellConfig.args, command],
-    {
-      cwd,
-      detached: process.platform !== "win32",
-      env,
-      stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
-      windowsHide: true,
-    },
-  );
-  if (commandFromStdin) {
-    child.stdin?.on("error", () => {});
-    child.stdin?.end(command);
-  }
+  const shellConfig = getShellConfig(resolveShellPath(settings.shellPath)) as { shell: string; args: string[]; commandTransport?: string };
+  const fromStdin = shellConfig.commandTransport === "stdin";
+  const child = spawn(shellConfig.shell, fromStdin ? shellConfig.args : [...shellConfig.args, command], {
+    cwd, detached: process.platform !== "win32", env,
+    stdio: [fromStdin ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true,
+  });
+  if (fromStdin) { child.stdin?.on("error", () => {}); child.stdin?.end(command); }
   await new Promise<void>((resolve, reject) => {
     child.once("error", reject);
-    child.once("spawn", () => {
-      child.removeListener("error", reject);
-      resolve();
-    });
+    child.once("spawn", () => { child.removeListener("error", reject); resolve(); });
   });
   if (!child.pid) throw new Error("Shell spawned without a PID");
   return child as ChildProcess & { pid: number };
@@ -540,29 +427,13 @@ async function spawnShellProcess(
 
 function resolveTimeoutMs(timeout: number | undefined): number | undefined {
   if (timeout === undefined) return undefined;
-  if (!Number.isFinite(timeout) || timeout <= 0) {
-    throw new Error("Invalid timeout: must be a positive finite number of seconds");
-  }
+  if (!Number.isFinite(timeout) || timeout <= 0) throw new Error("Invalid timeout: must be a positive finite number of seconds");
   const ms = timeout * 1000;
-  if (ms > MAX_TIMEOUT_MS) {
-    throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);
-  }
+  if (ms > MAX_TIMEOUT_MS) throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);
   return ms;
 }
 
-function countNewlines(buf: Buffer): number {
-  let count = 0;
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] === 0x0a) count++;
-  }
-  return count;
-}
-
-/**
- * Rolling foreground output accumulator that keeps small outputs in RAM,
- * lazily spills to a capped temp file past DEFAULT_MAX_BYTES (or >2000 lines),
- * and can hand off its open stream when promoted to a background task.
- */
+/** Keeps small foreground outputs in RAM; lazily spills to a capped temp file past DEFAULT_MAX_BYTES. */
 class ForegroundAccumulator {
   private readonly tailLimitBytes = DEFAULT_MAX_BYTES * 2;
   private ramChunks: Buffer[] = [];
@@ -570,178 +441,115 @@ class ForegroundAccumulator {
   private totalBytes = 0;
   private newlineCount = 0;
   private endsWithNewline = false;
-  private lastLineBytes = 0;
+  lastLineBytes = 0;
   log?: TaskLog;
 
   constructor(private readonly createLog: () => TaskLog) {}
 
   append(chunk: Buffer): void {
-    if (chunk.length === 0) return;
+    if (!chunk.length) return;
     this.totalBytes += chunk.length;
-    this.newlineCount += countNewlines(chunk);
+    for (let i = 0; i < chunk.length; i++) if (chunk[i] === 0x0a) this.newlineCount++;
     this.endsWithNewline = chunk[chunk.length - 1] === 0x0a;
     const lastNl = chunk.lastIndexOf(0x0a);
     this.lastLineBytes = lastNl === -1 ? this.lastLineBytes + chunk.length : chunk.length - lastNl - 1;
-
-    if (!this.log && this.totalBytes > DEFAULT_MAX_BYTES) {
-      this.openFile();
-    }
-
+    if (!this.log && this.totalBytes > DEFAULT_MAX_BYTES) this.openFile();
     this.log?.append(chunk);
-
     this.ramBytes = appendToRing(this.ramChunks, this.ramBytes, chunk, this.tailLimitBytes);
   }
 
   openFile(createLog = this.createLog): TaskLog {
-    if (!this.log) {
-      this.log = createLog();
-      for (const chunk of this.ramChunks) this.log.append(chunk);
-    }
+    if (!this.log) { this.log = createLog(); for (const c of this.ramChunks) this.log.append(c); }
     return this.log;
   }
 
-  getLastLineBytes(): number {
-    return this.lastLineBytes;
-  }
+  getTailBuffer(maxBytes: number): Buffer { return sliceUtf8TailBuffer(concatRing(this.ramChunks), maxBytes); }
 
-  getTailText(maxBytes: number): string {
-    return ringToUtf8Tail(this.ramChunks, maxBytes);
-  }
-
-  snapshot(): {
-    content: string;
-    truncation: TruncationResult;
-    fullOutputPath?: string;
-  } {
-    const rawTail = sanitizeOutput(
-      sliceUtf8Tail(
-        this.ramChunks.length === 1 ? this.ramChunks[0] : Buffer.concat(this.ramChunks),
-        this.tailLimitBytes,
-      ),
-    );
-    const trunc = truncateTail(rawTail, {
-      maxLines: DEFAULT_MAX_LINES,
-      maxBytes: DEFAULT_MAX_BYTES,
-    });
-    const totalLines =
-      this.totalBytes === 0 ? 0 : this.endsWithNewline ? this.newlineCount : this.newlineCount + 1;
+  snapshot() {
+    const rawTail = sanitizeOutput(sliceUtf8Tail(concatRing(this.ramChunks), this.tailLimitBytes));
+    const trunc = truncateTail(rawTail, { maxLines: DEFAULT_MAX_LINES, maxBytes: DEFAULT_MAX_BYTES });
+    const totalLines = this.totalBytes === 0 ? 0 : this.endsWithNewline ? this.newlineCount : this.newlineCount + 1;
     const wasTruncated = trunc.truncated || this.totalBytes > DEFAULT_MAX_BYTES;
-    if (wasTruncated && !this.log) {
-      this.openFile();
-    }
-    const merged: TruncationResult = {
-      ...trunc,
-      truncated: wasTruncated,
-      truncatedBy: wasTruncated ? (trunc.truncatedBy ?? "bytes") : null,
-      totalLines: Math.max(trunc.totalLines, totalLines),
-      totalBytes: this.totalBytes,
+    if (wasTruncated && !this.log) this.openFile();
+    const truncation: TruncationResult = {
+      ...trunc, truncated: wasTruncated, truncatedBy: wasTruncated ? (trunc.truncatedBy ?? "bytes") : null,
+      totalLines: Math.max(trunc.totalLines, totalLines), totalBytes: this.totalBytes,
     };
     return {
-      content: merged.content,
-      truncation: merged,
+      content: truncation.content, truncation,
       fullOutputPath: wasTruncated && this.log && !this.log.partial ? this.log.path : undefined,
+      fullRamText: this.totalBytes <= this.tailLimitBytes ? rawTail : undefined,
     };
   }
 
-  async close(): Promise<void> {
-    await closeStream(this.log?.stream);
-  }
+  close(): Promise<void> { return closeStream(this.log?.stream); }
 
-  readFullOutput(maxBytes: number): { content: string; truncated: boolean } {
+  readFullOutput(maxBytes: number, precomputedFull?: string): { content: string; truncated: boolean } {
+    if (precomputedFull !== undefined && this.totalBytes <= maxBytes) return { content: precomputedFull, truncated: false };
     const fromRing = () => ({
-      content: this.getTailText(maxBytes),
+      content: sanitizeOutput(sliceUtf8Tail(concatRing(this.ramChunks), maxBytes)),
       truncated: !!this.log?.capped || this.totalBytes > Math.min(this.ramBytes, maxBytes),
     });
-    if (!this.log || this.log.capped || this.log.error) return fromRing();
+    if (!this.log || this.log.partial) return fromRing();
     try {
       const stat = fs.statSync(this.log.path);
-      if (stat.size <= maxBytes) {
-        return { content: sanitizeOutput(fs.readFileSync(this.log.path, "utf8")), truncated: false };
-      }
+      if (stat.size <= maxBytes) return { content: sanitizeOutput(fs.readFileSync(this.log.path, "utf8")), truncated: false };
       const fd = fs.openSync(this.log.path, "r");
       try {
         const pos = Math.max(0, stat.size - maxBytes);
         const buf = Buffer.allocUnsafe(stat.size - pos);
         const n = fs.readSync(fd, buf, 0, buf.length, pos);
-        return {
-          content: sanitizeOutput(sliceUtf8Tail(buf.subarray(0, n), maxBytes)),
-          truncated: true,
-        };
-      } finally {
-        fs.closeSync(fd);
-      }
-    } catch {
-      return fromRing();
-    }
+        return { content: sanitizeOutput(sliceUtf8Tail(buf.subarray(0, n), maxBytes)), truncated: true };
+      } finally { fs.closeSync(fd); }
+    } catch { return fromRing(); }
   }
 }
 
 export default function backgroundExtension(pi: ExtensionAPI) {
   let config = loadConfig();
+  let configLoadedForStartup = true;
   let cachedSystemHint: string | null | undefined;
   let currentSessionId = `s-${randomBytes(4).toString("hex")}`;
   let latestCtx: ExtensionContext | undefined;
   let tempRoot: string | undefined;
   let compacting = false;
+  let waitingForCompactRelease = false;
   let compactFlushTimer: ReturnType<typeof setTimeout> | undefined;
   const bufferedEvents: { content: string; details: BackgroundEventDetails }[] = [];
-  const usedIds = new Set<string>();
   const foregroundLogs: string[] = [];
-
   const activeTasks = new Map<string, LiveTask>();
   const finishedHistory: FinishedTaskRecord[] = [];
   const ownedChildren = new Set<ChildProcess>();
   let shutdownController = new AbortController();
   const pendingShellRuns = new Set<Promise<unknown>>();
 
-  const runShellTool = async <T>(
-    signal: AbortSignal | undefined,
-    run: (signal: AbortSignal) => Promise<T>,
-  ): Promise<T> => {
-    const combinedSignal = signal
-      ? AbortSignal.any([signal, shutdownController.signal])
-      : shutdownController.signal;
-    const pending = run(combinedSignal);
+  const clearCompactFlushTimer = () => {
+    waitingForCompactRelease = false;
+    if (compactFlushTimer) { clearTimeout(compactFlushTimer); compactFlushTimer = undefined; }
+  };
+
+  const runShellTool = async <T>(signal: AbortSignal | undefined, run: (s: AbortSignal) => Promise<T>): Promise<T> => {
+    const combined = signal ? AbortSignal.any([signal, shutdownController.signal]) : shutdownController.signal;
+    const pending = run(combined);
     pendingShellRuns.add(pending);
-    try {
-      return await pending;
-    } finally {
-      pendingShellRuns.delete(pending);
-    }
+    try { return await pending; } finally { pendingShellRuns.delete(pending); }
   };
 
   const baseBash = createBashToolDefinition(process.cwd());
-
-  const allocateId = (kind: TaskKind): string => {
-    let id: string;
-    do {
-      id = `${kind === "monitor" ? "mon" : "bg"}_${randomBytes(6).toString("hex")}`;
-    } while (usedIds.has(id));
-    usedIds.add(id);
-    return id;
-  };
-
+  const allocateId = (kind: TaskKind) => `${kind === "monitor" ? "mon" : "bg"}_${randomBytes(8).toString("hex")}`;
   const keepForegroundLog = (log: TaskLog | undefined) => {
     if (!log) return;
     foregroundLogs.push(log.path);
-    if (foregroundLogs.length > MAX_FINISHED_HISTORY) removeLog(foregroundLogs.shift()!);
+    if (foregroundLogs.length > MAX_FINISHED_HISTORY) safeUnlink(foregroundLogs.shift()!);
   };
-
   const makeTaskLogPath = (id: string): string => {
     tempRoot ??= fs.mkdtempSync(path.join(os.tmpdir(), "pi-bg-"));
     const session = currentSessionId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "session";
     const dir = path.join(tempRoot, session);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const nonce = randomBytes(3).toString("hex");
-    return path.join(dir, `${id}-${nonce}.log`);
+    return path.join(dir, `${id}-${randomBytes(3).toString("hex")}.log`);
   };
-
-  const onProcessExit = () => {
-    for (const child of ownedChildren) {
-      killProcessTree(child);
-    }
-    ownedChildren.clear();
-  };
+  const onProcessExit = () => { for (const child of ownedChildren) killProcessTree(child); ownedChildren.clear(); };
   process.on("exit", onProcessExit);
 
   const updateStatus = (ctx?: ExtensionContext) => {
@@ -749,64 +557,48 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     if (!target?.hasUI) return;
     if (target.mode === "rpc") {
       const payload = [...activeTasks.values()].map(({ id, startedAt }) => ({ id, startedAt }));
-      target.ui.setStatus(DATA_STATUS_KEY, payload.length === 0 ? undefined : JSON.stringify(payload));
+      target.ui.setStatus(DATA_STATUS_KEY, payload.length ? JSON.stringify(payload) : undefined);
       return;
     }
-    if (activeTasks.size === 0) {
-      target.ui.setStatus(STATUS_KEY, undefined);
-      return;
-    }
-    let bashCount = 0;
-    let monCount = 0;
-    for (const task of activeTasks.values()) {
-      if (task.kind === "monitor") monCount++;
-      else bashCount++;
-    }
-    const parts: string[] = [];
-    if (bashCount > 0) parts.push(`${bashCount} bg`);
-    if (monCount > 0) parts.push(`${monCount} mon`);
+    if (!activeTasks.size) { target.ui.setStatus(STATUS_KEY, undefined); return; }
+    let bg = 0; let mon = 0;
+    for (const t of activeTasks.values()) if (t.kind === "monitor") mon++; else bg++;
+    const parts = [...(bg ? [`${bg} bg`] : []), ...(mon ? [`${mon} mon`] : [])];
     target.ui.setStatus(STATUS_KEY, `bg: ${parts.join(", ")}`);
   };
 
+  const createLiveTask = (
+    p: Pick<LiveTask, "id" | "kind" | "command" | "description" | "cwd" | "child" | "pid" | "startedAt" | "log" | "timeoutSeconds" | "deadlineAt">
+      & Partial<Pick<LiveTask, "tailRing" | "tailRingBytes" | "tailRingLimit" | "monitorBuf" | "stderrRing" | "stderrRingBytes">>
+      & { state: ProcessLifecycleState },
+  ): LiveTask => ({
+    id: p.id, kind: p.kind, command: p.command, description: p.description, cwd: p.cwd,
+    child: p.child, pid: p.pid, startedAt: p.startedAt, logPath: p.log.path, log: p.log,
+    timeoutSeconds: p.timeoutSeconds, deadlineAt: p.deadlineAt,
+    stoppedByUser: false, ended: false,
+    tailRing: p.tailRing ?? [], tailRingBytes: p.tailRingBytes ?? 0,
+    tailRingLimit: p.tailRingLimit ?? Math.max(config.notificationTailBytes * 2, 8192),
+    monitorBuf: p.monitorBuf ?? createMonitorBuf(), eventTimestamps: [],
+    stderrRing: p.stderrRing ?? [], stderrRingBytes: p.stderrRingBytes ?? 0,
+    ...p.state,
+  });
+
   const recordFinished = (task: LiveTask, status: TaskEndReason, exitCode: number | null) => {
     finishedHistory.push({
-      id: task.id,
-      kind: task.kind,
-      command: task.command,
-      description: task.description,
-      logPath: task.logPath,
-      status,
-      ...task.log.details,
-      exitCode,
-      elapsedSeconds: Math.round((Date.now() - task.startedAt) / 100) / 10,
-      finishedAt: Date.now(),
+      id: task.id, kind: task.kind, command: task.command, description: task.description,
+      logPath: task.logPath, status, ...task.log.details, exitCode, elapsedSeconds: roundTenths(Date.now() - task.startedAt),
     });
-    if (finishedHistory.length > MAX_FINISHED_HISTORY) {
-      removeLog(finishedHistory.shift()!.logPath);
-    }
+    if (finishedHistory.length > MAX_FINISHED_HISTORY) safeUnlink(finishedHistory.shift()!.logPath);
   };
 
   const sendBackgroundEvent = (content: string, details: BackgroundEventDetails) => {
-    if (compacting) {
-      bufferedEvents.push({ content, details });
-      return;
-    }
+    if (compacting) { bufferedEvents.push({ content, details }); return; }
     try {
       pi.sendMessage<BackgroundEventDetails>(
-        {
-          customType: EVENT_MESSAGE_TYPE,
-          content,
-          display: true,
-          details,
-        },
-        {
-          triggerTurn: true,
-          deliverAs: "followUp",
-        },
+        { customType: EVENT_MESSAGE_TYPE, content, display: true, details },
+        { triggerTurn: true, deliverAs: "followUp" },
       );
-    } catch {
-      // Session may already be shutting down
-    }
+    } catch { /* session may be closing */ }
   };
 
   const flushBufferedEvents = () => {
@@ -814,67 +606,18 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     for (const { content, details } of bufferedEvents.splice(0)) sendBackgroundEvent(content, details);
   };
 
-  const clearTaskTimers = (task: LiveTask) => {
-    if (task.timeoutTimer) {
-      clearTimeout(task.timeoutTimer);
-      task.timeoutTimer = undefined;
-    }
-    if (task.batchTimer) {
-      clearTimeout(task.batchTimer);
-      task.batchTimer = undefined;
-    }
-    if (task.postExitTimer) {
-      clearTimeout(task.postExitTimer);
-      task.postExitTimer = undefined;
-    }
-  };
+  const formatMonitorBlock = (text: string, truncated: boolean, log: TaskLog) =>
+    truncated ? `${text}\n[truncated; ${log.label}: ${log.path}]` : text;
 
-  const appendMonitorStdoutBuf = (task: LiveTask, chunk: Buffer) => {
-    const cap = config.monitorMaxEventBytes + 1;
-    if (task.pendingStdoutBytes >= cap) {
-      task.pendingStdoutTruncated = true;
-      return;
-    }
-    const remaining = cap - task.pendingStdoutBytes;
-    if (chunk.length > remaining) {
-      task.pendingStdoutBuf.push(chunk.subarray(0, remaining));
-      task.pendingStdoutBytes += remaining;
-      task.pendingStdoutTruncated = true;
-    } else {
-      task.pendingStdoutBuf.push(chunk);
-      task.pendingStdoutBytes += chunk.length;
-    }
-  };
-
-  const drainPendingMonitorStdout = (task: LiveTask): { text: string; truncated: boolean } => {
-    if (task.stdoutDecoder) {
-      const trailing = task.stdoutDecoder.end();
-      if (trailing) {
-        appendMonitorStdoutBuf(task, Buffer.from(trailing, "utf8"));
-      }
-      task.stdoutDecoder = undefined;
-    }
-    if (task.pendingStdoutBuf.length === 0) {
-      task.pendingStdoutBytes = 0;
-      task.pendingStdoutTruncated = false;
-      return { text: "", truncated: false };
-    }
-    const combined =
-      task.pendingStdoutBuf.length === 1 ? task.pendingStdoutBuf[0] : Buffer.concat(task.pendingStdoutBuf);
-    const truncated = task.pendingStdoutTruncated || combined.length > config.monitorMaxEventBytes;
-    const text = sanitizeOutput(
-      sliceUtf8Head(combined, config.monitorMaxEventBytes).replace(/\r\n/g, "\n"),
-    ).trimEnd();
-    task.pendingStdoutBuf = [];
-    task.pendingStdoutBytes = 0;
-    task.pendingStdoutTruncated = false;
-    return { text, truncated };
-  };
+  const baseEventDetails = (task: LiveTask, event: BackgroundEventDetails["event"], elapsedMs: number) => ({
+    id: task.id, kind: task.kind, event, description: task.description, command: task.command,
+    elapsedSeconds: roundTenths(elapsedMs), logPath: task.logPath, ...task.log.details,
+  });
 
   const finishTask = async (task: LiveTask, forcedReason?: TaskEndReason) => {
     task.ended = true;
-
-    clearTaskTimers(task);
+    if (task.timeoutTimer) { clearTimeout(task.timeoutTimer); task.timeoutTimer = undefined; }
+    if (task.batchTimer) { clearTimeout(task.batchTimer); task.batchTimer = undefined; }
     task.cleanupListeners?.();
     ownedChildren.delete(task.child);
     task.child.stdout?.destroy();
@@ -884,132 +627,61 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     updateStatus();
 
     const elapsedMs = Date.now() - task.startedAt;
-    const elapsedSeconds = Math.round(elapsedMs / 100) / 10;
-    const exitCode =
-      task.exitCode !== null || task.child.signalCode
-        ? resolveExitCode(task.exitCode, task.child.signalCode)
-        : null;
+    const exitCode = task.exitCode !== null || task.child.signalCode ? resolveExitCode(task.exitCode, task.child.signalCode) : null;
+    if (task.stoppedByUser) { recordFinished(task, "stopped", exitCode); return; }
 
-    if (task.stoppedByUser) {
-      recordFinished(task, "stopped", exitCode);
-      return;
-    }
-
-    const reason: TaskEndReason =
-      forcedReason ??
-      task.endReason ??
-      (exitCode === 0 ? "completed" : "failed");
-
+    const reason: TaskEndReason = forcedReason ?? task.endReason ?? (exitCode === 0 ? "completed" : "failed");
     recordFinished(task, reason, exitCode);
 
     if (task.kind === "bash") {
       const tail = ringToUtf8Tail(task.tailRing, config.notificationTailBytes).trimEnd();
-      const attrs = [
-        `id="${escapeXmlAttr(task.id)}"`,
-        ...(task.description ? [`description="${escapeXmlAttr(task.description)}"`] : []),
-        `status="${reason}"`,
-        ...(exitCode !== null ? [`exit_code="${exitCode}"`] : []),
-        `elapsed="${formatElapsed(elapsedMs)}"`,
-        `log="${escapeXmlAttr(task.logPath)}"`,
-      ].join(" ");
-      const bodyParts = [`command: ${truncateSingleLine(task.command, 160)}`];
-      if (reason === "timed_out" && task.timeoutSeconds !== undefined) {
-        bodyParts.push(`Timed out after ${task.timeoutSeconds}s.`);
-      }
-      if (tail) {
-        bodyParts.push(`output_tail:\n${tail}`);
-      }
-      const xml = `<background-notification ${attrs}>\n${escapeNotificationBody(bodyParts.join("\n") + task.log.note)}\n</background-notification>`;
-      sendBackgroundEvent(xml, {
-        id: task.id,
-        kind: "bash",
-        event: "exit",
-        description: task.description,
-        command: task.command,
-        status: reason,
-        exitCode,
-        elapsedSeconds,
-        logPath: task.logPath,
-        ...task.log.details,
-        preview: tail,
-      });
+      const bodyParts = [`command: ${oneLineClip(task.command, 160)}`];
+      if (reason === "timed_out" && task.timeoutSeconds !== undefined) bodyParts.push(`Timed out after ${task.timeoutSeconds}s.`);
+      if (tail) bodyParts.push(`output_tail:\n${tail}`);
+      const xml = formatXmlTag("background-notification", [
+        ["id", task.id], ["description", task.description], ["status", reason],
+        ["exit_code", exitCode ?? undefined], ["elapsed", formatElapsed(elapsedMs)], ["log", task.logPath],
+      ], bodyParts.join("\n") + task.log.note);
+      sendBackgroundEvent(xml, { ...baseEventDetails(task, "exit", elapsedMs), status: reason, exitCode, preview: tail });
       return;
     }
 
     // Merge unflushed stdout into the final notification so one-shot monitors emit one turn.
-    const finalStdout = drainPendingMonitorStdout(task);
+    const finalStdout = drainMonitorStdout(task.monitorBuf, config.monitorMaxEventBytes, false);
     const stderrTail = ringToUtf8Tail(task.stderrRing, config.notificationTailBytes).trimEnd();
-    const descAttr = task.description ? ` description="${escapeXmlAttr(task.description)}"` : "";
-    const exitAttr =
-      exitCode !== null && reason !== "timed_out" && reason !== "rate_limited"
-        ? ` exit_code="${exitCode}"`
-        : "";
-    const attrs = `id="${escapeXmlAttr(task.id)}"${descAttr} reason="${reason}"${exitAttr} elapsed="${formatElapsed(elapsedMs)}" log="${escapeXmlAttr(task.logPath)}"`;
-
     const bodyParts: string[] = [];
-    if (reason === "timed_out") {
-      bodyParts.push(`Timed out after ${task.timeoutSeconds}s; re-arm with \`monitor\` if needed.`);
-    } else if (reason === "rate_limited") {
-      bodyParts.push(
-        `Auto-stopped: >${config.monitorFirehoseMaxEvents} events in ${Math.round(config.monitorFirehoseWindowMs / 1000)}s. Filter stdout (e.g. \`grep --line-buffered\`) before re-arming.`,
-      );
+    if (reason === "timed_out") bodyParts.push(`Timed out after ${task.timeoutSeconds}s; re-arm with \`monitor\` if needed.`);
+    else if (reason === "rate_limited") {
+      bodyParts.push(`Auto-stopped: >${config.monitorFirehoseMaxEvents} events in ${Math.round(config.monitorFirehoseWindowMs / 1000)}s. Filter stdout (e.g. \`grep --line-buffered\`) before re-arming.`);
     }
-    if (finalStdout.text || finalStdout.truncated) {
-      const stdoutBlock = finalStdout.truncated
-        ? `${finalStdout.text}\n[truncated; ${task.log.label}: ${task.logPath}]`
-        : finalStdout.text;
-      bodyParts.push(`stdout:\n${stdoutBlock}`);
-    }
-    if (stderrTail && (reason === "failed" || reason === "error")) {
-      bodyParts.push(`stderr_tail:\n${stderrTail}`);
-    }
-    if (bodyParts.length === 0) {
-      bodyParts.push("(no output)");
-    }
+    if (finalStdout.text || finalStdout.truncated) bodyParts.push(`stdout:\n${formatMonitorBlock(finalStdout.text, finalStdout.truncated, task.log)}`);
+    if (stderrTail && (reason === "failed" || reason === "error")) bodyParts.push(`stderr_tail:\n${stderrTail}`);
+    if (!bodyParts.length) bodyParts.push("(no output)");
 
-    const xml = `<monitor-ended ${attrs}>\n${escapeNotificationBody(bodyParts.join("\n") + task.log.note)}\n</monitor-ended>`;
+    const xml = formatXmlTag("monitor-ended", [
+      ["id", task.id], ["description", task.description], ["reason", reason],
+      ["exit_code", exitCode !== null && reason !== "timed_out" && reason !== "rate_limited" ? exitCode : undefined],
+      ["elapsed", formatElapsed(elapsedMs)], ["log", task.logPath],
+    ], bodyParts.join("\n") + task.log.note);
     sendBackgroundEvent(xml, {
-      id: task.id,
-      kind: "monitor",
-      event: "ended",
-      description: task.description,
-      command: task.command,
-      status: reason,
-      exitCode,
-      elapsedSeconds,
-      logPath: task.logPath,
-      ...task.log.details,
-      preview: finalStdout.text || stderrTail || undefined,
-      summary: bodyParts[0],
+      ...baseEventDetails(task, "ended", elapsedMs), status: reason, exitCode,
+      preview: finalStdout.text || stderrTail || undefined, summary: bodyParts[0],
     });
   };
 
-  const finalizeTask = (task: LiveTask, reason?: TaskEndReason) =>
-    task.finishing ??= finishTask(task, reason);
+  const finalizeTask = (task: LiveTask, reason?: TaskEndReason) => (task.finishing ??= finishTask(task, reason));
 
   const flushMonitorBatch = (task: LiveTask) => {
     task.batchTimer = undefined;
     if (task.ended || task.stoppedByUser) return;
-
-    const combined =
-      task.pendingStdoutBuf.length === 1 ? task.pendingStdoutBuf[0] : Buffer.concat(task.pendingStdoutBuf);
-    const truncated = task.pendingStdoutTruncated || combined.length > config.monitorMaxEventBytes;
-    const text = sanitizeOutput(
-      sliceUtf8Head(combined, config.monitorMaxEventBytes).replace(/\r\n/g, "\n"),
-    ).trimEnd();
-    task.pendingStdoutBuf = [];
-    task.pendingStdoutBytes = 0;
-    task.pendingStdoutTruncated = false;
+    const { text, truncated, snapshot } = drainMonitorStdout(task.monitorBuf, config.monitorMaxEventBytes, true);
     if (!text && !truncated) return;
 
     const now = Date.now();
     const cutoff = now - config.monitorFirehoseWindowMs;
     task.eventTimestamps = task.eventTimestamps.filter((ts) => ts >= cutoff);
-
     if (task.eventTimestamps.length >= config.monitorFirehoseMaxEvents) {
-      task.pendingStdoutBuf = [combined];
-      task.pendingStdoutBytes = combined.length;
-      task.pendingStdoutTruncated = truncated;
+      task.monitorBuf = snapshot;
       task.endReason = "rate_limited";
       killProcessTree(task.child, task.exited);
       finalizeTask(task, "rate_limited");
@@ -1018,56 +690,37 @@ export default function backgroundExtension(pi: ExtensionAPI) {
 
     task.eventTimestamps.push(now);
     const elapsedMs = now - task.startedAt;
-    const descAttr = task.description ? ` description="${escapeXmlAttr(task.description)}"` : "";
-    const attrs = `id="${escapeXmlAttr(task.id)}"${descAttr} elapsed="${formatElapsed(elapsedMs)}" log="${escapeXmlAttr(task.logPath)}"`;
-    const body = truncated ? `${text}\n[truncated; ${task.log.label}: ${task.logPath}]` : text;
-    const xml = `<monitor-event ${attrs}>\n${escapeNotificationBody(body + task.log.note)}\n</monitor-event>`;
-
-    sendBackgroundEvent(xml, {
-      id: task.id,
-      kind: "monitor",
-      event: "stdout",
-      description: task.description,
-      command: task.command,
-      elapsedSeconds: Math.round(elapsedMs / 100) / 10,
-      logPath: task.logPath,
-      ...task.log.details,
-      preview: text,
-    });
+    const xml = formatXmlTag("monitor-event", [
+      ["id", task.id], ["description", task.description], ["elapsed", formatElapsed(elapsedMs)], ["log", task.logPath],
+    ], formatMonitorBlock(text, truncated, task.log) + task.log.note);
+    sendBackgroundEvent(xml, { ...baseEventDetails(task, "stdout", elapsedMs), preview: text });
   };
 
   const ensureBgStopActive = () => {
     const active = pi.getActiveTools();
-    if (active.includes("bg_stop")) return;
-    if (!pi.getAllTools().some((tool) => tool.name === "bg_stop")) return;
-    pi.setActiveTools([...active, "bg_stop"]);
+    if (!active.includes("bg_stop") && pi.getAllTools().some((t) => t.name === "bg_stop")) {
+      pi.setActiveTools([...active, "bg_stop"]);
+    }
   };
 
   const buildActiveTasksMessage = () => {
-    if (activeTasks.size === 0) return undefined;
-    const now = Date.now();
-    const rows: string[] = [];
-    for (const task of activeTasks.values()) {
-      const elapsed = formatElapsed(now - task.startedAt);
-      const remainingPart =
-        task.deadlineAt !== undefined
-          ? ` remaining=${formatElapsed(Math.max(0, task.deadlineAt - performance.now()))}`
-          : "";
-      const label =
-        task.kind === "monitor" && task.description
-          ? `desc="${escapeXmlAttr(truncateSingleLine(task.description, 80))}"`
-          : `cmd="${escapeXmlAttr(truncateSingleLine(task.command, 80))}"`;
-      rows.push(`- ${task.id} [${task.kind}] elapsed=${elapsed}${remainingPart} log=${task.logPath} ${label}`);
-    }
-    const content = [
-      "<active-background-tasks>",
-      "Still running from earlier in this session (will wake this session on exit; stop via `bg_stop` if no longer needed):",
-      ...rows,
-      "</active-background-tasks>",
-    ].join("\n");
+    if (!activeTasks.size) return undefined;
+    const now = Date.now(); const nowPerf = performance.now();
+    const rows = [...activeTasks.values()].map((t) => {
+      const { elapsed, remaining } = formatTaskTiming(t, now, nowPerf);
+      const label = t.kind === "monitor" && t.description
+        ? `desc="${escapeXmlAttr(oneLineClip(t.description))}"`
+        : `cmd="${escapeXmlAttr(oneLineClip(t.command))}"`;
+      return `- ${t.id} [${t.kind}] elapsed=${elapsed}${remaining !== undefined ? ` remaining=${remaining}` : ""} log=${t.logPath} ${label}`;
+    });
     return {
       customType: STATE_MESSAGE_TYPE,
-      content,
+      content: [
+        "<active-background-tasks>",
+        "Still running from earlier in this session (will wake this session on exit; stop via `bg_stop` if no longer needed):",
+        ...rows,
+        "</active-background-tasks>",
+      ].join("\n"),
       display: false as const,
       details: { count: activeTasks.size, ids: [...activeTasks.keys()] },
     };
@@ -1076,116 +729,35 @@ export default function backgroundExtension(pi: ExtensionAPI) {
   const attachLiveTask = (task: LiveTask) => {
     activeTasks.set(task.id, task);
     updateStatus();
-
-    const maybeFinishAfterExit = () => {
-      if (!task.exited || task.ended) return;
-      if (task.stdoutEnded && task.stderrEnded) {
-        finalizeTask(task);
-      }
-    };
-
-    const armPostExitGrace = () => {
-      if (task.postExitTimer) clearTimeout(task.postExitTimer);
-      task.postExitTimer = setTimeout(() => {
-        if (task.log.backpressured) armPostExitGrace();
-        else void finalizeTask(task);
-      }, EXIT_STDIO_GRACE_MS);
-    };
-
-    const onStdoutData = (chunk: Buffer) => {
-      if (task.ended) return;
+    const onChunk = (chunk: Buffer, isStderr: boolean) => {
       task.log.append(chunk);
       if (task.kind === "bash") {
         task.tailRingBytes = appendToRing(task.tailRing, task.tailRingBytes, chunk, task.tailRingLimit);
+      } else if (isStderr) {
+        task.stderrRingBytes = appendToRing(task.stderrRing, task.stderrRingBytes, chunk, MONITOR_STDERR_RING_BYTES);
       } else {
-        if (!task.stdoutDecoder) task.stdoutDecoder = new StringDecoder("utf8");
-        const decoded = task.stdoutDecoder.write(chunk);
-        if (decoded) {
-          appendMonitorStdoutBuf(task, Buffer.from(decoded, "utf8"));
-          if (!task.batchTimer) {
-            task.batchTimer = setTimeout(() => flushMonitorBatch(task), config.monitorBatchMs);
-          }
+        appendMonitorStdout(task.monitorBuf, chunk, config.monitorMaxEventBytes);
+        if (!task.batchTimer && task.monitorBuf.bytes > 0) {
+          task.batchTimer = setTimeout(() => flushMonitorBatch(task), config.monitorBatchMs);
         }
       }
-      if (task.exited) armPostExitGrace();
     };
+    const lifecycle = attachProcessLifecycle(task.child, {
+      initial: task, isActive: () => !task.ended, isBackpressured: () => task.log.backpressured,
+      onStdout: (c) => onChunk(c, false), onStderr: (c) => onChunk(c, true),
+      onComplete: () => { void finalizeTask(task); },
+      onError: () => { task.endReason = "error"; void finalizeTask(task, "error"); },
+    });
+    task.cleanupListeners = lifecycle.detach;
 
-    const onStderrData = (chunk: Buffer) => {
-      if (task.ended) return;
-      task.log.append(chunk);
-      if (task.kind === "bash") {
-        task.tailRingBytes = appendToRing(task.tailRing, task.tailRingBytes, chunk, task.tailRingLimit);
-      } else {
-        task.stderrRingBytes = appendToRing(
-          task.stderrRing,
-          task.stderrRingBytes,
-          chunk,
-          MONITOR_STDERR_RING_BYTES,
-        );
-      }
-      if (task.exited) armPostExitGrace();
-    };
-
-    const onStdoutEnd = () => {
-      task.stdoutEnded = true;
-      maybeFinishAfterExit();
-    };
-    const onStderrEnd = () => {
-      task.stderrEnded = true;
-      maybeFinishAfterExit();
-    };
-    const onExit = (code: number | null) => {
-      task.exited = true;
-      task.exitCode = code;
-      maybeFinishAfterExit();
-      if (!task.ended) armPostExitGrace();
-    };
-    const onClose = (code: number | null) => {
-      task.exited = true;
-      if (task.exitCode === null) task.exitCode = code;
-      finalizeTask(task);
-    };
-    const onError = () => {
-      task.endReason = "error";
-      finalizeTask(task, "error");
-    };
-
-    task.child.stdout?.on("data", onStdoutData);
-    task.child.stderr?.on("data", onStderrData);
-    task.child.stdout?.once("end", onStdoutEnd);
-    task.child.stderr?.once("end", onStderrEnd);
-    task.child.once("exit", onExit);
-    task.child.once("close", onClose);
-    task.child.once("error", onError);
-
-    task.cleanupListeners = () => {
-      task.child.stdout?.removeListener("data", onStdoutData);
-      task.child.stderr?.removeListener("data", onStderrData);
-      task.child.stdout?.removeListener("end", onStdoutEnd);
-      task.child.stderr?.removeListener("end", onStderrEnd);
-      task.child.removeListener("exit", onExit);
-      task.child.removeListener("close", onClose);
-      task.child.removeListener("error", onError);
-    };
-
-    if (task.exited) {
-      maybeFinishAfterExit();
-      if (!task.ended) armPostExitGrace();
-    }
-
-    if (!task.ended) {
-      ensureBgStopActive();
-    }
-
+    if (!task.ended) ensureBgStopActive();
     if (task.timeoutSeconds !== undefined && !task.ended) {
-      const remainingMs = Math.max(0, task.deadlineAt === undefined
-        ? task.timeoutSeconds * 1000
-        : task.deadlineAt - performance.now());
+      const remainingMs = Math.max(0, task.deadlineAt === undefined ? task.timeoutSeconds * 1000 : task.deadlineAt - performance.now());
       task.timeoutTimer = setTimeout(() => {
         if (task.ended) return;
         task.endReason = "timed_out";
         killProcessTree(task.child, task.exited);
-        finalizeTask(task, "timed_out");
+        void finalizeTask(task, "timed_out");
       }, remainingMs);
     }
   };
@@ -1194,886 +766,438 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     const task = activeTasks.get(id);
     if (task?.finishing) await task.finishing;
     if (task && !task.ended) {
-      const elapsedSeconds = Math.round((Date.now() - task.startedAt) / 100) / 10;
+      const elapsedSeconds = roundTenths(Date.now() - task.startedAt);
       task.stoppedByUser = true;
       const signalled = killProcessTree(task.child, task.exited);
-      const stopNote = signalled ? "" : " Process tree termination unconfirmed.";
       await finalizeTask(task, "stopped");
       return {
         ok: true,
-        message: `Stopped ${task.id} (${task.kind}, ${formatElapsed(elapsedSeconds * 1000)}). Log: ${task.logPath}${stopNote}${task.log.note}`,
+        message: `Stopped ${task.id} (${task.kind}, ${formatElapsed(elapsedSeconds * 1000)}). Log: ${task.logPath}${signalled ? "" : " Process tree termination unconfirmed."}${task.log.note}`,
         details: { id: task.id, kind: task.kind, stopped: true, elapsedSeconds, logPath: task.logPath, ...task.log.details },
       };
     }
-
-    const finished = [...finishedHistory].reverse().find((item) => item.id === id);
-    if (finished) {
+    for (let i = finishedHistory.length - 1; i >= 0; i--) {
+      const finished = finishedHistory[i];
+      if (finished.id !== id) continue;
       return {
         ok: true,
-        message: `${finished.id} already finished (status=${finished.status}${
-          finished.exitCode !== null ? `, exit_code=${finished.exitCode}` : ""
-        }, log=${finished.logPath}).${finished.logError ? `\n[Partial log: ${finished.logError}]` : ""}`,
+        message: `${finished.id} already finished (status=${finished.status}${finished.exitCode !== null ? `, exit_code=${finished.exitCode}` : ""}, log=${finished.logPath}).${finished.logError ? `\n[Partial log: ${finished.logError}]` : ""}`,
         details: {
-          id: finished.id,
-          alreadyFinished: true,
-          status: finished.status,
-          logPath: finished.logPath,
-          ...(finished.logCapped ? { logCapped: true } : {}),
-          ...(finished.logError ? { logError: finished.logError } : {}),
+          id: finished.id, alreadyFinished: true, status: finished.status, logPath: finished.logPath,
+          ...(finished.logCapped ? { logCapped: true } : {}), ...(finished.logError ? { logError: finished.logError } : {}),
         },
       };
     }
-
     const runningIds = [...activeTasks.keys()];
-    const suffix = runningIds.length > 0 ? ` Active: ${runningIds.join(", ")}.` : " No active tasks.";
-    return {
-      ok: false,
-      message: `Unknown task "${id}".${suffix}`,
-    };
+    return { ok: false, message: `Unknown task "${id}".${runningIds.length ? ` Active: ${runningIds.join(", ")}.` : " No active tasks."}` };
   };
 
   const stopAllTasks = async (): Promise<number> => {
-    const tasks = [...activeTasks.values()];
-    const results = await Promise.all(tasks.map((task) => stopTask(task.id)));
-    return results.filter((result) => result.details?.stopped === true).length;
+    const results = await Promise.all([...activeTasks.values()].map((t) => stopTask(t.id)));
+    return results.filter((r) => r.details?.stopped === true).length;
   };
 
-  /**
-   * Launch an explicitly backgrounded bash command or monitor with a short startup grace
-   * window so immediate failures (typos, EADDRINUSE) return synchronously.
-   */
+  const prepareShell = async (cwd: string, signal: AbortSignal | undefined, ctx: ExtensionContext, command: string, missingSuffix = "") => {
+    if (signal?.aborted) throw new Error("Command aborted");
+    if (!fs.existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}${missingSuffix}`);
+    const child = await spawnShellProcess(command, cwd, buildShellEnv(ctx), pi.getSettings());
+    ownedChildren.add(child);
+    return child;
+  };
+
+  const bindAbort = (signal: AbortSignal | undefined, onAbort: () => void): boolean => {
+    if (!signal) return false;
+    if (signal.aborted) { onAbort(); return true; }
+    signal.addEventListener("abort", onAbort, { once: true });
+    return false;
+  };
+
+  const buildPromotedResult = (
+    task: LiveTask,
+    header: string[],
+    outputLabel: string,
+    outputText: string,
+    extraDetails: Record<string, unknown>,
+    structuredContent?: AgentToolResult<ShellDetails>["structuredContent"],
+  ): AgentToolResult<ShellDetails> => {
+    const lines = [
+      ...header, `id: ${task.id}`, ...(task.description ? [`description: ${task.description}`] : []),
+      ...(task.timeoutSeconds !== undefined ? [`timeout: ${task.timeoutSeconds}s${extraDetails.remainingText ? ` (remaining ${extraDetails.remainingText})` : ""}`] : []),
+      `log: ${task.logPath}`,
+    ];
+    if (outputText) lines.push("", outputLabel, outputText);
+    const { remainingText: _r, ...detailsRest } = extraDetails;
+    return {
+      content: [{ type: "text", text: lines.join("\n") + task.log.note }],
+      details: { id: task.id, kind: task.kind, pid: task.pid, logPath: task.logPath, ...(task.timeoutSeconds !== undefined ? { timeoutSeconds: task.timeoutSeconds } : {}), description: task.description, ...detailsRest, ...task.log.details },
+      ...(structuredContent ? { structuredContent } : {}),
+    };
+  };
+
   const startImmediateBackground = async (options: {
-    kind: TaskKind;
-    command: string;
-    description?: string;
-    cwd: string;
-    timeoutSeconds?: number;
-    signal?: AbortSignal;
-    ctx: ExtensionContext;
+    kind: TaskKind; command: string; description?: string; cwd: string;
+    timeoutSeconds?: number; signal?: AbortSignal; ctx: ExtensionContext;
   }) => {
     const { kind, command, description, cwd, timeoutSeconds, signal, ctx } = options;
-    if (signal?.aborted) throw new Error("Command aborted");
-
-    if (!fs.existsSync(cwd)) {
-      throw new Error(`Working directory does not exist: ${cwd}`);
-    }
-
     const id = allocateId(kind);
-    const startedAt = Date.now();
-    const startedPerf = performance.now();
+    const startedAt = Date.now(); const startedPerf = performance.now();
     const deadlineAt = timeoutSeconds === undefined ? undefined : startedPerf + timeoutSeconds * 1000;
-    const child = await spawnShellProcess(command, cwd, buildShellEnv(ctx), pi.getSettings());
-    const { pid } = child;
+    const child = await prepareShell(cwd, signal, ctx, command);
     let log: TaskLog;
-    try {
-      log = TaskLog.open(() => makeTaskLogPath(id), child, config.maxLogBytes);
-    } catch (error) {
-      killProcessTree(child);
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      throw error;
-    }
+    try { log = TaskLog.open(() => makeTaskLogPath(id), child, config.maxLogBytes); }
+    catch (err) { ownedChildren.delete(child); killProcessTree(child); child.stdout?.destroy(); child.stderr?.destroy(); throw err; }
     const logPath = log.path;
-    ownedChildren.add(child);
-    const monitorStdoutDecoder = kind === "monitor" ? new StringDecoder("utf8") : undefined;
-    const initialStdoutHead: Buffer[] = [];
-    let initialStdoutBytes = 0;
-    let initialStdoutTruncated = false;
-    const initialCombined: Buffer[] = [];
-    let initialCombinedBytes = 0;
-    const initialStderr: Buffer[] = [];
-    let initialStderrBytes = 0;
+    const initialMonitorBuf = createMonitorBuf();
+    const initialCombined: Buffer[] = []; let initialCombinedBytes = 0;
+    const initialStderr: Buffer[] = []; let initialStderrBytes = 0;
     let initialOutputBytes = 0;
-
-    const appendInitialMonitorStdout = (chunk: Buffer) => {
-      const cap = config.monitorMaxEventBytes + 1;
-      if (initialStdoutBytes >= cap) {
-        initialStdoutTruncated = true;
-        return;
-      }
-      const remaining = cap - initialStdoutBytes;
-      if (chunk.length > remaining) {
-        initialStdoutHead.push(chunk.subarray(0, remaining));
-        initialStdoutBytes += remaining;
-        initialStdoutTruncated = true;
-      } else {
-        initialStdoutHead.push(chunk);
-        initialStdoutBytes += chunk.length;
-      }
-    };
 
     return await new Promise<AgentToolResult<ShellDetails>>((resolve, reject) => {
       let settled = false;
-      let exited = false;
-      let exitCode: number | null = null;
-      let stdoutEnded = child.stdout === null;
-      let stderrEnded = child.stderr === null;
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
       let graceTimer: ReturnType<typeof setTimeout> | undefined;
-      let postExitTimer: ReturnType<typeof setTimeout> | undefined;
+      let lifecycle: ReturnType<typeof attachProcessLifecycle>;
 
       const cleanupStartup = () => {
         if (deadlineTimer) clearTimeout(deadlineTimer);
         if (graceTimer) clearTimeout(graceTimer);
-        if (postExitTimer) clearTimeout(postExitTimer);
-        child.stdout?.removeListener("data", onStdout);
-        child.stderr?.removeListener("data", onStderr);
-        child.stdout?.removeListener("end", onStdoutEnd);
-        child.stderr?.removeListener("end", onStderrEnd);
-        child.removeListener("exit", onExit);
-        child.removeListener("close", onClose);
-        child.removeListener("error", onError);
+        lifecycle.detach();
         signal?.removeEventListener("abort", onAbort);
       };
+      const failStartup = (err: Error) => {
+        if (settled) return;
+        settled = true; cleanupStartup(); ownedChildren.delete(child);
+        killProcessTree(child, lifecycle.state.exited);
+        child.stdout?.destroy(); child.stderr?.destroy();
+        void closeStream(log.stream).then(() => { safeUnlink(logPath); reject(err); });
+      };
+      const onAbort = () => failStartup(new Error("Command aborted"));
+      const onTimeout = () => failStartup(new Error(`Command timed out after ${timeoutSeconds} seconds`));
 
       const finishEarlyExit = async () => {
         if (settled) return;
-        if (deadlineAt !== undefined && performance.now() >= deadlineAt) {
-          onTimeout();
-          return;
-        }
-        settled = true;
-        cleanupStartup();
-        ownedChildren.delete(child);
-        child.stdout?.destroy();
-        child.stderr?.destroy();
+        if (deadlineAt !== undefined && performance.now() >= deadlineAt) { onTimeout(); return; }
+        settled = true; cleanupStartup(); ownedChildren.delete(child);
+        child.stdout?.destroy(); child.stderr?.destroy();
         await closeStream(log.stream);
-        if (initialOutputBytes) keepForegroundLog(log);
-        else removeLog(logPath);
+        if (initialOutputBytes) keepForegroundLog(log); else safeUnlink(logPath);
 
-        const code = resolveExitCode(exitCode, child.signalCode);
+        const code = resolveExitCode(lifecycle.state.exitCode, child.signalCode);
         const combinedText = ringToUtf8Tail(initialCombined, DEFAULT_MAX_BYTES).trimEnd();
+        const truncated = initialOutputBytes > initialCombinedBytes;
         const details: ShellDetails = {
-          id,
-          kind,
-          exitCode: code,
-          earlyExit: true,
+          id, kind, exitCode: code, earlyExit: true,
           ...(initialOutputBytes ? { logPath } : {}),
           ...(initialOutputBytes && !log.partial ? { fullOutputPath: logPath } : {}),
           ...log.details,
         };
         const structuredContent = {
-          output: combinedText,
-          truncated: initialOutputBytes > initialCombinedBytes,
-          ...(initialOutputBytes > initialCombinedBytes && !log.partial ? { full_output_path: logPath } : {}),
-          exit_code: code,
-          wall_time_seconds: Math.round((Date.now() - startedAt) / 100) / 10,
+          output: combinedText, truncated,
+          ...(truncated && !log.partial ? { full_output_path: logPath } : {}),
+          exit_code: code, wall_time_seconds: roundTenths(Date.now() - startedAt),
         };
-        if (code !== 0) {
-          const text = combinedText
-            ? `${combinedText}\n\nCommand exited with code ${code}`
-            : `Command exited with code ${code}`;
-          resolve({
-            content: [{ type: "text", text: text + log.note }],
-            details,
-            structuredContent,
-            isError: true,
-          });
-          return;
-        }
-        resolve({
-          content: [{ type: "text", text: (combinedText || "(no output)") + log.note }],
-          details,
-          structuredContent,
-        });
+        const text = code !== 0
+          ? (combinedText ? `${combinedText}\n\nCommand exited with code ${code}` : `Command exited with code ${code}`)
+          : (combinedText || "(no output)");
+        resolve({ content: [{ type: "text", text: text + log.note }], details, structuredContent, ...(code !== 0 ? { isError: true } : {}) });
       };
 
       const promoteToLive = () => {
         if (settled) return;
-        if (deadlineAt !== undefined && performance.now() >= deadlineAt) {
-          onTimeout();
-          return;
-        }
-
-        const task: LiveTask = {
-          id,
-          kind,
-          command,
-          description,
-          cwd,
-          child,
-          pid,
-          startedAt,
-          logPath,
-          log,
-          timeoutSeconds,
-          deadlineAt,
-          stoppedByUser: false,
-          ended: false,
-          tailRing: [...initialCombined],
-          tailRingBytes: initialCombinedBytes,
-          tailRingLimit: Math.max(config.notificationTailBytes * 2, 8192),
-          stdoutDecoder: monitorStdoutDecoder,
-          pendingStdoutBuf: [],
-          pendingStdoutBytes: 0,
-          pendingStdoutTruncated: false,
-          eventTimestamps: [],
-          stderrRing: [...initialStderr],
-          stderrRingBytes: initialStderrBytes,
-          exited,
-          exitCode,
-          stdoutEnded,
-          stderrEnded,
-        };
-
-        settled = true;
-        cleanupStartup();
-        attachLiveTask(task);
-
+        if (deadlineAt !== undefined && performance.now() >= deadlineAt) { onTimeout(); return; }
+        const initialMonitor = kind === "monitor" ? drainMonitorStdout(initialMonitorBuf, config.monitorMaxEventBytes, true) : undefined;
+        const task = createLiveTask({
+          id, kind, command, description, cwd, child, pid: child.pid, startedAt, log, timeoutSeconds, deadlineAt,
+          tailRing: kind === "bash" ? initialCombined : [], tailRingBytes: kind === "bash" ? initialCombinedBytes : 0,
+          monitorBuf: initialMonitorBuf, stderrRing: kind === "monitor" ? initialStderr : [], stderrRingBytes: kind === "monitor" ? initialStderrBytes : 0,
+          state: lifecycle.state,
+        });
+        settled = true; cleanupStartup(); attachLiveTask(task);
         if (kind === "monitor") {
-          const combined =
-            initialStdoutHead.length === 0
-              ? Buffer.alloc(0)
-              : initialStdoutHead.length === 1
-                ? initialStdoutHead[0]
-                : Buffer.concat(initialStdoutHead);
-          const wasTruncated = initialStdoutTruncated || combined.length > config.monitorMaxEventBytes;
-          const initialText = sanitizeOutput(
-            sliceUtf8Head(combined, config.monitorMaxEventBytes).replace(/\r\n/g, "\n"),
-          ).trimEnd();
-          const lines = [
-            "Monitor started (stop via `bg_stop`).",
-            `id: ${id}`,
-            ...(description ? [`description: ${description}`] : []),
-            `timeout: ${timeoutSeconds}s`,
-            `log: ${logPath}`,
-          ];
-          if (initialText || wasTruncated) {
-            lines.push(
-              "",
-              "Initial stdout:",
-              wasTruncated ? `${initialText}\n[truncated; ${log.label}: ${logPath}]` : initialText,
-            );
-          }
-          resolve({
-            content: [{ type: "text", text: lines.join("\n") + log.note }],
-            details: { id, kind, pid, logPath, timeoutSeconds, description, backgrounded: true, ...log.details },
-          });
+          const text = initialMonitor?.text ?? "";
+          const block = text || initialMonitor?.truncated ? formatMonitorBlock(text, !!initialMonitor?.truncated, log) : "";
+          resolve(buildPromotedResult(task, ["Monitor started (stop via `bg_stop`)."], "Initial stdout:", block, { backgrounded: true }));
           return;
         }
-
         const initialText = ringToUtf8Tail(initialCombined, config.notificationTailBytes).trimEnd();
-        const lines = [
-          "Started in background (will wake this session on exit; stop via `bg_stop`).",
-          `id: ${id}`,
-          ...(description ? [`description: ${description}`] : []),
-          ...(timeoutSeconds !== undefined ? [`timeout: ${timeoutSeconds}s`] : []),
-          `log: ${logPath}`,
-        ];
-        if (initialText) lines.push("", "Initial output:", initialText);
-        resolve({
-          content: [{ type: "text", text: lines.join("\n") + log.note }],
-          details: { id, kind, pid, logPath, timeoutSeconds, description, backgrounded: true, ...log.details },
-          structuredContent: { backgrounded: true, id, pid, log_path: logPath },
-        });
+        resolve(buildPromotedResult(
+          task, ["Started in background (will wake this session on exit; stop via `bg_stop`)."], "Initial output:", initialText,
+          { backgrounded: true }, { backgrounded: true, id, pid: child.pid, log_path: logPath },
+        ));
       };
 
-      const armPostExitGrace = () => {
-        if (postExitTimer) clearTimeout(postExitTimer);
-        postExitTimer = setTimeout(() => {
-          if (log.backpressured) armPostExitGrace();
-          else void finishEarlyExit();
-        }, EXIT_STDIO_GRACE_MS);
-      };
-
-      const onStdout = (chunk: Buffer) => {
-        log.append(chunk);
-        initialOutputBytes += chunk.length;
-        initialCombinedBytes = appendToRing(initialCombined, initialCombinedBytes, chunk, DEFAULT_MAX_BYTES);
-        if (monitorStdoutDecoder) {
-          const decoded = monitorStdoutDecoder.write(chunk);
-          if (decoded) appendInitialMonitorStdout(Buffer.from(decoded, "utf8"));
-        }
-        if (exited && !settled) {
-          armPostExitGrace();
-        }
-      };
-
-      const onStderr = (chunk: Buffer) => {
+      const onData = (chunk: Buffer, isStderr: boolean) => {
         log.append(chunk);
         initialOutputBytes += chunk.length;
         initialCombinedBytes = appendToRing(initialCombined, initialCombinedBytes, chunk, DEFAULT_MAX_BYTES);
         if (kind === "monitor") {
-          initialStderrBytes = appendToRing(initialStderr, initialStderrBytes, chunk, MONITOR_STDERR_RING_BYTES);
-        }
-        if (exited && !settled) {
-          armPostExitGrace();
+          if (isStderr) initialStderrBytes = appendToRing(initialStderr, initialStderrBytes, chunk, MONITOR_STDERR_RING_BYTES);
+          else appendMonitorStdout(initialMonitorBuf, chunk, config.monitorMaxEventBytes);
         }
       };
+      lifecycle = attachProcessLifecycle(child, {
+        isActive: () => !settled, isBackpressured: () => log.backpressured,
+        onStdout: (c) => onData(c, false), onStderr: (c) => onData(c, true),
+        onComplete: () => { void finishEarlyExit(); }, onError: failStartup,
+      });
 
-      const maybeFinishEarly = () => {
-        if (exited && stdoutEnded && stderrEnded) void finishEarlyExit();
-      };
-
-      const onStdoutEnd = () => {
-        stdoutEnded = true;
-        maybeFinishEarly();
-      };
-      const onStderrEnd = () => {
-        stderrEnded = true;
-        maybeFinishEarly();
-      };
-      const onExit = (code: number | null) => {
-        exited = true;
-        exitCode = code;
-        maybeFinishEarly();
-        if (!settled) {
-          armPostExitGrace();
-        }
-      };
-      const onClose = (code: number | null) => {
-        exited = true;
-        if (exitCode === null) exitCode = code;
-        void finishEarlyExit();
-      };
-      const onError = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        cleanupStartup();
-        ownedChildren.delete(child);
-        killProcessTree(child, exited);
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        void closeStream(log.stream).then(() => {
-          removeLog(logPath);
-          reject(err);
-        });
-      };
-      const onAbort = () => onError(new Error("Command aborted"));
-      const onTimeout = () => onError(new Error(`Command timed out after ${timeoutSeconds} seconds`));
-
-      child.stdout?.on("data", onStdout);
-      child.stderr?.on("data", onStderr);
-      child.stdout?.once("end", onStdoutEnd);
-      child.stderr?.once("end", onStderrEnd);
-      child.once("exit", onExit);
-      child.once("close", onClose);
-      child.once("error", onError);
-      if (signal) {
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      if (deadlineAt !== undefined) {
-        deadlineTimer = setTimeout(onTimeout, Math.max(0, deadlineAt - performance.now()));
-      }
-      if (config.startupGraceMs === 0) {
-        promoteToLive();
-      } else {
-        graceTimer = setTimeout(promoteToLive, Math.max(0, startedPerf + config.startupGraceMs - performance.now()));
-      }
+      if (bindAbort(signal, onAbort)) return;
+      if (deadlineAt !== undefined) deadlineTimer = setTimeout(onTimeout, Math.max(0, deadlineAt - performance.now()));
+      if (config.startupGraceMs === 0) promoteToLive();
+      else graceTimer = setTimeout(promoteToLive, Math.max(0, startedPerf + config.startupGraceMs - performance.now()));
     });
   };
 
-  /**
-   * Run a foreground bash command with optional hard kill `timeout` or automatic
-   * promotion to background after `autoBackgroundSeconds` (in interactive/rpc modes).
-   */
   const runForegroundBash = async (options: {
-    command: string;
-    description?: string;
-    cwd: string;
-    timeoutSeconds?: number;
-    signal?: AbortSignal;
-    onUpdate?: AgentToolUpdateCallback<ShellDetails | undefined>;
-    ctx: ExtensionContext;
+    command: string; description?: string; cwd: string; timeoutSeconds?: number;
+    signal?: AbortSignal; onUpdate?: AgentToolUpdateCallback<ShellDetails | undefined>; ctx: ExtensionContext;
   }) => {
     const { command, description, cwd, timeoutSeconds, signal, onUpdate, ctx } = options;
     const timeoutMs = resolveTimeoutMs(timeoutSeconds);
-    if (signal?.aborted) throw new Error("Command aborted");
-    if (!fs.existsSync(cwd)) {
-      throw new Error(`Working directory does not exist: ${cwd}\nCannot execute bash commands.`);
-    }
+    const startedAt = Date.now(); const startedPerf = performance.now();
+    const child = await prepareShell(cwd, signal, ctx, command, "\nCannot execute bash commands.");
+    const accumulator = new ForegroundAccumulator(() => TaskLog.open(() => makeTaskLogPath("bash"), child, config.maxLogBytes));
 
-    const startedAt = Date.now();
-    const startedPerf = performance.now();
-    const child = await spawnShellProcess(command, cwd, buildShellEnv(ctx), pi.getSettings());
-    const { pid } = child;
-    ownedChildren.add(child);
-    const accumulator = new ForegroundAccumulator(() =>
-      TaskLog.open(() => makeTaskLogPath("bash"), child, config.maxLogBytes));
-
-    const formatForegroundOutput = (
-      snap: ReturnType<ForegroundAccumulator["snapshot"]>,
-      emptyText = "(no output)",
-    ) => {
-      const truncation = snap.truncation;
+    const formatOutput = (snap: ReturnType<ForegroundAccumulator["snapshot"]>, emptyText = "(no output)") => {
+      const tr = snap.truncation;
       let text = snap.content || emptyText;
       let details: ShellDetails | undefined;
-      if (truncation.truncated) {
+      if (tr.truncated) {
         const log = accumulator.log!;
         const label = log.partial ? "Partial log" : "Full output";
-        details = {
-          truncation,
-          logPath: log.path,
-          ...log.details,
-          ...(!log.partial ? { fullOutputPath: log.path } : {}),
-        };
-        const startLine = Math.max(1, truncation.totalLines - truncation.outputLines + 1);
-        const endLine = truncation.totalLines;
-        if (truncation.lastLinePartial) {
-          const lastLineSize = formatSize(accumulator.getLastLineBytes());
-          text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${endLine} (line is ${lastLineSize}). ${label}: ${log.path}]`;
-        } else if (truncation.truncatedBy === "lines") {
-          text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. ${label}: ${log.path}]`;
-        } else {
-          text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). ${label}: ${log.path}]`;
-        }
+        details = { truncation: tr, logPath: log.path, ...log.details, ...(!log.partial ? { fullOutputPath: log.path } : {}) };
+        const startLine = Math.max(1, tr.totalLines - tr.outputLines + 1);
+        const note = tr.lastLinePartial
+          ? `Showing last ${formatSize(tr.outputBytes)} of line ${tr.totalLines} (line is ${formatSize(accumulator.lastLineBytes)})`
+          : tr.truncatedBy === "lines"
+            ? `Showing lines ${startLine}-${tr.totalLines} of ${tr.totalLines}`
+            : `Showing lines ${startLine}-${tr.totalLines} of ${tr.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit)`;
+        text += `\n\n[${note}. ${label}: ${log.path}]`;
       }
       return { text: text + (accumulator.log?.note ?? ""), details };
     };
-
     const appendStatus = (text: string, status: string) => `${text ? `${text}\n\n` : ""}${status}`;
-    const allowAutoBackground =
-      timeoutMs === undefined &&
-      config.autoBackgroundSeconds > 0 &&
-      ctx.mode !== "print" &&
-      ctx.mode !== "json";
+    const allowAutoBg = timeoutMs === undefined && config.autoBackgroundSeconds > 0 && ctx.mode !== "print" && ctx.mode !== "json";
 
     return await new Promise<AgentToolResult<ShellDetails | undefined>>((resolve, reject) => {
-      let settled = false;
-      let exited = false;
-      let exitCode: number | null = null;
-      let shellExitedAfterMs: number | undefined;
-      let stdoutEnded = child.stdout === null;
-      let stderrEnded = child.stderr === null;
+      let settled = false; let shellExitedAfterMs: number | undefined;
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       let autoBgTimer: ReturnType<typeof setTimeout> | undefined;
-      let postExitTimer: ReturnType<typeof setTimeout> | undefined;
-
       let updateTimer: ReturnType<typeof setTimeout> | undefined;
-      let updateDirty = false;
-      let lastUpdateAt = 0;
+      let updateDirty = false; let lastUpdateAt = 0;
+      let lifecycle: ReturnType<typeof attachProcessLifecycle>;
 
       const emitUpdate = () => {
         if (!onUpdate || !updateDirty) return;
-        updateDirty = false;
-        lastUpdateAt = Date.now();
+        updateDirty = false; lastUpdateAt = Date.now();
         try {
           const snap = accumulator.snapshot();
           onUpdate({
             content: [{ type: "text", text: snap.content || "" }],
-            details: {
-              truncation: snap.truncation.truncated ? snap.truncation : undefined,
-              fullOutputPath: snap.fullOutputPath,
-              ...accumulator.log?.details,
-            },
+            details: { truncation: snap.truncation.truncated ? snap.truncation : undefined, fullOutputPath: snap.fullOutputPath, ...accumulator.log?.details },
           });
-        } catch (error) {
-          void finish(undefined, error);
-        }
+        } catch (err) { void finish(undefined, err); }
       };
-
-      const clearUpdateTimer = () => {
-        if (updateTimer) {
-          clearTimeout(updateTimer);
-          updateTimer = undefined;
-        }
-      };
-
       const scheduleUpdate = () => {
         if (!onUpdate) return;
         updateDirty = true;
         const delay = BASH_UPDATE_THROTTLE_MS - (Date.now() - lastUpdateAt);
-        if (delay <= 0) {
-          clearUpdateTimer();
-          emitUpdate();
-          return;
-        }
-        updateTimer ??= setTimeout(() => {
-          updateTimer = undefined;
-          emitUpdate();
-        }, delay);
+        if (delay <= 0) { if (updateTimer) { clearTimeout(updateTimer); updateTimer = undefined; } emitUpdate(); return; }
+        updateTimer ??= setTimeout(() => { updateTimer = undefined; emitUpdate(); }, delay);
       };
-
-      const onErrorListener = (err: Error) => void finish(undefined, err);
-      const onAbortListener = () => void finish("Command aborted");
-
-      const cleanupForeground = () => {
-        clearUpdateTimer();
+      const onAbort = () => void finish("Command aborted");
+      const cleanup = () => {
+        if (updateTimer) clearTimeout(updateTimer);
         if (killTimer) clearTimeout(killTimer);
         if (autoBgTimer) clearTimeout(autoBgTimer);
-        if (postExitTimer) clearTimeout(postExitTimer);
-        child.stdout?.removeListener("data", onData);
-        child.stderr?.removeListener("data", onData);
-        child.stdout?.removeListener("end", onStdoutEnd);
-        child.stderr?.removeListener("end", onStderrEnd);
-        child.removeListener("exit", onExit);
-        child.removeListener("close", onClose);
-        child.removeListener("error", onErrorListener);
-        signal?.removeEventListener("abort", onAbortListener);
+        lifecycle.detach();
+        signal?.removeEventListener("abort", onAbort);
       };
 
       const finish = async (status?: string, failure?: unknown) => {
         if (settled) return;
-        settled = true;
-        cleanupForeground();
-        ownedChildren.delete(child);
-        if (status || failure) killProcessTree(child, exited);
-        child.stdout?.destroy();
-        child.stderr?.destroy();
+        settled = true; cleanup(); ownedChildren.delete(child);
+        if (status || failure) killProcessTree(child, lifecycle.state.exited);
+        child.stdout?.destroy(); child.stderr?.destroy();
         try {
           if (failure) throw failure;
           const snap = accumulator.snapshot();
           await accumulator.close();
-          const { text, details } = formatForegroundOutput(snap, status ? "" : "(no output)");
-          const resolvedCode = resolveExitCode(exitCode, child.signalCode);
-          const full = accumulator.readFullOutput(STRUCTURED_OUTPUT_MAX_BYTES);
-          const structuredContent = {
-            output: full.content,
-            truncated: full.truncated,
-            ...(full.truncated && accumulator.log && !accumulator.log.partial ? { full_output_path: accumulator.log.path } : {}),
-            exit_code: resolvedCode,
-            wall_time_seconds: Math.round((performance.now() - startedPerf) / 100) / 10,
-          };
+          const { text, details } = formatOutput(snap, status ? "" : "(no output)");
           keepForegroundLog(accumulator.log);
-          if (status) {
-            reject(new Error(appendStatus(text, status)));
-            return;
-          }
+          if (status) { reject(new Error(appendStatus(text, status))); return; }
+          const code = resolveExitCode(lifecycle.state.exitCode, child.signalCode);
+          const full = accumulator.readFullOutput(STRUCTURED_OUTPUT_MAX_BYTES, snap.fullRamText);
           resolve({
-            content: [{ type: "text", text: resolvedCode ? appendStatus(text, `Command exited with code ${resolvedCode}`) : text }],
+            content: [{ type: "text", text: code ? appendStatus(text, `Command exited with code ${code}`) : text }],
             details,
-            structuredContent,
-            ...(resolvedCode ? { isError: true } : {}),
+            structuredContent: {
+              output: full.content, truncated: full.truncated,
+              ...(full.truncated && accumulator.log && !accumulator.log.partial ? { full_output_path: accumulator.log.path } : {}),
+              exit_code: code, wall_time_seconds: roundTenths(performance.now() - startedPerf),
+            },
+            ...(code ? { isError: true } : {}),
           });
-        } catch (error) {
-          if (!status && !failure) killProcessTree(child, exited);
+        } catch (err) {
+          if (!status && !failure) killProcessTree(child, lifecycle.state.exited);
           await accumulator.close();
-          if (accumulator.log) removeLog(accumulator.log.path);
-          reject(error);
+          if (accumulator.log) safeUnlink(accumulator.log.path);
+          reject(err);
         }
       };
 
-      const promoteAutoBackground = () => {
+      const promoteAutoBg = () => {
         if (settled) return;
-        let id: string;
-        let log: TaskLog;
+        let id: string; let log: TaskLog;
         try {
           id = allocateId("bash");
           log = accumulator.openFile(() => TaskLog.open(() => makeTaskLogPath(id), child, config.maxLogBytes));
-        } catch (error) {
-          void finish(undefined, error);
-          return;
-        }
-        const logPath = log.path;
-        const tail = accumulator.getTailText(DEFAULT_MAX_BYTES);
-        const tailBuf = Buffer.from(tail, "utf8");
+        } catch (err) { void finish(undefined, err); return; }
         const tailRingLimit = Math.max(config.notificationTailBytes * 2, 8192);
-        const tailRing: Buffer[] = [];
-        const tailRingBytes = appendToRing(tailRing, 0, tailBuf, tailRingLimit);
-
-        const defaultCapSeconds =
-          config.backgroundDefaultTimeoutSeconds > 0 ? config.backgroundDefaultTimeoutSeconds : undefined;
+        const tailBuf = accumulator.getTailBuffer(tailRingLimit);
+        const tailRing = tailBuf.length ? [tailBuf] : [];
+        const defaultCap = config.backgroundDefaultTimeoutSeconds > 0 ? config.backgroundDefaultTimeoutSeconds : undefined;
         const nowPerf = performance.now();
-        const remainingMs =
-          defaultCapSeconds === undefined
-            ? undefined
-            : Math.max(1000, startedPerf + defaultCapSeconds * 1000 - nowPerf);
-        const deadlineAt = remainingMs === undefined ? undefined : nowPerf + remainingMs;
-
-        const task: LiveTask = {
-          id,
-          kind: "bash",
-          command,
-          description,
-          cwd,
-          child,
-          pid,
-          startedAt,
-          logPath,
-          log,
-          timeoutSeconds: defaultCapSeconds,
-          deadlineAt,
-          stoppedByUser: false,
-          ended: false,
-          tailRing,
-          tailRingBytes,
-          tailRingLimit,
-          pendingStdoutBuf: [],
-          pendingStdoutBytes: 0,
-          pendingStdoutTruncated: false,
-          eventTimestamps: [],
-          stderrRing: [],
-          stderrRingBytes: 0,
-          exited,
-          exitCode,
-          stdoutEnded,
-          stderrEnded,
-        };
-
-        settled = true;
-        cleanupForeground();
-        attachLiveTask(task);
-
-        const preview = ringToUtf8Tail(tailRing, config.notificationTailBytes).trimEnd();
-        const lines = [
-          `Still running after ${config.autoBackgroundSeconds}s; moved to background and will wake this session on exit.`,
-          `Decide now: if hung or no longer needed, call \`bg_stop({ id: "${id}" })\` (do not \`kill\` directly); otherwise continue or end your turn to wait.`,
-          `id: ${id}`,
-          ...(description ? [`description: ${description}`] : []),
-          ...(defaultCapSeconds !== undefined && remainingMs !== undefined
-            ? [`timeout: ${defaultCapSeconds}s (remaining ${formatElapsed(remainingMs)})`]
-            : []),
-          `log: ${logPath}`,
-        ];
-        if (preview) lines.push("", "Recent output:", preview);
-
-        resolve({
-          content: [{ type: "text", text: lines.join("\n") + log.note }],
-          details: {
-            id,
-            kind: "bash",
-            pid,
-            logPath,
-            ...(defaultCapSeconds !== undefined ? { timeoutSeconds: defaultCapSeconds } : {}),
-            description,
-            autoBackgrounded: true,
-            ...log.details,
-          },
-          structuredContent: { backgrounded: true, id, pid, log_path: logPath, auto_backgrounded: true },
+        const remainingMs = defaultCap === undefined ? undefined : Math.max(1000, startedPerf + defaultCap * 1000 - nowPerf);
+        const task = createLiveTask({
+          id, kind: "bash", command, description, cwd, child, pid: child.pid, startedAt, log,
+          timeoutSeconds: defaultCap, deadlineAt: remainingMs === undefined ? undefined : nowPerf + remainingMs,
+          tailRing, tailRingBytes: tailBuf.length, tailRingLimit, state: lifecycle.state,
         });
-      };
-
-      const armPostExitGrace = () => {
-        if (postExitTimer) clearTimeout(postExitTimer);
-        postExitTimer = setTimeout(() => {
-          if (accumulator.log?.backpressured) armPostExitGrace();
-          else void finish();
-        }, EXIT_STDIO_GRACE_MS);
+        settled = true; cleanup(); attachLiveTask(task);
+        const preview = ringToUtf8Tail(tailRing, config.notificationTailBytes).trimEnd();
+        resolve(buildPromotedResult(
+          task,
+          [
+            `Still running after ${config.autoBackgroundSeconds}s; moved to background and will wake this session on exit.`,
+            `Decide now: if hung or no longer needed, call \`bg_stop({ id: "${id}" })\` (do not \`kill\` directly); otherwise continue or end your turn to wait.`,
+          ],
+          "Recent output:", preview,
+          { autoBackgrounded: true, ...(remainingMs !== undefined ? { remainingText: formatElapsed(remainingMs) } : {}) },
+          { backgrounded: true, id, pid: child.pid, log_path: log.path, auto_backgrounded: true },
+        ));
       };
 
       const onData = (chunk: Buffer) => {
-        if (settled) return;
-        try {
-          accumulator.append(chunk);
-          scheduleUpdate();
-        } catch (error) {
-          void finish(undefined, error);
-          return;
-        }
-        if (exited && !settled) {
-          armPostExitGrace();
-        }
+        try { accumulator.append(chunk); scheduleUpdate(); } catch (err) { void finish(undefined, err); }
       };
+      lifecycle = attachProcessLifecycle(child, {
+        isActive: () => !settled, isBackpressured: () => !!accumulator.log?.backpressured,
+        onStdout: onData, onStderr: onData,
+        onExit: (code, state) => { state.exitCode = resolveExitCode(code, child.signalCode); shellExitedAfterMs = performance.now() - startedPerf; },
+        onComplete: () => { void finish(); }, onError: (err) => { void finish(undefined, err); },
+      });
 
-      const maybeFinish = () => {
-        if (exited && stdoutEnded && stderrEnded) {
-          void finish();
-        }
-      };
-
-      const onStdoutEnd = () => {
-        stdoutEnded = true;
-        maybeFinish();
-      };
-      const onStderrEnd = () => {
-        stderrEnded = true;
-        maybeFinish();
-      };
-      const onExit = (code: number | null) => {
-        exited = true;
-        exitCode = resolveExitCode(code, child.signalCode);
-        shellExitedAfterMs = performance.now() - startedPerf;
-        maybeFinish();
-        if (!settled) {
-          armPostExitGrace();
-        }
-      };
-      const onClose = (code: number | null) => {
-        exited = true;
-        if (exitCode === null) exitCode = code;
-        void finish();
-      };
-      child.stdout?.on("data", onData);
-      child.stderr?.on("data", onData);
-      child.stdout?.once("end", onStdoutEnd);
-      child.stderr?.once("end", onStderrEnd);
-      child.once("exit", onExit);
-      child.once("close", onClose);
-      child.once("error", onErrorListener);
-
-      if (signal) {
-        if (signal.aborted) {
-          onAbortListener();
-          return;
-        }
-        signal.addEventListener("abort", onAbortListener, { once: true });
-      }
-
+      if (bindAbort(signal, onAbort)) return;
       if (timeoutMs !== undefined) {
         killTimer = setTimeout(() => {
-          let status = `Command timed out after ${timeoutSeconds} seconds`;
-          if (shellExitedAfterMs !== undefined) {
-            const afterSec = Math.round(shellExitedAfterMs / 100) / 10;
-            status += `. The shell exited with code ${exitCode} after ${afterSec} seconds, but background processes it started kept writing output until the timeout.`;
-          }
-          void finish(status);
+          const suffix = shellExitedAfterMs !== undefined
+            ? `. The shell exited with code ${lifecycle.state.exitCode} after ${roundTenths(shellExitedAfterMs)} seconds, but background processes it started kept writing output until the timeout.`
+            : "";
+          void finish(`Command timed out after ${timeoutSeconds} seconds${suffix}`);
         }, Math.max(0, startedPerf + timeoutMs - performance.now()));
-      } else if (allowAutoBackground) {
-        autoBgTimer = setTimeout(promoteAutoBackground, config.autoBackgroundSeconds * 1000);
+      } else if (allowAutoBg) {
+        autoBgTimer = setTimeout(promoteAutoBg, config.autoBackgroundSeconds * 1000);
       }
-      try {
-        onUpdate?.({ content: [], details: undefined });
-      } catch (error) {
-        void finish(undefined, error);
-      }
+      try { onUpdate?.({ content: [], details: undefined }); } catch (err) { void finish(undefined, err); }
     });
   };
 
-  // Lifecycle hooks
   pi.on("session_start", (_event, ctx) => {
     if (shutdownController.signal.aborted) {
       shutdownController = new AbortController();
-      if (!process.listeners("exit").includes(onProcessExit)) {
-        process.on("exit", onProcessExit);
-      }
+      if (!process.listeners("exit").includes(onProcessExit)) process.on("exit", onProcessExit);
     }
+    clearCompactFlushTimer();
     compacting = false;
-    config = loadConfig();
+    if (configLoadedForStartup) configLoadedForStartup = false; else config = loadConfig();
     cachedSystemHint = undefined;
     latestCtx = ctx;
     currentSessionId = ctx.sessionManager.getSessionId() || currentSessionId;
-    for (const entry of ctx.sessionManager.getEntries()) {
-      const details = entry.type === "message" && entry.message.role === "toolResult"
-        ? entry.message.details : entry.type === "custom_message" ? entry.details : undefined;
-      if (details && typeof details === "object" && "id" in details && typeof details.id === "string" && /^(?:bg|mon)_/.test(details.id)) {
-        usedIds.add(details.id);
-      }
-    }
     updateStatus(ctx);
   });
 
   pi.on("before_agent_start", (event, ctx) => {
     latestCtx = ctx;
-    if (cachedSystemHint === undefined) {
-      cachedSystemHint = resolveSystemHint(config);
-    }
-    const activeTools = pi.getActiveTools();
-    const canUseMonitor = activeTools.includes("monitor") || activeTools.includes("tool_search");
-    if (cachedSystemHint && canUseMonitor) {
+    cachedSystemHint = cachedSystemHint === undefined ? resolveSystemHint(config) : cachedSystemHint;
+    const active = pi.getActiveTools();
+    if (cachedSystemHint && (active.includes("monitor") || active.includes("tool_search"))) {
       event.systemPromptOptions.sections.background = cachedSystemHint;
-    } else {
-      delete event.systemPromptOptions.sections.background;
-    }
+    } else delete event.systemPromptOptions.sections.background;
     if (event.messageType === "user") {
       const message = buildActiveTasksMessage();
       if (message) return { message };
     }
   });
 
-  pi.on("session_before_compact", () => {
-    clearTimeout(compactFlushTimer);
-    compacting = true;
-  });
-
-  const endCompaction = (event: { reason: string }, ctx: ExtensionContext) => {
-    // Manual session_compact is emitted before pi releases its compaction state.
-    // Later extension handlers may still be awaiting I/O. Wait until sending a
-    // follow-up can start an idle turn or queue behind an already running turn.
-    if (event.reason === "manual" && !ctx.isIdle() && !ctx.signal) {
-      compactFlushTimer = setTimeout(() => endCompaction(event, ctx), 10);
+  pi.on("session_before_compact", () => { clearCompactFlushTimer(); compacting = true; });
+  const endCompaction = (event: { reason: string }, ctx: ExtensionContext, attempts = 0) => {
+    // Manual session_compact fires before pi releases compaction state; wait until follow-ups can start/queue.
+    if (event.reason === "manual" && !ctx.isIdle() && !ctx.signal && attempts < COMPACT_FLUSH_MAX_ATTEMPTS) {
+      waitingForCompactRelease = true;
+      compactFlushTimer = setTimeout(() => endCompaction(event, ctx, attempts + 1), 10);
+      compactFlushTimer.unref?.();
       return;
     }
+    clearCompactFlushTimer();
     flushBufferedEvents();
   };
-  pi.on("session_compact_failed", endCompaction);
-  // Overflow recovery calls agent.continue() directly. Pi queues non-triggering
-  // messages until the turn ends, so the state below can miss the immediate
-  // retry. Keep the persisted history consistent with stateful bridges.
+  pi.on("session_compact_failed", (event, ctx) => endCompaction(event, ctx));
+  pi.on("agent_settled", () => { if (!waitingForCompactRelease) return; clearCompactFlushTimer(); flushBufferedEvents(); });
+  // Overflow recovery calls agent.continue() directly; non-triggering state keeps persisted history consistent.
   pi.on("session_compact", (event, ctx) => {
     endCompaction(event, ctx);
     const message = buildActiveTasksMessage();
-    if (!message) return;
-    try {
-      pi.sendMessage(message, { triggerTurn: false });
-    } catch {
-      // Ignore if session is closing
-    }
+    if (message) { try { pi.sendMessage(message, { triggerTurn: false }); } catch { /* closing */ } }
   });
 
   pi.events.on("pi-door:list-active-work", (data) => {
     const report = data as (item: { kind: "subagent" | "background"; label: string }) => void;
-    for (const task of activeTasks.values()) {
-      if (task.ended) continue;
-      const summary = task.description || task.command.slice(0, 80);
-      report({ kind: "background", label: `${task.kind} ${task.id}: ${summary}` });
+    for (const t of activeTasks.values()) {
+      if (!t.ended) report({ kind: "background", label: `${t.kind} ${t.id}: ${t.description || t.command.slice(0, 80)}` });
     }
   });
 
   pi.on("session_shutdown", async () => {
     const closingController = shutdownController;
-    clearTimeout(compactFlushTimer);
-    compacting = true;
-    bufferedEvents.length = 0;
+    clearCompactFlushTimer(); compacting = true; bufferedEvents.length = 0;
     const tasks = [...activeTasks.values()];
-    for (const task of tasks) {
-      task.stoppedByUser = true;
-      if (!task.ended) killProcessTree(task.child, task.exited);
-    }
+    for (const t of tasks) { t.stoppedByUser = true; if (!t.ended) killProcessTree(t.child, t.exited); }
     closingController.abort();
-
-    const cleanup = Promise.allSettled([
-      ...tasks.map((task) => finalizeTask(task, "stopped")),
-      ...pendingShellRuns,
-    ]);
-    let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        cleanup,
-        new Promise<void>((resolve) => {
-          cleanupTimer = setTimeout(resolve, SHUTDOWN_CLEANUP_TIMEOUT_MS);
-        }),
+        Promise.allSettled([...tasks.map((t) => finalizeTask(t, "stopped")), ...pendingShellRuns]),
+        new Promise<void>((r) => { timer = setTimeout(r, SHUTDOWN_CLEANUP_TIMEOUT_MS); }),
       ]);
-    } finally {
-      clearTimeout(cleanupTimer);
-    }
-    if (shutdownController === closingController) {
-      bufferedEvents.length = 0;
-      process.removeListener("exit", onProcessExit);
-    }
+    } finally { clearTimeout(timer); }
+    if (shutdownController === closingController) { bufferedEvents.length = 0; process.removeListener("exit", onProcessExit); }
   });
 
-  // TUI message renderer for background push notifications
   pi.registerMessageRenderer<BackgroundEventDetails>(EVENT_MESSAGE_TYPE, (message, { expanded }, theme) => {
-    const details = message.details;
-    if (!details) {
-      return new Text(typeof message.content === "string" ? message.content : "", 0, 0);
-    }
-    const tag = details.kind === "monitor" ? "monitor" : "bg";
-    const titleLabel = details.description || truncateSingleLine(details.command, 60);
-    let header: string;
-    if (details.event === "stdout") {
-      header = `${theme.fg("accent", `[${tag}:${details.id}]`)} ${titleLabel} ${theme.fg("muted", `(${details.elapsedSeconds}s)`)}`;
-    } else {
-      const isOk = details.status === "completed";
-      const statusColor = isOk ? "success" : details.status === "timed_out" ? "warning" : "error";
-      const codeStr = details.exitCode !== undefined && details.exitCode !== null ? ` code=${details.exitCode}` : "";
-      header = `${theme.fg(statusColor, `[${tag}:${details.id} ${details.status ?? "ended"}${codeStr}]`)} ${titleLabel} ${theme.fg("muted", `(${details.elapsedSeconds}s)`)}`;
-    }
-
-    const lines = [header];
+    const d = message.details;
+    if (!d) return new Text(typeof message.content === "string" ? message.content : "", 0, 0);
+    const tag = d.kind === "monitor" ? "monitor" : "bg";
+    const title = d.description || oneLineClip(d.command, 60);
+    const color = d.status === "completed" ? "success" : d.status === "timed_out" ? "warning" : "error";
+    const badge = d.event === "stdout"
+      ? theme.fg("accent", `[${tag}:${d.id}]`)
+      : theme.fg(color, `[${tag}:${d.id} ${d.status ?? "ended"}${d.exitCode != null ? ` code=${d.exitCode}` : ""}]`);
+    const lines = [`${badge} ${title} ${theme.fg("muted", `(${d.elapsedSeconds}s)`)}`];
     if (expanded) {
-      lines.push(theme.fg("muted", `log: ${details.logPath}`));
-      if (details.preview) lines.push(theme.fg("toolOutput", details.preview));
-    } else if (details.preview) {
-      const previewLines = details.preview.split("\n");
-      const shown = previewLines.slice(-3).join("\n");
-      lines.push(theme.fg("toolOutput", shown));
-      if (previewLines.length > 3) {
-        lines.push(theme.fg("muted", `... (${previewLines.length - 3} more lines; log: ${details.logPath})`));
-      }
+      lines.push(theme.fg("muted", `log: ${d.logPath}`));
+      if (d.preview) lines.push(theme.fg("toolOutput", d.preview));
+    } else if (d.preview) {
+      const pLines = d.preview.split("\n");
+      lines.push(theme.fg("toolOutput", pLines.slice(-3).join("\n")));
+      if (pLines.length > 3) lines.push(theme.fg("muted", `... (${pLines.length - 3} more lines; log: ${d.logPath})`));
     }
-    if (details.logError) lines.push(theme.fg("warning", `Partial log: ${details.logError}`));
+    if (d.logError) lines.push(theme.fg("warning", `Partial log: ${d.logError}`));
     const box = new Box(1, 0, (t) => theme.bg("customMessageBg", t));
     box.addChild(new Text(lines.join("\n"), 0, 0));
     return box;
   });
 
-  // Human slash command: /bg [stop <id|all>]
   pi.registerCommand("bg", {
     description: "List or stop active background commands and monitors (/bg [stop <id|all>])",
     handler: async (args, ctx) => {
@@ -2081,10 +1205,7 @@ export default function backgroundExtension(pi: ExtensionAPI) {
       const trimmed = args.trim();
       if (trimmed.startsWith("stop")) {
         const target = trimmed.slice(4).trim();
-        if (!target) {
-          ctx.ui.notify("Usage: /bg stop <id|all>", "warning");
-          return;
-        }
+        if (!target) { ctx.ui.notify("Usage: /bg stop <id|all>", "warning"); return; }
         if (target === "all") {
           const count = await stopAllTasks();
           ctx.ui.notify(count > 0 ? `Stopped ${count} background task(s).` : "No background tasks were stopped.", "info");
@@ -2094,49 +1215,25 @@ export default function backgroundExtension(pi: ExtensionAPI) {
         ctx.ui.notify(res.message, res.ok ? "info" : "warning");
         return;
       }
-
-      const now = Date.now();
-      const lines: string[] = [];
-      if (activeTasks.size === 0) {
-        lines.push("No active background tasks.");
-      } else {
-        lines.push(`Active (${activeTasks.size}):`);
-        for (const task of activeTasks.values()) {
-          const elapsed = formatElapsed(now - task.startedAt);
-          const rem =
-            task.deadlineAt !== undefined ? ` rem=${formatElapsed(Math.max(0, task.deadlineAt - performance.now()))}` : "";
-          const label = task.description || truncateSingleLine(task.command, 60);
-          lines.push(`- ${task.id} [${task.kind}] pid=${task.pid} ${elapsed}${rem} - ${label}`);
-          lines.push(`  log: ${task.logPath}`);
-        }
+      const now = Date.now(); const nowPerf = performance.now();
+      const lines = activeTasks.size === 0 ? ["No active background tasks."] : [`Active (${activeTasks.size}):`];
+      for (const t of activeTasks.values()) {
+        const { elapsed, remaining } = formatTaskTiming(t, now, nowPerf);
+        lines.push(`- ${t.id} [${t.kind}] pid=${t.pid} ${elapsed}${remaining !== undefined ? ` rem=${remaining}` : ""} - ${t.description || oneLineClip(t.command, 60)}`, `  log: ${t.logPath}`);
       }
       if (finishedHistory.length > 0) {
-        const recent = finishedHistory.slice(-5).reverse();
-        lines.push("", "Recent:");
-        for (const item of recent) {
-          const code = item.exitCode !== null ? ` code=${item.exitCode}` : "";
-          const label = item.description || truncateSingleLine(item.command, 50);
-          lines.push(`- ${item.id} [${item.kind}] ${item.status}${code} (${item.elapsedSeconds}s) - ${label}`);
-        }
+        lines.push("", "Recent:", ...finishedHistory.slice(-5).reverse().map((i) =>
+          `- ${i.id} [${i.kind}] ${i.status}${i.exitCode !== null ? ` code=${i.exitCode}` : ""} (${i.elapsedSeconds}s) - ${i.description || oneLineClip(i.command, 50)}`));
       }
       ctx.ui.notify(lines.join("\n"), "info");
     },
   });
 
-  // 1. Override built-in `bash` tool
-  const bgDescParts: string[] = [];
-  if (config.autoBackgroundSeconds > 0) {
-    bgDescParts.push(`Commands without \`timeout\` auto-background after ${config.autoBackgroundSeconds}s`);
-  }
-  if (config.backgroundDefaultTimeoutSeconds > 0) {
-    bgDescParts.push(
-      `background tasks default to a ${config.backgroundDefaultTimeoutSeconds}s cap (pass \`timeout\` for longer jobs)`,
-    );
-  }
-  const bgDescSentence =
-    bgDescParts.length > 0
-      ? ` ${bgDescParts.join("; ").replace(/^[a-z]/, (char) => char.toUpperCase())}.`
-      : "";
+  const bgDescParts = [
+    ...(config.autoBackgroundSeconds > 0 ? [`Commands without \`timeout\` auto-background after ${config.autoBackgroundSeconds}s`] : []),
+    ...(config.backgroundDefaultTimeoutSeconds > 0 ? [`background tasks default to a ${config.backgroundDefaultTimeoutSeconds}s cap (pass \`timeout\` for longer jobs)`] : []),
+  ];
+  const bgDescSentence = bgDescParts.length ? ` ${bgDescParts.join("; ").replace(/^[a-z]/, (c) => c.toUpperCase())}.` : "";
 
   pi.registerTool({
     name: "bash",
@@ -2146,20 +1243,9 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     promptGuidelines: baseBash.promptGuidelines,
     parameters: Type.Object({
       command: Type.String({ description: "Shell command" }),
-      description: Type.Optional(
-        Type.String({
-          description: "Clear, concise description of what this command does in active voice",
-        }),
-      ),
-      timeout: Type.Optional(
-        Type.Number({
-          description:
-            "Hard kill timeout in seconds (disables auto-background in foreground; overrides default cap in background)",
-        }),
-      ),
-      run_in_background: Type.Optional(
-        Type.Boolean({ description: "Run in background; logs to file and notifies on exit" }),
-      ),
+      description: Type.Optional(Type.String({ description: "Clear, concise description of what this command does in active voice" })),
+      timeout: Type.Optional(Type.Number({ description: "Hard kill timeout in seconds (disables auto-background in foreground; overrides default cap in background)" })),
+      run_in_background: Type.Optional(Type.Boolean({ description: "Run in background; logs to file and notifies on exit" })),
     }),
     outputSchema: Type.Union([
       Type.Object({
@@ -2177,9 +1263,7 @@ export default function backgroundExtension(pi: ExtensionAPI) {
         : new Text(`$ ${String((args as { command?: unknown })?.command ?? "")}`, 0, 0);
       if ((args as { run_in_background?: unknown })?.run_in_background && rendered instanceof Text) {
         const current = (rendered as unknown as { text?: string }).text;
-        if (typeof current === "string" && !current.includes("(background)")) {
-          rendered.setText(`${current}${theme.fg("muted", " (background)")}`);
-        }
+        if (typeof current === "string" && !current.includes("(background)")) rendered.setText(`${current}${theme.fg("muted", " (background)")}`);
       }
       return rendered;
     },
@@ -2188,41 +1272,16 @@ export default function backgroundExtension(pi: ExtensionAPI) {
       latestCtx = ctx;
       currentSessionId = ctx.sessionManager.getSessionId() || currentSessionId;
       const cwd = ctx.cwd || process.cwd();
-
       const description = params.description?.trim() || undefined;
-
       if (params.run_in_background) {
-        const effectiveTimeout =
-          params.timeout !== undefined
-            ? params.timeout
-            : config.backgroundDefaultTimeoutSeconds > 0
-              ? config.backgroundDefaultTimeoutSeconds
-              : undefined;
-        if (effectiveTimeout !== undefined) resolveTimeoutMs(effectiveTimeout);
-        return await runShellTool(signal, (runSignal) => startImmediateBackground({
-          kind: "bash",
-          command: params.command,
-          description,
-          cwd,
-          timeoutSeconds: effectiveTimeout,
-          signal: runSignal,
-          ctx,
-        }));
+        const timeoutSeconds = params.timeout ?? (config.backgroundDefaultTimeoutSeconds > 0 ? config.backgroundDefaultTimeoutSeconds : undefined);
+        if (timeoutSeconds !== undefined) resolveTimeoutMs(timeoutSeconds);
+        return runShellTool(signal, (runSignal) => startImmediateBackground({ kind: "bash", command: params.command, description, cwd, timeoutSeconds, signal: runSignal, ctx }));
       }
-
-      return await runShellTool(signal, (runSignal) => runForegroundBash({
-        command: params.command,
-        description,
-        cwd,
-        timeoutSeconds: params.timeout,
-        signal: runSignal,
-        onUpdate,
-        ctx,
-      }));
+      return runShellTool(signal, (runSignal) => runForegroundBash({ command: params.command, description, cwd, timeoutSeconds: params.timeout, signal: runSignal, onUpdate, ctx }));
     },
   });
 
-  // 2. Deferred `monitor` tool
   pi.registerTool({
     name: "monitor",
     label: "monitor",
@@ -2232,70 +1291,36 @@ export default function backgroundExtension(pi: ExtensionAPI) {
     executionMode: "parallel",
     parameters: Type.Object({
       command: Type.String({ description: "Shell command (stdout emits events)" }),
-      description: Type.String({
-        description: "Short label for notifications (e.g. 'deploy.log errors', 'migration check')",
-      }),
-      timeout: Type.Optional(
-        Type.Number({
-          description: `Lifetime in seconds (default ${config.monitorDefaultTimeoutSeconds}, max ${config.monitorMaxTimeoutSeconds})`,
-        }),
-      ),
+      description: Type.String({ description: "Short label for notifications (e.g. 'deploy.log errors', 'migration check')" }),
+      timeout: Type.Optional(Type.Number({ description: `Lifetime in seconds (default ${config.monitorDefaultTimeoutSeconds}, max ${config.monitorMaxTimeoutSeconds})` })),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       latestCtx = ctx;
       currentSessionId = ctx.sessionManager.getSessionId() || currentSessionId;
-      const command = params.command.trim();
-      const description = params.description.trim();
+      const command = params.command.trim(); const description = params.description.trim();
       if (!command) throw new Error("monitor requires a non-empty command.");
       if (!description) throw new Error("monitor requires a non-empty description.");
-
-      const rawTimeout = params.timeout ?? config.monitorDefaultTimeoutSeconds;
-      resolveTimeoutMs(rawTimeout);
-      if (rawTimeout > config.monitorMaxTimeoutSeconds) {
-        throw new Error(
-          `monitor timeout exceeds max (${config.monitorMaxTimeoutSeconds}s); re-arm on timeout if longer watching is needed.`,
-        );
+      const timeoutSeconds = params.timeout ?? config.monitorDefaultTimeoutSeconds;
+      resolveTimeoutMs(timeoutSeconds);
+      if (timeoutSeconds > config.monitorMaxTimeoutSeconds) {
+        throw new Error(`monitor timeout exceeds max (${config.monitorMaxTimeoutSeconds}s); re-arm on timeout if longer watching is needed.`);
       }
-
-      return await runShellTool(signal, (runSignal) => startImmediateBackground({
-        kind: "monitor",
-        command,
-        description,
-        cwd: ctx.cwd || process.cwd(),
-        timeoutSeconds: rawTimeout,
-        signal: runSignal,
-        ctx,
-      }));
+      return runShellTool(signal, (runSignal) => startImmediateBackground({ kind: "monitor", command, description, cwd: ctx.cwd || process.cwd(), timeoutSeconds, signal: runSignal, ctx }));
     },
   });
 
-  // 3. Deferred `bg_stop` tool
   pi.registerTool({
     name: "bg_stop",
     label: "bg_stop",
     description: "Stop a background bash task or monitor by ID (kills its process group).",
     exposure: "deferred",
     executionMode: "parallel",
-    parameters: Type.Object({
-      id: Type.String({
-        description: "Task ID returned on start",
-      }),
-    }),
+    parameters: Type.Object({ id: Type.String({ description: "Task ID returned on start" }) }),
     async execute(_toolCallId, params) {
       const id = params.id.trim();
       if (!id) throw new Error("bg_stop requires a non-empty task id.");
-      const result = await stopTask(id);
-      if (!result.ok) {
-        return {
-          content: [{ type: "text", text: result.message }],
-          details: undefined,
-          isError: true,
-        };
-      }
-      return {
-        content: [{ type: "text", text: result.message }],
-        details: result.details,
-      };
+      const res = await stopTask(id);
+      return { content: [{ type: "text", text: res.message }], details: res.ok ? res.details : undefined, ...(res.ok ? {} : { isError: true }) };
     },
   });
 }

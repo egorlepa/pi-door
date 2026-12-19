@@ -8,6 +8,7 @@ export interface QueuedPrompt {
   id: string;
   text: string;
   images?: ImageContent[];
+  previewImages?: ImageContent[];
   origin: "compaction" | "rpc";
   rpc?: { kind: QueueKind; text: string };
 }
@@ -23,40 +24,33 @@ export interface RestoredDraft {
   restoredIds: Set<string>;
 }
 
+const QUEUE_KINDS = ["steering", "followUp"] as const;
+
 export function toQueuedPromptItem(item: QueuedPrompt): QueuedPromptItem {
-  return {
-    id: item.id,
-    text: item.text,
-    ...(item.images?.length ? { images: item.images } : {}),
-  };
+  const images = item.previewImages ?? item.images;
+  return { id: item.id, text: item.text, ...(images?.length ? { images } : {}) };
 }
 
-export function queueCandidates(
-  previous: QueuedPrompt[],
-  kind: QueueKind,
-  texts: string[],
-): QueuedPrompt[] {
+export function queueCandidates(previous: QueuedPrompt[], kind: QueueKind, texts: string[]): QueuedPrompt[] {
   const candidates = previous.filter((item) => item.rpc?.kind === kind);
   const consumed = candidates.length - texts.length;
-  if (consumed > 0 && texts.every((text, i) => candidates[consumed + i]?.rpc?.text === text)) {
-    return candidates.slice(consumed);
-  }
-  return candidates;
+  return consumed > 0 && texts.every((text, i) => candidates[consumed + i]?.rpc?.text === text)
+    ? candidates.slice(consumed)
+    : candidates;
 }
 
-function matchClearedRpcItems(
-  beforeClear: QueuedPrompt[],
-  cleared: RpcQueue | undefined,
-  createId: () => string,
-): QueuedPrompt[] {
+export function takeMatchingRpcCandidate(candidates: QueuedPrompt[], text: string): QueuedPrompt | undefined {
+  const index = candidates.findIndex((item) => item.rpc?.text === text);
+  return index >= 0 ? candidates.splice(index, 1)[0] : undefined;
+}
+
+function matchClearedRpcItems(beforeClear: QueuedPrompt[], cleared: RpcQueue | undefined, createId: () => string): QueuedPrompt[] {
   const items: QueuedPrompt[] = [];
-  for (const kind of ["steering", "followUp"] as const) {
+  for (const kind of QUEUE_KINDS) {
     const texts = cleared?.[kind] ?? [];
     const candidates = queueCandidates(beforeClear, kind, texts);
     for (const text of texts) {
-      const index = candidates.findIndex((queued) => queued.rpc?.text === text);
-      const [queued] = index >= 0 ? candidates.splice(index, 1) : [];
-      items.push(queued ?? { id: createId(), text, origin: "rpc", rpc: { kind, text } });
+      items.push(takeMatchingRpcCandidate(candidates, text) ?? { id: createId(), text, origin: "rpc", rpc: { kind, text } });
     }
   }
   return items;
@@ -66,56 +60,37 @@ export function planClearedQueue(
   beforeClear: QueuedPrompt[],
   current: QueuedPrompt[],
   cleared: RpcQueue | undefined,
-  options?: {
-    excludeId?: string;
-    createId?: () => string;
-  },
+  options?: { excludeId?: string; createId?: () => string },
 ): ClearedQueuePlan {
-  const createId = options?.createId ?? (() => crypto.randomUUID());
-  const replayOrder = matchClearedRpcItems(beforeClear, cleared, createId)
+  const replayOrder = matchClearedRpcItems(beforeClear, cleared, options?.createId ?? crypto.randomUUID)
     .filter((item) => item.id !== options?.excludeId);
-  const matched = new Map(replayOrder.map((item) => [item.id, item]));
-
+  const matched = new Set(replayOrder.map((item) => item.id));
+  const beforeSet = new Set(beforeClear);
   const liveItems = new Set(current);
-  const ordered = [...new Set([...beforeClear, ...replayOrder, ...current])];
   const queuedPrompts: QueuedPrompt[] = [];
-  for (const queued of ordered) {
-    if (matched.has(queued.id)) {
-      queuedPrompts.push({ ...queued, rpc: undefined });
-    } else if (liveItems.has(queued) && (!queued.rpc || !beforeClear.includes(queued))) {
-      queuedPrompts.push(queued);
-    }
+  for (const queued of new Set([...beforeClear, ...replayOrder, ...current])) {
+    if (matched.has(queued.id)) queuedPrompts.push({ ...queued, rpc: undefined });
+    else if (liveItems.has(queued) && (!queued.rpc || !beforeSet.has(queued))) queuedPrompts.push(queued);
   }
-
   return { queuedPrompts, replayOrder };
 }
 
 export function collectRestoredDraft(
   beforeClear: QueuedPrompt[],
   cleared: RpcQueue | undefined,
-  options?: {
-    includeCompaction?: boolean;
-    createId?: () => string;
-  },
+  options?: { includeCompaction?: boolean; createId?: () => string },
 ): RestoredDraft {
-  const createId = options?.createId ?? (() => crypto.randomUUID());
-  const rpcItems = matchClearedRpcItems(beforeClear, cleared, createId);
-  const compactionItems = options?.includeCompaction
-    ? beforeClear.filter((item) => item.origin === "compaction")
-    : [];
-
-  const all = [...rpcItems, ...compactionItems];
+  const items = [
+    ...matchClearedRpcItems(beforeClear, cleared, options?.createId ?? crypto.randomUUID),
+    ...(options?.includeCompaction ? beforeClear.filter((item) => item.origin === "compaction") : []),
+  ];
   const texts: string[] = [];
   const images: ImageContent[] = [];
   const restoredIds = new Set<string>();
-  for (const item of all) {
+  for (const item of items) {
     restoredIds.add(item.id);
     if (item.text.trim()) texts.push(item.text);
     if (item.images?.length) images.push(...item.images);
   }
-  return {
-    text: texts.join("\n\n"),
-    images,
-    restoredIds,
-  };
+  return { text: texts.join("\n\n"), images, restoredIds };
 }

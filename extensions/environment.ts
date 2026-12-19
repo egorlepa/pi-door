@@ -5,92 +5,87 @@ import * as path from "node:path";
 import { getShellConfig, SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const GIT_TIMEOUT_MS = 1500;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const IS_WIN = process.platform === "win32";
+const FILE_LINKS_SECTION = [
+  "For workspace file, directory, and line references in prose, use Markdown links with workspace-relative paths instead of inline code:",
+  "- File: [filename.ts](src/filename.ts)",
+  "- Line or range: [filename.ts:42](src/filename.ts#L42), [filename.ts:42-51](src/filename.ts#L42-L51)",
+  "- Directory: [src/utils/](src/utils/)",
+].join("\n");
 
-function readLinuxDistroName(): string | undefined {
-  try {
-    const raw = fs.readFileSync("/etc/os-release", "utf8");
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.startsWith("PRETTY_NAME=")) continue;
-      const value = line.slice("PRETTY_NAME=".length).trim().replace(/^["']|["']$/g, "");
-      if (value) return value;
-    }
-  } catch {
-    // Ignore missing or unreadable /etc/os-release
-  }
-  return undefined;
-}
+let cachedOsInfo: string | undefined;
+let cachedHasBinBash: boolean | undefined;
+let cachedGitPathKey: string | undefined;
+let cachedGitBin: string | undefined;
 
-function formatOsInfo(): string {
+function getOsInfo(): string {
+  if (cachedOsInfo !== undefined) return cachedOsInfo;
   const platform = os.platform();
   const release = os.release();
   if (platform === "linux") {
-    const distro = readLinuxDistroName();
-    return distro ? `${distro} (Linux ${release})` : `Linux ${release}`;
+    let distro: string | undefined;
+    try {
+      for (const line of fs.readFileSync("/etc/os-release", "utf8").split(/\r?\n/)) {
+        if (!line.startsWith("PRETTY_NAME=")) continue;
+        const value = line.slice(12).trim().replace(/^["']|["']$/g, "");
+        if (value) { distro = value; break; }
+      }
+    } catch { /* ignore missing or unreadable /etc/os-release */ }
+    cachedOsInfo = distro ? `${distro} (Linux ${release})` : `Linux ${release}`;
+  } else {
+    cachedOsInfo = platform === "darwin" ? `macOS (Darwin ${release})` : `${os.type()} ${release}`;
   }
-  if (platform === "darwin") {
-    return `macOS (Darwin ${release})`;
-  }
-  return `${os.type()} ${release}`;
-}
-
-function normalizeShellName(name: string): string {
-  return process.platform === "win32" ? name.toLowerCase().replace(/\.exe$/, "") : name;
+  return cachedOsInfo;
 }
 
 function formatBashShell(shellPath: string | undefined): string {
   if (shellPath) {
     try {
-      const configuredPath = SettingsManager.inMemory({ shellPath }).getShellPath();
-      return configuredPath
-        ? path.basename(getShellConfig(configuredPath).shell)
-        : "bash (unavailable)";
+      const configured = SettingsManager.inMemory({ shellPath }).getShellPath();
+      return configured ? path.basename(getShellConfig(configured).shell) : "bash (unavailable)";
     } catch {
       return "bash (unavailable)";
     }
   }
-
-  if (process.platform === "win32") return "bash.exe";
-  return fs.existsSync("/bin/bash") ? "bash" : "bash or sh";
+  if (IS_WIN) return "bash.exe";
+  return (cachedHasBinBash ??= fs.existsSync("/bin/bash")) ? "bash" : "bash or sh";
 }
 
 function formatShellInfo(shellPath: string | undefined, selectedTools: readonly string[]): string {
   const shells: string[] = [];
   if (selectedTools.includes("bash")) shells.push(formatBashShell(shellPath));
   if (selectedTools.includes("powershell")) shells.push("PowerShell");
-
   const toolLabel = shells.join(", ") || "no shell tool selected";
   let userShell = process.env.SHELL;
   if (!userShell) {
     try { userShell = os.userInfo().shell ?? undefined; } catch { /* ignore */ }
   }
   const loginShell = userShell ? path.basename(userShell) : undefined;
-  if (loginShell && !shells.some((shell) => normalizeShellName(shell) === normalizeShellName(loginShell))) {
-    return `${toolLabel} (login shell: ${loginShell})`;
-  }
-  return toolLabel;
+  const norm = (s: string) => (IS_WIN ? s.toLowerCase().replace(/\.exe$/, "") : s);
+  return loginShell && !shells.some((s) => norm(s) === norm(loginShell))
+    ? `${toolLabel} (login shell: ${loginShell})`
+    : toolLabel;
 }
 
 function resolveGitBinary(): string | undefined {
-  const isWin = process.platform === "win32";
-  const pathKey = isWin
-    ? Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH"
-    : "PATH";
+  const pathKey = IS_WIN ? (Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH") : "PATH";
   const pathValue = process.env[pathKey];
+  if (cachedGitPathKey === pathValue) return cachedGitBin;
+  cachedGitPathKey = pathValue;
+  cachedGitBin = undefined;
   if (!pathValue) return undefined;
 
-  const binName = isWin ? "git.exe" : "git";
+  const binName = IS_WIN ? "git.exe" : "git";
   for (const rawDir of pathValue.split(path.delimiter)) {
-    const dir = isWin ? rawDir.trim().replace(/^"|"$/g, "") : rawDir;
-    if (!path.isAbsolute(dir) || (isWin && path.parse(dir).root.length === 1)) continue;
-
+    const dir = IS_WIN ? rawDir.trim().replace(/^"|"$/g, "") : rawDir;
+    if (!path.isAbsolute(dir) || (IS_WIN && path.parse(dir).root.length === 1)) continue;
     const candidate = path.join(dir, binName);
     try {
       if (!fs.statSync(candidate).isFile()) continue;
-      fs.accessSync(candidate, isWin ? fs.constants.F_OK : fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // Try the next PATH entry.
-    }
+      fs.accessSync(candidate, IS_WIN ? fs.constants.F_OK : fs.constants.X_OK);
+      return (cachedGitBin = candidate);
+    } catch { /* try next PATH entry */ }
   }
   return undefined;
 }
@@ -98,11 +93,7 @@ function resolveGitBinary(): string | undefined {
 function runGit(gitBin: string, args: string[], cwd: string): string | undefined {
   try {
     return execFileSync(gitBin, args, {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: GIT_TIMEOUT_MS,
-      windowsHide: true,
+      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, windowsHide: true,
     }).trim();
   } catch {
     return undefined;
@@ -111,98 +102,99 @@ function runGit(gitBin: string, args: string[], cwd: string): string | undefined
 
 function isSameDirectory(left: string, right: string): boolean {
   if (path.resolve(left) === path.resolve(right)) return true;
-
   try {
-    const leftStat = fs.statSync(left, { bigint: true });
-    const rightStat = fs.statSync(right, { bigint: true });
-    return leftStat.ino !== 0n && leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino;
+    const [a, b] = [fs.statSync(left, { bigint: true }), fs.statSync(right, { bigint: true })];
+    return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
   } catch {
     return false;
   }
 }
 
+function formatGitResult(headPart: string, toplevel: string | undefined, cwd: string): string {
+  if (!toplevel || isSameDirectory(toplevel, cwd)) return `yes (${headPart})`;
+  return `yes (${headPart}, root: ${IS_WIN ? toplevel.replace(/\\/g, "/") : toplevel})`;
+}
+
+function tryFastGitInfo(cwd: string): string | undefined {
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_CEILING_DIRECTORIES) return undefined;
+  let dir: string;
+  try { dir = fs.realpathSync(cwd); } catch { return undefined; }
+
+  let toplevel: string;
+  let gitDir: string;
+  while (true) {
+    const dotGit = path.join(dir, ".git");
+    try {
+      const stat = fs.statSync(dotGit);
+      if (stat.isDirectory()) { toplevel = dir; gitDir = dotGit; break; }
+      if (!stat.isFile()) return undefined;
+      const match = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, "utf8"));
+      if (!match) return undefined;
+      toplevel = dir;
+      gitDir = path.resolve(dir, match[1]);
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return "no";
+    dir = parent;
+  }
+
+  let head: string;
+  try { head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim(); } catch { return undefined; }
+  if (head.startsWith("ref:")) {
+    const branch = /^ref:\s*refs\/heads\/(.+)$/.exec(head)?.[1].trim();
+    return branch && branch !== ".invalid" ? formatGitResult(`branch: ${branch}`, toplevel, cwd) : undefined;
+  }
+  return FULL_SHA_RE.test(head) ? formatGitResult(`detached at ${head.slice(0, 7)}`, toplevel, cwd) : undefined;
+}
+
 function formatGitInfo(cwd: string): string {
+  const fast = tryFastGitInfo(cwd);
+  if (fast !== undefined) return fast;
   const gitBin = resolveGitBinary();
   if (!gitBin) return "no";
-
-  const probe = runGit(gitBin, ["rev-parse", "--is-inside-work-tree", "--show-toplevel"], cwd);
-  if (!probe) return "no";
-
-  const [inside, toplevel] = probe.split(/\r?\n/);
+  const [inside, toplevel] = (runGit(gitBin, ["rev-parse", "--is-inside-work-tree", "--show-toplevel"], cwd) ?? "").split(/\r?\n/);
   if (inside !== "true") return "no";
-
-  const parts: string[] = [];
   const branch = runGit(gitBin, ["branch", "--show-current"], cwd);
-  if (branch) {
-    parts.push(`branch: ${branch}`);
-  } else {
-    const sha = runGit(gitBin, ["rev-parse", "--short", "HEAD"], cwd);
-    parts.push(sha ? `detached at ${sha}` : "detached HEAD");
-  }
-
-  if (toplevel && !isSameDirectory(toplevel, cwd)) {
-    const root = process.platform === "win32" ? toplevel.replace(/\\/g, "/") : toplevel;
-    parts.push(`root: ${root}`);
-  }
-
-  return `yes (${parts.join(", ")})`;
+  if (branch) return formatGitResult(`branch: ${branch}`, toplevel, cwd);
+  const sha = runGit(gitBin, ["rev-parse", "--short", "HEAD"], cwd);
+  return formatGitResult(sha ? `detached at ${sha}` : "detached HEAD", toplevel, cwd);
 }
 
 function formatLocalDate(now: Date): string {
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  const offsetMin = -now.getTimezoneOffset();
-  const sign = offsetMin >= 0 ? "+" : "-";
-  const absMin = Math.abs(offsetMin);
-  const hh = String(Math.floor(absMin / 60)).padStart(2, "0");
-  const mm = String(absMin % 60).padStart(2, "0");
-  return `${y}-${m}-${d} (${sign}${hh}:${mm})`;
+  const p = (n: number) => String(n).padStart(2, "0");
+  const off = -now.getTimezoneOffset();
+  const abs = Math.abs(off);
+  return `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())} (${off >= 0 ? "+" : "-"}${p(Math.floor(abs / 60))}:${p(abs % 60)})`;
 }
 
-function buildEnvironmentSection(
-  cwd: string,
-  mode: string,
-  shellPath: string | undefined,
-  selectedTools: readonly string[],
-): string {
-  const lines = [
+function buildEnvironmentSection(cwd: string, mode: string, shellPath: string | undefined, selectedTools: readonly string[]): string {
+  return [
     `- Platform: ${os.platform()} (${os.arch()})`,
-    `- OS: ${formatOsInfo()}`,
+    `- OS: ${getOsInfo()}`,
     `- Shell: ${formatShellInfo(shellPath, selectedTools)}`,
     `- Mode: ${mode}`,
     `- Git: ${formatGitInfo(cwd)}`,
     `- Date: ${formatLocalDate(new Date())}`,
-  ];
-  return lines.join("\n");
+  ].join("\n");
 }
-
-const FILE_LINKS_SECTION = [
-  "For workspace file, directory, and line references in prose, use Markdown links with workspace-relative paths instead of inline code:",
-  "- File: [filename.ts](src/filename.ts)",
-  "- Line or range: [filename.ts:42](src/filename.ts#L42), [filename.ts:42-51](src/filename.ts#L42-L51)",
-  "- Directory: [src/utils/](src/utils/)",
-].join("\n");
 
 export default function environmentExtension(pi: ExtensionAPI) {
   let cachedKey: string | undefined;
   let cachedSection: string | undefined;
 
-  pi.on("session_start", () => {
-    cachedKey = undefined;
-    cachedSection = undefined;
-  });
+  pi.on("session_start", () => { cachedKey = cachedSection = undefined; });
 
   pi.on("before_agent_start", (event, ctx) => {
-    const key = `${ctx.cwd}\0${ctx.mode}`;
+    const shellPath = pi.getSettings().shellPath;
+    const selectedTools = event.systemPromptOptions.selectedTools;
+    const key = `${ctx.cwd}\0${ctx.mode}\0${shellPath ?? ""}\0${selectedTools.join("\x01")}`;
     if (cachedKey !== key || cachedSection === undefined) {
       cachedKey = key;
-      cachedSection = buildEnvironmentSection(
-        ctx.cwd,
-        ctx.mode,
-        pi.getSettings().shellPath,
-        event.systemPromptOptions.selectedTools,
-      );
+      cachedSection = buildEnvironmentSection(ctx.cwd, ctx.mode, shellPath, selectedTools);
     }
     event.systemPromptOptions.sections.environment = cachedSection;
     if (ctx.mode === "rpc" && !process.env.PI_AGENT_BUS_PARENT) {

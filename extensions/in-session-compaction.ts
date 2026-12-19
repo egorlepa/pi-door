@@ -76,71 +76,40 @@ Rules:
 
 const MISSING_SUMMARY_RETRY_NOTE =
   "For this reply only: write the checkpoint summary requested above inside <summary></summary> tags. Do NOT call any tools, do NOT answer pending user requests, and do NOT execute any work.";
-
-const RETRY_POLICY = {
-  enabled: true,
-  maxRetries: 2,
-  baseDelayMs: 1000,
-  maxDelayMs: 10_000,
-};
+const RETRY_POLICY = { enabled: true, maxRetries: 2, baseDelayMs: 1000, maxDelayMs: 10_000 };
+const BLOCKED_IMAGE = { type: "text", text: "Image reading is disabled." } as const;
 
 function readCompactionTemplate(): string {
-  const promptPath = path.join(getAgentDir(), PROMPT_FILENAME);
-  if (!fs.existsSync(promptPath)) return DEFAULT_COMPACTION_TEMPLATE;
   try {
-    const text = fs.readFileSync(promptPath, "utf8").trim();
-    return text || DEFAULT_COMPACTION_TEMPLATE;
+    return fs.readFileSync(path.join(getAgentDir(), PROMPT_FILENAME), "utf8").trim() || DEFAULT_COMPACTION_TEMPLATE;
   } catch {
     return DEFAULT_COMPACTION_TEMPLATE;
   }
 }
 
-function describeOutputFormat(expectsAnalysis: boolean, expectsSummary: boolean): string {
-  if (expectsAnalysis && expectsSummary) {
-    return "an <analysis> block followed by a <summary> block";
-  }
-  if (expectsSummary) {
-    return "a <summary> block";
-  }
-  return "plain text only";
-}
-
-export function buildCompactionPrompt(
-  template: string,
-  customInstructions?: string,
-): { prompt: string; expectsSummaryTag: boolean } {
+export function buildCompactionPrompt(template: string, customInstructions?: string): { prompt: string; expectsSummaryTag: boolean } {
   const rawBody = template.trim() || DEFAULT_COMPACTION_TEMPLATE;
   const body = rawBody.startsWith(COMPACTION_REQUEST_MARKER)
     ? rawBody.slice(COMPACTION_REQUEST_MARKER.length).trimStart()
     : rawBody;
-
   const expectsSummaryTag = /<summary>/i.test(body);
-  const expectsAnalysisTag = /<analysis>/i.test(body);
-  const outputFormat = describeOutputFormat(expectsAnalysisTag, expectsSummaryTag);
+  const outputFormat =
+    /<analysis>/i.test(body) && expectsSummaryTag
+      ? "an <analysis> block followed by a <summary> block"
+      : expectsSummaryTag ? "a <summary> block" : "plain text only";
 
   const parts: string[] = [COMPACTION_REQUEST_MARKER];
-
   if (!body.includes(TEXT_ONLY_GUARD_PREFIX)) {
-    parts.push(
-      [
-        `${TEXT_ONLY_GUARD_PREFIX}. Do NOT call any tools.`,
-        "- Do NOT execute pending requests or continue the conversation.",
-        `- Tool calls will be rejected. Respond with ${outputFormat}.`,
-      ].join("\n"),
-    );
+    parts.push([
+      `${TEXT_ONLY_GUARD_PREFIX}. Do NOT call any tools.`,
+      "- Do NOT execute pending requests or continue the conversation.",
+      `- Tool calls will be rejected. Respond with ${outputFormat}.`,
+    ].join("\n"));
   }
-
-  if (body) {
-    parts.push(body);
-  }
-
+  if (body) parts.push(body);
   const extra = customInstructions?.trim();
-  if (extra) {
-    parts.push(`Additional Instructions:\n${extra}`);
-  }
-
+  if (extra) parts.push(`Additional Instructions:\n${extra}`);
   parts.push(`REMINDER: Do NOT call any tools. Respond with plain text only - ${outputFormat}.`);
-
   return { prompt: parts.join("\n\n"), expectsSummaryTag };
 }
 
@@ -149,246 +118,152 @@ function stripAnalysisBeforeSummary(raw: string): string | null {
   const parts: string[] = [];
   let keepFrom = 0;
   let depth = 0;
-
-  for (let match = tagPattern.exec(raw); match !== null; match = tagPattern.exec(raw)) {
-    const tag = match[0].toLowerCase();
+  for (let m = tagPattern.exec(raw); m !== null; m = tagPattern.exec(raw)) {
+    const tag = m[0].toLowerCase();
     if (tag === "<analysis>") {
-      if (depth === 0) parts.push(raw.slice(keepFrom, match.index));
+      if (depth === 0) parts.push(raw.slice(keepFrom, m.index));
       depth++;
     } else if (tag === "</analysis>" && depth > 0) {
-      depth--;
-      if (depth === 0) keepFrom = tagPattern.lastIndex;
-    } else if (tag === "<summary>" && depth === 0) {
-      break;
-    }
+      if (--depth === 0) keepFrom = tagPattern.lastIndex;
+    } else if (tag === "<summary>" && depth === 0) break;
   }
-
   return depth === 0 ? parts.join("") + raw.slice(keepFrom) : null;
 }
 
 export function extractSummary(raw: string, expectsSummaryTag: boolean): string | null {
   const withoutAnalysis = stripAnalysisBeforeSummary(raw)?.trim();
   if (!withoutAnalysis) return null;
-
-  const tagPattern = /<\/?summary>/gi;
-  let depth = 0;
-  let contentStart = -1;
-  let contentEnd = -1;
-  let completedBlocks = 0;
-
-  for (const match of withoutAnalysis.matchAll(tagPattern)) {
-    const index = match.index;
-    if (index === undefined) continue;
-    const tag = match[0].toLowerCase();
-    if (tag === "<summary>") {
+  let depth = 0, contentStart = -1, contentEnd = -1, completedBlocks = 0;
+  for (const m of withoutAnalysis.matchAll(/<\/?summary>/gi)) {
+    if (m.index === undefined) continue;
+    if (m[0].toLowerCase() === "<summary>") {
       if (completedBlocks > 0) return null;
-      if (depth === 0) contentStart = index + match[0].length;
-      depth++;
+      if (depth++ === 0) contentStart = m.index + m[0].length;
     } else {
       if (depth === 0) return null;
-      depth--;
-      if (depth === 0) {
-        contentEnd = index;
-        completedBlocks++;
-      }
+      if (--depth === 0) { contentEnd = m.index; completedBlocks++; }
     }
   }
-
   if (depth !== 0) return null;
   if (completedBlocks === 1 && contentStart >= 0 && contentEnd >= contentStart) {
-    const extracted = withoutAnalysis.slice(contentStart, contentEnd).trim();
-    return extracted || null;
+    return withoutAnalysis.slice(contentStart, contentEnd).trim() || null;
   }
-
-  if (expectsSummaryTag) {
-    return null;
-  }
-
-  return withoutAnalysis;
+  return expectsSummaryTag ? null : withoutAnalysis;
 }
 
-function mergePreviousCompactionFileOps(
-  branchEntries: readonly SessionEntry[],
-  fileOps: FileOperations,
-): { readFiles: string[]; modifiedFiles: string[] } {
-  const read = fileOps.read;
-
+function mergePreviousCompactionFileOps(branchEntries: readonly SessionEntry[], fileOps: FileOperations) {
+  const read = new Set(fileOps.read);
+  const modified = new Set([...fileOps.edited, ...fileOps.written]);
+  const addStrings = (target: Set<string>, src: unknown) => {
+    if (Array.isArray(src)) for (const f of src) if (typeof f === "string") target.add(f);
+  };
   for (let i = branchEntries.length - 1; i >= 0; i--) {
     const entry = branchEntries[i];
     if (entry.type !== "compaction") continue;
-    const details = entry.details as
-      | { readFiles?: unknown; modifiedFiles?: unknown }
-      | undefined;
-    if (details) {
-      if (Array.isArray(details.readFiles)) {
-        for (const f of details.readFiles) {
-          if (typeof f === "string") read.add(f);
-        }
-      }
-      if (Array.isArray(details.modifiedFiles)) {
-        for (const f of details.modifiedFiles) {
-          if (typeof f === "string") fileOps.edited.add(f);
-        }
-      }
-    }
+    const details = entry.details as { readFiles?: unknown; modifiedFiles?: unknown } | undefined;
+    addStrings(read, details?.readFiles);
+    addStrings(modified, details?.modifiedFiles);
     break;
   }
-
-  const modified = new Set([...fileOps.edited, ...fileOps.written]);
-  const readFiles = [...read].filter((f) => !modified.has(f)).sort();
-  const modifiedFiles = [...modified].sort();
-  return { readFiles, modifiedFiles };
+  return { readFiles: [...read].filter((f) => !modified.has(f)).sort(), modifiedFiles: [...modified].sort() };
 }
 
 function formatFileOperations(readFiles: string[], modifiedFiles: string[]): string {
   const sections: string[] = [];
-  if (readFiles.length > 0) {
-    sections.push(`<read-files>\n${readFiles.join("\n")}\n</read-files>`);
-  }
-  if (modifiedFiles.length > 0) {
-    sections.push(`<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>`);
-  }
+  if (readFiles.length > 0) sections.push(`<read-files>\n${readFiles.join("\n")}\n</read-files>`);
+  if (modifiedFiles.length > 0) sections.push(`<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>`);
   return sections.length > 0 ? `\n\n${sections.join("\n\n")}` : "";
 }
 
-function resolveReasoning(
-  hasReasoning: boolean,
-  thinkingLevel: ModelThinkingLevel | undefined,
-): ThinkingLevel | undefined {
-  if (!hasReasoning || !thinkingLevel || thinkingLevel === "off") {
-    return undefined;
-  }
-  return thinkingLevel;
-}
+const resolveReasoning = (hasReasoning: boolean, level: ModelThinkingLevel | undefined): ThinkingLevel | undefined =>
+  !hasReasoning || !level || level === "off" ? undefined : level;
 
-function combineUsage(first: Usage | undefined, second: Usage): Usage {
-  if (!first) return second;
+function combineUsage(a: Usage | undefined, b: Usage): Usage {
+  if (!a) return b;
   return {
-    input: first.input + second.input,
-    output: first.output + second.output,
-    cacheRead: first.cacheRead + second.cacheRead,
-    cacheWrite: first.cacheWrite + second.cacheWrite,
-    ...(first.cacheWrite1h !== undefined || second.cacheWrite1h !== undefined
-      ? { cacheWrite1h: (first.cacheWrite1h ?? 0) + (second.cacheWrite1h ?? 0) }
-      : {}),
-    ...(first.reasoning !== undefined || second.reasoning !== undefined
-      ? { reasoning: (first.reasoning ?? 0) + (second.reasoning ?? 0) }
-      : {}),
-    totalTokens: first.totalTokens + second.totalTokens,
+    input: a.input + b.input,
+    output: a.output + b.output,
+    cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite,
+    ...(a.cacheWrite1h !== undefined || b.cacheWrite1h !== undefined ? { cacheWrite1h: (a.cacheWrite1h ?? 0) + (b.cacheWrite1h ?? 0) } : {}),
+    ...(a.reasoning !== undefined || b.reasoning !== undefined ? { reasoning: (a.reasoning ?? 0) + (b.reasoning ?? 0) } : {}),
+    totalTokens: a.totalTokens + b.totalTokens,
     cost: {
-      input: first.cost.input + second.cost.input,
-      output: first.cost.output + second.cost.output,
-      cacheRead: first.cost.cacheRead + second.cost.cacheRead,
-      cacheWrite: first.cost.cacheWrite + second.cost.cacheWrite,
-      total: first.cost.total + second.cost.total,
-      totalFromProvider:
-        first.cost.totalFromProvider === true && second.cost.totalFromProvider === true,
+      input: a.cost.input + b.cost.input,
+      output: a.cost.output + b.cost.output,
+      cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+      cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
+      total: a.cost.total + b.cost.total,
+      totalFromProvider: a.cost.totalFromProvider === true && b.cost.totalFromProvider === true,
     },
   };
 }
 
+function stripBlockedImages(messages: Message[]): Message[] {
+  return messages.map((message) => {
+    if (
+      (message.role !== "user" && message.role !== "toolResult") ||
+      !Array.isArray(message.content) ||
+      !message.content.some((block) => block.type === "image")
+    ) return message;
+    const content: typeof message.content = [];
+    for (const block of message.content) {
+      const next = block.type === "image" ? BLOCKED_IMAGE : block;
+      const prev = content[content.length - 1];
+      if (next.type === "text" && next.text === BLOCKED_IMAGE.text && prev?.type === "text" && prev.text === BLOCKED_IMAGE.text) continue;
+      content.push(next);
+    }
+    return { ...message, content };
+  });
+}
+
+const hasToolCall = (res: { content: { type: string }[] }) => res.content.some((b) => b.type === "toolCall");
+const isRejected = (res: { stopReason: string; content: { type: string }[] }) =>
+  res.stopReason === "error" || res.stopReason === "length" || hasToolCall(res);
+
 export default function inSessionCompactionExtension(pi: ExtensionAPI) {
   pi.on("session_before_compact", async (event, ctx) => {
     if (event.signal.aborted) return { cancel: true };
-
-    const { readFiles, modifiedFiles } = mergePreviousCompactionFileOps(
-      event.branchEntries,
-      event.preparation.fileOps,
-    );
-
     const model = ctx.model;
-    if (!model || model.api === "pi-virtual" || !ctx.modelRegistry.hasConfiguredAuth(model)) {
-      return;
-    }
-    if (!event.preparation.firstKeptEntryId) return;
+    if (!model || model.api === "pi-virtual" || !ctx.modelRegistry.hasConfiguredAuth(model) || !event.preparation.firstKeptEntryId) return;
 
-    const hiddenDeclarations = new Set<string>();
+    const hidden = new Set<string>();
     pi.events.emit("pi-door:hidden-declarations", (name: string) => {
-      if (typeof name === "string" && name) hiddenDeclarations.add(name);
+      if (typeof name === "string" && name) hidden.add(name);
     });
 
     const projection = buildSessionProjection(event.branchEntries);
-    const projectedMessages =
-      hiddenDeclarations.size === 0
-        ? projection.messages
-        : projection.messages.map((message) => {
-            if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) {
-              return message;
-            }
-            const { toolsAdded, toolsRemoved, ...rest } = message;
-            const added = toolsAdded?.filter((tool) => !hiddenDeclarations.has(tool.name)) ?? [];
-            const removed = toolsRemoved?.filter((tool) => !hiddenDeclarations.has(tool.name)) ?? [];
-            return {
-              ...rest,
-              ...(added.length > 0 ? { toolsAdded: added } : {}),
-              ...(removed.length > 0 ? { toolsRemoved: removed } : {}),
-            };
-          });
+    const projectedMessages = hidden.size === 0
+      ? projection.messages
+      : projection.messages.map((message) => {
+          if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
+          const { toolsAdded, toolsRemoved, ...rest } = message;
+          const added = toolsAdded?.filter((t) => !hidden.has(t.name)) ?? [];
+          const removed = toolsRemoved?.filter((t) => !hidden.has(t.name)) ?? [];
+          return { ...rest, ...(added.length ? { toolsAdded: added } : {}), ...(removed.length ? { toolsRemoved: removed } : {}) };
+        });
     const converted = convertToLlm(projectedMessages);
-    const blockedImage = { type: "text", text: "Image reading is disabled." } as const;
-    const llmMessages = pi.getSettings().images?.blockImages
-      ? converted.map((message) => {
-          if (
-            (message.role !== "user" && message.role !== "toolResult") ||
-            !Array.isArray(message.content) ||
-            !message.content.some((block) => block.type === "image")
-          ) {
-            return message;
-          }
-          const content = message.content
-            .map((block) => (block.type === "image" ? blockedImage : block))
-            .filter((block, index, blocks) => {
-              const previous = blocks[index - 1];
-              return !(
-                block.type === "text" &&
-                block.text === blockedImage.text &&
-                previous?.type === "text" &&
-                previous.text === blockedImage.text
-              );
-            });
-          return { ...message, content };
-        })
-      : converted;
-    const hasConversation = llmMessages.some((m) => m.role !== "system");
-    if (!hasConversation) return;
+    const llmMessages = pi.getSettings().images?.blockImages ? stripBlockedImages(converted) : converted;
+    if (!llmMessages.some((m) => m.role !== "system")) return;
 
-    const template = readCompactionTemplate();
-    const { prompt: compactionPrompt, expectsSummaryTag } = buildCompactionPrompt(
-      template,
-      event.customInstructions,
-    );
-    const makePromptMessage = (text: string): Message => ({
-      role: "user",
-      content: [{ type: "text", text }],
-      timestamp: Date.now(),
-    });
-    const promptMessage = makePromptMessage(compactionPrompt);
-
+    const { prompt: compactionPrompt, expectsSummaryTag } = buildCompactionPrompt(readCompactionTemplate(), event.customInstructions);
+    const userMsg = (text: string): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    const promptMessage = userMsg(compactionPrompt);
     const reasoning = resolveReasoning(model.reasoning, ctx.thinkingLevel);
     const sessionId = ctx.sessionManager.getSessionId();
 
     let totalUsage: Usage | undefined;
     const runSummaryCall = (messages: Message[], toolChoice?: ToolChoice) =>
-      retryAssistantCall(
-        async () => {
-          const attempt = await ctx.modelRegistry
-            .streamSimple(
-              model,
-              { messages },
-              {
-                ...(reasoning ? { reasoning } : {}),
-                ...(toolChoice ? { toolChoice } : {}),
-                sessionId,
-                signal: event.signal,
-              },
-            )
-            .result();
-          totalUsage = combineUsage(totalUsage, attempt.usage);
-          return attempt;
-        },
-        RETRY_POLICY,
-        event.signal,
-      );
+      retryAssistantCall(async () => {
+        const attempt = await ctx.modelRegistry.streamSimple(model, { messages }, {
+          ...(reasoning ? { reasoning } : {}),
+          ...(toolChoice ? { toolChoice } : {}),
+          sessionId,
+          signal: event.signal,
+        }).result();
+        totalUsage = combineUsage(totalUsage, attempt.usage);
+        return attempt;
+      }, RETRY_POLICY, event.signal);
 
     try {
       // Keep the exact tools + system + message prefix of the live session so
@@ -396,60 +271,30 @@ export default function inSessionCompactionExtension(pi: ExtensionAPI) {
       // stateless providers get a prompt-cache hit on the prefix.
       let toolChoice: ToolChoice | undefined;
       let response = await runSummaryCall([...llmMessages, promptMessage], toolChoice);
-
-      if (event.signal.aborted || response.stopReason === "aborted") {
-        return { cancel: true };
-      }
+      if (event.signal.aborted || response.stopReason === "aborted") return { cancel: true };
 
       // If the model ignored the text-only instruction and emitted a tool call,
-      // retry once with toolChoice: "none" while preserving the tool declarations
-      // (required for tool_use/tool_result history and prompt-cache reuse).
-      if (response.content.some((block) => block.type === "toolCall")) {
-        if (getCurrentTools(llmMessages).length > 0) {
-          toolChoice = "none";
-          response = await runSummaryCall([...llmMessages, promptMessage], toolChoice);
-          if (event.signal.aborted || response.stopReason === "aborted") {
-            return { cancel: true };
-          }
-        }
+      // retry once with toolChoice: "none" while preserving tool declarations.
+      if (hasToolCall(response) && getCurrentTools(llmMessages).length > 0) {
+        toolChoice = "none";
+        response = await runSummaryCall([...llmMessages, promptMessage], toolChoice);
+        if (event.signal.aborted || response.stopReason === "aborted") return { cancel: true };
       }
-
-      if (
-        response.stopReason === "error" ||
-        response.stopReason === "length" ||
-        response.content.some((block) => block.type === "toolCall")
-      ) {
-        return;
-      }
+      if (isRejected(response)) return;
 
       let rawSummary = extractSummary(contentText(response.content), expectsSummaryTag);
-
-      // If <summary> tags were requested but omitted, retry once with a strict tag reminder.
       if (!rawSummary && expectsSummaryTag) {
-        const retryPrompt = makePromptMessage(
-          `${compactionPrompt}\n\n${MISSING_SUMMARY_RETRY_NOTE}`,
-        );
-        response = await runSummaryCall([...llmMessages, retryPrompt], toolChoice);
-        if (event.signal.aborted || response.stopReason === "aborted") {
-          return { cancel: true };
-        }
-        if (
-          response.stopReason === "error" ||
-          response.stopReason === "length" ||
-          response.content.some((block) => block.type === "toolCall")
-        ) {
-          return;
-        }
+        response = await runSummaryCall([...llmMessages, userMsg(`${compactionPrompt}\n\n${MISSING_SUMMARY_RETRY_NOTE}`)], toolChoice);
+        if (event.signal.aborted || response.stopReason === "aborted") return { cancel: true };
+        if (isRejected(response)) return;
         rawSummary = extractSummary(contentText(response.content), expectsSummaryTag);
       }
-
       if (!rawSummary) return;
 
-      const summary = `${rawSummary}${formatFileOperations(readFiles, modifiedFiles)}`;
-
+      const { readFiles, modifiedFiles } = mergePreviousCompactionFileOps(event.branchEntries, event.preparation.fileOps);
       return {
         compaction: {
-          summary,
+          summary: `${rawSummary}${formatFileOperations(readFiles, modifiedFiles)}`,
           firstKeptEntryId: event.preparation.firstKeptEntryId,
           tokensBefore: event.preparation.tokensBefore,
           usage: totalUsage,
@@ -457,11 +302,7 @@ export default function inSessionCompactionExtension(pi: ExtensionAPI) {
         },
       };
     } catch {
-      if (event.signal.aborted) {
-        return { cancel: true };
-      }
-      // Fall back to pi's default compaction on unexpected errors.
-      return;
+      return event.signal.aborted ? { cancel: true } : undefined;
     }
   });
 }

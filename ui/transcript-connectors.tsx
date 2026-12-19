@@ -19,6 +19,7 @@ function measureConnectors(transcript: HTMLDivElement): Connector[] {
     if (connectorStart) groups.set(connectorStart, { start: anchor, events: [] });
     else if (connectorEvent) groups.get(connectorEvent)?.events.push(anchor);
   }
+  if (groups.size === 0) return [];
 
   const connectors: Connector[] = [];
   const origin = transcript.getBoundingClientRect().top;
@@ -51,6 +52,10 @@ function measureConnectors(transcript: HTMLDivElement): Connector[] {
   return connectors;
 }
 
+function nodeHasConnector(node: Node): boolean {
+  return node instanceof Element && (node.matches(anchorSelector) || node.querySelector(anchorSelector) !== null);
+}
+
 function connectorAtHeader(target: EventTarget | null): string | undefined {
   if (!(target instanceof Element)) return;
   const anchor = target.closest(".card-toggle")?.querySelector<HTMLElement>(anchorSelector);
@@ -71,8 +76,10 @@ export function TranscriptConnectors({ innerRef }: { innerRef: RefObject<HTMLDiv
     const overlay = overlayRef.current;
     if (!transcript || !overlay) return;
     let frame: number | undefined;
+    let hasConnectors = false;
     const update = () => {
       const measured = measureConnectors(transcript);
+      hasConnectors = measured.length > 0;
       setConnectors((previous) => {
         const unchanged = previous.length === measured.length && previous.every((connector, index) => {
           const next = measured[index];
@@ -89,10 +96,32 @@ export function TranscriptConnectors({ innerRef }: { innerRef: RefObject<HTMLDiv
         update();
       });
     };
-    const resize = new ResizeObserver(update);
+    const resize = new ResizeObserver(() => {
+      if (hasConnectors) scheduleUpdate();
+    });
     resize.observe(transcript);
     const mutations = new MutationObserver((records) => {
-      if (records.some(({ target }) => !overlay.contains(target))) scheduleUpdate();
+      for (const record of records) {
+        if (overlay.contains(record.target)) continue;
+        if (record.type === "attributes") {
+          scheduleUpdate();
+          return;
+        }
+        for (const node of record.addedNodes) {
+          if (nodeHasConnector(node)) {
+            scheduleUpdate();
+            return;
+          }
+        }
+        if (hasConnectors) {
+          for (const node of record.removedNodes) {
+            if (nodeHasConnector(node)) {
+              scheduleUpdate();
+              return;
+            }
+          }
+        }
+      }
     });
     mutations.observe(transcript, {
       subtree: true,

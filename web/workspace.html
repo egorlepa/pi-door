@@ -11,13 +11,16 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
-  <link rel="stylesheet" href="/chat.css">
-  <link rel="stylesheet" href="/session-list.css">
-  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/app.css">
   <noscript><style>html[data-booting] #workspace { visibility: visible; }</style></noscript>
   <script type="module" blocking="render" src="/browser.js"></script>
 </head>
 <body>
+  <svg hidden aria-hidden="true">
+    <symbol id="icon-folder" viewBox="0 0 16 16" fill="none">
+      <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3.1l1.3 1.4h5.1A1.25 1.25 0 0 1 14 5.65v6.1A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+    </symbol>
+  </svg>
   <div id="workspace">
     <main id="conversation" hidden>
       <header class="top-bar">
@@ -48,9 +51,7 @@
         </div>
         <div class="draft-scope-bar">
           <button id="choose-scope" type="button" class="draft-scope-trigger" popovertarget="scope-menu" aria-haspopup="dialog" aria-expanded="false" aria-controls="scope-menu">
-            <svg class="draft-scope-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3.1l1.3 1.4h5.1A1.25 1.25 0 0 1 14 5.65v6.1A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
-            </svg>
+            <svg class="draft-scope-icon" width="14" height="14" aria-hidden="true"><use href="#icon-folder"/></svg>
             <span id="draft-scope-label">General</span>
             <svg class="draft-scope-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
@@ -103,9 +104,7 @@
     <form>
       <header class="folder-picker-header">
         <div class="folder-picker-title-wrap">
-          <svg class="folder-picker-title-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3.1l1.3 1.4h5.1A1.25 1.25 0 0 1 14 5.65v6.1A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
-          </svg>
+          <svg class="folder-picker-title-icon" width="16" height="16" aria-hidden="true"><use href="#icon-folder"/></svg>
           <h1 id="folder-picker-title">Choose scope folder</h1>
         </div>
         <button id="close-folder-picker" type="submit" formmethod="dialog" formnovalidate aria-label="Close folder picker">

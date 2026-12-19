@@ -8,38 +8,35 @@ import type {
 import { parseUserMessage } from "../shared/attached-files";
 import { initialSessionState, reduceSessionMessage } from "../shared/session-state";
 import { parseMcpStatusMessage } from "./mcp-status";
+import { supportedThinkingLevels } from "./models";
 import { loadScopesCatalog, resolveSessionScope } from "./scopes";
 import { enrichSessionMessages, filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
-import { collectRestoredDraft, planClearedQueue, queueCandidates, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RpcQueue } from "./queue";
+import { collectRestoredDraft, planClearedQueue, queueCandidates, takeMatchingRpcCandidate, toQueuedPromptItem, type QueuedPrompt, type QueueKind, type RestoredDraft, type RpcQueue } from "./queue";
 import { PiRpcClient, resolvePiBinary } from "./rpc-client";
-
 import type { SessionAttention, SessionRecord, SessionSummary } from "../shared/client";
 
 type RpcRecord = Record<string, unknown>;
 type Send = (message: ServerEvent) => void;
-export interface SessionNotification {
-  sessionId: string;
-  title: string;
-  kind: "done" | "error" | "dialog";
-  body: string;
-}
-export interface StoredImage {
-  mimeType: string;
-  bytes: Buffer;
-}
 type Command = { name: string; source?: string; description?: string; sourceInfo?: { path?: string } };
+export interface SessionNotification { sessionId: string; title: string; kind: "done" | "error" | "dialog"; body: string; }
+export interface StoredImage { mimeType: string; bytes: Buffer; }
+
 const SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/avif"]);
 const TOOL_EVENTS = new Set(["tool_execution_start", "tool_execution_update", "tool_execution_end"]);
 const UI_EVENTS = new Set([
   "agent_start", "agent_settled", "turn_start", "message_start", "message_update", "message_end",
   "thinking_level_changed", "compaction_start", "compaction_end", ...TOOL_EVENTS,
 ]);
-const SHELL_ONLY_EVENTS = new Set<ServerEvent["type"]>([
-  "session_meta", "ui_dialog", "ui_dialog_closed", "ui_notice",
-]);
+const SHELL_ONLY_EVENTS = new Set<ServerEvent["type"]>(["session_meta", "ui_dialog", "ui_dialog_closed", "ui_notice"]);
 
-function publicModel({ provider, id, name, reasoning, contextWindow, maxTokens }: PiModel): PiModel {
-  return { provider, id, name, reasoning, contextWindow, maxTokens };
+const publicModel = ({ provider, id, name, reasoning, contextWindow, maxTokens }: PiModel): PiModel =>
+  ({ provider, id, name, reasoning, contextWindow, maxTokens });
+
+const errMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
+function parseJsonStatus(text: unknown): unknown {
+  if (typeof text !== "string") return undefined;
+  try { return JSON.parse(text); } catch { return undefined; }
 }
 
 function parseBackgroundTasks(raw: unknown): BackgroundTaskItem[] {
@@ -48,9 +45,7 @@ function parseBackgroundTasks(raw: unknown): BackgroundTaskItem[] {
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const { id, startedAt } = item as Record<string, unknown>;
-    if (typeof id === "string" && id && typeof startedAt === "number" && Number.isFinite(startedAt)) {
-      tasks.push({ id, startedAt });
-    }
+    if (typeof id === "string" && id && typeof startedAt === "number" && Number.isFinite(startedAt)) tasks.push({ id, startedAt });
   }
   return tasks;
 }
@@ -65,12 +60,14 @@ export class WebSession {
   private readonly widgets = new Map<string, ExtensionUiWidget>();
   private readonly backgroundStatuses = new Set<string>();
   private readonly sendRequests = new Map<string, Promise<ServerEvent>>();
+  private readonly dialogs = new Map<string, { dialog: SessionDialog; timer?: ReturnType<typeof setTimeout> }>();
   private inFlightActions = 0;
   private idleSince?: number;
   private hasActivity: boolean;
   private view = initialSessionState;
   private rpcState?: RpcSessionState;
   private availableModels: PiModel[] = [];
+  private visibleThinkingByModel = new Map<string, string[]>();
   private skills: SkillItem[] = [];
   private exit?: Extract<ServerEvent, { type: "process_exit" }>;
   private lifecycle: SessionLifecycle = "active";
@@ -98,7 +95,6 @@ export class WebSession {
   private dialogAttentionAt?: number;
   private lastActiveWork = false;
   private submitting?: { item: QueuedPrompt; kind: QueueKind; queued: boolean };
-  private readonly dialogs = new Map<string, { dialog: SessionDialog; timer?: ReturnType<typeof setTimeout> }>();
   private mutation = Promise.resolve();
   readonly ready: Promise<void>;
 
@@ -115,8 +111,7 @@ export class WebSession {
     this.imageUrlPrefix = `/api/sessions/${encodeURIComponent(record.id)}/images/`;
     this.updatedAt = record.updatedAt ?? record.createdAt;
     // Resolve executable and PATH entries before switching to the selected project folder.
-    const binary = resolvePiBinary(piPath);
-    this.rpc = new PiRpcClient({ cwd: record.cwd, piPath: binary, extraArgs: sessionArgs });
+    this.rpc = new PiRpcClient({ cwd: record.cwd, resolvedPiPath: resolvePiBinary(piPath), extraArgs: sessionArgs });
     this.rpc.on("event", (event: RpcRecord) => this.onEvent(event));
     this.rpc.on("extension_ui_request", (event: RpcRecord) => this.onUiRequest(event));
     this.rpc.on("error", (error: Error) => this.emit({ type: "error", message: error.message }));
@@ -146,45 +141,47 @@ export class WebSession {
   }
 
   get stopped(): boolean { return Boolean(this.exit); }
-
   get currentLifecycle(): SessionLifecycle { return this.pendingArchive ? "archived" : this.lifecycle; }
-
   get currentModel(): PiModel | undefined { return this.rpcState?.model; }
-
   get currentThinkingLevel(): string | undefined { return this.rpcState?.thinkingLevel; }
-
   get visibleModels(): readonly PiModel[] { return this.view.models; }
-
   get visibleThinkingLevels(): readonly string[] { return this.view.thinkingLevels; }
-
+  getModelThinkingLevels(provider: string, id: string): string[] | undefined { return this.visibleThinkingByModel.get(`${provider}/${id}`); }
+  private get isCompactionPending(): boolean { return Boolean(this.compactToken) || this.view.isCompacting; }
+  private get hasRunningSubagent(): boolean { return this.view.subagents.some((a) => a.status === "starting" || a.status === "running"); }
   get hasActiveWork(): boolean {
-    if (this.stopped) return false;
-    return this.view.isStreaming
-      || this.isCompactionPending
-      || this.activeTools.size > 0
-      || this.backgroundStatuses.size > 0
-      || this.view.backgroundTasks.length > 0
-      || this.view.subagents.some((agent) => agent.status === "starting" || agent.status === "running");
+    return !this.stopped && (
+      this.view.isStreaming || this.isCompactionPending || this.activeTools.size > 0
+      || this.backgroundStatuses.size > 0 || this.view.backgroundTasks.length > 0 || this.hasRunningSubagent
+    );
   }
+  private get isIdle(): boolean {
+    return this.stopped || (
+      !this.view.isStreaming && !this.isCompactionPending && !this.messagesSync
+      && !this.waitingForCompactionRetry && !this.flushScheduled && !this.aborting
+      && this.queue.length === 0 && this.dialogs.size === 0 && this.activeTools.size === 0
+      && this.backgroundStatuses.size === 0 && this.view.backgroundTasks.length === 0 && !this.hasRunningSubagent
+    );
+  }
+  get isEmpty(): boolean {
+    return !this.hasActivity && !this.view.isStreaming && !this.isCompactionPending
+      && this.view.messages.length === 0 && this.queue.length === 0 && this.activeTools.size === 0;
+  }
+  get canEvict(): boolean { return this.subscribers.size === 0 && this.inFlightActions === 0 && this.isIdle; }
+  get canReload(): boolean { return this.inFlightActions === 0 && this.isIdle; }
+  getImage(hash: string): StoredImage | undefined { return this.images.get(hash); }
 
   markArchivedByServer(reason?: string): void {
     this.closingByServer = true;
     this.lifecycle = "archived";
     this.archiveReason = reason;
-    this.attentionState = undefined;
-    this.attentionAt = undefined;
-    this.dialogAttentionAt = undefined;
+    this.attentionState = this.attentionAt = this.dialogAttentionAt = undefined;
   }
 
   markSeen(): void {
     if (!this.attentionState) return;
-    this.attentionState = undefined;
-    this.attentionAt = undefined;
+    this.attentionState = this.attentionAt = undefined;
     this.onCatalogChange();
-  }
-
-  getImage(hash: string): StoredImage | undefined {
-    return this.images.get(hash);
   }
 
   private storeImage(image: ImageContent): ImageContent {
@@ -198,14 +195,17 @@ export class WebSession {
     return { type: "image", mimeType, data: "", url: `${this.imageUrlPrefix}${hash}` };
   }
 
-  private sanitizeContentArray(content: unknown[]): unknown[] {
+  private sanitizeContentOwner<T>(value: T): T {
+    if (!value || typeof value !== "object") return value;
+    const raw = value as { content?: unknown };
+    if (!Array.isArray(raw.content)) return value;
     let changed = false;
-    const next = content.map((item) => {
+    const content = raw.content.map((item) => {
       if (!item || typeof item !== "object") return item;
       const block = item as Record<string, unknown>;
       if (block.type === "thinking" && "thinkingSignature" in block) {
         changed = true;
-        const { thinkingSignature: _dropped, ...rest } = block;
+        const { thinkingSignature: _, ...rest } = block;
         return rest;
       }
       if (block.type === "image" && typeof block.data === "string" && block.data) {
@@ -215,23 +215,7 @@ export class WebSession {
       }
       return item;
     });
-    return changed ? next : content;
-  }
-
-  private sanitizeMessage<T extends AgentMessage>(message: T): T {
-    if (!message || typeof message !== "object") return message;
-    const raw = message as unknown as { content?: unknown };
-    if (!Array.isArray(raw.content)) return message;
-    const content = this.sanitizeContentArray(raw.content);
-    return content === raw.content ? message : { ...message, content } as T;
-  }
-
-  private sanitizeResultContainer(value: unknown): unknown {
-    if (!value || typeof value !== "object") return value;
-    const container = value as { content?: unknown };
-    if (!Array.isArray(container.content)) return value;
-    const content = this.sanitizeContentArray(container.content);
-    return content === container.content ? value : { ...container, content };
+    return changed ? { ...value, content } : value;
   }
 
   private sanitizeRpcEvent(event: RpcRecord): RpcRecord {
@@ -241,81 +225,27 @@ export class WebSession {
       if (next === event) next = { ...event };
       next[key] = value;
     };
-    if (event.message && typeof event.message === "object") {
-      set("message", this.sanitizeMessage(event.message as AgentMessage));
-    }
+    if (event.message) set("message", this.sanitizeContentOwner(event.message));
     if (event.assistantMessageEvent && typeof event.assistantMessageEvent === "object") {
       const ame = event.assistantMessageEvent as RpcRecord;
-      let nextAme = ame;
-      if (ame.partial && typeof ame.partial === "object") {
-        const sanitized = this.sanitizeMessage(ame.partial as AgentMessage);
-        if (sanitized !== ame.partial) nextAme = { ...nextAme, partial: sanitized };
-      }
-      if (ame.message && typeof ame.message === "object") {
-        const sanitized = this.sanitizeMessage(ame.message as AgentMessage);
-        if (sanitized !== ame.message) nextAme = { ...nextAme, message: sanitized };
-      }
-      if (nextAme !== ame) set("assistantMessageEvent", nextAme);
+      const partial = ame.partial ? this.sanitizeContentOwner(ame.partial) : ame.partial;
+      const message = ame.message ? this.sanitizeContentOwner(ame.message) : ame.message;
+      if (partial !== ame.partial || message !== ame.message) set("assistantMessageEvent", { ...ame, partial, message });
     }
-    if (event.partialResult && typeof event.partialResult === "object") {
-      set("partialResult", this.sanitizeResultContainer(event.partialResult));
-    }
-    if (event.result && typeof event.result === "object") {
-      set("result", this.sanitizeResultContainer(event.result));
-    }
+    if (event.partialResult) set("partialResult", this.sanitizeContentOwner(event.partialResult));
+    if (event.result) set("result", this.sanitizeContentOwner(event.result));
     return next;
   }
 
-  private queuedPromptItems() {
-    return this.queue.map((item) => {
-      const queued = toQueuedPromptItem(item);
-      return queued.images?.length
-        ? { ...queued, images: queued.images.map((image) => this.storeImage(image)) }
-        : queued;
-    });
-  }
-
-  private get isCompactionPending(): boolean {
-    return Boolean(this.compactToken) || this.view.isCompacting;
-  }
-
-  private get isIdle(): boolean {
-    if (this.stopped) return true;
-    return !this.view.isStreaming
-      && !this.isCompactionPending
-      && !this.messagesSync
-      && !this.waitingForCompactionRetry
-      && !this.flushScheduled
-      && !this.aborting
-      && this.queue.length === 0
-      && this.dialogs.size === 0
-      && this.activeTools.size === 0
-      && this.backgroundStatuses.size === 0
-      && this.view.backgroundTasks.length === 0
-      && !this.view.subagents.some((agent) => agent.status === "starting" || agent.status === "running");
-  }
-
-  get isEmpty(): boolean {
-    return !this.hasActivity
-      && !this.view.isStreaming
-      && !this.isCompactionPending
-      && this.view.messages.length === 0
-      && this.queue.length === 0
-      && this.activeTools.size === 0;
-  }
-
-  get canEvict(): boolean {
-    return this.subscribers.size === 0 && this.inFlightActions === 0 && this.isIdle;
-  }
-
-  get canReload(): boolean {
-    return this.inFlightActions === 0 && this.isIdle;
+  private withPreviewImages(item: QueuedPrompt): QueuedPrompt {
+    return item.images?.length && !item.previewImages
+      ? { ...item, previewImages: item.images.map((img) => this.storeImage(img)) }
+      : item;
   }
 
   private syncIdleState(now = Date.now()): void {
     const wasIdle = this.idleSince !== undefined;
-    if (this.canEvict) this.idleSince ??= now;
-    else this.idleSince = undefined;
+    this.idleSince = this.canEvict ? (this.idleSince ?? now) : undefined;
     const isIdle = this.idleSince !== undefined;
     if (wasIdle !== isIdle) this.onIdleChange?.(this, isIdle);
     const activeWork = this.hasActiveWork;
@@ -330,31 +260,39 @@ export class WebSession {
     return this.idleSince === undefined ? 0 : Math.max(0, now - this.idleSince);
   }
 
+  private displayTitle(): string {
+    return this.title || basename(this.record.cwd) || this.record.cwd;
+  }
+
   summary(): SessionSummary {
     const isArchived = this.currentLifecycle === "archived";
     const hasDialog = !isArchived && this.dialogs.size > 0;
-    const attention: SessionAttention | undefined = isArchived
-      ? undefined
-      : hasDialog
-        ? "dialog"
-        : this.attentionState;
-    const attentionAt = isArchived
-      ? undefined
-      : hasDialog
-        ? this.dialogAttentionAt
-        : this.attentionAt;
-    const activeWork = !isArchived && this.hasActiveWork;
+    const attention: SessionAttention | undefined = isArchived ? undefined : hasDialog ? "dialog" : this.attentionState;
+    const attentionAt = isArchived ? undefined : hasDialog ? this.dialogAttentionAt : this.attentionAt;
     return {
       ...this.record,
       updatedAt: this.updatedAt,
       sessionFile: this.rpcState?.sessionFile ?? this.record.sessionFile,
-      title: this.title || basename(this.record.cwd) || this.record.cwd,
+      title: this.displayTitle(),
       status: this.stopped ? "stopped" : this.view.isStreaming || this.isCompactionPending ? "running" : "idle",
       lifecycle: this.lifecycle,
       ...(this.archiveReason ? { archiveReason: this.archiveReason } : {}),
       ...(attention ? { attention, ...(attentionAt ? { attentionAt } : {}) } : {}),
-      ...(activeWork ? { activeWork: true } : {}),
+      ...(!isArchived && this.hasActiveWork ? { activeWork: true } : {}),
     };
+  }
+
+  private async enrichMessages(rawMessages: AgentMessage[]): Promise<AgentMessage[]> {
+    const sanitized = rawMessages.filter((m) => m.role !== "system").map((m) => this.sanitizeContentOwner(m));
+    return enrichSessionMessages(this.rpcState?.sessionFile ?? this.record.sessionFile, sanitized, {
+      models: this.availableModels.length > 0 ? this.availableModels : this.view.models,
+      currentModel: this.rpcState?.model,
+    });
+  }
+
+  private rpcStateSnapshot(): RpcSessionState {
+    if (!this.rpcState) throw new Error("Pi did not initialize.");
+    return { ...this.rpcState, isStreaming: this.view.isStreaming, isCompacting: this.view.isCompacting };
   }
 
   private async initialize(): Promise<void> {
@@ -369,27 +307,24 @@ export class WebSession {
     this.rpcState = { ...state, model: state.model && publicModel(state.model) };
     this.availableModels = available.models.map(publicModel);
     this.title = state.sessionName || this.title || this.titleFrom(history.messages);
-    const hasArchiveCommand = commands.commands.some((cmd) => cmd.source === "extension" && cmd.name === "archive");
+    const hasArchive = commands.commands.some((cmd) => cmd.source === "extension" && cmd.name === "archive");
     this.skills = [
       ...commands.commands.filter((cmd) => cmd.source === "skill" && cmd.name.startsWith("skill:"))
         .map((cmd) => ({ name: cmd.name.slice(6), command: cmd.name, description: cmd.description })),
-      ...(hasArchiveCommand ? [{ name: "archive", command: "archive", description: "Archive this session and stop its pi process" }] : []),
+      ...(hasArchive ? [{ name: "archive", command: "archive", description: "Archive this session and stop its pi process" }] : []),
       { name: "reload", command: "reload", description: "Reload configs, extensions, skills, and MCP servers" },
     ];
     this.mcpAvailable = commands.commands.some((cmd) => cmd.source === "extension" && cmd.name === "mcp" && cmd.sourceInfo?.path === "builtin:mcp");
-    const sanitizedMessages = history.messages
-      .filter((message) => message.role !== "system")
-      .map((message) => this.sanitizeMessage(message));
-    const enrichedMessages = await enrichSessionMessages(
-      this.rpcState.sessionFile ?? this.record.sessionFile,
-      sanitizedMessages,
-      { models: this.availableModels, currentModel: this.rpcState.model },
-    );
+    const enrichedMessages = await this.enrichMessages(history.messages);
     if (enrichedMessages.length > 0) this.hasActivity = true;
+    const filteredModels = filterModelsByPatterns(available.models, enabledModels, state.model);
+    this.visibleThinkingByModel = new Map(
+      filteredModels.map((m) => [`${m.provider}/${m.id}`, supportedThinkingLevels(m as unknown as Record<string, unknown>)]),
+    );
     this.view = reduceSessionMessage(this.view, {
       ...this.snapshot(),
       messages: enrichedMessages,
-      models: filterModelsByPatterns(available.models, enabledModels, state.model).map(publicModel),
+      models: filteredModels.map(publicModel),
       thinkingLevels: thinking.levels,
     });
     await this.refreshStats();
@@ -398,10 +333,9 @@ export class WebSession {
   }
 
   private snapshot(): Extract<ServerEvent, { type: "init" }> {
-    if (!this.rpcState) throw new Error("Pi did not initialize.");
     return {
       type: "init",
-      state: { ...this.rpcState, isStreaming: this.view.isStreaming, isCompacting: this.view.isCompacting },
+      state: this.rpcStateSnapshot(),
       messages: this.view.messages,
       models: this.view.models,
       thinkingLevels: this.view.thinkingLevels,
@@ -417,32 +351,24 @@ export class WebSession {
   }
 
   private meta(): SessionMeta {
-    const scope = resolveSessionScope(this.record.cwd, loadScopesCatalog());
     return {
       id: this.record.id,
       cwd: this.record.cwd,
-      title: this.title || basename(this.record.cwd) || this.record.cwd,
+      title: this.displayTitle(),
       sessionFile: this.rpcState?.sessionFile ?? this.record.sessionFile,
       lifecycle: this.lifecycle,
       ...(this.archiveReason ? { archiveReason: this.archiveReason } : {}),
-      ...scope,
+      ...resolveSessionScope(this.record.cwd, loadScopesCatalog()),
     };
   }
 
-  private emitMeta(): void {
-    this.emit({ type: "session_meta", session: this.meta() });
-  }
+  private emitMeta(): void { this.emit({ type: "session_meta", session: this.meta() }); }
 
   initialEvents(): ServerEvent[] {
-    const events: ServerEvent[] = [
-      this.snapshot(),
-      { type: "session_meta", session: this.meta() },
-    ];
-    if (this.view.streamingMsg) {
-      events.push({ type: "rpc_event", event: { type: "message_start", message: this.view.streamingMsg } });
-    }
+    const events: ServerEvent[] = [this.snapshot(), { type: "session_meta", session: this.meta() }];
+    if (this.view.streamingMsg) events.push({ type: "rpc_event", event: { type: "message_start", message: this.view.streamingMsg } });
     for (const event of this.activeTools.values()) events.push({ type: "rpc_event", event });
-    events.push({ type: "queue_state", items: this.queuedPromptItems() });
+    events.push({ type: "queue_state", items: this.queue.map(toQueuedPromptItem) });
     for (const { dialog } of this.dialogs.values()) events.push({ type: "ui_dialog", dialog });
     events.push({ type: "mcp_servers", servers: this.view.mcpServers });
     if (this.view.errorMsg) events.push({ type: "error", message: this.view.errorMsg });
@@ -456,20 +382,9 @@ export class WebSession {
     this.syncIdleState();
     return () => { this.unsubscribe(send); };
   }
-
-  hasSubscriber(send: Send): boolean {
-    return this.subscribers.has(send);
-  }
-
-  unsubscribe(send: Send): void {
-    this.subscribers.delete(send);
-    this.syncIdleState();
-  }
-
-  detachSubscribers(): void {
-    this.subscribers.clear();
-    this.syncIdleState();
-  }
+  hasSubscriber(send: Send): boolean { return this.subscribers.has(send); }
+  unsubscribe(send: Send): void { this.subscribers.delete(send); this.syncIdleState(); }
+  detachSubscribers(): void { this.subscribers.clear(); this.syncIdleState(); }
 
   private emit(message: ServerEvent): void {
     if (!SHELL_ONLY_EVENTS.has(message.type)) {
@@ -482,28 +397,18 @@ export class WebSession {
   }
 
   private notify(kind: SessionNotification["kind"], body: string): void {
-    const notification: SessionNotification = {
-      sessionId: this.record.id,
-      title: this.summary().title,
-      kind,
-      body,
-    };
-    this.onNotify?.(notification);
+    this.onNotify?.({ sessionId: this.record.id, title: this.summary().title, kind, body });
   }
 
-  private catalogChanged(): void {
-    this.updatedAt = Date.now();
-    this.onCatalogChange();
-  }
+  private catalogChanged(): void { this.updatedAt = Date.now(); this.onCatalogChange(); }
 
   private titleFrom(messages: AgentMessage[]): string {
-    const user = messages.find((message) => message.role === "user");
-    const raw = typeof user?.content === "string" ? user.content : user?.content.find((block) => block.type === "text")?.text;
+    const user = messages.find((m) => m.role === "user");
+    const raw = typeof user?.content === "string" ? user.content : user?.content.find((b) => b.type === "text")?.text;
     if (!raw) return "";
     const parsed = parseUserMessage(raw);
-    const skillLabel = parsed.skill ? `/${parsed.skill.name}` : "";
-    const textLabel = [skillLabel, parsed.text].filter(Boolean).join(" ");
-    const label = textLabel || parsed.files.map((file) => file.name).join(", ");
+    const label = [parsed.skill ? `/${parsed.skill.name}` : "", parsed.text].filter(Boolean).join(" ")
+      || parsed.files.map((f) => f.name).join(", ");
     return label.replace(/\s+/g, " ").trim().slice(0, 100);
   }
 
@@ -513,10 +418,7 @@ export class WebSession {
       this.title = event.name;
       this.emitMeta();
     }
-    if (type === "queue_update") {
-      this.updateQueue(event);
-      return;
-    }
+    if (type === "queue_update") { this.updateQueue(event); return; }
     if (!UI_EVENTS.has(type)) {
       if (type === "session_info_changed") this.catalogChanged();
       return;
@@ -525,18 +427,15 @@ export class WebSession {
     if (type === "message_start" && (event.message as AgentMessage)?.role !== "assistant") return;
     event = this.sanitizeRpcEvent(event);
     if (TOOL_EVENTS.has(type) && typeof event.toolCallId === "string") {
-      const previous = this.activeTools.get(event.toolCallId);
-      this.activeTools.set(event.toolCallId, { ...event, args: previous?.args ?? event.args });
+      const prev = this.activeTools.get(event.toolCallId);
+      this.activeTools.set(event.toolCallId, { ...event, args: prev?.args ?? event.args });
     }
     const wasEmpty = this.isEmpty;
-    if (type === "agent_start" || type === "turn_start" || type === "message_start" || type === "message_end") {
-      this.hasActivity = true;
-    }
+    if (type === "agent_start" || type === "turn_start" || type === "message_start" || type === "message_end") this.hasActivity = true;
     let refreshStats = type === "agent_settled" || type === "compaction_end";
     if (type === "agent_start") {
       this.lastAssistantFailed = false;
-      this.attentionState = undefined;
-      this.attentionAt = undefined;
+      this.attentionState = this.attentionAt = undefined;
     }
     if (type === "message_end") {
       const message = event.message as AgentMessage;
@@ -544,12 +443,7 @@ export class WebSession {
       if (message?.role === "assistant") {
         refreshStats = true;
         this.lastAssistantFailed = message.stopReason === "error";
-        if (
-          message.model
-          && this.rpcState?.model
-          && (message.model !== this.rpcState.model.id
-            || (message.provider && message.provider !== this.rpcState.model.provider))
-        ) {
+        if (message.model && this.rpcState?.model && (message.model !== this.rpcState.model.id || (message.provider && message.provider !== this.rpcState.model.provider))) {
           void this.refreshState();
         }
       }
@@ -565,19 +459,11 @@ export class WebSession {
     this.emit({ type: "rpc_event", event });
     if (type === "agent_settled" && event.aborted !== true) {
       if (this.pendingArchive) {
-        if (!this.lastAssistantFailed) {
-          this.notify(
-            "done",
-            this.pendingArchive.reason ? `Archived: ${this.pendingArchive.reason}` : "Session archived",
-          );
-        }
+        if (!this.lastAssistantFailed) this.notify("done", this.pendingArchive.reason ? `Archived: ${this.pendingArchive.reason}` : "Session archived");
       } else {
         this.attentionState = this.lastAssistantFailed ? "error" : "done";
         this.attentionAt = Date.now();
-        this.notify(
-          this.lastAssistantFailed ? "error" : "done",
-          this.lastAssistantFailed ? "Response failed" : "Response ready",
-        );
+        this.notify(this.attentionState, this.lastAssistantFailed ? "Response failed" : "Response ready");
       }
     }
     if (refreshStats) void this.refreshStats();
@@ -622,42 +508,21 @@ export class WebSession {
           this.syncIdleState();
           break;
         }
-        if (key === "background_data") {
-          let tasks: BackgroundTaskItem[] = [];
-          if (typeof text === "string") {
-            try {
-              tasks = parseBackgroundTasks(JSON.parse(text));
-            } catch { /* An invalid extension status is ignored. */ }
-          }
-          this.emit({ type: "background_tasks", tasks });
-          break;
-        }
+        if (key === "background_data") { this.emit({ type: "background_tasks", tasks: parseBackgroundTasks(parseJsonStatus(text)) }); break; }
         if (key === "subagents_data") {
-          let agents: SubagentItem[] = [];
-          if (typeof text === "string") {
-            try {
-              const parsed: unknown = JSON.parse(text);
-              if (Array.isArray(parsed)) agents = parsed as SubagentItem[];
-            } catch { /* An invalid extension status is ignored. */ }
-          }
-          this.emit({ type: "subagents", agents });
+          const parsed = parseJsonStatus(text);
+          this.emit({ type: "subagents", agents: Array.isArray(parsed) ? parsed as SubagentItem[] : [] });
           break;
         }
         if (key === "lifecycle_data") {
-          if (typeof text === "string") {
-            try {
-              const parsed = JSON.parse(text) as { state?: unknown; by?: unknown; reason?: unknown };
-              if (parsed.state === "archived") {
-                const reason = typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason.trim() : undefined;
-                const by = parsed.by === "user" ? "user" : "agent";
-                this.pendingArchive = { by, reason };
-                this.archiveReason = reason;
-              } else if (parsed.state === "active") {
-                this.pendingArchive = undefined;
-                this.lifecycle = "active";
-                this.archiveReason = undefined;
-              }
-            } catch { /* An invalid extension status is ignored. */ }
+          const parsed = parseJsonStatus(text) as { state?: unknown; by?: unknown; reason?: unknown } | undefined;
+          if (parsed?.state === "archived") {
+            const reason = typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason.trim() : undefined;
+            this.pendingArchive = { by: parsed.by === "user" ? "user" : "agent", reason };
+            this.archiveReason = reason;
+          } else if (parsed?.state === "active") {
+            this.pendingArchive = this.archiveReason = undefined;
+            this.lifecycle = "active";
           }
           break;
         }
@@ -670,8 +535,11 @@ export class WebSession {
         const { widgetKey: key, widgetLines: lines } = event;
         if (typeof key !== "string" || key === "subagents") break;
         if (Array.isArray(lines) && lines.length) {
-          const placement = event.widgetPlacement === "belowEditor" ? "belowEditor" : "aboveEditor";
-          this.widgets.set(key, { key, lines: lines.filter((line) => typeof line === "string"), placement });
+          this.widgets.set(key, {
+            key,
+            lines: lines.filter((line) => typeof line === "string"),
+            placement: event.widgetPlacement === "belowEditor" ? "belowEditor" : "aboveEditor",
+          });
         } else this.widgets.delete(key);
         this.emit({ type: "widgets", widgets: [...this.widgets.values()] });
         break;
@@ -679,10 +547,7 @@ export class WebSession {
       case "set_editor_text":
         if (typeof event.text === "string") this.emit({ type: "set_editor_text", text: event.text });
         break;
-      case "confirm":
-      case "select":
-      case "input":
-      case "editor":
+      case "confirm": case "select": case "input": case "editor":
         this.openDialog(event, event.method);
         break;
     }
@@ -691,15 +556,10 @@ export class WebSession {
   private openDialog(event: RpcRecord, method: SessionDialog["method"]): void {
     if (typeof event.id !== "string" || this.dialogs.has(event.id)) return;
     const id = event.id;
-    if (this.aborting) {
-      this.rpc.sendUiResponse({ id, cancelled: true });
-      return;
-    }
+    if (this.aborting) { this.rpc.sendUiResponse({ id, cancelled: true }); return; }
+    const str = (key: string) => typeof event[key] === "string" ? event[key] as string : undefined;
     const dialog: SessionDialog = {
-      id, method, title: typeof event.title === "string" ? event.title : method,
-      message: typeof event.message === "string" ? event.message : undefined,
-      placeholder: typeof event.placeholder === "string" ? event.placeholder : undefined,
-      prefill: typeof event.prefill === "string" ? event.prefill : undefined,
+      id, method, title: str("title") ?? method, message: str("message"), placeholder: str("placeholder"), prefill: str("prefill"),
       options: Array.isArray(event.options) ? event.options.filter((item): item is string => typeof item === "string") : undefined,
     };
     const timer = typeof event.timeout === "number" && Number.isFinite(event.timeout) && event.timeout > 0
@@ -716,8 +576,9 @@ export class WebSession {
     if (!pending) return;
     const { dialog, timer } = pending;
     if (!("cancelled" in response)) {
-      const valid = dialog.method === "confirm" ? "confirmed" in response :
-        "value" in response && (dialog.method !== "select" || dialog.options?.includes(response.value));
+      const valid = dialog.method === "confirm"
+        ? "confirmed" in response
+        : "value" in response && (dialog.method !== "select" || dialog.options?.includes(response.value));
       if (!valid) throw new Error("Invalid response for this dialog.");
     }
     this.rpc.sendUiResponse({ id, ...response });
@@ -741,22 +602,22 @@ export class WebSession {
     this.dialogAttentionAt = undefined;
   }
 
-  private postQueue(): void { this.emit({ type: "queue_state", items: this.queuedPromptItems() }); }
+  private postQueue(): void { this.emit({ type: "queue_state", items: this.queue.map(toQueuedPromptItem) }); }
 
   private updateQueue(event: RpcRecord): void {
     const previous = [...this.queue];
     this.queue = (["steering", "followUp"] as const).flatMap((kind): QueuedPrompt[] => {
       const texts = event[kind];
       if (!Array.isArray(texts)) return [];
-      const updates = texts.filter((text): text is string => typeof text === "string");
+      const updates = texts.filter((t): t is string => typeof t === "string");
       const candidates = queueCandidates(previous, kind, updates);
       return updates.map((text): QueuedPrompt => {
-        const index = candidates.findIndex((item) => item.rpc?.text === text);
-        if (index >= 0) return candidates.splice(index, 1)[0]!;
+        const matched = takeMatchingRpcCandidate(candidates, text);
+        if (matched) return matched;
         const submitting = this.submitting;
         if (submitting?.kind === kind && !submitting.queued) {
           submitting.queued = true;
-          return { ...submitting.item, origin: "rpc", rpc: { kind, text } };
+          return this.withPreviewImages({ ...submitting.item, origin: "rpc", rpc: { kind, text } });
         }
         return { id: randomUUID(), text, origin: "rpc", rpc: { kind, text } };
       });
@@ -800,9 +661,7 @@ export class WebSession {
           if (!item) return;
           await this.sendPrompt(item);
         }
-      } finally {
-        this.syncIdleState();
-      }
+      } finally { this.syncIdleState(); }
     }).catch((error) => this.emit({ type: "error", message: String(error) }));
   }
 
@@ -811,39 +670,52 @@ export class WebSession {
     let endCountBefore = 0;
     const claimed = await this.mutate(async () => {
       if (
-        this.stopped
-        || this.aborting
-        || this.isCompactionPending
-        || this.view.isStreaming
-        || this.waitingForCompactionRetry
-        || this.flushScheduled
-        || this.queue.length > 0
-        || Boolean(this.messagesSync)
-      ) {
-        return false;
-      }
-      token = Symbol("compact");
-      this.compactToken = token;
+        this.stopped || this.aborting || this.isCompactionPending || this.view.isStreaming
+        || this.waitingForCompactionRetry || this.flushScheduled || this.queue.length > 0 || Boolean(this.messagesSync)
+      ) return false;
+      this.compactToken = token = Symbol("compact");
       endCountBefore = this.compactionEndCount;
       this.syncIdleState();
       return true;
     });
     if (!claimed) return;
-    try {
-      await this.rpc.request({ type: "compact" });
-    } catch (error) {
-      // Pi emits compaction_end with errorMessage/aborted before rejecting the RPC request.
-      // Only propagate failures when no compaction_end event was observed (e.g. transport failure).
+    try { await this.rpc.request({ type: "compact" }); }
+    catch (error) {
+      // Pi emits compaction_end with errorMessage/aborted before rejecting; propagate only transport-level failures.
       if (this.compactionEndCount === endCountBefore) throw error;
     } finally {
-      if (this.compactToken === token) {
-        this.compactToken = undefined;
-      }
+      if (this.compactToken === token) this.compactToken = undefined;
       this.syncIdleState();
-      if (!this.aborting && !this.isCompactionPending && !this.waitingForCompactionRetry) {
-        this.scheduleCompactionFlush();
-      }
+      if (!this.aborting && !this.isCompactionPending && !this.waitingForCompactionRetry) this.scheduleCompactionFlush();
     }
+  }
+
+  private async abortAndCollectDraft(
+    shouldAbort?: (clearedOk: boolean, restore: ServerEvent | undefined) => boolean,
+  ): Promise<{ status: "aborted" | "skipped" | "failed"; clearedOk: boolean; draft: RestoredDraft; restore?: ServerEvent }> {
+    const previous = this.queue.map((item): QueuedPrompt => item.rpc ? item : { ...item, origin: "compaction" });
+    let cleared: RpcQueue | undefined;
+    let clearedOk = true;
+    try { cleared = await this.rpc.request<RpcQueue>({ type: "clear_queue" }); }
+    catch (error) { clearedOk = false; this.emit({ type: "error", message: String(error) }); }
+    const draft = collectRestoredDraft(previous, cleared, { includeCompaction: true });
+    this.queue = this.queue.filter(({ id }) => !draft.restoredIds.has(id));
+    this.postQueue();
+    const restore: ServerEvent | undefined = draft.text || draft.images.length
+      ? { type: "restore_draft", text: draft.text, images: draft.images } : undefined;
+    if (shouldAbort && !shouldAbort(clearedOk, restore)) return { status: "skipped", clearedOk, draft, restore };
+    const stop = this.rpc.request({ type: "abort" });
+    this.cancelDialogs();
+    try { await stop; return { status: "aborted", clearedOk, draft, restore }; }
+    catch (error) { this.emit({ type: "error", message: String(error) }); return { status: "failed", clearedOk, draft, restore }; }
+  }
+
+  private mutateCancelingDialogs<T>(fn: () => Promise<T>): Promise<T> {
+    let started = false;
+    const run = this.mutate(() => { started = true; return fn(); });
+    // A command waiting for a dialog can hold the mutation queue. Dismiss that dialog first.
+    queueMicrotask(() => { if (!started) this.cancelDialogs(); });
+    return run;
   }
 
   private async abortRun(): Promise<ServerEvent | undefined> {
@@ -851,36 +723,10 @@ export class WebSession {
     if (this.aborting) return;
     this.aborting = true;
     this.syncIdleState();
-    let started = false;
-    const abort = this.mutate(async () => {
-      started = true;
-      try {
-        const previous = this.queue.map((item): QueuedPrompt => item.rpc ? item : { ...item, origin: "compaction" });
-        let cleared: RpcQueue | undefined;
-        try {
-          cleared = await this.rpc.request<RpcQueue>({ type: "clear_queue" });
-        } catch (error) {
-          this.emit({ type: "error", message: String(error) });
-        }
-        const draft = collectRestoredDraft(previous, cleared, { includeCompaction: true });
-        this.queue = this.queue.filter(({ id }) => !draft.restoredIds.has(id));
-        this.postQueue();
-        const stop = this.rpc.request({ type: "abort" });
-        this.cancelDialogs();
-        try {
-          await stop;
-        } catch (error) {
-          this.emit({ type: "error", message: String(error) });
-        }
-        return draft.text || draft.images.length ? { type: "restore_draft", text: draft.text, images: draft.images } as const : undefined;
-      } finally {
-        this.aborting = false;
-        this.syncIdleState();
-      }
+    return this.mutateCancelingDialogs(async () => {
+      try { return (await this.abortAndCollectDraft()).restore; }
+      finally { this.aborting = false; this.syncIdleState(); }
     });
-    // A command waiting for a dialog can hold the mutation queue. Dismiss that dialog first.
-    queueMicrotask(() => { if (!started) this.cancelDialogs(); });
-    return abort;
   }
 
   private async sendSteerNow(): Promise<ServerEvent | undefined> {
@@ -896,90 +742,40 @@ export class WebSession {
       this.syncIdleState();
     };
     this.syncIdleState();
-    let started = false;
-    const run = this.mutate(async (): Promise<ServerEvent | undefined> => {
-      started = true;
+    const run = this.mutateCancelingDialogs(async (): Promise<ServerEvent | undefined> => {
       try {
         if (!token.stopRequested && (this.isCompactionPending || this.queue.length === 0)) return;
-        const previous = this.queue.map((item): QueuedPrompt => item.rpc ? item : { ...item, origin: "compaction" });
-        let cleared: RpcQueue | undefined;
-        try {
-          cleared = await this.rpc.request<RpcQueue>({ type: "clear_queue" });
-        } catch (error) {
-          this.emit({ type: "error", message: String(error) });
-          if (!token.stopRequested) return;
-        }
-        const draft = collectRestoredDraft(previous, cleared, { includeCompaction: true });
-        this.queue = this.queue.filter(({ id }) => !draft.restoredIds.has(id));
-        this.postQueue();
-        const restore: ServerEvent | undefined = draft.text || draft.images.length
-          ? { type: "restore_draft", text: draft.text, images: draft.images }
-          : undefined;
-        if (!restore && !token.stopRequested) return;
-        if (this.isCompactionPending && !token.stopRequested) return restore;
-
-        const stop = this.rpc.request({ type: "abort" });
-        this.cancelDialogs();
-        try {
-          await stop;
-        } catch (error) {
-          this.emit({ type: "error", message: String(error) });
-          return restore;
-        }
-
-        if (token.stopRequested) return restore;
-
+        const { status, clearedOk, draft, restore } = await this.abortAndCollectDraft((ok, res) =>
+          token.stopRequested || (ok && Boolean(res) && !this.isCompactionPending));
+        if (status === "skipped") return clearedOk && this.isCompactionPending && !token.stopRequested ? restore : undefined;
+        if (status === "failed" || token.stopRequested) return restore;
         releaseAbort();
-
         try {
-          await this.sendPrompt({
-            id: randomUUID(),
-            text: draft.text,
-            images: draft.images.length ? draft.images : undefined,
-            origin: "rpc",
-          });
+          await this.sendPrompt({ id: randomUUID(), text: draft.text, images: draft.images.length ? draft.images : undefined, origin: "rpc" });
         } catch (error) {
-          this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) });
+          this.emit({ type: "error", message: errMessage(error) });
           return restore;
         }
         return undefined;
       } finally {
         releaseAbort();
-        if (!this.aborting && !this.isCompactionPending && !this.waitingForCompactionRetry) {
-          this.scheduleCompactionFlush();
-        }
+        if (!this.aborting && !this.isCompactionPending && !this.waitingForCompactionRetry) this.scheduleCompactionFlush();
       }
     });
-    // A command waiting for a dialog can hold the mutation queue. Dismiss that dialog first.
-    queueMicrotask(() => { if (!started) this.cancelDialogs(); });
-    this.stopPendingSteer = () => {
-      token.stopRequested = true;
-      this.stopPendingSteer = undefined;
-      return run;
-    };
+    this.stopPendingSteer = () => { token.stopRequested = true; this.stopPendingSteer = undefined; return run; };
     return run.then((result) => token.stopRequested ? undefined : result);
   }
 
   private syncMessagesAfterCompaction(): Promise<void> {
     if (this.stopped) return Promise.resolve();
-    if (this.messagesSync) {
-      this.messagesSyncDirty = true;
-      return this.messagesSync;
-    }
+    if (this.messagesSync) { this.messagesSyncDirty = true; return this.messagesSync; }
     this.messagesSync = (async () => {
       try {
         do {
           this.messagesSyncDirty = false;
           const history = await this.rpc.request<{ messages: AgentMessage[] }>({ type: "get_messages" });
           if (!this.stopped && Array.isArray(history?.messages)) {
-            const sanitized = history.messages
-              .filter((message) => message.role !== "system")
-              .map((message) => this.sanitizeMessage(message));
-            const messages = await enrichSessionMessages(
-              this.rpcState?.sessionFile ?? this.record.sessionFile,
-              sanitized,
-              { models: this.availableModels.length > 0 ? this.availableModels : this.view.models, currentModel: this.rpcState?.model },
-            );
+            const messages = await this.enrichMessages(history.messages);
             if (!this.stopped) this.emit({ type: "messages_replaced", messages });
           }
         } while (this.messagesSyncDirty && !this.stopped);
@@ -996,10 +792,7 @@ export class WebSession {
 
   private refreshStats(): Promise<void> {
     if (this.stopped) return Promise.resolve();
-    if (this.statsRefresh) {
-      this.statsDirty = true;
-      return this.statsRefresh;
-    }
+    if (this.statsRefresh) { this.statsDirty = true; return this.statsRefresh; }
     this.statsRefresh = (async () => {
       try {
         do {
@@ -1008,18 +801,15 @@ export class WebSession {
           if (!this.stopped) this.emit({ type: "stats_update", stats });
         } while (this.statsDirty && !this.stopped);
       } catch {
-      } finally {
-        this.statsRefresh = undefined;
-        this.statsDirty = false;
-      }
+      } finally { this.statsRefresh = undefined; this.statsDirty = false; }
     })();
     return this.statsRefresh;
   }
 
   private refreshMcp(): Promise<void> {
     if (!this.mcpAvailable || this.stopped) return Promise.resolve();
-    return this.mcpProbe ??= this.rpc.request({ type: "prompt", message: "/mcp" }, null).then(() => {}, () => {})
-      .finally(() => { this.mcpProbe = undefined; });
+    return this.mcpProbe ??= this.rpc.request({ type: "prompt", message: "/mcp" }, null)
+      .then(() => {}, () => {}).finally(() => { this.mcpProbe = undefined; });
   }
 
   private async refreshState(): Promise<void> {
@@ -1028,7 +818,7 @@ export class WebSession {
       this.rpc.request<{ levels: string[] }>({ type: "get_available_thinking_levels" }),
     ]);
     this.rpcState = { ...state, model: state.model && publicModel(state.model) };
-    this.emit({ type: "state_update", state: { ...this.rpcState, isStreaming: this.view.isStreaming, isCompacting: this.view.isCompacting }, thinkingLevels: thinking.levels });
+    this.emit({ type: "state_update", state: this.rpcStateSnapshot(), thinkingLevels: thinking.levels });
   }
 
   private mutate<T>(operation: () => Promise<T>): Promise<T> {
@@ -1040,12 +830,8 @@ export class WebSession {
   async action(message: SessionAction): Promise<ServerEvent | undefined> {
     this.inFlightActions++;
     this.syncIdleState();
-    try {
-      return await this.runAction(message);
-    } finally {
-      this.inFlightActions--;
-      this.syncIdleState();
-    }
+    try { return await this.runAction(message); }
+    finally { this.inFlightActions--; this.syncIdleState(); }
   }
 
   private async runAction(message: SessionAction): Promise<ServerEvent | undefined> {
@@ -1060,12 +846,12 @@ export class WebSession {
           if (!message.message.trim() && !images?.length) throw new Error("Enter a message or attach an image.");
           const item: QueuedPrompt = { id: randomUUID(), text: message.message, images, origin: "compaction" };
           if (this.aborting || this.isCompactionPending || this.waitingForCompactionRetry || this.flushScheduled) {
-            this.queue.push(item);
+            this.queue.push(this.withPreviewImages(item));
             this.postQueue();
           } else await this.sendPrompt(item);
           return { type: "send_result", clientId, ok: true };
         } catch (error) {
-          return { type: "send_result", clientId, ok: false, error: error instanceof Error ? error.message : String(error) };
+          return { type: "send_result", clientId, ok: false, error: errMessage(error) };
         }
       });
       this.sendRequests.set(clientId, request);
@@ -1073,13 +859,9 @@ export class WebSession {
     }
     switch (message.type) {
       case "respond_dialog": this.respondDialog(message.id, message.response); break;
-      case "abort":
-        return this.abortRun();
-      case "send_steer_now":
-        return this.sendSteerNow();
-      case "compact":
-        await this.compactSession();
-        break;
+      case "abort": return this.abortRun();
+      case "send_steer_now": return this.sendSteerNow();
+      case "compact": await this.compactSession(); break;
       case "set_model":
       case "set_thinking_level":
         await this.mutate(async () => {
@@ -1101,11 +883,8 @@ export class WebSession {
           for (const item of plan.replayOrder) {
             if (this.aborting) break;
             if (item.rpc?.kind === "steering" && !this.view.isStreaming) continue;
-            try {
-              await this.sendPrompt(item);
-            } catch (error) {
-              this.emit({ type: "error", message: `Queued prompt could not be restored to Pi: ${String(error)}` });
-            }
+            try { await this.sendPrompt(item); }
+            catch (error) { this.emit({ type: "error", message: `Queued prompt could not be restored to Pi: ${errMessage(error)}` }); }
           }
         });
         break;
@@ -1114,17 +893,13 @@ export class WebSession {
         return { type: "mcp_servers", servers: this.view.mcpServers };
       case "mcp_action": {
         const name = message.serverName;
-        if (this.mcpAvailable && /^[A-Za-z0-9._-]+$/.test(name) && this.view.mcpServers.some((server) => server.name === name)) {
+        if (this.mcpAvailable && /^[A-Za-z0-9._-]+$/.test(name) && this.view.mcpServers.some((s) => s.name === name)) {
           try {
             await this.rpc.request({ type: "prompt", message: `/mcp ${message.action} ${name}` }, null);
             await this.mcpProbe;
             await this.refreshMcp();
-          } catch (error) {
-            this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) });
-          }
-        } else {
-          this.emit({ type: "error", message: "MCP action unavailable for this server." });
-        }
+          } catch (error) { this.emit({ type: "error", message: errMessage(error) }); }
+        } else this.emit({ type: "error", message: "MCP action unavailable for this server." });
         return { type: "mcp_action_result", serverName: name };
       }
     }

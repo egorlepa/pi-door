@@ -40,12 +40,9 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
       settled = true;
       for (const control of controls) control.disabled = true;
       try {
-        const result = send(dialog.id, response);
-        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-          void Promise.resolve(result).catch(() => {
-            clearActive(dialog.id);
-          });
-        }
+        void Promise.resolve(send(dialog.id, response)).catch(() => {
+          clearActive(dialog.id);
+        });
       } catch {
         clearActive(dialog.id);
       }

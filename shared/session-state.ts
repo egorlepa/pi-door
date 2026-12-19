@@ -1,62 +1,39 @@
 import type {
-  AgentListPeer,
-  AgentListResult,
-  AgentMessage,
-  AgentSendResult,
-  AssistantAgentMessage,
-  AssistantBlock,
-  BackgroundTaskItem,
-  ExtensionUiStatus,
-  ExtensionUiWidget,
-  ServerEvent,
-  ImageContent,
-  McpServerItem,
-  ModelChangeAgentMessage,
-  PiModel,
-  QueuedPromptItem,
-  RpcSessionState,
-  SessionLifecycle,
-  SessionStats,
-  SkillItem,
-  SubagentItem,
-  TextContent,
-  ToolExecutionState,
-  ToolResultAgentMessage,
+  AgentListPeer, AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock,
+  BackgroundTaskItem, ExtensionUiStatus, ExtensionUiWidget, ImageContent, McpServerItem,
+  ModelChangeAgentMessage, PiModel, QueuedPromptItem, RpcSessionState, ServerEvent, SessionLifecycle,
+  SessionStats, SkillItem, SubagentItem, TextContent, ToolExecutionState, ToolResultAgentMessage,
 } from "./protocol";
 import { parseAttachedFiles } from "./attached-files";
 import { randomClientId } from "./client-id";
 
+export type ToolRuns = ReadonlyMap<string, ToolExecutionState>;
+export interface ModelRef { provider?: string; modelId: string; }
+export interface PendingImage extends ImageContent { id: string; name: string; }
+export interface PendingFile { id: string; name: string; content: string; size: number; }
+interface Draft { text: string; images: PendingImage[]; files: PendingFile[]; decodingCount: number; generation: number; }
+interface SubmittedDraft { clientId: string; text: string; images: PendingImage[]; files: PendingFile[]; }
+
 export function extractTextOnly(content: string | (TextContent | ImageContent)[] | undefined): string {
   if (!content) return "";
   if (typeof content === "string") return content;
-  return content
-    .filter((block): block is TextContent => block.type === "text")
-    .map((block) => block.text)
-    .filter(Boolean)
-    .join("\n");
+  return content.filter((b): b is TextContent => b.type === "text").map((b) => b.text).filter(Boolean).join("\n");
 }
 
 export function extractImages(content: string | (TextContent | ImageContent)[] | undefined): ImageContent[] {
   if (!content || typeof content === "string") return [];
-  return content.filter((block): block is ImageContent => block.type === "image" && Boolean(block.data || block.url));
+  return content.filter((b): b is ImageContent => b.type === "image" && Boolean(b.data || b.url));
 }
 
-export function imageSrc(image: ImageContent): string {
-  return image.url || `data:${image.mimeType};base64,${image.data}`;
-}
+export const imageSrc = (image: ImageContent): string =>
+  image.url || `data:${image.mimeType};base64,${image.data}`;
 
-export function formatDuration(ms?: number): string {
-  if (ms === undefined) return "";
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
+export const formatDuration = (ms?: number): string =>
+  ms === undefined ? "" : ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
 
 export function formatElapsed(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000));
-  if (sec < 60) return `${sec}s`;
-  const min = Math.floor(sec / 60);
-  const rem = sec % 60;
-  return `${min}m ${rem}s`;
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`;
 }
 
 export function formatTokens(n: number): string {
@@ -69,58 +46,37 @@ export function formatTokens(n: number): string {
 
 export function shortModelName(model?: string): string {
   if (!model) return "default";
-  const parts = model.split("/");
-  return parts[parts.length - 1] || model;
+  return model.split("/").at(-1) || model;
 }
 
-export interface ModelRef {
-  provider?: string;
-  modelId: string;
+export function sameModelRef(a?: { provider?: string; modelId?: string }, b?: { provider?: string; modelId?: string }): boolean {
+  if (!a?.modelId || !b?.modelId || a.modelId !== b.modelId) return false;
+  return a.provider && b.provider ? a.provider === b.provider : true;
 }
 
-export function sameModelRef(
-  a?: { provider?: string; modelId?: string },
-  b?: { provider?: string; modelId?: string },
-): boolean {
-  if (!a?.modelId || !b?.modelId) return false;
-  if (a.modelId !== b.modelId) return false;
-  if (a.provider && b.provider) return a.provider === b.provider;
-  return true;
-}
-
-function resolveModelName(
-  model: { provider?: string; modelId: string; modelName?: string },
-  models: readonly PiModel[] = [],
-): string | undefined {
+function resolveModelName(model: { provider?: string; modelId: string; modelName?: string }, models: readonly PiModel[] = []): string | undefined {
   if (model.modelName) return model.modelName;
-  const exact = models.find((m) => m.id === model.modelId && (!model.provider || m.provider === model.provider));
-  if (exact?.name) return exact.name;
-  const byId = models.find((m) => m.id === model.modelId);
-  return byId?.name;
+  return models.find((m) => m.id === model.modelId && (!model.provider || m.provider === model.provider))?.name
+    ?? models.find((m) => m.id === model.modelId)?.name;
 }
 
-export function formatModelDisplayName(
+export const formatModelDisplayName = (
   model: { provider?: string; modelId: string; modelName?: string },
   models: readonly PiModel[] = [],
-): string {
-  return resolveModelName(model, models) || shortModelName(model.modelId);
-}
+): string => resolveModelName(model, models) || shortModelName(model.modelId);
 
-export function isVisibleTranscriptMessage(msg: AgentMessage): boolean {
-  if (msg.role === "system" || msg.role === "toolResult" || msg.role === "modelChange" || msg.role === "compactionPoint") return false;
-  if (msg.role === "custom" && msg.display === false) return false;
-  return true;
-}
+export const isVisibleTranscriptMessage = (msg: AgentMessage): boolean =>
+  msg.role !== "system" && msg.role !== "toolResult" && msg.role !== "modelChange" && msg.role !== "compactionPoint"
+  && !(msg.role === "custom" && msg.display === false);
+
+const modelRefOf = (model: { provider?: string; id: string }): ModelRef =>
+  ({ provider: model.provider, modelId: model.id });
 
 function lastEstablishedModel(messages: readonly AgentMessage[]): ModelRef | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (msg.role === "modelChange") {
-      return { provider: msg.provider, modelId: msg.modelId };
-    }
-    if (msg.role === "assistant" && msg.model) {
-      return { provider: msg.provider, modelId: msg.model };
-    }
+    if (msg.role === "modelChange") return { provider: msg.provider, modelId: msg.modelId };
+    if (msg.role === "assistant" && msg.model) return { provider: msg.provider, modelId: msg.model };
   }
   return undefined;
 }
@@ -143,6 +99,14 @@ function makeModelChangeMessage(
   };
 }
 
+const modelChangeOf = (
+  model: { provider?: string; id: string; name?: string },
+  timestamp: number,
+  models: readonly PiModel[],
+  previous?: ModelRef,
+): ModelChangeAgentMessage =>
+  makeModelChangeMessage({ provider: model.provider, modelId: model.id, modelName: model.name }, timestamp, models, previous);
+
 function applyTrailingModelChange(
   messages: AgentMessage[],
   nextChange: ModelChangeAgentMessage,
@@ -152,30 +116,22 @@ function applyTrailingModelChange(
   let end = messages.length;
   let firstStripped: ModelChangeAgentMessage | undefined;
   while (end > 0 && messages[end - 1].role === "modelChange") {
-    firstStripped = messages[end - 1] as ModelChangeAgentMessage;
-    end--;
+    firstStripped = messages[--end] as ModelChangeAgentMessage;
   }
   const base = end === messages.length ? messages : messages.slice(0, end);
   const established: ModelRef | undefined =
     lastEstablishedModel(base)
-    ?? (firstStripped?.previousModelId
-      ? { provider: firstStripped.previousProvider, modelId: firstStripped.previousModelId }
-      : undefined)
-    ?? (fallbackModel?.id ? { provider: fallbackModel.provider, modelId: fallbackModel.id } : undefined);
+    ?? (firstStripped?.previousModelId ? { provider: firstStripped.previousProvider, modelId: firstStripped.previousModelId } : undefined)
+    ?? (fallbackModel?.id ? modelRefOf(fallbackModel) : undefined);
 
-  if (established && sameModelRef(established, nextChange)) {
-    return base;
-  }
-  return [...base, makeModelChangeMessage(nextChange, nextChange.timestamp, models, established)];
+  return established && sameModelRef(established, nextChange)
+    ? base
+    : [...base, makeModelChangeMessage(nextChange, nextChange.timestamp, models, established)];
 }
 
 export function normalizeModelChangeMessages(
   messages: readonly AgentMessage[],
-  options?: {
-    initialModel?: ModelRef;
-    currentModel?: PiModel;
-    models?: readonly PiModel[];
-  },
+  options?: { initialModel?: ModelRef; currentModel?: PiModel; models?: readonly PiModel[] },
 ): AgentMessage[] {
   const models = options?.models ?? [];
   const out: AgentMessage[] = [];
@@ -185,12 +141,8 @@ export function normalizeModelChangeMessages(
 
   const flushPending = () => {
     if (!pending) return;
-    if (hasVisible) {
-      if (!lastModel || !sameModelRef(lastModel, pending)) {
-        out.push(makeModelChangeMessage(pending, pending.timestamp, models, lastModel));
-        lastModel = { provider: pending.provider, modelId: pending.modelId };
-      }
-    } else {
+    if (!hasVisible || !lastModel || !sameModelRef(lastModel, pending)) {
+      if (hasVisible) out.push(makeModelChangeMessage(pending, pending.timestamp, models, lastModel));
       lastModel = { provider: pending.provider, modelId: pending.modelId };
     }
     pending = undefined;
@@ -206,18 +158,15 @@ export function normalizeModelChangeMessages(
       }
       continue;
     }
-
     if (msg.role === "compactionPoint") {
       flushPending();
       out.push(msg);
       continue;
     }
-
     if (!isVisibleTranscriptMessage(msg)) {
       out.push(msg);
       continue;
     }
-
     if (msg.role === "assistant") {
       const msgModel = msg.model ? { provider: msg.provider, modelId: msg.model } : undefined;
       if (pending && msgModel && lastModel && sameModelRef(lastModel, msgModel) && !sameModelRef(pending, msgModel)) {
@@ -237,70 +186,40 @@ export function normalizeModelChangeMessages(
       hasVisible = true;
       continue;
     }
-
     flushPending();
     out.push(msg);
     hasVisible = true;
   }
 
-  if (!pending && options?.currentModel && hasVisible && lastModel) {
-    const currentRef = { provider: options.currentModel.provider, modelId: options.currentModel.id };
-    if (!sameModelRef(lastModel, currentRef)) {
-      pending = makeModelChangeMessage(
-        { provider: options.currentModel.provider, modelId: options.currentModel.id, modelName: options.currentModel.name },
-        Date.now(),
-        models,
-        lastModel,
-      );
-    }
+  if (!pending && options?.currentModel && hasVisible && lastModel && !sameModelRef(lastModel, modelRefOf(options.currentModel))) {
+    pending = modelChangeOf(options.currentModel, Date.now(), models, lastModel);
   }
   flushPending();
   return out;
 }
 
-export function getContextTone(percent: number | null | undefined): "ok" | "warn" | "crit" {
-  if (percent === null || percent === undefined) return "ok";
-  if (percent >= 90) return "crit";
-  if (percent >= 70) return "warn";
-  return "ok";
-}
+export const getContextTone = (percent: number | null | undefined): "ok" | "warn" | "crit" =>
+  percent == null ? "ok" : percent >= 90 ? "crit" : percent >= 70 ? "warn" : "ok";
 
-export function formatCost(cost: number): string {
-  if (cost >= 0.01) return "$" + cost.toFixed(2);
-  return "$" + cost.toFixed(4);
-}
+export const formatCost = (cost: number): string =>
+  "$" + cost.toFixed(cost >= 0.01 ? 2 : 4);
 
-export function decodeXmlEntities(s: string): string {
-  return s
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
-}
+const clipText = (text: string): string => text.length <= 240 ? text : `${text.slice(0, 237)}...`;
+
+const XML_ENTITIES: Record<string, string> = { quot: '"', apos: "'", lt: "<", gt: ">", amp: "&" };
 
 export function summarizeCustomEvent(
   customType: string,
   text: string,
 ): { title: string; summary: string; meta: string; tone: "event" | "error" } {
-  const firstLine =
-    text
-      .split("\n")
-      .map((l) => l.trim())
-      .find(Boolean) ?? "";
+  const firstLine = text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
   const tagMatch = firstLine.match(/^<([a-zA-Z0-9_-]+)([^>]*)>/);
-  if (!tagMatch) {
-    const clipped = firstLine.length <= 240 ? firstLine : `${firstLine.slice(0, 237)}...`;
-    return { title: customType, summary: clipped, meta: "", tone: "event" };
-  }
+  if (!tagMatch) return { title: customType, summary: clipText(firstLine), meta: "", tone: "event" };
 
-  const tagName = tagMatch[1];
-  const attrStr = tagMatch[2] ?? "";
+  const [, tagName, attrStr = ""] = tagMatch;
   const attrs: Record<string, string> = Object.create(null);
-  const attrRe = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
-  let m: RegExpExecArray | null;
-  while ((m = attrRe.exec(attrStr)) !== null) {
-    attrs[m[1]] = decodeXmlEntities(m[2]);
+  for (const m of attrStr.matchAll(/([a-zA-Z0-9_-]+)="([^"]*)"/g)) {
+    attrs[m[1]] = m[2].replace(/&(quot|apos|lt|gt|amp);/g, (_, k: string) => XML_ENTITIES[k]);
   }
 
   const summaryParts: string[] = [];
@@ -311,50 +230,25 @@ export function summarizeCustomEvent(
   if (attrs.ref && !summaryParts.includes(attrs.ref)) summaryParts.push(attrs.ref);
   else if (attrs.id && !attrs.name && !attrs.description) summaryParts.push(attrs.id);
 
-  const metaParts: string[] = [];
-  if (attrs.status) metaParts.push(attrs.status);
-  if (attrs.reason) metaParts.push(attrs.reason);
-  if (attrs.elapsed) metaParts.push(attrs.elapsed);
-  if (attrs.tokens) metaParts.push(attrs.tokens);
-
+  const meta = [attrs.status, attrs.reason, attrs.elapsed, attrs.tokens].filter(Boolean).join(" · ");
   const statusVal = (attrs.status || attrs.reason || "").toLowerCase();
-  const tone =
-    statusVal.includes("error") || statusVal.includes("fail") || statusVal.includes("timeout")
-      ? "error"
-      : "event";
-
-  const summary = summaryParts.join(" · ");
-  return {
-    title: tagName || customType,
-    summary: summary.length <= 240 ? summary : `${summary.slice(0, 237)}...`,
-    meta: metaParts.join(" · "),
-    tone,
-  };
+  const tone = /error|fail|timeout/.test(statusVal) ? "error" : "event";
+  return { title: tagName || customType, summary: clipText(summaryParts.join(" · ")), meta, tone };
 }
 
-export function summarizeToolArgs(
-  name: string,
-  args: Record<string, unknown> | undefined,
-): { text: string; mono: boolean } {
+export function summarizeToolArgs(name: string, args: Record<string, unknown> | undefined): { text: string; mono: boolean } {
   if (!args || typeof args !== "object") return { text: "", mono: false };
-  const pick = (key: string): string => {
+  const pick = (key: string) => {
     const val = args[key];
-    if (typeof val === "string") return val;
-    if (Array.isArray(val)) return val.map(String).join(", ");
-    return "";
+    return typeof val === "string" ? val : Array.isArray(val) ? val.map(String).join(", ") : "";
   };
 
   let raw = "";
   let mono = false;
   if (name === "bash" || name === "monitor") {
     const desc = pick("description").trim();
-    if (desc) {
-      raw = desc;
-      mono = false;
-    } else {
-      raw = pick("command");
-      mono = true;
-    }
+    raw = desc || pick("command");
+    mono = !desc;
   } else if (name === "read" || name === "write" || name === "edit") {
     raw = pick("path");
     mono = true;
@@ -366,84 +260,37 @@ export function summarizeToolArgs(
   } else if (name === "web_search") {
     raw = pick("query");
   } else {
-    for (const val of Object.values(args)) {
-      if (typeof val === "string" && val.trim()) {
-        raw = val;
-        break;
-      }
-    }
+    raw = Object.values(args).find((v): v is string => typeof v === "string" && Boolean(v.trim())) ?? "";
   }
 
   const singleLine = raw.replace(/\s+/g, " ").trim();
-  if (!singleLine) return { text: "", mono };
-  const text = singleLine.length <= 240 ? singleLine : `${singleLine.slice(0, 237)}...`;
-  return { text, mono };
+  return { text: singleLine ? clipText(singleLine) : "", mono };
 }
 
-function applyAssistantDelta(
-  current: AssistantAgentMessage,
-  ev: Record<string, unknown>,
-): AssistantAgentMessage {
+function applyAssistantDelta(current: AssistantAgentMessage, ev: Record<string, unknown>): AssistantAgentMessage {
   const blocks: AssistantBlock[] = [...current.content];
   const idx = typeof ev.contentIndex === "number" ? ev.contentIndex : blocks.length;
-  const evType = ev.type;
+  const existing = blocks[idx];
+  const delta = typeof ev.delta === "string" ? ev.delta : "";
+  const content = typeof ev.content === "string" ? ev.content : "";
 
-  switch (evType) {
-    case "text_start": {
-      blocks[idx] = { type: "text", text: "" };
-      break;
-    }
-    case "text_delta": {
-      const existing = blocks[idx];
-      const delta = typeof ev.delta === "string" ? ev.delta : "";
-      blocks[idx] = {
-        type: "text",
-        text: (existing && existing.type === "text" ? existing.text : "") + delta,
-      };
-      break;
-    }
-    case "text_end": {
-      const content = typeof ev.content === "string" ? ev.content : "";
-      blocks[idx] = { type: "text", text: content };
-      break;
-    }
-    case "thinking_start": {
-      blocks[idx] = {
-        type: "thinking",
-        thinking: "",
-        startedAt: Date.now(),
-        streaming: true,
-      };
-      break;
-    }
+  switch (ev.type) {
+    case "text_start": blocks[idx] = { type: "text", text: "" }; break;
+    case "text_delta": blocks[idx] = { type: "text", text: (existing?.type === "text" ? existing.text : "") + delta }; break;
+    case "text_end": blocks[idx] = { type: "text", text: content }; break;
+    case "thinking_start": blocks[idx] = { type: "thinking", thinking: "", startedAt: Date.now(), streaming: true }; break;
     case "thinking_delta": {
-      const existing = blocks[idx];
-      const prev = existing && existing.type === "thinking" ? existing : undefined;
-      const delta = typeof ev.delta === "string" ? ev.delta : "";
-      blocks[idx] = {
-        type: "thinking",
-        thinking: (prev?.thinking ?? "") + delta,
-        startedAt: prev?.startedAt ?? Date.now(),
-        streaming: true,
-      };
+      const prev = existing?.type === "thinking" ? existing : undefined;
+      blocks[idx] = { type: "thinking", thinking: (prev?.thinking ?? "") + delta, startedAt: prev?.startedAt ?? Date.now(), streaming: true };
       break;
     }
     case "thinking_end": {
-      const existing = blocks[idx];
-      const prev = existing && existing.type === "thinking" ? existing : undefined;
-      const content = typeof ev.content === "string" ? ev.content : "";
-      const durationMs =
-        prev?.durationMs ?? (prev?.startedAt ? Date.now() - prev.startedAt : undefined);
-      blocks[idx] = {
-        type: "thinking",
-        thinking: content,
-        startedAt: prev?.startedAt,
-        durationMs,
-        streaming: false,
-      };
+      const prev = existing?.type === "thinking" ? existing : undefined;
+      const durationMs = prev?.durationMs ?? (prev?.startedAt ? Date.now() - prev.startedAt : undefined);
+      blocks[idx] = { type: "thinking", thinking: content, startedAt: prev?.startedAt, durationMs, streaming: false };
       break;
     }
-    case "toolcall_start": {
+    case "toolcall_start":
       blocks[idx] = {
         type: "toolCall",
         id: typeof ev.id === "string" ? ev.id : `call-${idx}`,
@@ -452,111 +299,79 @@ function applyAssistantDelta(
         partialJson: "",
       };
       break;
-    }
-    case "toolcall_delta": {
-      const existing = blocks[idx];
-      const delta = typeof ev.delta === "string" ? ev.delta : "";
-      if (existing && existing.type === "toolCall") {
-        blocks[idx] = {
-          ...existing,
-          partialJson: (existing.partialJson ?? "") + delta,
-        };
-      }
+    case "toolcall_delta":
+      if (existing?.type === "toolCall") blocks[idx] = { ...existing, partialJson: (existing.partialJson ?? "") + delta };
       break;
-    }
     case "toolcall_end": {
       const tc = ev.toolCall as Record<string, unknown> | undefined;
-      if (tc) {
-        blocks[idx] = {
-          type: "toolCall",
-          id: typeof tc.id === "string" ? tc.id : `call-${idx}`,
-          name: typeof tc.name === "string" ? tc.name : "tool",
-          arguments: (tc.arguments && typeof tc.arguments === "object"
-            ? tc.arguments
-            : {}) as Record<string, unknown>,
-        };
-      }
+      if (!tc) break;
+      blocks[idx] = {
+        type: "toolCall",
+        id: typeof tc.id === "string" ? tc.id : `call-${idx}`,
+        name: typeof tc.name === "string" ? tc.name : "tool",
+        arguments: (tc.arguments && typeof tc.arguments === "object" ? tc.arguments : {}) as Record<string, unknown>,
+      };
       break;
     }
-    default:
-      return current;
+    default: return current;
   }
-
   return { ...current, content: blocks };
 }
 
-export type ToolRuns = ReadonlyMap<string, ToolExecutionState>;
-
 function isAgentListPeer(value: unknown): value is AgentListPeer {
   if (!value || typeof value !== "object") return false;
-  const peer = value as Record<string, unknown>;
-  return typeof peer.ref === "string" && typeof peer.status === "string" &&
-    typeof peer.cwd === "string" && (peer.title === undefined || typeof peer.title === "string");
+  const p = value as Record<string, unknown>;
+  return typeof p.ref === "string" && typeof p.status === "string" && typeof p.cwd === "string"
+    && (p.title === undefined || typeof p.title === "string");
 }
 
 function getAgentList(toolName: string, details: ToolResultAgentMessage["details"]): AgentListResult | undefined {
-  if (toolName !== "agent_list" || !details) return undefined;
+  if (toolName !== "agent_list" || !details || !Array.isArray(details.peers) || details.peers.length === 0 || !details.peers.every(isAgentListPeer)) {
+    return undefined;
+  }
   const { peers, olderDormant } = details;
-  if (!Array.isArray(peers) || peers.length === 0 || !peers.every(isAgentListPeer)) return undefined;
-  return {
-    peers,
-    olderDormant: typeof olderDormant === "number" && Number.isSafeInteger(olderDormant) && olderDormant > 0
-      ? olderDormant
-      : undefined,
-  };
+  return { peers, olderDormant: typeof olderDormant === "number" && Number.isSafeInteger(olderDormant) && olderDormant > 0 ? olderDormant : undefined };
 }
 
 function getAgentSend(toolName: string, details: ToolResultAgentMessage["details"]): AgentSendResult | undefined {
   if (toolName !== "agent_send" || !details) return undefined;
   const { to, delivered, mode, revived } = details;
-  if (typeof to !== "string" || !to || (delivered !== "triggered" && delivered !== "queued") ||
-      (mode !== "steer" && mode !== "followUp")) return undefined;
+  if (typeof to !== "string" || !to || (delivered !== "triggered" && delivered !== "queued") || (mode !== "steer" && mode !== "followUp")) {
+    return undefined;
+  }
   return { to, delivered, mode, revived: revived === true };
 }
 
-function getSpawnedSubagentRef(toolName: string, details: ToolResultAgentMessage["details"]): string | undefined {
-  if (toolName === "agent_spawn" && typeof details?.ref === "string") return details.ref || undefined;
-}
-
-function getBackgroundTaskId(toolName: string, details: ToolResultAgentMessage["details"]): string | undefined {
-  if ((toolName === "bash" || toolName === "monitor") && details?.kind === toolName &&
-    (details.backgrounded === true || details.autoBackgrounded === true) && typeof details.id === "string") {
-    return details.id || undefined;
-  }
-}
-
-function toolRunFromResult(msg: ToolResultAgentMessage, previous?: ToolExecutionState): ToolExecutionState {
+function extractToolDetails(toolName: string, details: ToolResultAgentMessage["details"]) {
   return {
-    toolCallId: msg.toolCallId,
-    toolName: msg.toolName,
-    args: previous?.args ?? {},
-    status: msg.isError ? "error" : "done",
-    output: extractTextOnly(msg.content),
-    outputMimeType: msg.details?.outputMimeType,
-    agentList: getAgentList(msg.toolName, msg.details),
-    agentSend: getAgentSend(msg.toolName, msg.details),
-    spawnedSubagentRef: getSpawnedSubagentRef(msg.toolName, msg.details),
-    backgroundTaskId: getBackgroundTaskId(msg.toolName, msg.details),
-    images: extractImages(msg.content),
-    durationMs: msg.durationMs ?? previous?.durationMs,
+    outputMimeType: details?.outputMimeType,
+    agentList: getAgentList(toolName, details),
+    agentSend: getAgentSend(toolName, details),
+    spawnedSubagentRef: toolName === "agent_spawn" && typeof details?.ref === "string" ? details.ref || undefined : undefined,
+    backgroundTaskId: (toolName === "bash" || toolName === "monitor") && details?.kind === toolName
+      && (details.backgrounded === true || details.autoBackgrounded === true) && typeof details.id === "string"
+      ? details.id || undefined : undefined,
   };
 }
+
+const toolRunFromResult = (msg: ToolResultAgentMessage, previous?: ToolExecutionState): ToolExecutionState => ({
+  toolCallId: msg.toolCallId,
+  toolName: msg.toolName,
+  args: previous?.args ?? {},
+  status: msg.isError ? "error" : "done",
+  output: extractTextOnly(msg.content),
+  ...extractToolDetails(msg.toolName, msg.details),
+  images: extractImages(msg.content),
+  durationMs: msg.durationMs ?? previous?.durationMs,
+});
 
 export function buildToolRunsFromMessages(messages: AgentMessage[]): ToolRuns {
   const runs = new Map<string, ToolExecutionState>();
   for (const msg of messages) {
     if (msg.role === "assistant") {
-      const fallbackStatus: ToolExecutionState["status"] = msg.stopReason === "aborted" ? "stopped" : "done";
-      for (const block of msg.content) {
-        if (block?.type === "toolCall") {
-          runs.set(block.id, {
-            toolCallId: block.id,
-            toolName: block.name,
-            args: block.arguments ?? {},
-            status: fallbackStatus,
-            output: "",
-          });
-        }
+      const status: ToolExecutionState["status"] = msg.stopReason === "aborted" ? "stopped" : "done";
+      for (const b of msg.content) {
+        if (b?.type === "toolCall") runs.set(b.id, { toolCallId: b.id, toolName: b.name, args: b.arguments ?? {}, status, output: "" });
       }
     } else if (msg.role === "toolResult") {
       runs.set(msg.toolCallId, toolRunFromResult(msg, runs.get(msg.toolCallId)));
@@ -572,8 +387,7 @@ function reduceToolExecution(toolRuns: ToolRuns, ev: Record<string, unknown>): T
   const toolName = previous?.toolName ?? (typeof ev.toolName === "string" ? ev.toolName : "tool");
   const args = ev.args && typeof ev.args === "object" ? ev.args as Record<string, unknown> : {};
   const ended = ev.type === "tool_execution_end";
-  const result = (ended ? ev.result : ev.partialResult) as
-    Partial<Pick<ToolResultAgentMessage, "content" | "details">> | undefined;
+  const result = (ended ? ev.result : ev.partialResult) as Partial<Pick<ToolResultAgentMessage, "content" | "details">> | undefined;
   const images = extractImages(result?.content);
   return new Map(toolRuns).set(id, {
     toolCallId: id,
@@ -581,11 +395,7 @@ function reduceToolExecution(toolRuns: ToolRuns, ev: Record<string, unknown>): T
     args: previous?.args ?? args,
     status: ended ? (ev.isError === true ? "error" : "done") : "running",
     output: extractTextOnly(result?.content),
-    outputMimeType: result?.details?.outputMimeType,
-    agentList: ended ? getAgentList(toolName, result?.details) : undefined,
-    agentSend: ended ? getAgentSend(toolName, result?.details) : undefined,
-    spawnedSubagentRef: ended ? getSpawnedSubagentRef(toolName, result?.details) : undefined,
-    backgroundTaskId: ended ? getBackgroundTaskId(toolName, result?.details) : undefined,
+    ...(ended ? extractToolDetails(toolName, result?.details) : { outputMimeType: result?.details?.outputMimeType }),
     images: images.length > 0 ? images : previous?.images,
     durationMs: typeof ev.durationMs === "number" ? ev.durationMs : previous?.durationMs,
   });
@@ -599,8 +409,7 @@ function finishAssistantMessage(message: AssistantAgentMessage, streaming: Assis
       if (block?.type !== "thinking") return block;
       const previous = streaming.content[index];
       if (previous?.type !== "thinking") return block;
-      const durationMs = previous.durationMs ??
-        (previous.startedAt === undefined ? block.durationMs : now - previous.startedAt);
+      const durationMs = previous.durationMs ?? (previous.startedAt === undefined ? block.durationMs : now - previous.startedAt);
       return { ...block, durationMs, streaming: false };
     }),
   };
@@ -608,25 +417,18 @@ function finishAssistantMessage(message: AssistantAgentMessage, streaming: Assis
 
 function finishRun(state: SessionState, aborted = false): SessionState {
   const { streamingMsg, toolRuns } = state;
-  const unfinishedStatus: ToolExecutionState["status"] = aborted ? "stopped" : "error";
-  const running = new Map(toolRuns);
-  let runsChanged = false;
-  for (const [id, run] of running) {
+  const status: ToolExecutionState["status"] = aborted ? "stopped" : "error";
+  let running: Map<string, ToolExecutionState> | undefined;
+  for (const [id, run] of toolRuns) {
     if (run.status === "running") {
-      running.set(id, { ...run, status: unfinishedStatus });
-      runsChanged = true;
+      running ??= new Map(toolRuns);
+      running.set(id, { ...run, status });
     }
   }
-  for (const block of streamingMsg?.content ?? []) {
-    if (block?.type === "toolCall" && block.partialJson !== undefined && !running.has(block.id)) {
-      running.set(block.id, {
-        toolCallId: block.id,
-        toolName: block.name,
-        args: block.arguments,
-        status: unfinishedStatus,
-        output: "",
-      });
-      runsChanged = true;
+  for (const b of streamingMsg?.content ?? []) {
+    if (b?.type === "toolCall" && b.partialJson !== undefined && !(running ?? toolRuns).has(b.id)) {
+      running ??= new Map(toolRuns);
+      running.set(b.id, { toolCallId: b.id, toolName: b.name, args: b.arguments, status, output: "" });
     }
   }
   let messages = streamingMsg?.content.some(Boolean)
@@ -636,42 +438,15 @@ function finishRun(state: SessionState, aborted = false): SessionState {
     messages = applyTrailingModelChange(messages, state.pendingModelChange, state.currentModel, state.models);
   }
   return {
-    ...state,
-    isStreaming: false,
-    turnFinished: false,
-    streamingMsg: null,
-    pendingModelChange: null,
-    toolRuns: runsChanged ? running : toolRuns,
-    messages,
+    ...state, isStreaming: false, turnFinished: false, streamingMsg: null, pendingModelChange: null,
+    toolRuns: running ?? toolRuns, messages,
   };
 }
 
-export interface PendingImage extends ImageContent {
-  id: string;
-  name: string;
-}
-
-export interface PendingFile {
-  id: string;
-  name: string;
-  content: string;
-  size: number;
-}
-
-interface Draft {
-  text: string;
-  images: PendingImage[];
-  files: PendingFile[];
-  decodingCount: number;
-  generation: number;
-}
-
-interface SubmittedDraft {
-  clientId: string;
-  text: string;
-  images: PendingImage[];
-  files: PendingFile[];
-}
+const resetLiveWork = (state: SessionState): SessionState => ({
+  ...finishRun(state), isCompacting: false, queuedPrompts: [], backgroundTasks: [],
+  mcpServers: [], mcpBusy: new Set(), pendingSend: null,
+});
 
 export interface SessionState {
   loaded: boolean;
@@ -707,151 +482,99 @@ export interface SessionState {
 }
 
 export const initialSessionState: SessionState = {
-  loaded: false,
-  messages: [],
-  streamingMsg: null,
-  pendingModelChange: null,
-  toolRuns: new Map(),
-  isStreaming: false,
-  isCompacting: false,
-  turnFinished: false,
-  runStartedAt: null,
-  queuedPrompts: [],
-  models: [],
-  thinkingLevels: [],
-  thinkingLevel: "",
-  statuses: [],
-  widgets: [],
-  subagents: [],
-  backgroundTasks: [],
-  skills: [],
-  mcpServers: [],
-  mcpBusy: new Set(),
-  stats: null,
-  postCompactTokens: null,
-  errorMsg: null,
-  exited: null,
-  lifecycle: "active",
-  archiveReason: undefined,
-  draft: { text: "", images: [], files: [], decodingCount: 0, generation: 0 },
-  pendingSend: null,
-  editorFocusRequest: 0,
+  loaded: false, messages: [], streamingMsg: null, pendingModelChange: null, toolRuns: new Map(),
+  isStreaming: false, isCompacting: false, turnFinished: false, runStartedAt: null,
+  queuedPrompts: [], models: [], thinkingLevels: [], thinkingLevel: "",
+  statuses: [], widgets: [], subagents: [], backgroundTasks: [], skills: [], mcpServers: [], mcpBusy: new Set(),
+  stats: null, postCompactTokens: null, errorMsg: null, exited: null, lifecycle: "active", archiveReason: undefined,
+  draft: { text: "", images: [], files: [], decodingCount: 0, generation: 0 }, pendingSend: null, editorFocusRequest: 0,
 };
 
-function applySessionSnapshot(state: SessionState, snapshot: RpcSessionState, thinkingLevels = state.thinkingLevels) {
+const applySessionSnapshot = (state: SessionState, snapshot: RpcSessionState, thinkingLevels = state.thinkingLevels) => ({
+  ...state,
+  currentModel: snapshot.model,
+  thinkingLevel: snapshot.thinkingLevel ?? "",
+  isStreaming: Boolean(snapshot.isStreaming),
+  isCompacting: Boolean(snapshot.isCompacting),
+  thinkingLevels,
+});
+
+function mergeDraft(draft: Draft, text: string, images: PendingImage[], files: PendingFile[]): Draft {
   return {
-    ...state,
-    currentModel: snapshot.model,
-    thinkingLevel: snapshot.thinkingLevel ?? "",
-    isStreaming: Boolean(snapshot.isStreaming),
-    isCompacting: Boolean(snapshot.isCompacting),
-    thinkingLevels,
+    ...draft,
+    text: [text, draft.text].filter(Boolean).join("\n\n"),
+    images: [...images, ...draft.images],
+    files: [...files, ...draft.files],
   };
 }
 
-function restoreSubmittedDraft(state: SessionState): Draft {
-  if (!state.pendingSend) return state.draft;
-  const { text, images, files } = state.pendingSend;
-  return {
-    ...state.draft,
-    text: [text, state.draft.text].filter(Boolean).join("\n\n"),
-    images: [...images, ...state.draft.images],
-    files: [...files, ...state.draft.files],
-  };
-}
+const restoreSubmittedDraft = (state: SessionState): Draft =>
+  state.pendingSend ? mergeDraft(state.draft, state.pendingSend.text, state.pendingSend.images, state.pendingSend.files) : state.draft;
 
 function reduceRpcEvent(state: SessionState, ev: Record<string, unknown>): SessionState {
   switch (ev.type) {
-    case "agent_start":
-      return { ...state, isStreaming: true, turnFinished: false, errorMsg: null };
-    case "turn_start":
-      return { ...state, turnFinished: false };
-    case "agent_settled":
-      return finishRun(state, ev.aborted === true);
+    case "agent_start": return { ...state, isStreaming: true, turnFinished: false, errorMsg: null };
+    case "turn_start": return { ...state, turnFinished: false };
+    case "agent_settled": return finishRun(state, ev.aborted === true);
     case "message_start": {
       const message = ev.message as AgentMessage | undefined;
       if (message?.role !== "assistant") return state;
-      return {
-        ...state,
-        streamingMsg: { ...message, content: Array.isArray(message.content) ? message.content : [] },
-      };
+      return { ...state, streamingMsg: { ...message, content: Array.isArray(message.content) ? message.content : [] } };
     }
     case "message_update": {
       const event = ev.assistantMessageEvent as Record<string, unknown> | undefined;
       if (!event) return state;
-      const previous = state.streamingMsg ?? { role: "assistant", content: [], timestamp: Date.now() };
-      return { ...state, streamingMsg: applyAssistantDelta(previous, event) };
+      return { ...state, streamingMsg: applyAssistantDelta(state.streamingMsg ?? { role: "assistant", content: [], timestamp: Date.now() }, event) };
     }
     case "message_end": {
       const message = ev.message as AgentMessage | undefined;
       if (!message) return state;
-      if (message.role === "assistant") {
-        const finalized = state.streamingMsg && Array.isArray(message.content)
-          ? finishAssistantMessage(message, state.streamingMsg)
-          : message;
-        let toolRuns = state.toolRuns;
-        if (finalized.stopReason === "aborted") {
-          let updated: Map<string, ToolExecutionState> | undefined;
-          for (const block of finalized.content) {
-            if (block?.type !== "toolCall") continue;
-            const existing = toolRuns.get(block.id);
-            if (!existing || existing.status === "running") {
-              updated ??= new Map(toolRuns);
-              updated.set(block.id, {
-                toolCallId: block.id,
-                toolName: existing?.toolName ?? block.name,
-                args: existing?.args ?? block.arguments ?? {},
-                status: "stopped",
-                output: existing?.output ?? "",
-                outputMimeType: existing?.outputMimeType,
-                images: existing?.images,
-                durationMs: existing?.durationMs,
-              });
-            }
-          }
-          if (updated) toolRuns = updated;
-        }
-        let messages = state.messages;
-        const previousModel = lastEstablishedModel(messages);
-        const finalizedModel = finalized.model ? { provider: finalized.provider, modelId: finalized.model } : undefined;
-        if (finalizedModel && previousModel && messages.some(isVisibleTranscriptMessage) && !sameModelRef(previousModel, finalizedModel)) {
-          messages = [...messages, makeModelChangeMessage(finalizedModel, finalized.timestamp, state.models, previousModel)];
-        }
-        messages = [...messages, finalized];
-        if (state.pendingModelChange) {
-          const fallback = finalizedModel
-            ? { provider: finalizedModel.provider ?? "", id: finalizedModel.modelId }
-            : state.currentModel;
-          messages = applyTrailingModelChange(messages, state.pendingModelChange, fallback, state.models);
-        } else if (
-          state.currentModel
-          && finalizedModel
-          && !sameModelRef(finalizedModel, { provider: state.currentModel.provider, modelId: state.currentModel.id })
-          && (!previousModel || sameModelRef(previousModel, finalizedModel))
-        ) {
-          const currentChange = makeModelChangeMessage(
-            { provider: state.currentModel.provider, modelId: state.currentModel.id, modelName: state.currentModel.name },
-            Date.now(),
-            state.models,
-            finalizedModel,
-          );
-          messages = applyTrailingModelChange(messages, currentChange, undefined, state.models);
-        }
-        return {
-          ...state,
-          messages,
-          streamingMsg: null,
-          pendingModelChange: null,
-          toolRuns,
-          turnFinished: state.turnFinished || Boolean(
-            message.stopReason && message.stopReason !== "toolUse" && state.queuedPrompts.length === 0,
-          ),
-        };
+      if (message.role !== "assistant") {
+        const toolRuns = message.role === "toolResult"
+          ? new Map(state.toolRuns).set(message.toolCallId, toolRunFromResult(message, state.toolRuns.get(message.toolCallId)))
+          : state.toolRuns;
+        return { ...state, messages: [...state.messages, message], toolRuns };
       }
-      const toolRuns = message.role === "toolResult"
-        ? new Map(state.toolRuns).set(message.toolCallId, toolRunFromResult(message, state.toolRuns.get(message.toolCallId)))
-        : state.toolRuns;
-      return { ...state, messages: [...state.messages, message], toolRuns };
+      const finalized = state.streamingMsg && Array.isArray(message.content)
+        ? finishAssistantMessage(message, state.streamingMsg)
+        : message;
+      let toolRuns = state.toolRuns;
+      if (finalized.stopReason === "aborted") {
+        let updated: Map<string, ToolExecutionState> | undefined;
+        for (const b of finalized.content) {
+          if (b?.type !== "toolCall") continue;
+          const prev = toolRuns.get(b.id);
+          if (!prev || prev.status === "running") {
+            updated ??= new Map(toolRuns);
+            updated.set(b.id, {
+              toolCallId: b.id, toolName: prev?.toolName ?? b.name, args: prev?.args ?? b.arguments ?? {},
+              status: "stopped", output: prev?.output ?? "", outputMimeType: prev?.outputMimeType,
+              images: prev?.images, durationMs: prev?.durationMs,
+            });
+          }
+        }
+        if (updated) toolRuns = updated;
+      }
+      let messages = state.messages;
+      const previousModel = lastEstablishedModel(messages);
+      const finalizedModel = finalized.model ? { provider: finalized.provider, modelId: finalized.model } : undefined;
+      if (finalizedModel && previousModel && messages.some(isVisibleTranscriptMessage) && !sameModelRef(previousModel, finalizedModel)) {
+        messages = [...messages, makeModelChangeMessage(finalizedModel, finalized.timestamp, state.models, previousModel)];
+      }
+      messages = [...messages, finalized];
+      if (state.pendingModelChange) {
+        const fallback = finalizedModel ? { provider: finalizedModel.provider ?? "", id: finalizedModel.modelId } : state.currentModel;
+        messages = applyTrailingModelChange(messages, state.pendingModelChange, fallback, state.models);
+      } else if (
+        state.currentModel && finalizedModel && !sameModelRef(finalizedModel, modelRefOf(state.currentModel))
+        && (!previousModel || sameModelRef(previousModel, finalizedModel))
+      ) {
+        messages = applyTrailingModelChange(messages, modelChangeOf(state.currentModel, Date.now(), state.models, finalizedModel), undefined, state.models);
+      }
+      return {
+        ...state, messages, streamingMsg: null, pendingModelChange: null, toolRuns,
+        turnFinished: state.turnFinished || Boolean(message.stopReason && message.stopReason !== "toolUse" && state.queuedPrompts.length === 0),
+      };
     }
     case "tool_execution_start":
     case "tool_execution_update":
@@ -864,46 +587,24 @@ function reduceRpcEvent(state: SessionState, ev: Record<string, unknown>): Sessi
     case "compaction_end": {
       const result = ev.result as { summary?: string; tokensBefore?: number; estimatedTokensAfter?: number } | undefined;
       const error = typeof ev.errorMessage === "string" && ev.errorMessage.length > 0 ? ev.errorMessage : null;
-      const estimatedTokens = result?.estimatedTokensAfter;
-      const succeeded = !ev.aborted && !ev.errorMessage;
-      const stats = succeeded && state.stats?.contextUsage
-        ? {
-          ...state.stats,
-          contextUsage: {
-            ...state.stats.contextUsage,
-            tokens: null,
-            percent: null,
-          },
-        }
+      const est = result?.estimatedTokensAfter;
+      const ok = !ev.aborted && !ev.errorMessage;
+      const stats = ok && state.stats?.contextUsage
+        ? { ...state.stats, contextUsage: { ...state.stats.contextUsage, tokens: null, percent: null } }
         : state.stats;
+      const entry = ok && result?.summary
+        ? state.messages.some(isVisibleTranscriptMessage)
+          ? { role: "compactionPoint" as const, tokensBefore: result.tokensBefore ?? 0, timestamp: Date.now() }
+          : { role: "compactionSummary" as const, summary: result.summary, tokensBefore: result.tokensBefore ?? 0, timestamp: Date.now() }
+        : null;
       return {
-        ...state,
-        isCompacting: false,
-        stats,
-        postCompactTokens: succeeded && typeof estimatedTokens === "number" && estimatedTokens > 0
-          ? estimatedTokens : null,
-        errorMsg: succeeded ? null : (error ?? state.errorMsg),
-        messages: succeeded && result?.summary
-          ? [
-            ...state.messages,
-            state.messages.some(isVisibleTranscriptMessage)
-              ? {
-                role: "compactionPoint",
-                tokensBefore: result.tokensBefore ?? 0,
-                timestamp: Date.now(),
-              }
-              : {
-                role: "compactionSummary",
-                summary: result.summary,
-                tokensBefore: result.tokensBefore ?? 0,
-                timestamp: Date.now(),
-              },
-          ]
-          : state.messages,
+        ...state, isCompacting: false, stats,
+        postCompactTokens: ok && typeof est === "number" && est > 0 ? est : null,
+        errorMsg: ok ? null : (error ?? state.errorMsg),
+        messages: entry ? [...state.messages, entry] : state.messages,
       };
     }
-    default:
-      return state;
+    default: return state;
   }
 }
 
@@ -913,172 +614,87 @@ function reduceSessionState(state: SessionState, msg: ServerEvent): SessionState
     case "init":
       return {
         ...applySessionSnapshot(state, msg.state, msg.thinkingLevels),
-        messages: msg.messages,
-        streamingMsg: null,
-        pendingModelChange: null,
-        errorMsg: null,
-        exited: null,
-        lifecycle: msg.lifecycle ?? "active",
-        archiveReason: msg.archiveReason,
-        toolRuns: buildToolRunsFromMessages(msg.messages),
-        models: msg.models,
-        statuses: msg.statuses,
-        widgets: msg.widgets,
-        subagents: msg.subagents ?? [],
-        backgroundTasks: msg.backgroundTasks ?? [],
-        skills: msg.skills,
-        stats: msg.stats ?? null,
+        messages: msg.messages, streamingMsg: null, pendingModelChange: null, errorMsg: null, exited: null,
+        lifecycle: msg.lifecycle ?? "active", archiveReason: msg.archiveReason,
+        toolRuns: buildToolRunsFromMessages(msg.messages), models: msg.models,
+        statuses: msg.statuses, widgets: msg.widgets, subagents: msg.subagents ?? [],
+        backgroundTasks: msg.backgroundTasks ?? [], skills: msg.skills, stats: msg.stats ?? null,
         postCompactTokens: msg.stats?.contextUsage?.tokens != null ? null : state.postCompactTokens,
-        loaded: true,
-        editorFocusRequest: state.loaded ? state.editorFocusRequest : state.editorFocusRequest + 1,
+        loaded: true, editorFocusRequest: state.loaded ? state.editorFocusRequest : state.editorFocusRequest + 1,
       };
     case "messages_replaced": {
-      const rebuilt = new Map(buildToolRunsFromMessages(msg.messages));
+      const rebuilt = buildToolRunsFromMessages(msg.messages) as Map<string, ToolExecutionState>;
       for (const [id, run] of state.toolRuns) {
-        if (run.status === "running" && !rebuilt.has(id)) {
-          rebuilt.set(id, run);
-        }
+        if (run.status === "running" && !rebuilt.has(id)) rebuilt.set(id, run);
       }
-      return {
-        ...state,
-        messages: msg.messages,
-        pendingModelChange: null,
-        toolRuns: rebuilt,
-      };
+      return { ...state, messages: msg.messages, pendingModelChange: null, toolRuns: rebuilt };
     }
     case "state_update": {
       const next = applySessionSnapshot(state, msg.state, msg.thinkingLevels);
       const nextModel = msg.state.model;
       if (!state.loaded || !nextModel) return next;
-      const prevRef = state.currentModel ? { provider: state.currentModel.provider, modelId: state.currentModel.id } : undefined;
-      const nextRef = { provider: nextModel.provider, modelId: nextModel.id };
-      if (sameModelRef(prevRef, nextRef)) return next;
-      const hasVisible = state.messages.some(isVisibleTranscriptMessage) || state.streamingMsg !== null;
-      if (!hasVisible) return { ...next, pendingModelChange: null };
-      const change = makeModelChangeMessage(
-        { provider: nextModel.provider, modelId: nextModel.id, modelName: nextModel.name },
-        Date.now(),
-        state.models,
-        prevRef,
-      );
-      if (state.streamingMsg) {
-        return { ...next, pendingModelChange: change };
-      }
-      return {
-        ...next,
-        messages: applyTrailingModelChange(state.messages, change, state.currentModel, state.models),
-        pendingModelChange: null,
-      };
+      const prevRef = state.currentModel ? modelRefOf(state.currentModel) : undefined;
+      if (sameModelRef(prevRef, modelRefOf(nextModel))) return next;
+      if (!state.messages.some(isVisibleTranscriptMessage) && state.streamingMsg === null) return { ...next, pendingModelChange: null };
+      const change = modelChangeOf(nextModel, Date.now(), state.models, prevRef);
+      return state.streamingMsg
+        ? { ...next, pendingModelChange: change }
+        : { ...next, messages: applyTrailingModelChange(state.messages, change, state.currentModel, state.models), pendingModelChange: null };
     }
-    case "statuses":
-      return { ...state, statuses: msg.statuses };
-    case "widgets":
-      return { ...state, widgets: msg.widgets };
-    case "subagents":
-      return { ...state, subagents: msg.agents ?? [] };
-    case "background_tasks":
-      return { ...state, backgroundTasks: msg.tasks ?? [] };
-    case "mcp_servers":
-      return { ...state, mcpServers: msg.servers };
+    case "statuses": return { ...state, statuses: msg.statuses };
+    case "widgets": return { ...state, widgets: msg.widgets };
+    case "subagents": return { ...state, subagents: msg.agents ?? [] };
+    case "background_tasks": return { ...state, backgroundTasks: msg.tasks ?? [] };
+    case "mcp_servers": return { ...state, mcpServers: msg.servers };
     case "mcp_action_result": {
       const mcpBusy = new Set(state.mcpBusy);
       mcpBusy.delete(msg.serverName);
       return { ...state, mcpBusy };
     }
     case "stats_update":
-      return {
-        ...state,
-        stats: msg.stats,
-        postCompactTokens: msg.stats.contextUsage?.tokens != null ? null : state.postCompactTokens,
-      };
+      return { ...state, stats: msg.stats, postCompactTokens: msg.stats.contextUsage?.tokens != null ? null : state.postCompactTokens };
     case "set_editor_text":
-      return {
-        ...state,
-        draft: { ...state.draft, text: msg.text },
-        editorFocusRequest: state.editorFocusRequest + 1,
-      };
+      return { ...state, draft: { ...state.draft, text: msg.text }, editorFocusRequest: state.editorFocusRequest + 1 };
     case "restore_draft": {
       const parsed = parseAttachedFiles(msg.text);
       const restoredImages: PendingImage[] = (msg.images ?? []).map((img) => ({
-        id: randomClientId(),
-        type: "image",
-        data: img.data,
-        mimeType: img.mimeType,
-        name: "Restored image",
+        id: randomClientId(), type: "image", data: img.data, mimeType: img.mimeType, name: "Restored image",
       }));
       const restoredFiles: PendingFile[] = parsed.files.map((file) => ({
-        id: randomClientId(),
-        name: file.name,
-        content: file.content,
-        size: new TextEncoder().encode(file.content).byteLength,
+        id: randomClientId(), name: file.name, content: file.content, size: new TextEncoder().encode(file.content).byteLength,
       }));
       return {
         ...state,
-        draft: {
-          ...state.draft,
-          text: [parsed.text, state.draft.text].filter(Boolean).join("\n\n"),
-          images: [...restoredImages, ...state.draft.images],
-          files: [...restoredFiles, ...state.draft.files],
-        },
+        draft: mergeDraft(state.draft, parsed.text, restoredImages, restoredFiles),
         editorFocusRequest: state.editorFocusRequest + 1,
       };
     }
-    case "queue_state":
-      return { ...state, queuedPrompts: msg.items };
+    case "queue_state": return { ...state, queuedPrompts: msg.items };
     case "send_result":
       if (state.pendingSend?.clientId !== msg.clientId) return state;
       return msg.ok
         ? { ...state, pendingSend: null }
         : { ...state, pendingSend: null, draft: restoreSubmittedDraft(state), errorMsg: msg.error || "Failed to send message." };
-    case "error":
-      return { ...state, errorMsg: msg.message };
+    case "error": return { ...state, errorMsg: msg.message };
     case "session_lifecycle":
-      if (msg.lifecycle === "archived") {
-        return {
-          ...finishRun(state),
-          isCompacting: false,
-          queuedPrompts: [],
-          subagents: [],
-          backgroundTasks: [],
-          mcpServers: [],
-          mcpBusy: new Set(),
-          exited: null,
-          lifecycle: "archived",
-          archiveReason: msg.reason,
-          pendingSend: null,
-        };
-      }
-      return {
-        ...state,
-        exited: null,
-        lifecycle: "active",
-        archiveReason: undefined,
-      };
+      return msg.lifecycle === "archived"
+        ? { ...resetLiveWork(state), subagents: [], exited: null, lifecycle: "archived", archiveReason: msg.reason }
+        : { ...state, exited: null, lifecycle: "active", archiveReason: undefined };
     case "process_exit": {
       const now = Date.now();
       return {
-        ...finishRun(state),
-        isCompacting: false,
-        queuedPrompts: [],
-        subagents: state.subagents.map((agent) => agent.status === "stopped" ? agent : {
-          ...agent,
-          status: "stopped",
-          currentTool: undefined,
-          activeMs: agent.activeMs + (agent.runStartedAt === undefined ? 0 : Math.max(0, now - agent.runStartedAt)),
+        ...resetLiveWork(state),
+        subagents: state.subagents.map((a) => a.status === "stopped" ? a : {
+          ...a, status: "stopped", currentTool: undefined,
+          activeMs: a.activeMs + (a.runStartedAt === undefined ? 0 : Math.max(0, now - a.runStartedAt)),
           runStartedAt: undefined,
         }),
-        backgroundTasks: [],
-        mcpServers: [],
-        mcpBusy: new Set(),
         exited: `pi process exited (code=${msg.code ?? "null"}${msg.signal ? `, signal=${msg.signal}` : ""})`,
-        pendingSend: null,
         draft: restoreSubmittedDraft(state),
       };
     }
-    case "rpc_event":
-      return reduceRpcEvent(state, msg.event);
-    default:
-      return state;
+    case "rpc_event": return reduceRpcEvent(state, msg.event);
+    default: return state;
   }
 }
 
@@ -1105,6 +721,6 @@ export function getActivityLabel(state: SessionState): string | null {
 
 export function canSubmit(state: SessionState): boolean {
   const { loaded, exited, lifecycle, pendingSend, draft } = state;
-  return loaded && !exited && lifecycle !== "archived" && !pendingSend && draft.decodingCount === 0 &&
-    (draft.text.trim().length > 0 || draft.images.length > 0 || draft.files.length > 0);
+  return loaded && !exited && lifecycle !== "archived" && !pendingSend && draft.decodingCount === 0
+    && (draft.text.trim().length > 0 || draft.images.length > 0 || draft.files.length > 0);
 }
