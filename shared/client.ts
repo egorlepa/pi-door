@@ -46,7 +46,7 @@ export function pathBasename(pathValue: string): string {
   return trimmed.split(separator).filter(Boolean).at(-1) || trimmed;
 }
 
-export function sessionAttentionRank(item: SessionSummary): number {
+function sessionAttentionRank(item: SessionSummary): number {
   if (item.lifecycle === "archived") return 10;
   if (item.attention === "dialog") return 0;
   if (item.attention === "error") return 1;

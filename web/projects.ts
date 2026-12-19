@@ -1,6 +1,6 @@
 import { mountDraftComposer } from "../ui/index";
 import { mountSessionList } from "../ui/session-list";
-import type { ImageContent, SessionCommand, SessionUiMessage } from "../shared/protocol";
+import type { ImageContent, SessionUiMessage } from "../shared/protocol";
 import {
   clampThinkingLevel,
   isAbsoluteFolderInput,
@@ -909,53 +909,46 @@ export function mountProjects(
   function ensureDraftReady(): void {
     if (!draftMounted) {
       draftMounted = true;
-      let needsReadySync = !modelsLoaded;
       mountDraftComposer(draftComposerRoot, {
-      send(message: SessionCommand) {
-        switch (message.type) {
-          case "ready":
-            if (needsReadySync) {
-              needsReadySync = false;
-              emitDraft(draftInitPayload());
+        sendAction(action) {
+          switch (action.type) {
+            case "set_model": {
+              const next = draftModels.find((m) => m.provider === action.provider && m.id === action.modelId);
+              if (!next) return;
+              userPickedModel = true;
+              selectedModel = next;
+              const preferred = next.defaultThinkingLevel ?? selectedThinkingLevel;
+              selectedThinkingLevel = clampThinkingLevel(next.thinkingLevels, preferred);
+              emitDraft({
+                type: "state_update",
+                state: { sessionId: "", messageCount: 0, pendingMessageCount: 0, isStreaming: false, isCompacting: false, model: selectedModel, thinkingLevel: selectedThinkingLevel },
+                thinkingLevels: next.thinkingLevels,
+              });
+              return;
             }
-            return;
-          case "set_model": {
-            const next = draftModels.find((m) => m.provider === message.provider && m.id === message.modelId);
-            if (!next) return;
-            userPickedModel = true;
-            selectedModel = next;
-            const preferred = next.defaultThinkingLevel ?? selectedThinkingLevel;
-            selectedThinkingLevel = clampThinkingLevel(next.thinkingLevels, preferred);
-            emitDraft({
-              type: "state_update",
-              state: { sessionId: "", messageCount: 0, pendingMessageCount: 0, isStreaming: false, isCompacting: false, model: selectedModel, thinkingLevel: selectedThinkingLevel },
-              thinkingLevels: next.thinkingLevels,
-            });
-            return;
+            case "set_thinking_level": {
+              const levels = currentDraftThinkingLevels();
+              userPickedThinking = true;
+              selectedThinkingLevel = clampThinkingLevel(levels, action.level);
+              emitDraft({
+                type: "state_update",
+                state: { sessionId: "", messageCount: 0, pendingMessageCount: 0, isStreaming: false, isCompacting: false, model: selectedModel, thinkingLevel: selectedThinkingLevel },
+                thinkingLevels: levels,
+              });
+              return;
+            }
+            case "send":
+              void startSession({ prompt: action.message, images: action.images, clientId: action.clientId });
+              return;
+            default:
+              return;
           }
-          case "set_thinking_level": {
-            const levels = currentDraftThinkingLevels();
-            userPickedThinking = true;
-            selectedThinkingLevel = clampThinkingLevel(levels, message.level);
-            emitDraft({
-              type: "state_update",
-              state: { sessionId: "", messageCount: 0, pendingMessageCount: 0, isStreaming: false, isCompacting: false, model: selectedModel, thinkingLevel: selectedThinkingLevel },
-              thinkingLevels: levels,
-            });
-            return;
-          }
-          case "send":
-            void startSession({ prompt: message.message, images: message.images, clientId: message.clientId });
-            return;
-          default:
-            return;
-        }
-      },
-      onMessage(listener) {
-        draftListeners.add(listener);
-        return () => draftListeners.delete(listener);
-      },
-    }, [draftInitPayload()]);
+        },
+        onMessage(listener) {
+          draftListeners.add(listener);
+          return () => draftListeners.delete(listener);
+        },
+      }, [draftInitPayload()]);
     }
     if (!modelsLoaded && !modelsLoading) {
       void loadModels();

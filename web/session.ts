@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { isBackgroundStatus } from "../shared/protocol";
 import type {
   AgentMessage, BackgroundTaskItem, DialogResponse, SessionDialog, ExtensionUiStatus, ExtensionUiWidget, ImageContent, PiModel,
-  RpcSessionState, ServerEvent, SessionAction, SessionLifecycle, SessionMeta, SessionNotification, SessionStats, SkillItem, SubagentItem,
+  RpcSessionState, ServerEvent, SessionAction, SessionLifecycle, SessionMeta, SessionStats, SkillItem, SubagentItem,
 } from "../shared/protocol";
 import { parseUserMessage } from "../shared/attached-files";
 import { initialSessionState, reduceSessionMessage } from "../shared/session-state";
@@ -17,6 +17,12 @@ import type { SessionAttention, SessionRecord, SessionSummary } from "../shared/
 
 type RpcRecord = Record<string, unknown>;
 type Send = (message: ServerEvent) => void;
+export interface SessionNotification {
+  sessionId: string;
+  title: string;
+  kind: "done" | "error" | "dialog";
+  body: string;
+}
 export interface StoredImage {
   mimeType: string;
   bytes: Buffer;
@@ -27,6 +33,9 @@ const TOOL_EVENTS = new Set(["tool_execution_start", "tool_execution_update", "t
 const UI_EVENTS = new Set([
   "agent_start", "agent_settled", "turn_start", "message_start", "message_update", "message_end",
   "thinking_level_changed", "compaction_start", "compaction_end", ...TOOL_EVENTS,
+]);
+const SHELL_ONLY_EVENTS = new Set<ServerEvent["type"]>([
+  "session_meta", "ui_dialog", "ui_dialog_closed", "ui_notice",
 ]);
 
 function publicModel({ provider, id, name, reasoning, contextWindow, maxTokens }: PiModel): PiModel {
@@ -67,7 +76,6 @@ export class WebSession {
   private lifecycle: SessionLifecycle = "active";
   private archiveReason?: string;
   private pendingArchive?: { by: "agent" | "user"; reason?: string };
-  private archivedByServer = false;
   private closingByServer = false;
   private mcpAvailable = false;
   private mcpProbe?: Promise<void>;
@@ -116,7 +124,7 @@ export class WebSession {
       this.exit = { type: "process_exit", code, signal };
       this.backgroundStatuses.clear();
       this.clearDialogs();
-      if (this.archivedByServer || this.closingByServer) return;
+      if (this.closingByServer) return;
       if (this.lifecycle === "archived" || this.pendingArchive) {
         this.lifecycle = "archived";
         const reason = this.archiveReason ?? this.pendingArchive?.reason;
@@ -160,7 +168,6 @@ export class WebSession {
   }
 
   markArchivedByServer(reason?: string): void {
-    this.archivedByServer = true;
     this.closingByServer = true;
     this.lifecycle = "archived";
     this.archiveReason = reason;
@@ -297,12 +304,8 @@ export class WebSession {
       && this.activeTools.size === 0;
   }
 
-  private get canEvict(): boolean {
+  get canEvict(): boolean {
     return this.subscribers.size === 0 && this.inFlightActions === 0 && this.isIdle;
-  }
-
-  get isIdleEvictable(): boolean {
-    return this.canEvict;
   }
 
   get canReload(): boolean {
@@ -469,8 +472,12 @@ export class WebSession {
   }
 
   private emit(message: ServerEvent): void {
-    this.view = reduceSessionMessage(this.view, message);
-    this.syncIdleState();
+    if (!SHELL_ONLY_EVENTS.has(message.type)) {
+      this.view = reduceSessionMessage(this.view, message);
+      this.syncIdleState();
+    } else if (message.type === "ui_dialog" || message.type === "ui_dialog_closed") {
+      this.syncIdleState();
+    }
     for (const send of this.subscribers) send(message);
   }
 
@@ -481,7 +488,6 @@ export class WebSession {
       kind,
       body,
     };
-    this.emit({ type: "session_notification", notification });
     this.onNotify?.(notification);
   }
 

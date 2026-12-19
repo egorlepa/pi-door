@@ -816,6 +816,7 @@ a { color: var(--pi-link-fg); }
   position: relative;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   --pi-input-bg: #3a3a3a;
   --pi-input-border: #626262;
 }
@@ -838,7 +839,6 @@ a { color: var(--pi-link-fg); }
     display: none;
   }
 }
-#conversation .shell { height: 100%; }
 #conversation :is(.composer-top, .composer-bottom, .composer-toolbar) {
   border-color: var(--pi-input-border);
 }

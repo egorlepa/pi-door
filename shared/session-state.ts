@@ -907,7 +907,7 @@ function reduceRpcEvent(state: SessionState, ev: Record<string, unknown>): Sessi
   }
 }
 
-export function reduceSessionState(state: SessionState, msg: ServerEvent): SessionState {
+function reduceSessionState(state: SessionState, msg: ServerEvent): SessionState {
   if (state.exited && msg.type !== "restore_draft" && msg.type !== "init" && msg.type !== "session_lifecycle") return state;
   switch (msg.type) {
     case "init":

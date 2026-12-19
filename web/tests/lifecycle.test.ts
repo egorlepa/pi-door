@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createDecipheriv, createECDH, hkdfSync, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -253,6 +254,29 @@ test("model self-archives via session_archive tool with enriched notification, c
     { text: "Handoff complete. Everything landed cleanly." },
     { hold: true, text: "Held reply" },
   ]);
+  const ecdh = createECDH("prime256v1");
+  ecdh.generateKeys();
+  const auth = randomBytes(16);
+  const receivedPush: Array<{ kind: string; body: string; url: string }> = [];
+  const decryptPush = (encryptedBody: Uint8Array): string => {
+    const body = Buffer.from(encryptedBody);
+    const salt = body.subarray(0, 16);
+    const headerEnd = 21 + body.readUInt8(20);
+    const asPublic = body.subarray(21, headerEnd);
+    const ciphertext = body.subarray(headerEnd, body.length - 16);
+    const authTag = body.subarray(body.length - 16);
+    const shared = ecdh.computeSecret(asPublic);
+    const keyInfo = Buffer.concat([Buffer.from("WebPush: info\0"), ecdh.getPublicKey(), asPublic]);
+    const ikm = Buffer.from(hkdfSync("sha256", shared, auth, keyInfo, 32));
+    const cek = Buffer.from(hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16));
+    const nonce = Buffer.from(hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: nonce\0"), 12));
+    const decipher = createDecipheriv("aes-128-gcm", cek, nonce);
+    decipher.setAuthTag(authTag);
+    const padded = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    let end = padded.length - 1;
+    while (end >= 0 && padded[end] === 0x00) end--;
+    return padded.subarray(0, end).toString("utf8");
+  };
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let stream: Awaited<ReturnType<typeof connect>> | undefined;
   try {
@@ -260,7 +284,20 @@ test("model self-archives via session_archive tool with enriched notification, c
     await setupAgentDir(config, model.server.url, true);
     process.env.PI_CODING_AGENT_DIR = config;
 
-    app = await startWeb({ stateDir: join(temp, "state"), port: 0 });
+    app = await startWeb({
+      stateDir: join(temp, "state"),
+      port: 0,
+      pushFile: join(temp, "push.json"),
+      pushSender: async (req) => {
+        receivedPush.push(JSON.parse(decryptPush(req.body)));
+        return { status: 201 };
+      },
+    });
+    const subRes = await post(app.url, "api/push/subscribe", {
+      endpoint: "https://updates.push.services.mozilla.com/wpush/v2/lifecycle-test",
+      keys: { p256dh: ecdh.getPublicKey().toString("base64url"), auth: auth.toString("base64url") },
+    });
+    expect(subRes.status).toBe(200);
     const createRes = await post(app.url, "api/sessions", { cwd: project });
     expect(createRes.status).toBe(201);
     const created = (await createRes.json()) as SessionSummary;
@@ -277,15 +314,14 @@ test("model self-archives via session_archive tool with enriched notification, c
     });
     expect(sendRes.status).toBe(200);
 
-    // Expect enriched archive notification (not generic "Response ready") and clean session_lifecycle transition.
-    const notif = await stream.until((m) => m.type === "session_notification");
-    expect(notif.type).toBe("session_notification");
-    if (notif.type === "session_notification") {
-      expect(notif.notification.kind).toBe("done");
-      expect(notif.notification.body).toBe("Archived: All tests green and landed");
-    }
-
+    // Expect clean session_lifecycle transition and enriched archive notification via push (not generic "Response ready").
     const lifeEv = await stream.until((m) => m.type === "session_lifecycle");
+    const archivePush = await waitFor(async () => receivedPush[0], "archive push notification");
+    expect(archivePush).toMatchObject({
+      kind: "done",
+      body: "Archived: All tests green and landed",
+      url: `/sessions/${created.id}`,
+    });
     expect(lifeEv).toEqual({
       type: "session_lifecycle",
       lifecycle: "archived",

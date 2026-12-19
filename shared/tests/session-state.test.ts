@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage } from "../protocol";
-import { buildToolRunsFromMessages, canSubmit, extractImages, formatModelDisplayName, imageSrc, initialSessionState, normalizeModelChangeMessages, reduceSessionMessage, reduceSessionState } from "../session-state";
+import { buildToolRunsFromMessages, canSubmit, extractImages, formatModelDisplayName, imageSrc, initialSessionState, normalizeModelChangeMessages, reduceSessionMessage } from "../session-state";
 
 test("restore_draft prepends restored text and images to the current draft and focuses the editor", () => {
   const existingImg = { id: "img-cur", type: "image" as const, data: "cur", mimeType: "image/png", name: "cur.png" };
@@ -10,7 +10,7 @@ test("restore_draft prepends restored text and images to the current draft and f
     draft: { ...initialSessionState.draft, text: "typed later", images: [existingImg] },
   };
 
-  const next = reduceSessionState(state, {
+  const next = reduceSessionMessage(state, {
     type: "restore_draft",
     text: "queued steer",
     images: [restoredImg],
@@ -60,11 +60,11 @@ test("buildToolRunsFromMessages marks unexecuted aborted tool calls as stopped w
 });
 
 test("live aborted assistant message and agent_settled mark unfinished tool calls as stopped, not error", () => {
-  let state = reduceSessionState(initialSessionState, {
+  let state = reduceSessionMessage(initialSessionState, {
     type: "rpc_event",
     event: { type: "agent_start" },
   });
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: {
       type: "message_end",
@@ -81,11 +81,11 @@ test("live aborted assistant message and agent_settled mark unfinished tool call
   });
   expect(state.toolRuns.get("tc-1")?.status).toBe("stopped");
 
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "tool_execution_start", toolCallId: "tc-2", toolName: "bash", args: { command: "sleep 5" } },
   });
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "agent_settled", aborted: true },
   });
@@ -94,17 +94,17 @@ test("live aborted assistant message and agent_settled mark unfinished tool call
 });
 
 test("process_exit still marks running tool calls as error", () => {
-  let state = reduceSessionState(initialSessionState, {
+  let state = reduceSessionMessage(initialSessionState, {
     type: "rpc_event",
     event: { type: "tool_execution_start", toolCallId: "tc-crash", toolName: "bash", args: {} },
   });
-  state = reduceSessionState(state, { type: "process_exit", code: 1, signal: null });
+  state = reduceSessionMessage(state, { type: "process_exit", code: 1, signal: null });
   expect(state.toolRuns.get("tc-crash")?.status).toBe("error");
 });
 
 test("queue_state preserves attached images on queued prompts", () => {
   const img = { type: "image" as const, data: "abc", mimeType: "image/png" };
-  const next = reduceSessionState(initialSessionState, {
+  const next = reduceSessionMessage(initialSessionState, {
     type: "queue_state",
     items: [
       { id: "q-1", text: "check this", images: [img] },
@@ -118,7 +118,7 @@ test("queue_state preserves attached images on queued prompts", () => {
 });
 
 test("restore_draft restores attached text files as pending file chips", () => {
-  const next = reduceSessionState(initialSessionState, {
+  const next = reduceSessionMessage(initialSessionState, {
     type: "restore_draft",
     text: 'Check this\n\n<attached_file name="notes.md">\n# Heading\n</attached_file>',
   });
@@ -258,7 +258,7 @@ test("extractImages and imageSrc support both inline data and externalized image
 
 test("messages_replaced swaps history to compacted projection while keeping streamingMsg, running toolRuns, and postCompactTokens", () => {
   const streamingMsg = { role: "assistant" as const, content: [{ type: "text" as const, text: "continuing..." }], timestamp: 4 };
-  let state = reduceSessionState(initialSessionState, {
+  let state = reduceSessionMessage(initialSessionState, {
     type: "init",
     state: { sessionId: "s1", isStreaming: true, isCompacting: false, thinkingLevel: "low", messageCount: 2, pendingMessageCount: 0 },
     messages: [
@@ -273,18 +273,18 @@ test("messages_replaced swaps history to compacted projection while keeping stre
     subagents: [],
     skills: [],
   });
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "compaction_end", result: { summary: "compacted", tokensBefore: 5000, estimatedTokensAfter: 900 } },
   });
-  state = reduceSessionState(state, { type: "rpc_event", event: { type: "message_start", message: streamingMsg } });
-  state = reduceSessionState(state, { type: "rpc_event", event: { type: "tool_execution_start", toolCallId: "live-call", toolName: "bash", args: { command: "ls" } } });
+  state = reduceSessionMessage(state, { type: "rpc_event", event: { type: "message_start", message: streamingMsg } });
+  state = reduceSessionMessage(state, { type: "rpc_event", event: { type: "tool_execution_start", toolCallId: "live-call", toolName: "bash", args: { command: "ls" } } });
 
   const replaced: AgentMessage[] = [
     { role: "compactionSummary", summary: "compacted", tokensBefore: 5000, timestamp: 10 },
     { role: "user", content: "kept turn", timestamp: 11 },
   ];
-  const next = reduceSessionState(state, { type: "messages_replaced", messages: replaced });
+  const next = reduceSessionMessage(state, { type: "messages_replaced", messages: replaced });
   expect(next.messages).toEqual(replaced);
   expect(next.streamingMsg).toEqual(streamingMsg);
   expect(next.postCompactTokens).toBe(900);
@@ -293,7 +293,7 @@ test("messages_replaced swaps history to compacted projection while keeping stre
 });
 
 test("compaction_end clears stale contextUsage tokens on success and errorMsg clears on next run or compaction", () => {
-  let state = reduceSessionState(initialSessionState, {
+  let state = reduceSessionMessage(initialSessionState, {
     type: "stats_update",
     stats: {
       userMessages: 2,
@@ -307,7 +307,7 @@ test("compaction_end clears stale contextUsage tokens on success and errorMsg cl
     },
   });
 
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "compaction_end", aborted: false, errorMessage: "Compaction failed: Nothing to compact (session too small)" },
   });
@@ -315,15 +315,15 @@ test("compaction_end clears stale contextUsage tokens on success and errorMsg cl
   expect(state.stats?.contextUsage?.tokens).toBe(368287);
 
   // Starting a new agent turn clears the stale error banner.
-  const afterRunStart = reduceSessionState(state, { type: "rpc_event", event: { type: "agent_start" } });
+  const afterRunStart = reduceSessionMessage(state, { type: "rpc_event", event: { type: "agent_start" } });
   expect(afterRunStart.errorMsg).toBeNull();
 
   // Starting a new compaction clears the stale error banner too.
-  const afterCompactStart = reduceSessionState(state, { type: "rpc_event", event: { type: "compaction_start" } });
+  const afterCompactStart = reduceSessionMessage(state, { type: "rpc_event", event: { type: "compaction_start" } });
   expect(afterCompactStart.errorMsg).toBeNull();
 
   // Successful compaction clears stale contextUsage tokens/percent until stats_update arrives.
-  const afterCompactSuccess = reduceSessionState(state, {
+  const afterCompactSuccess = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "compaction_end", aborted: false, result: { summary: "summary", tokensBefore: 368287, estimatedTokensAfter: 18000 } },
   });
@@ -338,7 +338,7 @@ test("live state_update model switches insert, collapse, and revert dividers app
   const modelC = { provider: "acme", id: "vendor/model-gamma", name: "Model Gamma" };
 
   // Empty session: picking another model before any message does not emit a divider.
-  let state = reduceSessionState(initialSessionState, {
+  let state = reduceSessionMessage(initialSessionState, {
     type: "init",
     state: { sessionId: "s1", model: modelA, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 0, pendingMessageCount: 0 },
     messages: [],
@@ -349,22 +349,22 @@ test("live state_update model switches insert, collapse, and revert dividers app
     subagents: [],
     skills: [],
   });
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "state_update",
     state: { sessionId: "s1", model: modelB, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 0, pendingMessageCount: 0 },
   });
   expect(state.messages).toEqual([]);
 
   // After a conversation turn on model B, switching to model C appends a divider.
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "message_end", message: { role: "user", content: "hi", timestamp: 1 } },
   });
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "message_end", message: { role: "assistant", provider: modelB.provider, model: modelB.id, content: [{ type: "text", text: "hello" }], timestamp: 2 } },
   });
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "state_update",
     state: { sessionId: "s1", model: modelC, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
   });
@@ -372,7 +372,7 @@ test("live state_update model switches insert, collapse, and revert dividers app
   expect(state.messages[2]).toMatchObject({ role: "modelChange", modelId: modelC.id, modelName: "Model Gamma" });
 
   // Switching again before sending replaces the trailing divider instead of stacking.
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "state_update",
     state: { sessionId: "s1", model: modelA, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
   });
@@ -380,7 +380,7 @@ test("live state_update model switches insert, collapse, and revert dividers app
   expect(state.messages[2]).toMatchObject({ role: "modelChange", modelId: modelA.id, modelName: "Model Alpha" });
 
   // Switching back to the established model removes the trailing divider.
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "state_update",
     state: { sessionId: "s1", model: modelB, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
   });
@@ -391,7 +391,7 @@ test("model switch during streaming defers divider until the in-flight assistant
   const modelA = { provider: "acme", id: "vendor/model-alpha", name: "Model Alpha" };
   const modelB = { provider: "acme", id: "vendor/model-beta", name: "Model Beta" };
 
-  let state = reduceSessionState(initialSessionState, {
+  let state = reduceSessionMessage(initialSessionState, {
     type: "init",
     state: { sessionId: "s1", model: modelA, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 1, pendingMessageCount: 0 },
     messages: [{ role: "user", content: "hello", timestamp: 1 }],
@@ -403,11 +403,11 @@ test("model switch during streaming defers divider until the in-flight assistant
     skills: [],
   });
 
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "message_start", message: { role: "assistant", provider: modelA.provider, model: modelA.id, content: [], timestamp: 2 } },
   });
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "state_update",
     state: { sessionId: "s1", model: modelB, thinkingLevel: "high", isStreaming: true, isCompacting: false, messageCount: 1, pendingMessageCount: 0 },
   });
@@ -416,7 +416,7 @@ test("model switch during streaming defers divider until the in-flight assistant
   expect(state.pendingModelChange?.modelId).toBe(modelB.id);
 
   // When the streaming message finishes on model A, the divider appears right after it.
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: {
       type: "message_end",
@@ -432,7 +432,7 @@ test("out-of-band model switch on message_end inserts divider once without dupli
   const modelA = { provider: "acme", id: "vendor/model-alpha", name: "Model Alpha" };
   const modelB = { provider: "acme", id: "vendor/model-beta", name: "Model Beta" };
 
-  let state = reduceSessionState(initialSessionState, {
+  let state = reduceSessionMessage(initialSessionState, {
     type: "init",
     state: { sessionId: "s1", model: modelA, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
     messages: [
@@ -448,7 +448,7 @@ test("out-of-band model switch on message_end inserts divider once without dupli
     skills: [],
   });
 
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: {
       type: "message_end",
@@ -459,7 +459,7 @@ test("out-of-band model switch on message_end inserts divider once without dupli
   expect(state.messages[3]).toMatchObject({ role: "modelChange", modelId: modelB.id, modelName: "Model Beta" });
 
   // Late state_update syncing currentModel to model B must not append a duplicate divider.
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "state_update",
     state: { sessionId: "s1", model: modelB, thinkingLevel: "high", isStreaming: false, isCompacting: false, messageCount: 4, pendingMessageCount: 0 },
   });
@@ -494,7 +494,7 @@ test("normalizeModelChangeMessages and formatModelDisplayName handle initial cha
 test("compaction_end appends compactionPoint for non-empty transcripts and trailing model switches stay after it", () => {
   const modelA = { provider: "acme", id: "vendor/model-alpha", name: "Model Alpha" };
   const modelB = { provider: "acme", id: "vendor/model-beta", name: "Model Beta" };
-  let state = reduceSessionState(initialSessionState, {
+  let state = reduceSessionMessage(initialSessionState, {
     type: "init",
     state: { sessionId: "s1", model: modelA, thinkingLevel: "low", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
     messages: [
@@ -509,7 +509,7 @@ test("compaction_end appends compactionPoint for non-empty transcripts and trail
     skills: [],
   });
 
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "rpc_event",
     event: { type: "compaction_end", aborted: false, result: { summary: "sum", tokensBefore: 42000, estimatedTokensAfter: 5000 } },
   });
@@ -517,13 +517,13 @@ test("compaction_end appends compactionPoint for non-empty transcripts and trail
   expect(state.messages[2]).toMatchObject({ role: "compactionPoint", tokensBefore: 42000 });
 
   // Switching models after compaction appends a modelChange after compactionPoint and reverts cleanly.
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "state_update",
     state: { sessionId: "s1", model: modelB, thinkingLevel: "low", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
   });
   expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant", "compactionPoint", "modelChange"]);
 
-  state = reduceSessionState(state, {
+  state = reduceSessionMessage(state, {
     type: "state_update",
     state: { sessionId: "s1", model: modelA, thinkingLevel: "low", isStreaming: false, isCompacting: false, messageCount: 2, pendingMessageCount: 0 },
   });

@@ -305,7 +305,7 @@ function MarkdownBlock({ text }: { text: string }) {
       ev.preventDefault();
       ev.stopPropagation();
       if (linkAction.type === "open_external") openExternalUrl(linkAction.href);
-      else client.send({ type: "open_file", href: linkAction.href });
+      else client.openFile?.(linkAction.href);
       return;
     }
 
@@ -360,7 +360,7 @@ function MarkdownBlock({ text }: { text: string }) {
     ev.preventDefault();
     ev.stopPropagation();
     if (linkAction.type === "open_external") openExternalUrl(linkAction.href);
-    else client.send({ type: "open_file", href: linkAction.href });
+    else client.openFile?.(linkAction.href);
   };
 
   return (
@@ -1458,11 +1458,11 @@ export function Transcript({
 }: {
   state: SessionState;
   innerRef: RefObject<HTMLDivElement>;
-  scrollContainerRef?: RefObject<HTMLDivElement>;
-  onBeforeProgrammaticScroll?: () => void;
+  scrollContainerRef: RefObject<HTMLDivElement>;
+  onBeforeProgrammaticScroll: () => void;
   onPreviewImage: OpenImagePreview;
 }) {
-  const host = useSessionClient();
+  const client = useSessionClient();
   const { loaded, messages, models, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
   const activeBackgroundTasks = useMemo(
     () => new Map(backgroundTasks.map((task) => [task.id, task])),
@@ -1476,7 +1476,7 @@ export function Transcript({
   const [summaryRevealNonce, setSummaryRevealNonce] = useState(0);
   const summaryScrollId = useRef(0);
   const handleJumpToSummary = useCallback(() => {
-    onBeforeProgrammaticScroll?.();
+    onBeforeProgrammaticScroll();
     setSummaryRevealNonce((n) => n + 1);
     const scrollId = ++summaryScrollId.current;
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
@@ -1491,7 +1491,7 @@ export function Transcript({
       void scrollIntoViewAsync(
         target,
         { behavior: reducedMotion ? "auto" : "smooth", block: "start" },
-        scrollContainerRef?.current ?? null,
+        scrollContainerRef.current,
       ).then(() => {
         if (scrollId !== summaryScrollId.current || !target.isConnected) return;
         const toggle = target.querySelector<HTMLButtonElement>("button.card-toggle");
@@ -1553,7 +1553,7 @@ export function Transcript({
                   class="queued-cancel"
                   title="Cancel queued message"
                   aria-label="Cancel queued message"
-                  onClick={() => host.send({ type: "cancel_steer", id: item.id })}
+                  onClick={() => client.sendAction({ type: "cancel_steer", id: item.id })}
                 >
                   <CloseIcon size={11} />
                 </button>
@@ -1568,7 +1568,7 @@ export function Transcript({
                 class="queued-send-now"
                 title="Interrupt current run and send queued messages now"
                 aria-label="Send now"
-                onClick={() => host.send({ type: "send_steer_now" })}
+                onClick={() => client.sendAction({ type: "send_steer_now" })}
               >
                 Send now
               </button>

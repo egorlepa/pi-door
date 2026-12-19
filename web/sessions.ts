@@ -250,6 +250,160 @@ function modelFromEntries(entries: readonly Record<string, unknown>[]): ModelRef
   return model;
 }
 
+interface ContextWindow {
+  omittedPrefix: Record<string, unknown>[];
+  contextEntries: Record<string, unknown>[];
+  compactionBoundaryInContext: number;
+  compactionPoint?: CompactionPointAgentMessage;
+}
+
+type TranscriptMarker = ModelChangeAgentMessage | CompactionPointAgentMessage;
+
+function resolveEntryPath(
+  entries: Record<string, unknown>[],
+  byId: Map<string, Record<string, unknown>>,
+): Record<string, unknown>[] {
+  const pathEntries: Record<string, unknown>[] = [];
+  const visited = new Set<string>();
+  let current: Record<string, unknown> | undefined = entries[entries.length - 1];
+  while (current) {
+    const id = current.id as string;
+    if (visited.has(id)) break;
+    visited.add(id);
+    pathEntries.push(current);
+    const parentId: string | undefined = typeof current.parentId === "string" ? current.parentId : undefined;
+    current = parentId ? byId.get(parentId) : undefined;
+  }
+  pathEntries.reverse();
+  return pathEntries;
+}
+
+function partitionCompactionContext(pathEntries: Record<string, unknown>[]): ContextWindow {
+  let compactionIdx = -1;
+  for (let i = 0; i < pathEntries.length; i++) {
+    if (pathEntries[i].type === "compaction") compactionIdx = i;
+  }
+  if (compactionIdx < 0) {
+    return {
+      omittedPrefix: [],
+      contextEntries: pathEntries,
+      compactionBoundaryInContext: -1,
+    };
+  }
+  const compaction = pathEntries[compactionIdx];
+  const firstKeptId = typeof compaction.firstKeptEntryId === "string" ? compaction.firstKeptEntryId : undefined;
+  const firstKeptIdx = firstKeptId
+    ? pathEntries.findIndex((entry, idx) => idx < compactionIdx && entry.id === firstKeptId)
+    : -1;
+  const omittedPrefix = firstKeptIdx >= 0 ? pathEntries.slice(0, firstKeptIdx) : pathEntries.slice(0, compactionIdx);
+  const contextEntries: Record<string, unknown>[] = [compaction];
+  if (firstKeptIdx >= 0) {
+    for (let i = firstKeptIdx; i < compactionIdx; i++) {
+      const entry = pathEntries[i];
+      const msg = entry.type === "message" ? (entry.message as { role?: unknown } | undefined) : undefined;
+      if (msg?.role === "system") continue;
+      contextEntries.push(entry);
+    }
+  }
+  const compactionBoundaryInContext = contextEntries.length;
+  const compactionPoint: CompactionPointAgentMessage = {
+    role: "compactionPoint",
+    tokensBefore: typeof compaction.tokensBefore === "number" ? compaction.tokensBefore : 0,
+    timestamp: entryTimestampMs(compaction.timestamp),
+  };
+  for (let i = compactionIdx + 1; i < pathEntries.length; i++) {
+    contextEntries.push(pathEntries[i]);
+  }
+  return { omittedPrefix, contextEntries, compactionBoundaryInContext, compactionPoint };
+}
+
+function collectContextEdits(pathEntries: Record<string, unknown>[]): Map<string, Record<string, unknown>> {
+  const edits = new Map<string, Record<string, unknown>>();
+  for (const entry of pathEntries) {
+    if (entry.type === "context_edit" && typeof entry.targetId === "string") {
+      edits.set(entry.targetId, entry);
+    }
+  }
+  return edits;
+}
+
+function collectContextMarkers<T>(
+  window: ContextWindow,
+  edits: Map<string, Record<string, unknown>>,
+  onEntry: (entry: Record<string, unknown>, contextIndex: number, replacement?: Record<string, unknown>) => T | undefined,
+): {
+  items: T[];
+  markersBeforeSlot: Map<number, TranscriptMarker[]>;
+  compactionPointSlot: number;
+} {
+  const items: T[] = [];
+  const markersBeforeSlot = new Map<number, TranscriptMarker[]>();
+  let compactionPointSlot = -1;
+  const pushMarker = (slot: number, marker: TranscriptMarker) => {
+    const list = markersBeforeSlot.get(slot) ?? [];
+    list.push(marker);
+    markersBeforeSlot.set(slot, list);
+  };
+
+  for (let i = 0; i < window.contextEntries.length; i++) {
+    if (i === window.compactionBoundaryInContext && window.compactionPoint) {
+      compactionPointSlot = items.length;
+      pushMarker(compactionPointSlot, window.compactionPoint);
+    }
+    const entry = window.contextEntries[i];
+    if (entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId) {
+      pushMarker(items.length, {
+        role: "modelChange",
+        ...(typeof entry.provider === "string" && entry.provider ? { provider: entry.provider } : {}),
+        modelId: entry.modelId,
+        timestamp: entryTimestampMs(entry.timestamp),
+      });
+      continue;
+    }
+
+    const edit = edits.get(entry.id as string);
+    if (edit && edit.replacement === null) continue;
+    const replacement = edit && edit.replacement && typeof edit.replacement === "object"
+      ? (edit.replacement as Record<string, unknown>)
+      : undefined;
+
+    const item = onEntry(entry, i, replacement);
+    if (item !== undefined) items.push(item);
+  }
+
+  if (window.compactionBoundaryInContext === window.contextEntries.length && window.compactionPoint) {
+    compactionPointSlot = items.length;
+    pushMarker(compactionPointSlot, window.compactionPoint);
+  }
+
+  return { items, markersBeforeSlot, compactionPointSlot };
+}
+
+function insertTranscriptMarkers(
+  messages: AgentMessage[],
+  markersBeforeSlot: Map<number, TranscriptMarker[]>,
+  compactionPointSlot: number,
+): AgentMessage[] {
+  const includeCompactionPoint = compactionPointSlot > 1
+    && messages.slice(1, compactionPointSlot).some(isVisibleTranscriptMessage);
+
+  const combined: AgentMessage[] = [];
+  const appendMarkers = (slot: number) => {
+    const markers = markersBeforeSlot.get(slot);
+    if (!markers) return;
+    for (const marker of markers) {
+      if (marker.role === "compactionPoint" && !includeCompactionPoint) continue;
+      combined.push(marker);
+    }
+  };
+  for (let i = 0; i < messages.length; i++) {
+    appendMarkers(i);
+    combined.push(messages[i]);
+  }
+  appendMarkers(messages.length);
+  return combined;
+}
+
 export async function enrichSessionMessages(
   sessionFile: string | undefined,
   messages: AgentMessage[],
@@ -276,110 +430,28 @@ export async function enrichSessionMessages(
   }
   if (entries.length === 0) return normalizeModelChangeMessages(messages, options);
 
-  const pathEntries: Record<string, unknown>[] = [];
-  const visited = new Set<string>();
-  let current: Record<string, unknown> | undefined = entries[entries.length - 1];
-  while (current) {
-    const id = current.id as string;
-    if (visited.has(id)) break;
-    visited.add(id);
-    pathEntries.push(current);
-    const parentId: string | undefined = typeof current.parentId === "string" ? current.parentId : undefined;
-    current = parentId ? byId.get(parentId) : undefined;
-  }
-  pathEntries.reverse();
-
-  let compactionIdx = -1;
-  for (let i = 0; i < pathEntries.length; i++) {
-    if (pathEntries[i].type === "compaction") compactionIdx = i;
-  }
-
-  let omittedPrefix: Record<string, unknown>[];
-  let contextEntries: Record<string, unknown>[];
-  let compactionBoundaryInContext = -1;
-  let compactionPoint: CompactionPointAgentMessage | undefined;
-  if (compactionIdx < 0) {
-    omittedPrefix = [];
-    contextEntries = pathEntries;
-  } else {
-    const compaction = pathEntries[compactionIdx];
-    const firstKeptId = typeof compaction.firstKeptEntryId === "string" ? compaction.firstKeptEntryId : undefined;
-    const firstKeptIdx = firstKeptId
-      ? pathEntries.findIndex((entry, idx) => idx < compactionIdx && entry.id === firstKeptId)
-      : -1;
-    omittedPrefix = firstKeptIdx >= 0 ? pathEntries.slice(0, firstKeptIdx) : pathEntries.slice(0, compactionIdx);
-    contextEntries = [compaction];
-    if (firstKeptIdx >= 0) {
-      for (let i = firstKeptIdx; i < compactionIdx; i++) {
-        const entry = pathEntries[i];
-        const msg = entry.type === "message" ? (entry.message as { role?: unknown } | undefined) : undefined;
-        if (msg?.role === "system") continue;
-        contextEntries.push(entry);
+  const pathEntries = resolveEntryPath(entries, byId);
+  const window = partitionCompactionContext(pathEntries);
+  const edits = collectContextEdits(pathEntries);
+  const { items: slots, markersBeforeSlot, compactionPointSlot } = collectContextMarkers<{ role: string; timestamp: number }>(
+    window,
+    edits,
+    (entry, i) => {
+      if (entry.type === "message") {
+        const msg = entry.message as { role?: unknown; timestamp?: unknown } | undefined;
+        if (typeof msg?.role === "string" && msg.role !== "system") {
+          return { role: msg.role, timestamp: entryTimestampMs(msg.timestamp) };
+        }
+      } else if (entry.type === "custom_message") {
+        return { role: "custom", timestamp: entryTimestampMs(entry.timestamp) };
+      } else if (entry.type === "branch_summary" && entry.summary) {
+        return { role: "branchSummary", timestamp: entryTimestampMs(entry.timestamp) };
+      } else if (entry.type === "compaction" && i === 0) {
+        return { role: "compactionSummary", timestamp: entryTimestampMs(entry.timestamp) };
       }
-    }
-    compactionBoundaryInContext = contextEntries.length;
-    compactionPoint = {
-      role: "compactionPoint",
-      tokensBefore: typeof compaction.tokensBefore === "number" ? compaction.tokensBefore : 0,
-      timestamp: entryTimestampMs(compaction.timestamp),
-    };
-    for (let i = compactionIdx + 1; i < pathEntries.length; i++) {
-      contextEntries.push(pathEntries[i]);
-    }
-  }
-
-  const edits = new Map<string, Record<string, unknown>>();
-  for (const entry of pathEntries) {
-    if (entry.type === "context_edit" && typeof entry.targetId === "string") {
-      edits.set(entry.targetId, entry);
-    }
-  }
-
-  const slots: Array<{ role: string; timestamp: number }> = [];
-  const markersBeforeSlot = new Map<number, (ModelChangeAgentMessage | CompactionPointAgentMessage)[]>();
-  let compactionPointSlot = -1;
-  const pushMarker = (slotIndex: number, marker: ModelChangeAgentMessage | CompactionPointAgentMessage) => {
-    const list = markersBeforeSlot.get(slotIndex) ?? [];
-    list.push(marker);
-    markersBeforeSlot.set(slotIndex, list);
-  };
-
-  for (let i = 0; i < contextEntries.length; i++) {
-    if (i === compactionBoundaryInContext && compactionPoint) {
-      compactionPointSlot = slots.length;
-      pushMarker(compactionPointSlot, compactionPoint);
-    }
-    const entry = contextEntries[i];
-    if (entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId) {
-      pushMarker(slots.length, {
-        role: "modelChange",
-        ...(typeof entry.provider === "string" && entry.provider ? { provider: entry.provider } : {}),
-        modelId: entry.modelId,
-        timestamp: entryTimestampMs(entry.timestamp),
-      });
-      continue;
-    }
-
-    const edit = edits.get(entry.id as string);
-    if (edit && edit.replacement === null) continue;
-
-    if (entry.type === "message") {
-      const msg = entry.message as { role?: unknown; timestamp?: unknown } | undefined;
-      if (typeof msg?.role === "string" && msg.role !== "system") {
-        slots.push({ role: msg.role, timestamp: entryTimestampMs(msg.timestamp) });
-      }
-    } else if (entry.type === "custom_message") {
-      slots.push({ role: "custom", timestamp: entryTimestampMs(entry.timestamp) });
-    } else if (entry.type === "branch_summary" && entry.summary) {
-      slots.push({ role: "branchSummary", timestamp: entryTimestampMs(entry.timestamp) });
-    } else if (entry.type === "compaction" && i === 0) {
-      slots.push({ role: "compactionSummary", timestamp: entryTimestampMs(entry.timestamp) });
-    }
-  }
-  if (compactionBoundaryInContext === contextEntries.length && compactionPoint) {
-    compactionPointSlot = slots.length;
-    pushMarker(compactionPointSlot, compactionPoint);
-  }
+      return undefined;
+    },
+  );
 
   const aligned = slots.length === messages.length && slots.every(
     (slot, index) => slot.role === messages[index].role && slot.timestamp === messages[index].timestamp,
@@ -388,27 +460,10 @@ export async function enrichSessionMessages(
     return normalizeModelChangeMessages(messages, options);
   }
 
-  const includeCompactionPoint = compactionPointSlot > 1
-    && messages.slice(1, compactionPointSlot).some(isVisibleTranscriptMessage);
-
-  const combined: AgentMessage[] = [];
-  const appendMarkers = (slotIndex: number) => {
-    const markers = markersBeforeSlot.get(slotIndex);
-    if (!markers) return;
-    for (const marker of markers) {
-      if (marker.role === "compactionPoint" && !includeCompactionPoint) continue;
-      combined.push(marker);
-    }
-  };
-  for (let i = 0; i < messages.length; i++) {
-    appendMarkers(i);
-    combined.push(messages[i]);
-  }
-  appendMarkers(messages.length);
-
+  const combined = insertTranscriptMarkers(messages, markersBeforeSlot, compactionPointSlot);
   return normalizeModelChangeMessages(combined, {
     ...options,
-    initialModel: modelFromEntries(omittedPrefix),
+    initialModel: modelFromEntries(window.omittedPrefix),
   });
 }
 
@@ -515,18 +570,7 @@ export async function readArchivedSessionSnapshot(
     };
   }
 
-  const pathEntries: Record<string, unknown>[] = [];
-  const visited = new Set<string>();
-  let current: Record<string, unknown> | undefined = entries[entries.length - 1];
-  while (current) {
-    const id = current.id as string;
-    if (visited.has(id)) break;
-    visited.add(id);
-    pathEntries.push(current);
-    const parentId: string | undefined = typeof current.parentId === "string" ? current.parentId : undefined;
-    current = parentId ? byId.get(parentId) : undefined;
-  }
-  pathEntries.reverse();
+  const pathEntries = resolveEntryPath(entries, byId);
 
   let thinkingLevel = "";
   for (const entry of pathEntries) {
@@ -535,150 +579,60 @@ export async function readArchivedSessionSnapshot(
     }
   }
 
-  let compactionIdx = -1;
-  for (let i = 0; i < pathEntries.length; i++) {
-    if (pathEntries[i].type === "compaction") compactionIdx = i;
-  }
-
-  let omittedPrefix: Record<string, unknown>[];
-  let contextEntries: Record<string, unknown>[];
-  let compactionBoundaryInContext = -1;
-  let compactionPoint: CompactionPointAgentMessage | undefined;
-  if (compactionIdx < 0) {
-    omittedPrefix = [];
-    contextEntries = pathEntries;
-  } else {
-    const compaction = pathEntries[compactionIdx];
-    const firstKeptId = typeof compaction.firstKeptEntryId === "string" ? compaction.firstKeptEntryId : undefined;
-    const firstKeptIdx = firstKeptId
-      ? pathEntries.findIndex((entry, idx) => idx < compactionIdx && entry.id === firstKeptId)
-      : -1;
-    omittedPrefix = firstKeptIdx >= 0 ? pathEntries.slice(0, firstKeptIdx) : pathEntries.slice(0, compactionIdx);
-    contextEntries = [compaction];
-    if (firstKeptIdx >= 0) {
-      for (let i = firstKeptIdx; i < compactionIdx; i++) {
-        const entry = pathEntries[i];
-        const msg = entry.type === "message" ? (entry.message as { role?: unknown } | undefined) : undefined;
-        if (msg?.role === "system") continue;
-        contextEntries.push(entry);
+  const window = partitionCompactionContext(pathEntries);
+  const edits = collectContextEdits(pathEntries);
+  const { items: rawMessages, markersBeforeSlot, compactionPointSlot } = collectContextMarkers<AgentMessage>(
+    window,
+    edits,
+    (entry, i, replacement) => {
+      if (entry.type === "message") {
+        const msg = entry.message as Record<string, unknown> | undefined;
+        if (typeof msg?.role === "string" && msg.role !== "system") {
+          const merged = replacement ? { ...msg, ...replacement } : msg;
+          const content = merged.role === "assistant" && Array.isArray(merged.content)
+            ? merged.content.map((block) => {
+                if (block && typeof block === "object" && (block as { type?: unknown }).type === "thinking" && "thinkingSignature" in block) {
+                  const { thinkingSignature: _, ...rest } = block as Record<string, unknown>;
+                  return rest;
+                }
+                return block;
+              })
+            : merged.content;
+          return {
+            ...merged,
+            content,
+            timestamp: entryTimestampMs(merged.timestamp ?? entry.timestamp),
+          } as unknown as AgentMessage;
+        }
+      } else if (entry.type === "custom_message") {
+        const content = replacement && "content" in replacement ? replacement.content : entry.content;
+        return {
+          role: "custom",
+          customType: typeof entry.customType === "string" ? entry.customType : "custom",
+          content: (typeof content === "string" || Array.isArray(content) ? content : "") as AgentMessage extends { role: "custom"; content: infer C } ? C : never,
+          ...(entry.details && typeof entry.details === "object" ? { details: entry.details as Record<string, unknown> } : {}),
+          ...(typeof entry.display === "boolean" ? { display: entry.display } : {}),
+          timestamp: entryTimestampMs(entry.timestamp),
+        };
+      } else if (entry.type === "branch_summary" && typeof entry.summary === "string" && entry.summary) {
+        return {
+          role: "branchSummary",
+          summary: entry.summary,
+          timestamp: entryTimestampMs(entry.timestamp),
+        };
+      } else if (entry.type === "compaction" && i === 0) {
+        return {
+          role: "compactionSummary",
+          summary: typeof entry.summary === "string" ? entry.summary : "",
+          tokensBefore: typeof entry.tokensBefore === "number" ? entry.tokensBefore : 0,
+          timestamp: entryTimestampMs(entry.timestamp),
+        };
       }
-    }
-    compactionBoundaryInContext = contextEntries.length;
-    compactionPoint = {
-      role: "compactionPoint",
-      tokensBefore: typeof compaction.tokensBefore === "number" ? compaction.tokensBefore : 0,
-      timestamp: entryTimestampMs(compaction.timestamp),
-    };
-    for (let i = compactionIdx + 1; i < pathEntries.length; i++) {
-      contextEntries.push(pathEntries[i]);
-    }
-  }
+      return undefined;
+    },
+  );
 
-  const edits = new Map<string, Record<string, unknown>>();
-  for (const entry of pathEntries) {
-    if (entry.type === "context_edit" && typeof entry.targetId === "string") {
-      edits.set(entry.targetId, entry);
-    }
-  }
-
-  const rawMessages: AgentMessage[] = [];
-  const pendingMarkers = new Map<number, (ModelChangeAgentMessage | CompactionPointAgentMessage)[]>();
-  let compactionPointSlot = -1;
-  const pushMarker = (slot: number, marker: ModelChangeAgentMessage | CompactionPointAgentMessage) => {
-    const list = pendingMarkers.get(slot) ?? [];
-    list.push(marker);
-    pendingMarkers.set(slot, list);
-  };
-
-  for (let i = 0; i < contextEntries.length; i++) {
-    if (i === compactionBoundaryInContext && compactionPoint) {
-      compactionPointSlot = rawMessages.length;
-      pushMarker(compactionPointSlot, compactionPoint);
-    }
-    const entry = contextEntries[i];
-    if (entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId) {
-      pushMarker(rawMessages.length, {
-        role: "modelChange",
-        ...(typeof entry.provider === "string" && entry.provider ? { provider: entry.provider } : {}),
-        modelId: entry.modelId,
-        timestamp: entryTimestampMs(entry.timestamp),
-      });
-      continue;
-    }
-
-    const edit = edits.get(entry.id as string);
-    if (edit && edit.replacement === null) continue;
-    const replacement = edit && edit.replacement && typeof edit.replacement === "object"
-      ? (edit.replacement as Record<string, unknown>)
-      : undefined;
-
-    if (entry.type === "message") {
-      const msg = entry.message as Record<string, unknown> | undefined;
-      if (typeof msg?.role === "string" && msg.role !== "system") {
-        const merged = replacement ? { ...msg, ...replacement } : msg;
-        const content = merged.role === "assistant" && Array.isArray(merged.content)
-          ? merged.content.map((block) => {
-              if (block && typeof block === "object" && (block as { type?: unknown }).type === "thinking" && "thinkingSignature" in block) {
-                const { thinkingSignature: _, ...rest } = block as Record<string, unknown>;
-                return rest;
-              }
-              return block;
-            })
-          : merged.content;
-        rawMessages.push({
-          ...merged,
-          content,
-          timestamp: entryTimestampMs(merged.timestamp ?? entry.timestamp),
-        } as unknown as AgentMessage);
-      }
-    } else if (entry.type === "custom_message") {
-      const content = replacement && "content" in replacement ? replacement.content : entry.content;
-      rawMessages.push({
-        role: "custom",
-        customType: typeof entry.customType === "string" ? entry.customType : "custom",
-        content: (typeof content === "string" || Array.isArray(content) ? content : "") as AgentMessage extends { role: "custom"; content: infer C } ? C : never,
-        ...(entry.details && typeof entry.details === "object" ? { details: entry.details as Record<string, unknown> } : {}),
-        ...(typeof entry.display === "boolean" ? { display: entry.display } : {}),
-        timestamp: entryTimestampMs(entry.timestamp),
-      });
-    } else if (entry.type === "branch_summary" && typeof entry.summary === "string" && entry.summary) {
-      rawMessages.push({
-        role: "branchSummary",
-        summary: entry.summary,
-        timestamp: entryTimestampMs(entry.timestamp),
-      });
-    } else if (entry.type === "compaction" && i === 0) {
-      rawMessages.push({
-        role: "compactionSummary",
-        summary: typeof entry.summary === "string" ? entry.summary : "",
-        tokensBefore: typeof entry.tokensBefore === "number" ? entry.tokensBefore : 0,
-        timestamp: entryTimestampMs(entry.timestamp),
-      });
-    }
-  }
-  if (compactionBoundaryInContext === contextEntries.length && compactionPoint) {
-    compactionPointSlot = rawMessages.length;
-    pushMarker(compactionPointSlot, compactionPoint);
-  }
-
-  const includeCompactionPoint = compactionPointSlot > 1
-    && rawMessages.slice(1, compactionPointSlot).some(isVisibleTranscriptMessage);
-
-  const combined: AgentMessage[] = [];
-  const appendMarkers = (slot: number) => {
-    const markers = pendingMarkers.get(slot);
-    if (!markers) return;
-    for (const marker of markers) {
-      if (marker.role === "compactionPoint" && !includeCompactionPoint) continue;
-      combined.push(marker);
-    }
-  };
-  for (let i = 0; i < rawMessages.length; i++) {
-    appendMarkers(i);
-    combined.push(rawMessages[i]);
-  }
-  appendMarkers(rawMessages.length);
-
+  const combined = insertTranscriptMarkers(rawMessages, markersBeforeSlot, compactionPointSlot);
   const lastModelRef = modelFromEntries(pathEntries);
   const currentModel: PiModel | undefined = lastModelRef
     ? { provider: lastModelRef.provider ?? "", id: lastModelRef.modelId }
@@ -686,7 +640,7 @@ export async function readArchivedSessionSnapshot(
   const messages = normalizeModelChangeMessages(combined, {
     models: [],
     currentModel,
-    initialModel: modelFromEntries(omittedPrefix),
+    initialModel: modelFromEntries(window.omittedPrefix),
   });
 
   return {

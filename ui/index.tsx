@@ -3,15 +3,13 @@ import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { SessionUiMessage } from "../shared/protocol";
 import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
 import { SessionClientContext, ViewActiveContext, useViewActive, type SessionClient } from "./session-client";
-
-export { ViewActiveContext, useViewActive } from "./session-client";
+import { useSessionState } from "./session-state";
+import { Transcript } from "./transcript";
 
 export interface MountedChat {
   unmount(): void;
   setActive(active: boolean): void;
 }
-import { useSessionState } from "./session-state";
-import { Transcript } from "./transcript";
 
 function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[] }) {
   const { state, setDraftText, addFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState(initialMessages);
@@ -180,12 +178,11 @@ export function mountChat(
   root: HTMLElement,
   client: SessionClient,
   initialMessages?: readonly SessionUiMessage[],
-  sessionKey?: string,
 ): MountedChat {
   let currentActive = true;
   const renderMounted = (active: boolean) => {
     render(
-      <SessionClientContext.Provider key={sessionKey} value={client}>
+      <SessionClientContext.Provider value={client}>
         <ViewActiveContext.Provider value={active}>
           <App initialMessages={initialMessages} />
         </ViewActiveContext.Provider>

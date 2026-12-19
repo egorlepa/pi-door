@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGzip, gzipSync, constants as zlibConstants } from "node:zlib";
-import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction, type SessionNotification } from "../shared/protocol";
+import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
 import { appendSessionLifecycle, readArchivedSessionSnapshot, type ArchivedSessionSnapshot } from "./sessions";
 import {
@@ -26,7 +26,7 @@ import {
 import { loadDraftModels, supportedThinkingLevels } from "./models";
 import { loadScopesCatalog, resolveSessionScope } from "./scopes";
 import { PushService, PushStorageError, type PushSender } from "./push";
-import { WebSession } from "./session";
+import { WebSession, type SessionNotification } from "./session";
 
 interface Options {
   stateDir?: string;
@@ -601,11 +601,11 @@ export async function startWeb(options: Options) {
   let evictSession: (id: string, session: WebSession) => void;
   const scheduleEmptyTimer = (id: string, session: WebSession, delayMs: number) => {
     clearEmptyTimer(id);
-    if (closing || emptyIdleTimeoutMs <= 0 || !session.isEmpty || !session.isIdleEvictable) return;
+    if (closing || emptyIdleTimeoutMs <= 0 || !session.isEmpty || !session.canEvict) return;
     const timer = setTimeout(() => {
       emptyTimers.delete(id);
       if (closing || starting.has(id) || evicting.has(id) || sessions.get(id) !== session) return;
-      if (!session.isEmpty || !session.isIdleEvictable) return;
+      if (!session.isEmpty || !session.canEvict) return;
       const remaining = emptyIdleTimeoutMs - session.idleDurationMs();
       if (remaining > 0) {
         scheduleEmptyTimer(id, session, remaining);
@@ -671,7 +671,7 @@ export async function startWeb(options: Options) {
           ensureOpen();
           sessions.set(record.id, session);
           onReady?.(session);
-          syncEmptyTimer(session, session.isIdleEvictable);
+          syncEmptyTimer(session, session.canEvict);
           return session;
         } catch (error) {
           await worker.stop?.();
@@ -695,23 +695,34 @@ export async function startWeb(options: Options) {
     return spawnWorker(record, previous);
   };
 
+  const trackSubscriber = (
+    id: string,
+    send: (message: ServerEvent) => void,
+    onCleanup: () => void,
+  ): () => void => {
+    let subscribers = sessionSubscribers.get(id);
+    if (!subscribers) sessionSubscribers.set(id, subscribers = new Set());
+    subscribers.add(send);
+    return () => {
+      subscribers.delete(send);
+      if (subscribers.size === 0) sessionSubscribers.delete(id);
+      onCleanup();
+    };
+  };
+
   const subscribeClient = (
     id: string,
     session: WebSession,
     send: (message: ServerEvent) => void,
   ): () => void => {
-    let subscribers = sessionSubscribers.get(id);
-    if (!subscribers) sessionSubscribers.set(id, subscribers = new Set());
-    subscribers.add(send);
     const active = sessions.get(id) ?? session;
-    active.subscribe(send);
-    return () => {
-      subscribers.delete(send);
-      if (subscribers.size === 0) sessionSubscribers.delete(id);
+    const unsubscribe = trackSubscriber(id, send, () => {
       const current = sessions.get(id);
       current?.unsubscribe(send);
       if (current !== active) active.unsubscribe(send);
-    };
+    });
+    active.subscribe(send);
+    return unsubscribe;
   };
 
   const subscribeArchivedClient = (
@@ -719,15 +730,33 @@ export async function startWeb(options: Options) {
     send: (message: ServerEvent) => void,
     initialEvents: ServerEvent[],
   ): () => void => {
-    let subscribers = sessionSubscribers.get(id);
-    if (!subscribers) sessionSubscribers.set(id, subscribers = new Set());
-    subscribers.add(send);
-    for (const event of initialEvents) send(event);
-    return () => {
-      subscribers.delete(send);
-      if (subscribers.size === 0) sessionSubscribers.delete(id);
+    const unsubscribe = trackSubscriber(id, send, () => {
       sessions.get(id)?.unsubscribe(send);
+    });
+    for (const event of initialEvents) send(event);
+    return unsubscribe;
+  };
+
+  const finalizeArchive = async (
+    id: string,
+    sessionFile: string | undefined,
+    reason?: string,
+  ): Promise<boolean> => {
+    const hasFile = Boolean(sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile());
+    if (hasFile && sessionFile) {
+      await appendSessionLifecycle(sessionFile, { state: "archived", by: "user", reason });
+    }
+    const event: ServerEvent = {
+      type: "session_lifecycle",
+      lifecycle: "archived",
+      ...(reason ? { reason } : {}),
     };
+    const subscribers = sessionSubscribers.get(id);
+    if (subscribers) {
+      for (const send of subscribers) send(event);
+    }
+    catalogChanged();
+    return !hasFile;
   };
 
   const archiveSession = async (
@@ -753,49 +782,20 @@ export async function startWeb(options: Options) {
       live.markArchivedByServer(normalizedReason);
       live.detachSubscribers();
       sessions.delete(id);
-      let hasFile = false;
+      let discarded = false;
       const cleanup = (async () => {
         await live.close().catch(() => {});
-        const sessionFile = summary.sessionFile;
-        hasFile = Boolean(sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile());
-        if (hasFile && sessionFile) {
-          await appendSessionLifecycle(sessionFile, { state: "archived", by: "user", reason: normalizedReason });
-        }
-        const event: ServerEvent = {
-          type: "session_lifecycle",
-          lifecycle: "archived",
-          ...(normalizedReason ? { reason: normalizedReason } : {}),
-        };
-        const subscribers = sessionSubscribers.get(id);
-        if (subscribers) {
-          for (const send of subscribers) send(event);
-        }
-        catalogChanged();
+        discarded = await finalizeArchive(id, summary.sessionFile, normalizedReason);
       })().finally(() => {
         if (evicting.get(id) === cleanup) evicting.delete(id);
       });
       evicting.set(id, cleanup);
       await cleanup;
-      return { ok: true, discarded: !hasFile };
+      return { ok: true, discarded };
     }
     const closingPrevious = evicting.get(id);
     if (closingPrevious) await closingPrevious;
-    const sessionFile = record.sessionFile;
-    const hasFile = Boolean(sessionFile && (await stat(sessionFile).catch(() => undefined))?.isFile());
-    if (hasFile && sessionFile) {
-      await appendSessionLifecycle(sessionFile, { state: "archived", by: "user", reason: normalizedReason });
-    }
-    const event: ServerEvent = {
-      type: "session_lifecycle",
-      lifecycle: "archived",
-      ...(normalizedReason ? { reason: normalizedReason } : {}),
-    };
-    const subscribers = sessionSubscribers.get(id);
-    if (subscribers) {
-      for (const send of subscribers) send(event);
-    }
-    catalogChanged();
-    return { ok: true, discarded: !hasFile };
+    return { ok: true, discarded: await finalizeArchive(id, record.sessionFile, normalizedReason) };
   };
 
   const reopenSession = async (record: SessionSummary): Promise<SessionSummary> => {
@@ -1083,38 +1083,60 @@ export async function startWeb(options: Options) {
     return catalog;
   };
 
+  const buildSessionEnvelope = (
+    record: Pick<SessionSummary, "id" | "cwd" | "sessionFile">,
+    snapshot: ArchivedSessionSnapshot,
+    scopesCatalog: ScopesResponse,
+    opts: {
+      lifecycle: "active" | "archived";
+      state: ArchivedSessionSnapshot["state"];
+      models: Extract<ServerEvent, { type: "init" }>["models"];
+      thinkingLevels: string[];
+    },
+  ): ServerEvent[] => {
+    const archiveField = opts.lifecycle === "archived" && snapshot.archiveReason
+      ? { archiveReason: snapshot.archiveReason }
+      : {};
+    return [
+      {
+        type: "init",
+        state: opts.state,
+        messages: snapshot.messages,
+        models: opts.models,
+        thinkingLevels: opts.thinkingLevels,
+        statuses: [],
+        widgets: [],
+        subagents: [],
+        backgroundTasks: [],
+        skills: [],
+        lifecycle: opts.lifecycle,
+        ...archiveField,
+      },
+      {
+        type: "session_meta",
+        session: {
+          id: record.id,
+          cwd: record.cwd,
+          title: snapshot.title,
+          sessionFile: record.sessionFile,
+          lifecycle: opts.lifecycle,
+          ...archiveField,
+          ...resolveSessionScope(record.cwd, scopesCatalog),
+        },
+      },
+    ];
+  };
+
   const archivedEventsFromSnapshot = (
     record: Pick<SessionSummary, "id" | "cwd" | "sessionFile">,
     snapshot: ArchivedSessionSnapshot,
     scopesCatalog: ScopesResponse,
-  ): ServerEvent[] => [
-    {
-      type: "init",
-      state: snapshot.state,
-      messages: snapshot.messages,
-      models: [],
-      thinkingLevels: [],
-      statuses: [],
-      widgets: [],
-      subagents: [],
-      backgroundTasks: [],
-      skills: [],
-      lifecycle: "archived",
-      ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
-    },
-    {
-      type: "session_meta",
-      session: {
-        id: record.id,
-        cwd: record.cwd,
-        title: snapshot.title,
-        sessionFile: record.sessionFile,
-        lifecycle: "archived",
-        ...(snapshot.archiveReason ? { archiveReason: snapshot.archiveReason } : {}),
-        ...resolveSessionScope(record.cwd, scopesCatalog),
-      },
-    },
-  ];
+  ): ServerEvent[] => buildSessionEnvelope(record, snapshot, scopesCatalog, {
+    lifecycle: "archived",
+    state: snapshot.state,
+    models: [],
+    thinkingLevels: [],
+  });
 
   const buildArchivedSessionEvents = async (
     record: Pick<SessionSummary, "id" | "cwd" | "title" | "sessionFile" | "archiveReason">,
@@ -1168,36 +1190,16 @@ export async function startWeb(options: Options) {
     const thinkingLevel = thinkingLevels.length > 0
       ? clampThinkingLevel(thinkingLevels, snapshot.state.thinkingLevel || matchedModel?.defaultThinkingLevel || draftCatalog.defaultThinkingLevel)
       : snapshot.state.thinkingLevel;
-    return [
-      {
-        type: "init",
-        state: {
-          ...snapshot.state,
-          model: matchedModel ?? savedModel,
-          thinkingLevel,
-        },
-        messages: snapshot.messages,
-        models: draftCatalog.models,
-        thinkingLevels,
-        statuses: [],
-        widgets: [],
-        subagents: [],
-        backgroundTasks: [],
-        skills: [],
-        lifecycle: "active",
+    return buildSessionEnvelope(record, snapshot, scopesCatalog, {
+      lifecycle: "active",
+      state: {
+        ...snapshot.state,
+        model: matchedModel ?? savedModel,
+        thinkingLevel,
       },
-      {
-        type: "session_meta",
-        session: {
-          id: record.id,
-          cwd: record.cwd,
-          title: snapshot.title,
-          sessionFile: record.sessionFile,
-          lifecycle: "active",
-          ...resolveSessionScope(record.cwd, scopesCatalog),
-        },
-      },
-    ];
+      models: draftCatalog.models,
+      thinkingLevels,
+    });
   };
 
   const fetch = async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {

@@ -9,12 +9,12 @@ export interface SkillBlock {
   content: string;
 }
 
-export interface ParsedUserMessage {
+interface ParsedUserMessage {
   text: string;
   files: AttachedFileBlock[];
 }
 
-export interface ParsedUserContent extends ParsedUserMessage {
+interface ParsedUserContent extends ParsedUserMessage {
   skill: SkillBlock | null;
 }
 

@@ -279,13 +279,6 @@ export interface SessionMeta {
   scopeRoot?: string;
 }
 
-export interface SessionNotification {
-  sessionId: string;
-  title: string;
-  kind: "done" | "error" | "dialog";
-  body: string;
-}
-
 export type SessionUiMessage =
   | {
       type: "init";
@@ -323,7 +316,6 @@ export type SessionUiMessage =
 export type ServerEvent =
   | SessionUiMessage
   | { type: "session_meta"; session: SessionMeta }
-  | { type: "session_notification"; notification: SessionNotification }
   | { type: "ui_dialog"; dialog: SessionDialog }
   | { type: "ui_dialog_closed"; id: string }
   | { type: "ui_notice"; level: "info" | "warning" | "error"; message: string };
@@ -332,20 +324,13 @@ export type SessionAction =
   | { type: "respond_dialog"; id: string; response: DialogResponse }
   | { type: "refresh_mcp" }
   | { type: "mcp_action"; action: McpAction; serverName: string }
-  | { type: "send"; message: string; images?: ImageContent[]; clientId?: string }
+  | { type: "send"; message: string; images?: ImageContent[]; clientId: string }
   | { type: "abort" }
   | { type: "set_model"; provider: string; modelId: string }
   | { type: "set_thinking_level"; level: string }
   | { type: "cancel_steer"; id: string }
   | { type: "send_steer_now" }
   | { type: "compact" };
-
-export type SessionCommand =
-  | Exclude<SessionAction, { type: "respond_dialog" }>
-  | { type: "ready" }
-  | { type: "open_file"; href: string }
-  | { type: "archive"; reason?: string; force?: boolean }
-  | { type: "reopen" };
 
 // Strictest common image envelope across Anthropic (1568px, 5 MB base64),
 // OpenAI (2048px), Gemini (768px tiles), and pi's resizeImage early-return (2000px, < 4.5 MB base64).

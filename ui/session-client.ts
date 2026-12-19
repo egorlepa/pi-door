@@ -1,10 +1,15 @@
 import { createContext } from "preact";
 import { useContext } from "preact/hooks";
-import type { SessionCommand, SessionUiMessage } from "../shared/protocol";
+import type { SessionAction, SessionUiMessage } from "../shared/protocol";
+
+export type SessionUiAction = Exclude<SessionAction, { type: "respond_dialog" }>;
 
 export interface SessionClient {
-  send(command: SessionCommand): void;
-  onMessage(handler: (message: SessionUiMessage) => void): () => void;
+  sendAction(action: SessionUiAction): void;
+  archive?(options?: { reason?: string; force?: boolean }): void;
+  reopen?(): void;
+  openFile?(href: string): void;
+  onMessage(listener: (message: SessionUiMessage) => void): () => void;
 }
 
 export const SessionClientContext = createContext<SessionClient | undefined>(undefined);

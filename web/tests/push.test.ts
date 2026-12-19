@@ -472,8 +472,7 @@ test("session completion and failure dispatch encrypted push notifications", asy
     const reader = stream.body!.getReader();
     const decoder = new TextDecoder();
     let buf = "";
-    const sseNotifications: Array<{ kind: string; body: string; sessionId: string }> = [];
-    const untilNotified = async () => {
+    const untilSettled = async () => {
       for (;;) {
         const end = buf.indexOf("\n\n");
         if (end >= 0) {
@@ -481,8 +480,7 @@ test("session completion and failure dispatch encrypted push notifications", asy
           buf = buf.slice(end + 2);
           if (!frame.startsWith("data: ")) continue;
           const msg = JSON.parse(frame.slice(6)) as ServerEvent;
-          if (msg.type === "session_notification") {
-            sseNotifications.push(msg.notification);
+          if (msg.type === "rpc_event" && msg.event.type === "agent_settled") {
             return;
           }
           continue;
@@ -492,14 +490,20 @@ test("session completion and failure dispatch encrypted push notifications", asy
         buf += decoder.decode(value, { stream: true });
       }
     };
+    const waitForPushCount = async (expected: number) => {
+      const deadline = Date.now() + 5_000;
+      while (received.length < expected && Date.now() < deadline) {
+        await Bun.sleep(20);
+      }
+    };
 
     await fetch(new URL(`/api/sessions/${created.id}/action`, service.url), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ type: "send", message: "Say hi", clientId: "c1" }),
     });
-    await untilNotified();
-    await Bun.sleep(50);
+    await untilSettled();
+    await waitForPushCount(1);
 
     expect(received.length).toBe(1);
     expect(received[0]).toMatchObject({
@@ -514,8 +518,8 @@ test("session completion and failure dispatch encrypted push notifications", asy
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ type: "send", message: "Trigger failure", clientId: "c2" }),
     });
-    await untilNotified();
-    await Bun.sleep(50);
+    await untilSettled();
+    await waitForPushCount(2);
 
     expect(received.length).toBe(2);
     expect(received[1]).toMatchObject({
@@ -523,10 +527,6 @@ test("session completion and failure dispatch encrypted push notifications", asy
       body: "Response failed",
       url: `/sessions/${created.id}`,
     });
-    expect(sseNotifications).toEqual([
-      expect.objectContaining({ kind: "done", body: "Response ready", sessionId: created.id }),
-      expect.objectContaining({ kind: "error", body: "Response failed", sessionId: created.id }),
-    ]);
     await reader.cancel();
   } finally {
     await service.close();
@@ -830,7 +830,7 @@ async function createSwHarness(clients: MockSwClient[]) {
 }
 
 test("service worker always shows push notifications and coordinates sound with open tabs", async () => {
-  // 1. Focused visible client on the same session still notifies and plays custom sound (matches VS Code).
+  // 1. Focused visible client on the same session still notifies and plays custom sound.
   const playedMessages: unknown[] = [];
   const focusedSw = await createSwHarness([{
     url: "https://pi-door.test/sessions/s1",

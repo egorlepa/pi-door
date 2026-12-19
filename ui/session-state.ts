@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import { formatMessageWithAttachedFiles } from "../shared/attached-files";
 import {
   IMAGE_LOSSY_QUALITY,
   MAX_ATTACHMENTS,
   MAX_IMAGE_ENCODED_BYTES,
+  MAX_IMAGE_INPUT_BYTES,
   MAX_IMAGES_PER_MESSAGE,
   MAX_TOTAL_IMAGE_ENCODED_BYTES,
   type McpAction,
@@ -22,7 +23,6 @@ import {
   clampImageDimensions,
   fileToPendingFile,
   isImageFile,
-  MAX_IMAGE_BYTES,
   MAX_TEXT_TOTAL_BYTES,
   parseImageDataUrl,
   SUPPORTED_IMAGE_MIMES,
@@ -83,7 +83,7 @@ function encodeOnCanvas(
 async function fileToPendingImage(file: File): Promise<PendingImage> {
   const name = file.name || "Clipboard image";
   try {
-    if (file.size > MAX_IMAGE_BYTES) throw new Error("Image too large (max 20 MB)");
+    if (file.size > MAX_IMAGE_INPUT_BYTES) throw new Error("Image too large (max 20 MB)");
     const dataUrl = await readBlobAsDataUrl(file);
     const img = await decodeImage(dataUrl);
     const clamped = clampImageDimensions(img.naturalWidth, img.naturalHeight);
@@ -128,18 +128,16 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
     setState(next);
   };
 
-  useEffect(() => {
-    const unsubscribe = client.onMessage((msg) => {
+  useLayoutEffect(() => {
+    return client.onMessage((msg) => {
       updateState((previous) => reduceSessionMessage(previous, msg));
     });
-    client.send({ type: "ready" });
-    return unsubscribe;
   }, [client]);
 
   const runMcpAction = (action: McpAction, serverName: string) => {
     if (current.current.exited || current.current.mcpBusy.has(serverName)) return;
     updateState((previous) => ({ ...previous, mcpBusy: new Set(previous.mcpBusy).add(serverName) }));
-    client.send({ type: "mcp_action", action, serverName });
+    client.sendAction({ type: "mcp_action", action, serverName });
   };
 
   const setDraftText = (text: string) => {
@@ -160,17 +158,11 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
     }));
   };
 
-  const addFiles = async (incoming: Iterable<File>, initialErrors?: string[]) => {
+  const addFiles = async (incoming: Iterable<File>) => {
     const { draft, pendingSend, exited } = current.current;
     if (exited) return;
     const allFiles = Array.from(incoming);
-    const seedErrors = (initialErrors ?? []).filter(Boolean);
-    if (allFiles.length === 0) {
-      if (seedErrors.length > 0) {
-        updateState((previous) => ({ ...previous, errorMsg: seedErrors.join(" ") }));
-      }
-      return;
-    }
+    if (allFiles.length === 0) return;
     const usedSlots =
       draft.images.length + draft.files.length +
       (pendingSend?.images.length ?? 0) + (pendingSend?.files.length ?? 0) +
@@ -205,7 +197,7 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
       let totalTextBytes = [...files, ...(previous.pendingSend?.files ?? [])]
         .reduce((bytes, file) => bytes + file.size, 0);
 
-      const errors = new Set<string>(seedErrors);
+      const errors = new Set<string>();
       if (batch.length < allFiles.length) errors.add(ATTACHMENT_COUNT_LIMIT);
       let totalImages = images.length + (previous.pendingSend?.images.length ?? 0);
       for (const result of results) {
@@ -257,7 +249,7 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
       errorMsg: null,
     }));
     try {
-      client.send({
+      client.sendAction({
         type: "send",
         clientId,
         message,

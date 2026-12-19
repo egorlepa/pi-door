@@ -1,8 +1,7 @@
 import { randomClientId } from "../shared/client-id";
-import { MAX_IMAGE_DIMENSION, MAX_IMAGE_INPUT_BYTES } from "../shared/protocol";
+import { MAX_IMAGE_DIMENSION } from "../shared/protocol";
 import type { PendingFile } from "../shared/session-state";
 
-export const MAX_IMAGE_BYTES = MAX_IMAGE_INPUT_BYTES;
 export const MAX_TEXT_FILE_BYTES = 256 * 1024;
 export const MAX_TEXT_TOTAL_BYTES = 400 * 1024;
 export const SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);

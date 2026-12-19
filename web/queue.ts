@@ -14,7 +14,6 @@ export interface QueuedPrompt {
 
 export interface ClearedQueuePlan {
   queuedPrompts: QueuedPrompt[];
-  held: Map<string, QueuedPrompt>;
   replayOrder: QueuedPrompt[];
 }
 
@@ -78,20 +77,17 @@ export function planClearedQueue(
   const matched = new Map(replayOrder.map((item) => [item.id, item]));
 
   const liveItems = new Set(current);
-  const held = new Map<string, QueuedPrompt>();
   const ordered = [...new Set([...beforeClear, ...replayOrder, ...current])];
   const queuedPrompts: QueuedPrompt[] = [];
   for (const queued of ordered) {
     if (matched.has(queued.id)) {
-      const copy: QueuedPrompt = { ...queued, rpc: undefined };
-      held.set(copy.id, copy);
-      queuedPrompts.push(copy);
+      queuedPrompts.push({ ...queued, rpc: undefined });
     } else if (liveItems.has(queued) && (!queued.rpc || !beforeClear.includes(queued))) {
       queuedPrompts.push(queued);
     }
   }
 
-  return { queuedPrompts, held, replayOrder };
+  return { queuedPrompts, replayOrder };
 }
 
 export function collectRestoredDraft(

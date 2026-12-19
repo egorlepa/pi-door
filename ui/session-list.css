@@ -63,13 +63,13 @@
 }
 
 .session-list-row[aria-current="page"] {
-  background: var(--pi-list-active-bg, var(--pi-list-hover-bg));
-  color: var(--pi-list-active-fg, inherit);
+  background: var(--pi-list-active-bg);
+  color: var(--pi-list-active-fg);
 }
 
 .session-list-row:focus-visible,
 .session-archive-summary:focus-visible {
-  outline: 2px solid var(--pi-focus-border, #007fd4);
+  outline: 2px solid var(--pi-focus-border);
   outline-offset: -2px;
 }
 
@@ -87,18 +87,18 @@
   border-radius: 5px;
   align-items: center;
   justify-content: center;
-  background: var(--pi-list-hover-bg, rgba(128, 128, 128, 0.25));
+  background: var(--pi-list-hover-bg);
   color: var(--pi-fg-muted);
   cursor: pointer;
 }
 
 .session-list-archive-btn:hover {
-  color: var(--pi-fg, inherit);
-  background: var(--pi-toolbar-hover-bg, rgba(128, 128, 128, 0.35));
+  color: var(--pi-fg);
+  background: var(--pi-toolbar-hover-bg);
 }
 
 .session-list-archive-btn:focus-visible {
-  outline: 2px solid var(--pi-focus-border, #007fd4);
+  outline: 2px solid var(--pi-focus-border);
   outline-offset: 2px;
 }
 
@@ -127,25 +127,25 @@
 
 .session-list-dot-open,
 .session-list-dot-running {
-  background: var(--pi-success-fg, #4ec9b0);
+  background: var(--pi-success-fg);
   border: 0;
   opacity: 1;
 }
 
 .session-list-dot-unread {
-  background: var(--pi-accent-blue, #4daafc);
+  background: var(--pi-accent-blue);
   border: 0;
   opacity: 1;
 }
 
 .session-list-dot-dialog {
-  background: var(--pi-accent-orange, #d18616);
+  background: var(--pi-accent-orange);
   border: 0;
   opacity: 1;
 }
 
 .session-list-dot-error {
-  background: var(--pi-error-fg, #f48771);
+  background: var(--pi-error-fg);
   border: 0;
   opacity: 1;
 }
@@ -181,7 +181,7 @@
 .session-list-item-attention-error .session-list-title,
 .session-list-item-attention-done .session-list-title {
   font-weight: 600;
-  color: var(--pi-fg, inherit);
+  color: var(--pi-fg);
 }
 
 .session-list-item-saved .session-list-title,
@@ -201,22 +201,22 @@
 }
 
 .session-list-meta-dialog {
-  color: var(--pi-accent-orange, #d18616);
+  color: var(--pi-accent-orange);
   font-weight: 600;
 }
 
 .session-list-meta-error {
-  color: var(--pi-error-fg, #f48771);
+  color: var(--pi-error-fg);
   font-weight: 600;
 }
 
 .session-list-meta-done {
-  color: var(--pi-accent-blue, #4daafc);
+  color: var(--pi-accent-blue);
   font-weight: 500;
 }
 
 .session-list-meta-running {
-  color: var(--pi-success-fg, #89d185);
+  color: var(--pi-success-fg);
 }
 
 .session-archive-fold {
@@ -262,7 +262,7 @@
 
 .session-archive-summary:hover,
 .session-archive-summary:focus-visible {
-  color: var(--pi-fg, inherit);
+  color: var(--pi-fg);
 }
 
 .session-archive-summary:hover::after {

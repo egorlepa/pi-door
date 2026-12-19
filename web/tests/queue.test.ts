@@ -98,7 +98,6 @@ test("excludes the cancelled prompt while keeping duplicate texts and external i
 
   expect(plan.replayOrder.map((item) => item.id)).toEqual(["dup-2", "ext-1"]);
   expect(plan.queuedPrompts.map((item) => item.id)).toEqual(["dup-2", "ext-1"]);
-  expect(plan.held.has("dup-1")).toBe(false);
 });
 
 test("toQueuedPromptItem preserves attached images for queue preview", () => {

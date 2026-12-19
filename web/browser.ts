@@ -1,5 +1,5 @@
 import { mountChat } from "../ui/index";
-import type { ServerEvent, SessionAction, SessionCommand, SessionLifecycle, SessionUiMessage } from "../shared/protocol";
+import type { ServerEvent, SessionAction, SessionLifecycle, SessionUiMessage } from "../shared/protocol";
 import {
   isSessionId,
   sessionScopeDisplay,
@@ -38,7 +38,6 @@ function readBootstrap(): WebBootstrapData | undefined {
 
 function isSessionUiMessage(event: ServerEvent): event is SessionUiMessage {
   return event.type !== "session_meta"
-    && event.type !== "session_notification"
     && event.type !== "ui_dialog"
     && event.type !== "ui_dialog_closed"
     && event.type !== "ui_notice";
@@ -357,12 +356,6 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
           applySessionMeta(message.session);
           return;
         }
-        if (message.type === "session_notification") {
-          if (message.notification.kind === "done" || message.notification.kind === "error") {
-            markSeen();
-          }
-          return;
-        }
         if (message.type === "ui_dialog") { dialogs.open(message.dialog); return; }
         if (message.type === "ui_dialog_closed") { dialogs.close(message.id); return; }
         if (message.type === "ui_notice") {
@@ -395,6 +388,8 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
           }
           connection.textContent = connectionStatus();
           markSeen();
+        } else if (message.type === "rpc_event" && message.event.type === "agent_settled" && message.event.aborted !== true) {
+          markSeen();
         } else if (message.type === "process_exit") {
           dialogs.reset();
           stopped = true;
@@ -413,7 +408,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       if (!disposed && answer.message) respond(answer.message);
     } catch (error) {
       if (disposed) return;
-      if (message.type === "send" && message.clientId) {
+      if (message.type === "send") {
         respond({ type: "send_result", clientId: message.clientId, ok: false, error: describe(error) });
       } else {
         respond({ type: "error", message: describe(error) });
@@ -421,44 +416,41 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     }
   }
 
-  async function send(message: SessionCommand): Promise<void> {
+  async function archive(opts?: { reason?: string; force?: boolean }): Promise<void> {
     if (disposed) return;
-    switch (message.type) {
-      case "ready":
-        connect(options.summary);
-        return;
-      case "open_file":
-        respond({ type: "error", message: `This link refers to a file on the Pi host: ${message.href}` });
-        return;
-      case "archive":
-        try {
-          await webApi(`${base}/archive`, {
-            ...(message.reason ? { reason: message.reason } : {}),
-            ...(message.force ? { force: true } : {}),
-          });
-          closeSession();
-        } catch (error) {
-          respond({ type: "error", message: describe(error) });
-        }
-        return;
-      case "reopen":
-        try {
-          await webApi(`${base}/reopen`, {});
-        } catch (error) {
-          respond({ type: "error", message: describe(error) });
-        }
-        return;
+    try {
+      await webApi(`${base}/archive`, {
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+        ...(opts?.force ? { force: true } : {}),
+      });
+      closeSession();
+    } catch (error) {
+      respond({ type: "error", message: describe(error) });
     }
-    await sendAction(message);
+  }
+
+  async function reopen(): Promise<void> {
+    if (disposed) return;
+    try {
+      await webApi(`${base}/reopen`, {});
+    } catch (error) {
+      respond({ type: "error", message: describe(error) });
+    }
   }
 
   mountedApp = mountChat(container, {
-    send: (message) => { void send(message); },
+    sendAction: (action) => { void sendAction(action); },
+    archive: (opts) => { void archive(opts); },
+    reopen: () => { void reopen(); },
+    openFile: (href) => {
+      if (!disposed) respond({ type: "error", message: `This link refers to a file on the Pi host: ${href}` });
+    },
     onMessage(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-  }, initialMessages.length > 0 ? initialMessages : undefined, id);
+  }, initialMessages.length > 0 ? initialMessages : undefined);
+  connect(options.summary);
 
   const view: SessionView = {
     id,

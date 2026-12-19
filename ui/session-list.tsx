@@ -2,7 +2,7 @@ import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { sessionScopeDisplay, sortInboxSessions, type SessionSummary } from "../shared/client";
 
-export interface SessionListData {
+interface SessionListData {
   items: SessionSummary[];
   emptyText?: string;
 }
@@ -10,7 +10,7 @@ export interface SessionListData {
 type SessionListProps = SessionListData & {
   selectedId?: string;
   open: (id: string) => void;
-  archive?: (item: SessionSummary) => void;
+  archive: (item: SessionSummary) => void;
 };
 
 function ArchiveBoxIcon() {
@@ -61,7 +61,7 @@ function renderRow(
   archived: boolean,
   selectedId: string | undefined,
   open: (id: string) => void,
-  archive: ((item: SessionSummary) => void) | undefined,
+  archive: (item: SessionSummary) => void,
 ) {
   const status = archived ? "archived" : (item.status === "idle" ? "open" : item.status);
   const attention = archived ? undefined : item.attention;
@@ -98,7 +98,7 @@ function renderRow(
           <span class="session-list-scope">{scopeText}</span>
         </span>
       </button>
-      {!archived && archive && (
+      {!archived && (
         <button
           type="button"
           class="session-list-archive-btn"
@@ -154,7 +154,7 @@ function SessionList({ items, emptyText, selectedId, open, archive }: SessionLis
             <span class="session-archive-count">{archivedItems.length}</span>
           </summary>
           <ul class="session-list session-list-archived" aria-label="Archived sessions">
-            {archivedItems.map((item) => renderRow(item, true, selectedId, open, undefined))}
+            {archivedItems.map((item) => renderRow(item, true, selectedId, open, archive))}
           </ul>
         </details>
       )}

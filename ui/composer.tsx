@@ -595,7 +595,7 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
   onClosePreview: () => void;
   draftMode?: boolean;
 }) {
-  const host = useSessionClient();
+  const client = useSessionClient();
   const {
     loaded, isStreaming, isCompacting, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
     statuses, widgets, subagents, backgroundTasks, mcpServers, mcpBusy, skills, stats, postCompactTokens,
@@ -697,7 +697,7 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
     else inputRef.current?.focus();
   };
 
-  const refreshMcp = () => host.send({ type: "refresh_mcp" });
+  const refreshMcp = () => client.sendAction({ type: "refresh_mcp" });
   const closeAutocompleteRef = useRef(autocomplete.close);
   closeAutocompleteRef.current = autocomplete.close;
   const refreshMcpRef = useRef(refreshMcp);
@@ -918,13 +918,13 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
       else onSubmit();
     } else if (ev.key === "Escape" && !ev.repeat && (isStreaming || isCompacting)) {
       ev.preventDefault();
-      host.send({ type: "abort" });
+      client.sendAction({ type: "abort" });
     }
   };
 
   const thinkingIndex = Math.max(0, thinkingLevels.indexOf(thinkingLevel));
   const selectThinking = (level: string | undefined) => {
-    if (level !== undefined) host.send({ type: "set_thinking_level", level });
+    if (level !== undefined) client.sendAction({ type: "set_thinking_level", level });
   };
 
   const mcpCounts = { connected: 0, "needs-auth": 0, failed: 0, starting: 0, disabled: 0, disconnected: 0 };
@@ -968,13 +968,13 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
       return;
     }
     setArchiving(true);
-    host.send({ type: "archive" });
+    client.archive?.();
   };
 
   const handleReopenClick = () => {
     if (reopening) return;
     setReopening(true);
-    host.send({ type: "reopen" });
+    client.reopen?.();
   };
 
   if (lifecycle === "archived") {
@@ -1182,7 +1182,7 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
                   isBusy={isStreaming || isCompacting || queuedPrompts.length > 0 || Boolean(exited)}
                   onCompact={() => {
                     closeMenu();
-                    host.send({ type: "compact" });
+                    client.sendAction({ type: "compact" });
                   }}
                   onClose={() => closeMenu()}
                 />
@@ -1243,7 +1243,7 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
                           key={`${m.provider}::${m.id}`}
                           class={`popover-item ${selected ? "popover-item-selected" : ""}`}
                           aria-pressed={selected}
-                          onClick={() => host.send({ type: "set_model", provider: m.provider, modelId: m.id })}
+                          onClick={() => client.sendAction({ type: "set_model", provider: m.provider, modelId: m.id })}
                         >
                           <span class="popover-check" aria-hidden="true">{selected ? "✓" : ""}</span>
                           <span class="popover-label">{m.name || m.id}</span>
@@ -1391,7 +1391,7 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
                   class="action-btn action-stop"
                   title="Stop (Esc)"
                   aria-label="Stop"
-                  onClick={() => host.send({ type: "abort" })}
+                  onClick={() => client.sendAction({ type: "abort" })}
                 >
                   <StopIcon />
                 </button>
@@ -1444,7 +1444,7 @@ export function Composer({ state, setDraftText, addFiles, removeImage, removeFil
             dialog.returnValue = "";
             if (result === "confirm") {
               setArchiving(true);
-              host.send({ type: "archive", force: true });
+              client.archive?.({ force: true });
             }
           }}
         >
