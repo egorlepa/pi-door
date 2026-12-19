@@ -71,6 +71,7 @@ interface OpenChatOptions {
   onOpenFile: (href: string, cwd?: string) => void;
   onCwdChange: (id: string, cwd?: string) => void;
   onDisposed: (id: string) => void;
+  onAgentActivity?: () => void;
 }
 
 interface SessionView {
@@ -310,8 +311,13 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
           if (message.lifecycle === "archived") { closeSession(); return; }
           connection.textContent = connectionStatus();
           markSeen();
-        } else if (message.type === "rpc_event" && message.event.type === "agent_settled" && message.event.aborted !== true) {
-          markSeen();
+        } else if (message.type === "rpc_event") {
+          if (message.event.type === "agent_settled") {
+            if (message.event.aborted !== true) markSeen();
+            options.onAgentActivity?.();
+          } else if (message.event.type === "tool_execution_end") {
+            options.onAgentActivity?.();
+          }
         } else if (message.type === "process_exit") {
           dialogs.reset();
           stopped = true;
@@ -430,6 +436,9 @@ const fileWorkspace = mountFileWorkspace({
   viewerPanel: element("file-viewer-panel"),
   paneResizer: element("pane-resizer"),
   toggleExplorerBtn: element<HTMLButtonElement>("toggle-explorer"),
+  gitBtn: document.getElementById("session-git") as HTMLButtonElement | null ?? undefined,
+  gitBranchEl: document.getElementById("session-git-branch") ?? undefined,
+  gitCountEl: document.getElementById("session-git-count") ?? undefined,
   openWatch: (url, handlers) => openResilientEventSource({
     url,
     onMessage: (ev) => handlers.onMessage(ev.data),
@@ -510,6 +519,7 @@ function applyRoute(route: AppRoute, options?: { initialBootstrap?: WebBootstrap
           onOpenFile: (href, cwd) => fileWorkspace.openReference(href, cwd),
           onCwdChange: (sid, cwd) => fileWorkspace.updateCwd(sid, cwd),
           onDisposed: (sid) => fileWorkspace.dropSession(sid),
+          onAgentActivity: () => fileWorkspace.scheduleGitRefresh(),
         });
         activeChat = next;
         touchChatCache(route.sessionId, next);

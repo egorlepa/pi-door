@@ -4,6 +4,10 @@ import {
   fileRawUrl, formatFileSize, isMarkdownFileName, languageFromFileName, parentDirectory, relativeToRoot,
   type FileContentResponse,
 } from "../shared/files";
+import {
+  parseUnifiedDiff,
+  type GitChangedFile, type GitChangeStatus, type GitDiffResponse,
+} from "../shared/git";
 import { copyText } from "./browser-actions";
 import {
   ensureLanguage, escapeHtml, highlightCached, isLanguageLoaded, resolveLanguage, splitHighlightedLines,
@@ -12,16 +16,23 @@ import {
 import { CheckIcon, CloseIcon, CopyIcon, FileIcon } from "./icons";
 import { MarkdownBlock } from "./transcript";
 
+export type FileViewMode = "preview" | "raw" | "diff";
+
 export interface OpenFileTab {
   path: string;
   name: string;
   lineStart?: number;
   lineEnd?: number;
   lineFocusSeq?: number;
-  viewMode?: "preview" | "raw";
+  viewMode?: FileViewMode;
   loading: boolean;
   data?: FileContentResponse;
   error?: string;
+  gitStatus?: GitChangeStatus;
+  gitOldPath?: string;
+  diffLoading?: boolean;
+  diffData?: GitDiffResponse;
+  diffError?: string;
 }
 
 export interface FileViewerProps {
@@ -29,12 +40,14 @@ export interface FileViewerProps {
   activePath?: string;
   rootPath?: string;
   maximized: boolean;
+  gitChangedPaths?: ReadonlyMap<string, GitChangedFile>;
   onSelectTab(path: string): void;
   onCloseTab(path: string): void;
   onCloseAll(): void;
   onRefresh(path: string): void;
-  onSetViewMode(path: string, mode: "preview" | "raw"): void;
+  onSetViewMode(path: string, mode: FileViewMode): void;
   onSelectLineRange(path: string, lineStart: number, lineEnd?: number): void;
+  onOpenFileAtLine?(path: string, line: number): void;
   onToggleMaximize(): void;
   onRevealInTree(path: string): void;
   onOpenReference(href: string, baseDir?: string): void;
@@ -180,6 +193,151 @@ function CodeView({
   );
 }
 
+function DiffView({
+  name,
+  diff,
+  wrap,
+  canJumpToLine,
+  onJumpToLine,
+}: {
+  name: string;
+  diff: GitDiffResponse;
+  wrap: boolean;
+  canJumpToLine: boolean;
+  onJumpToLine(line: number): void;
+}) {
+  const [langVersion, setLangVersion] = useState(0);
+
+  const canonicalLang = useMemo(() => {
+    const hint = languageFromFileName(name);
+    return hint ? resolveLanguage(hint) : undefined;
+  }, [name]);
+
+  const parsed = useMemo(() => parseUnifiedDiff(diff.diff), [diff.diff]);
+  const canHighlight = Boolean(canonicalLang && diff.diff.length <= MAX_HIGHLIGHT_BYTES);
+
+  useEffect(() => {
+    if (!canHighlight || !canonicalLang) return;
+    if (isLanguageLoaded(canonicalLang)) return;
+    const unsub = subscribeLanguage(canonicalLang, () => setLangVersion((v) => v + 1));
+    ensureLanguage(canonicalLang);
+    return unsub;
+  }, [canHighlight, canonicalLang]);
+
+  const renderedLines = useMemo(() => {
+    void langVersion;
+    const lines = parsed.lines;
+    if (lines.length === 0) return [];
+
+    let oldHtml: string[] | undefined;
+    let newHtml: string[] | undefined;
+
+    if (canHighlight && canonicalLang && isLanguageLoaded(canonicalLang)) {
+      const oldTexts: string[] = [];
+      const newTexts: string[] = [];
+      for (const line of lines) {
+        if (line.kind === "context" || line.kind === "del") oldTexts.push(line.text);
+        if (line.kind === "context" || line.kind === "add") newTexts.push(line.text);
+      }
+      try {
+        if (oldTexts.length > 0) oldHtml = splitHighlightedLines(highlightCached(oldTexts.join("\n"), canonicalLang));
+        if (newTexts.length > 0) newHtml = splitHighlightedLines(highlightCached(newTexts.join("\n"), canonicalLang));
+      } catch {
+        oldHtml = undefined;
+        newHtml = undefined;
+      }
+    }
+
+    let oldIdx = 0;
+    let newIdx = 0;
+    return lines.map((line) => {
+      if (line.kind === "hunk" || line.kind === "meta") {
+        return { ...line, html: escapeHtml(line.text) };
+      }
+      if (line.kind === "del") {
+        const html = oldHtml?.[oldIdx] ?? escapeHtml(line.text);
+        oldIdx++;
+        return { ...line, html };
+      }
+      if (line.kind === "add") {
+        const html = newHtml?.[newIdx] ?? escapeHtml(line.text);
+        newIdx++;
+        return { ...line, html };
+      }
+      const html = newHtml?.[newIdx] ?? oldHtml?.[oldIdx] ?? escapeHtml(line.text);
+      oldIdx++;
+      newIdx++;
+      return { ...line, html };
+    });
+  }, [parsed, canHighlight, canonicalLang, langVersion]);
+
+  let maxOld = 0;
+  let maxNew = 0;
+  for (const line of parsed.lines) {
+    if (line.oldLine && line.oldLine > maxOld) maxOld = line.oldLine;
+    if (line.newLine && line.newLine > maxNew) maxNew = line.newLine;
+  }
+  const oldChars = Math.max(3, String(maxOld || 1).length);
+  const newChars = Math.max(3, String(maxNew || 1).length);
+
+  return (
+    <div
+      class={`fv-code-scroll fv-diff-scroll${wrap ? " is-wrapped" : ""}`}
+      style={{ "--fv-old-ch": String(oldChars), "--fv-new-ch": String(newChars) } as Record<string, string>}
+      tabIndex={0}
+      role="region"
+      aria-label={`Git diff of ${name}`}
+    >
+      <div class="fv-code-lines fv-diff-lines">
+        {renderedLines.map((line, idx) => {
+          if (line.kind === "hunk") {
+            return (
+              <div key={idx} class="fv-line fv-diff-row fv-diff-hunk">
+                <span class="fv-diff-ln fv-diff-ln-old" aria-hidden="true"></span>
+                <span class="fv-diff-ln fv-diff-ln-new" aria-hidden="true"></span>
+                <span class="fv-diff-sign" aria-hidden="true"></span>
+                <span class="fv-code fv-diff-hunk-text">{line.text}</span>
+              </div>
+            );
+          }
+          if (line.kind === "meta") {
+            return (
+              <div key={idx} class="fv-line fv-diff-row fv-diff-meta">
+                <span class="fv-diff-ln fv-diff-ln-old" aria-hidden="true"></span>
+                <span class="fv-diff-ln fv-diff-ln-new" aria-hidden="true"></span>
+                <span class="fv-diff-sign" aria-hidden="true"></span>
+                <span class="fv-code fv-diff-meta-text">{line.text}</span>
+              </div>
+            );
+          }
+          const sign = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+          const rowClass = line.kind === "add" ? "fv-diff-add" : line.kind === "del" ? "fv-diff-del" : "fv-diff-ctx";
+          return (
+            <div key={idx} class={`fv-line fv-diff-row ${rowClass}`}>
+              <span class="fv-diff-ln fv-diff-ln-old" aria-hidden="true">{line.oldLine ?? ""}</span>
+              {canJumpToLine && line.newLine !== undefined ? (
+                <button
+                  type="button"
+                  class="fv-diff-ln fv-diff-ln-new is-clickable"
+                  title={`Open file at line ${line.newLine}`}
+                  aria-label={`Open line ${line.newLine}`}
+                  onClick={() => onJumpToLine(line.newLine!)}
+                >
+                  {line.newLine}
+                </button>
+              ) : (
+                <span class="fv-diff-ln fv-diff-ln-new" aria-hidden="true">{line.newLine ?? ""}</span>
+              )}
+              <span class="fv-diff-sign" aria-hidden="true">{sign}</span>
+              <span class="fv-code" dangerouslySetInnerHTML={{ __html: line.html || " " }} />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function ImageView({ path, name, size, mtimeMs, mimeType }: { path: string; name: string; size: number; mtimeMs: number; mimeType: string }) {
   const [actualSize, setActualSize] = useState(false);
   const [dims, setDims] = useState<{ w: number; h: number } | undefined>(undefined);
@@ -233,12 +391,14 @@ export function FileViewer({
   activePath,
   rootPath,
   maximized,
+  gitChangedPaths,
   onSelectTab,
   onCloseTab,
   onCloseAll,
   onRefresh,
   onSetViewMode,
   onSelectLineRange,
+  onOpenFileAtLine,
   onToggleMaximize,
   onRevealInTree,
   onOpenReference,
@@ -265,20 +425,34 @@ export function FileViewer({
   if (!activeTab) return null;
 
   const data = activeTab.data;
-  const resolvedPath = data?.path ?? activeTab.path;
+  const diffData = activeTab.diffData;
+  const resolvedPath = data?.path ?? diffData?.absPath ?? activeTab.path;
   const relPath = relativeToRoot(resolvedPath, rootPath);
   const displayPath = relPath !== undefined && relPath !== "" ? relPath : shortenPath(resolvedPath);
   const isInsideRoot = relPath !== undefined;
 
-  const isMarkdown = data?.kind === "text" && isMarkdownFileName(data.name);
-  const isSvg = data?.kind === "svg";
-  const supportsPreview = isMarkdown || isSvg;
-  const effectiveMode: "preview" | "raw" = supportsPreview
-    ? (activeTab.viewMode ?? (activeTab.lineStart ? "raw" : "preview"))
-    : "raw";
+  const gitFile = gitChangedPaths?.get(resolvedPath) ?? gitChangedPaths?.get(activeTab.path);
+  const effectiveGitStatus = diffData?.status ?? gitFile?.status ?? activeTab.gitStatus;
+  const isDeleted = effectiveGitStatus === "D" && !data;
+  const canShowDiff = Boolean(gitFile || activeTab.viewMode === "diff" || diffData || activeTab.diffLoading || activeTab.diffError);
 
-  const canCopyContent = Boolean(data && (data.kind === "text" || data.kind === "svg"));
-  const canWrap = Boolean(data && (data.kind === "text" || data.kind === "svg") && effectiveMode === "raw");
+  const isMarkdown = (data?.kind === "text" && isMarkdownFileName(data.name)) || (!data && !isDeleted && isMarkdownFileName(activeTab.name));
+  const isSvg = data?.kind === "svg" || (!data && !isDeleted && activeTab.name.toLowerCase().endsWith(".svg"));
+  const supportsPreview = !isDeleted && (isMarkdown || isSvg);
+
+  const effectiveMode: FileViewMode = activeTab.viewMode === "diff" || isDeleted
+    ? "diff"
+    : supportsPreview
+      ? (activeTab.viewMode === "raw" ? "raw" : (activeTab.lineStart && !activeTab.viewMode ? "raw" : "preview"))
+      : "raw";
+
+  const isDiffMode = effectiveMode === "diff";
+  const canCopyContent = isDiffMode
+    ? Boolean(diffData && !diffData.binary && !diffData.empty && diffData.diff)
+    : Boolean(data && (data.kind === "text" || data.kind === "svg"));
+  const canWrap = isDiffMode
+    ? Boolean(diffData && !diffData.binary && !diffData.empty)
+    : Boolean(data && (data.kind === "text" || data.kind === "svg") && effectiveMode === "raw");
 
   const lineBadge = activeTab.lineStart
     ? (activeTab.lineEnd && activeTab.lineEnd !== activeTab.lineStart
@@ -383,32 +557,72 @@ export function FileViewer({
         </button>
 
         <div class="fv-meta-group">
-          {lineBadge && <span class="fv-meta-pill fv-meta-line">{lineBadge}</span>}
-          {data && data.kind !== "dir" && <span class="fv-meta-text">{formatFileSize(data.size)}</span>}
-          {data && (data.kind === "text" || data.kind === "svg") && (
-            <span class="fv-meta-text">{data.lineCount} {data.lineCount === 1 ? "line" : "lines"}</span>
+          {isDiffMode ? (
+            <>
+              {isDeleted && <span class="fv-meta-pill fv-meta-deleted">Deleted</span>}
+              {diffData?.oldPath && (
+                <span class="fv-meta-text" title={`Renamed from ${diffData.oldPath}`}>from {diffData.oldPath}</span>
+              )}
+              {diffData && !diffData.binary && !diffData.empty && (
+                <span class="fv-diff-stats" aria-label={`${diffData.additions} additions, ${diffData.deletions} deletions`}>
+                  <span class="fv-stat-add">+{diffData.additions}</span>
+                  <span class="fv-stat-del">-{diffData.deletions}</span>
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              {lineBadge && <span class="fv-meta-pill fv-meta-line">{lineBadge}</span>}
+              {data && data.kind !== "dir" && <span class="fv-meta-text">{formatFileSize(data.size)}</span>}
+              {data && (data.kind === "text" || data.kind === "svg") && (
+                <span class="fv-meta-text">{data.lineCount} {data.lineCount === 1 ? "line" : "lines"}</span>
+              )}
+            </>
           )}
         </div>
 
         <div class="fv-controls">
-          {supportsPreview && (
+          {(supportsPreview || (canShowDiff && !isDeleted)) && (
             <div class="fv-mode-switch" role="group" aria-label="View mode">
-              <button
-                type="button"
-                class={`fv-mode-btn${effectiveMode === "preview" ? " is-active" : ""}`}
-                aria-pressed={effectiveMode === "preview"}
-                onClick={() => onSetViewMode(activeTab.path, "preview")}
-              >
-                Preview
-              </button>
-              <button
-                type="button"
-                class={`fv-mode-btn${effectiveMode === "raw" ? " is-active" : ""}`}
-                aria-pressed={effectiveMode === "raw"}
-                onClick={() => onSetViewMode(activeTab.path, "raw")}
-              >
-                Raw
-              </button>
+              {supportsPreview ? (
+                <>
+                  <button
+                    type="button"
+                    class={`fv-mode-btn${effectiveMode === "preview" ? " is-active" : ""}`}
+                    aria-pressed={effectiveMode === "preview"}
+                    onClick={() => onSetViewMode(activeTab.path, "preview")}
+                  >
+                    Preview
+                  </button>
+                  <button
+                    type="button"
+                    class={`fv-mode-btn${effectiveMode === "raw" ? " is-active" : ""}`}
+                    aria-pressed={effectiveMode === "raw"}
+                    onClick={() => onSetViewMode(activeTab.path, "raw")}
+                  >
+                    Raw
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  class={`fv-mode-btn${effectiveMode === "raw" ? " is-active" : ""}`}
+                  aria-pressed={effectiveMode === "raw"}
+                  onClick={() => onSetViewMode(activeTab.path, "raw")}
+                >
+                  File
+                </button>
+              )}
+              {canShowDiff && (
+                <button
+                  type="button"
+                  class={`fv-mode-btn${effectiveMode === "diff" ? " is-active" : ""}`}
+                  aria-pressed={effectiveMode === "diff"}
+                  onClick={() => onSetViewMode(activeTab.path, "diff")}
+                >
+                  Diff
+                </button>
+              )}
             </div>
           )}
 
@@ -425,19 +639,24 @@ export function FileViewer({
             </button>
           )}
 
-          {canCopyContent && data && (data.kind === "text" || data.kind === "svg") && (
+          {canCopyContent && (
             <button
               type="button"
               class="fv-icon-btn"
-              title={copiedKey === "content" ? "Copied" : "Copy file content"}
-              aria-label="Copy file content"
-              onClick={() => triggerCopy("content", data.content)}
+              title={copiedKey === "content" ? "Copied" : (isDiffMode ? "Copy diff" : "Copy file content")}
+              aria-label={isDiffMode ? "Copy diff" : "Copy file content"}
+              onClick={() => {
+                const text = isDiffMode
+                  ? (diffData?.diff ?? "")
+                  : (data && (data.kind === "text" || data.kind === "svg") ? data.content : "");
+                triggerCopy("content", text);
+              }}
             >
               {copiedKey === "content" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
             </button>
           )}
 
-          {isInsideRoot && (
+          {isInsideRoot && !isDeleted && (
             <button
               type="button"
               class="fv-icon-btn"
@@ -449,7 +668,7 @@ export function FileViewer({
             </button>
           )}
 
-          {data && data.kind !== "dir" && (
+          {!isDeleted && data && data.kind !== "dir" && (
             <a
               class="fv-icon-btn"
               href={fileRawUrl(resolvedPath, { download: true })}
@@ -463,15 +682,60 @@ export function FileViewer({
         </div>
       </div>
 
-      {data && (data.kind === "text" || data.kind === "svg") && data.truncated && (
+      {!isDiffMode && data && (data.kind === "text" || data.kind === "svg") && data.truncated && (
         <div class="fv-banner" role="status">
           <span>Showing first {formatFileSize(data.maxBytes)} of {formatFileSize(data.size)}.</span>
           <a href={fileRawUrl(resolvedPath, { download: true })} download={data.name}>Download full file</a>
         </div>
       )}
 
+      {isDiffMode && diffData?.truncated && (
+        <div class="fv-banner" role="status">
+          <span>Diff truncated to first {formatFileSize(diffData.maxBytes)}.</span>
+        </div>
+      )}
+
       <div class="fv-body" role="tabpanel" aria-label={activeTab.name}>
-        {activeTab.loading && !data ? (
+        {isDiffMode ? (
+          activeTab.diffLoading && !diffData ? (
+            <div class="fv-status">Loading diff for {activeTab.name}…</div>
+          ) : activeTab.diffError ? (
+            <div class="fv-card fv-error-card">
+              <p class="fv-card-title">{activeTab.name}</p>
+              <p class="fv-card-meta">{activeTab.diffError}</p>
+              <button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path)}>Retry</button>
+            </div>
+          ) : !diffData ? null : diffData.binary ? (
+            <div class="fv-card">
+              <FileIcon size={30} />
+              <p class="fv-card-title">{activeTab.name}</p>
+              <p class="fv-card-meta">Binary file changed - text diff unavailable.</p>
+              {!isDeleted && (
+                <button type="button" class="fv-retry-btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>
+                  View file
+                </button>
+              )}
+            </div>
+          ) : diffData.empty ? (
+            <div class="fv-card">
+              <p class="fv-card-title">{activeTab.name}</p>
+              <p class="fv-card-meta">No textual changes against HEAD.</p>
+              {!isDeleted && (
+                <button type="button" class="fv-retry-btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>
+                  View file
+                </button>
+              )}
+            </div>
+          ) : (
+            <DiffView
+              name={activeTab.name}
+              diff={diffData}
+              wrap={wrap}
+              canJumpToLine={!isDeleted && Boolean(onOpenFileAtLine)}
+              onJumpToLine={(line) => onOpenFileAtLine?.(activeTab.path, line)}
+            />
+          )
+        ) : activeTab.loading && !data ? (
           <div class="fv-status">Loading {activeTab.name}…</div>
         ) : activeTab.error ? (
           <div class="fv-card fv-error-card">

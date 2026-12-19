@@ -14,6 +14,7 @@ import {
   type ScopesResponse, type SessionAttention, type SessionRecord, type SessionSummary, type WebBootstrapData,
 } from "../shared/client";
 import { FileRequestError, listFileTree, openRawFileResponse, readFilePreview, searchWorkspaceFiles, subscribeFileWatch } from "./files";
+import { getGitDiff, getGitStatus } from "./git";
 import { expandHome, isFsRoot, lruSet, mapWithConcurrency } from "./fs-utils";
 import { loadDraftModels, supportedThinkingLevels } from "./models";
 import { loadScopesCatalog, resolveSessionScope } from "./scopes";
@@ -975,6 +976,16 @@ export async function startWeb(options: Options) {
           const dirs = url.searchParams.getAll("dir").slice(0, 64);
           const files = url.searchParams.getAll("file").slice(0, 24);
           return events(request, (push) => subscribeFileWatch(dirs, files, push), false);
+        }
+        if (path === "/api/git/status") {
+          const dir = url.searchParams.get("path") ?? "";
+          return json(await getGitStatus(dir, request.signal));
+        }
+        if (path === "/api/git/diff") {
+          const root = url.searchParams.get("root") ?? "";
+          const filePath = url.searchParams.get("path") ?? "";
+          const oldPath = url.searchParams.get("oldPath") ?? undefined;
+          return json(await getGitDiff(root, filePath, { oldPath, signal: request.signal }));
         }
         if (path === "/api/sessions/events") {
           server.timeout(request, 0);

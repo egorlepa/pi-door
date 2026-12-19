@@ -1,8 +1,9 @@
 import { render } from "preact";
 import { pathBasename, webApi } from "../shared/client";
 import { parseFileReference, type FileContentResponse, type FileWatchEvent } from "../shared/files";
-import { dropExplorerCache, FileExplorer, type DirtyDirsEvent, type RevealRequest } from "./file-explorer";
-import { FileViewer, type OpenFileTab } from "./file-viewer";
+import type { GitChangedFile, GitChangeStatus, GitDiffResponse, GitStatusResponse } from "../shared/git";
+import { dropExplorerCache, FileExplorer, type DirtyDirsEvent, type ExplorerMode, type RevealRequest } from "./file-explorer";
+import { FileViewer, type FileViewMode, type OpenFileTab } from "./file-viewer";
 
 const MIN_EXPLORER_WIDTH = 180;
 const MAX_EXPLORER_WIDTH = 480;
@@ -16,11 +17,12 @@ interface PersistedTab {
   path: string;
   lineStart?: number;
   lineEnd?: number;
-  viewMode?: "preview" | "raw";
+  viewMode?: FileViewMode;
 }
 
 interface PersistedSessionState {
   explorerOpen?: boolean;
+  explorerMode?: ExplorerMode;
   tabs?: PersistedTab[];
   activePath?: string;
 }
@@ -28,6 +30,7 @@ interface PersistedSessionState {
 interface SessionFileState {
   cwd?: string;
   explorerOpen: boolean;
+  explorerMode?: ExplorerMode;
   tabs: OpenFileTab[];
   activePath?: string;
 }
@@ -40,6 +43,9 @@ export interface FileWorkspaceElements {
   viewerPanel: HTMLElement;
   paneResizer: HTMLElement;
   toggleExplorerBtn: HTMLButtonElement;
+  gitBtn?: HTMLButtonElement;
+  gitBranchEl?: HTMLElement;
+  gitCountEl?: HTMLElement;
   openWatch?: (url: string, handlers: { onMessage: (data: string) => void; onReconnect: () => void }) => { close(): void };
 }
 
@@ -49,6 +55,7 @@ export interface FileWorkspaceController {
   dropSession(sessionId: string): void;
   pruneSessions(liveSessionIds: ReadonlySet<string>): void;
   openReference(href: string, baseDir?: string): void;
+  scheduleGitRefresh(): void;
   toggleExplorer(): void;
   closeMobileOverlays(): void;
 }
@@ -77,6 +84,7 @@ function loadPersistedStates(): Map<string, SessionFileState> {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const obj = entry as PersistedSessionState;
       const explorerOpen = obj.explorerOpen === true;
+      const explorerMode: ExplorerMode | undefined = obj.explorerMode === "changes" ? "changes" : undefined;
       const tabs: OpenFileTab[] = [];
       if (Array.isArray(obj.tabs)) {
         for (const item of obj.tabs.slice(0, MAX_OPEN_TABS)) {
@@ -86,7 +94,7 @@ function loadPersistedStates(): Map<string, SessionFileState> {
             name: pathBasename(item.path) || item.path,
             ...(typeof item.lineStart === "number" && item.lineStart >= 1 ? { lineStart: item.lineStart } : {}),
             ...(typeof item.lineEnd === "number" && item.lineEnd >= 1 ? { lineEnd: item.lineEnd } : {}),
-            ...(item.viewMode === "preview" || item.viewMode === "raw" ? { viewMode: item.viewMode } : {}),
+            ...(item.viewMode === "preview" || item.viewMode === "raw" || item.viewMode === "diff" ? { viewMode: item.viewMode } : {}),
             loading: false,
           });
         }
@@ -95,7 +103,7 @@ function loadPersistedStates(): Map<string, SessionFileState> {
       const activePath = typeof obj.activePath === "string" && tabs.some((t) => t.path === obj.activePath)
         ? obj.activePath
         : tabs[0]?.path;
-      result.set(id, { explorerOpen, tabs, activePath });
+      result.set(id, { explorerOpen, ...(explorerMode ? { explorerMode } : {}), tabs, activePath });
     }
   } catch { /* Ignore corrupt or unavailable sessionStorage. */ }
   return result;
@@ -109,6 +117,7 @@ function savePersistedStates(states: Map<string, SessionFileState>): void {
       if (!state.explorerOpen && state.tabs.length === 0) continue;
       out[id] = {
         ...(state.explorerOpen ? { explorerOpen: true } : {}),
+        ...(state.explorerMode === "changes" ? { explorerMode: "changes" } : {}),
         ...(state.tabs.length > 0 ? {
           tabs: state.tabs.map((t) => ({
             path: t.path,
@@ -149,6 +158,12 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
   let currentWatchUrl = "";
   let requestCounter = 0;
   const tabRequests = new Map<string, number>();
+  const diffRequests = new Map<string, number>();
+  const gitCache = new Map<string, GitStatusResponse>();
+  let gitLoading = false;
+  let gitError: string | undefined;
+  let gitReqSeq = 0;
+  let gitRefreshTimer: number | undefined;
 
   const applyDimensions = () => {
     if (explorerWidth === undefined) {
@@ -179,6 +194,29 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
   };
 
 
+  const getExplorerMode = (): ExplorerMode => {
+    if (!currentSessionId) return "files";
+    return sessionStates.get(currentSessionId)?.explorerMode === "changes" ? "changes" : "files";
+  };
+
+  const setExplorerMode = (mode: ExplorerMode) => {
+    if (!currentSessionId) return;
+    getState(currentSessionId).explorerMode = mode;
+    persistStates();
+    syncLayout();
+  };
+
+  const getCurrentGitStatus = (): GitStatusResponse | undefined => (
+    currentCwd ? gitCache.get(currentCwd) : undefined
+  );
+
+  const getGitWatchFiles = (): string[] => {
+    const status = getCurrentGitStatus();
+    if (!status?.isRepo || !status.gitDir) return [];
+    const base = status.gitDir.replace(/\/+$/, "");
+    return [`${base}/HEAD`, `${base}/index`];
+  };
+
   const closeWatch = () => {
     if (watchTimer !== undefined) { window.clearTimeout(watchTimer); watchTimer = undefined; }
     watchSource?.close();
@@ -186,10 +224,137 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     currentWatchUrl = "";
   };
 
+  async function fetchGitStatus(cwd: string, options?: { silent?: boolean; skipDiffRefresh?: boolean }): Promise<void> {
+    const reqId = ++gitReqSeq;
+    if (!options?.silent && !gitCache.has(cwd)) {
+      gitLoading = true;
+      gitError = undefined;
+      if (currentCwd === cwd) syncLayout();
+    }
+    try {
+      const res = await webApi<GitStatusResponse>(`/api/git/status?${new URLSearchParams({ path: cwd }).toString()}`);
+      if (reqId !== gitReqSeq || currentCwd !== cwd) return;
+      gitCache.set(cwd, res);
+      gitLoading = false;
+      gitError = undefined;
+      syncLayout();
+      if (!options?.skipDiffRefresh && currentSessionId && res.isRepo) {
+        const activeState = sessionStates.get(currentSessionId);
+        const activeTab = activeState?.tabs.find((t) => t.path === activeState.activePath);
+        if (activeTab && activeTab.viewMode === "diff") {
+          const matched = res.files.find((f) => f.absPath === activeTab.path);
+          void fetchDiffIntoTab(currentSessionId, activeTab.path, {
+            oldPath: matched?.oldPath ?? activeTab.gitOldPath,
+            gitStatus: matched?.status ?? activeTab.gitStatus,
+            silent: true,
+          });
+        }
+      }
+    } catch (err) {
+      if (reqId !== gitReqSeq || currentCwd !== cwd) return;
+      gitLoading = false;
+      if (!options?.silent) {
+        gitError = err instanceof Error ? err.message : String(err);
+        syncLayout();
+      }
+    }
+  }
+
+  function scheduleGitRefresh(): void {
+    if (!currentSessionId || !currentCwd) return;
+    const cwd = currentCwd;
+    if (gitRefreshTimer !== undefined) window.clearTimeout(gitRefreshTimer);
+    gitRefreshTimer = window.setTimeout(() => {
+      gitRefreshTimer = undefined;
+      if (currentSessionId && currentCwd === cwd) {
+        void fetchGitStatus(cwd, { silent: true });
+      }
+    }, 250);
+  }
+
+  async function fetchDiffIntoTab(
+    sessionId: string,
+    tabPath: string,
+    opts?: { oldPath?: string; gitStatus?: GitChangeStatus; silent?: boolean; activate?: boolean },
+  ): Promise<void> {
+    const state = getState(sessionId);
+    const repoRoot = state.cwd ? (gitCache.get(state.cwd)?.repoRoot ?? state.cwd) : currentCwd;
+    if (!repoRoot) return;
+
+    const existing = state.tabs.find((t) => t.path === tabPath);
+    const tab: OpenFileTab = existing ?? {
+      path: tabPath,
+      name: pathBasename(tabPath) || tabPath,
+      viewMode: "diff",
+      loading: false,
+      diffLoading: true,
+    };
+
+    const reqId = ++requestCounter;
+    const reqKey = `${sessionId}\0${tab.path}`;
+    diffRequests.set(reqKey, reqId);
+
+    if (!existing) {
+      if (state.tabs.length >= MAX_OPEN_TABS) {
+        const evictIdx = state.tabs.findIndex((t) => t.path !== state.activePath);
+        state.tabs.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+      }
+      state.tabs.push(tab);
+    }
+
+    if (opts?.gitStatus) tab.gitStatus = opts.gitStatus;
+    if (opts?.oldPath !== undefined) tab.gitOldPath = opts.oldPath;
+    if (!opts?.silent) {
+      tab.viewMode = "diff";
+      tab.diffLoading = true;
+      tab.diffError = undefined;
+      if (opts?.activate !== false) state.activePath = tab.path;
+      persistStates();
+      if (mobileQuery.matches && opts?.activate !== false) mobileExplorerOpen = false;
+      if (currentSessionId === sessionId) syncLayout();
+    }
+
+    const params = new URLSearchParams({ root: repoRoot, path: tab.path });
+    if (tab.gitOldPath) params.set("oldPath", tab.gitOldPath);
+
+    try {
+      const res = await webApi<GitDiffResponse>(`/api/git/diff?${params.toString()}`);
+      if (diffRequests.get(reqKey) !== reqId) return;
+      const prev = tab.diffData;
+      if (
+        opts?.silent && prev && !tab.diffError
+        && prev.diff === res.diff && prev.status === res.status
+        && prev.binary === res.binary && prev.empty === res.empty
+        && prev.truncated === res.truncated && prev.oldPath === res.oldPath
+      ) {
+        return;
+      }
+      tab.diffData = res;
+      tab.gitStatus = res.status;
+      tab.gitOldPath = res.oldPath;
+      tab.diffLoading = false;
+      tab.diffError = undefined;
+      if (currentSessionId === sessionId) syncLayout();
+    } catch (err) {
+      if (diffRequests.get(reqKey) !== reqId) return;
+      tab.diffLoading = false;
+      tab.diffError = err instanceof Error ? err.message : String(err);
+      if (currentSessionId === sessionId) syncLayout();
+    }
+  }
+
   async function refreshTabSilently(sessionId: string, tabPath: string): Promise<void> {
     const state = sessionStates.get(sessionId);
     const tab = state?.tabs.find((t) => t.path === tabPath);
     if (!tab) return;
+    if (tab.viewMode === "diff") {
+      await fetchDiffIntoTab(sessionId, tab.path, {
+        oldPath: tab.gitOldPath,
+        gitStatus: tab.gitStatus,
+        silent: true,
+      });
+      if (!tab.data) return;
+    }
     const reqId = ++requestCounter;
     const reqKey = `${sessionId}\0${tab.path}`;
     tabRequests.set(reqKey, reqId);
@@ -211,6 +376,11 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       if (currentSessionId === sessionId) syncLayout();
     } catch (err) {
       if (tabRequests.get(reqKey) !== reqId) return;
+      if (tab.viewMode === "diff") {
+        tab.data = undefined;
+        if (currentSessionId === sessionId) syncLayout();
+        return;
+      }
       tab.loading = false;
       tab.error = err instanceof Error ? err.message : String(err);
       if (currentSessionId === sessionId) syncLayout();
@@ -223,9 +393,11 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     const dirs = explorerVisible
       ? [...new Set(watchedExplorerDirs.length > 0 ? watchedExplorerDirs : (currentCwd ? [currentCwd] : []))].sort()
       : [];
-    const files = currentSessionId
-      ? [...new Set((sessionStates.get(currentSessionId)?.tabs ?? []).map((t) => t.path))].sort()
+    const tabFiles = currentSessionId
+      ? (sessionStates.get(currentSessionId)?.tabs ?? []).map((t) => t.path)
       : [];
+    const gitFiles = currentSessionId ? getGitWatchFiles() : [];
+    const files = [...new Set([...tabFiles, ...gitFiles])].sort();
 
     if (dirs.length === 0 && files.length === 0) {
       closeWatch();
@@ -249,13 +421,26 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
           let payload: FileWatchEvent;
           try { payload = JSON.parse(raw) as FileWatchEvent; }
           catch { return; }
-          if (payload.dirs && payload.dirs.length > 0 && isExplorerVisible()) {
-            dirtyDirs = { dirs: payload.dirs, seq: ++dirtyDirsSeq };
-            syncLayout();
+          const gitWatchSet = new Set(getGitWatchFiles());
+          if (payload.dirs && payload.dirs.length > 0) {
+            if (isExplorerVisible()) {
+              dirtyDirs = { dirs: payload.dirs, seq: ++dirtyDirsSeq };
+              syncLayout();
+            }
+            scheduleGitRefresh();
           }
           if (payload.files && payload.files.length > 0 && currentSessionId) {
             const sid = currentSessionId;
-            for (const f of payload.files) void refreshTabSilently(sid, f);
+            let touchedGit = false;
+            for (const f of payload.files) {
+              if (gitWatchSet.has(f)) {
+                touchedGit = true;
+              } else {
+                touchedGit = true;
+                void refreshTabSilently(sid, f);
+              }
+            }
+            if (touchedGit) scheduleGitRefresh();
           }
         },
         onReconnect() {
@@ -267,6 +452,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
             const activePath = sessionStates.get(currentSessionId)?.activePath;
             if (activePath) void refreshTabSilently(currentSessionId, activePath);
           }
+          scheduleGitRefresh();
         },
       });
     }, 80);
@@ -289,14 +475,65 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     els.conversationBody.classList.toggle("has-viewer", hasViewer);
     els.conversationBody.classList.toggle("viewer-maximized", hasViewer && viewerMaximized);
 
+    const gitStatus = getCurrentGitStatus();
+    const explorerMode: ExplorerMode = gitStatus?.isRepo && state?.explorerMode === "changes" ? "changes" : "files";
+    const gitChangedPaths = new Map<string, GitChangedFile>();
+    if (gitStatus?.isRepo) {
+      for (const f of gitStatus.files) gitChangedPaths.set(f.absPath, f);
+    }
+
     els.toggleExplorerBtn.setAttribute("aria-pressed", String(explorerVisible));
     els.toggleExplorerBtn.classList.toggle("is-active", explorerVisible);
 
+    if (els.gitBtn) {
+      const showGit = hasSession && Boolean(gitStatus?.isRepo);
+      els.gitBtn.hidden = !showGit;
+      if (showGit && gitStatus) {
+        const branch = gitStatus.branch || "HEAD";
+        if (els.gitBranchEl) els.gitBranchEl.textContent = branch;
+        if (els.gitCountEl) {
+          if (gitStatus.totalCount > 0) {
+            els.gitCountEl.textContent = String(gitStatus.totalCount);
+            els.gitCountEl.hidden = false;
+          } else {
+            els.gitCountEl.hidden = true;
+          }
+        }
+        const gitActive = explorerVisible && explorerMode === "changes";
+        els.gitBtn.setAttribute("aria-pressed", String(gitActive));
+        els.gitBtn.classList.toggle("is-active", gitActive);
+        els.gitBtn.title = gitStatus.totalCount > 0
+          ? `${branch} (${gitStatus.totalCount} changed) - click to toggle git changes`
+          : `${branch} (clean) - click to toggle git changes`;
+      }
+    }
+
     if (explorerVisible) {
+      const sid = currentSessionId!;
       render(
         <FileExplorer
           rootPath={currentCwd}
           activeFilePath={state?.activePath}
+          mode={explorerMode}
+          onModeChange={(nextMode) => {
+            setExplorerMode(nextMode);
+            if (nextMode === "changes" && currentCwd) {
+              void fetchGitStatus(currentCwd, { silent: gitCache.has(currentCwd), skipDiffRefresh: true });
+            }
+          }}
+          gitStatus={gitStatus}
+          gitLoading={gitLoading}
+          gitError={gitError}
+          onRefreshGit={() => {
+            if (currentCwd) void fetchGitStatus(currentCwd);
+          }}
+          onOpenDiff={(file) => {
+            void fetchDiffIntoTab(sid, file.absPath, {
+              oldPath: file.oldPath,
+              gitStatus: file.status,
+              activate: true,
+            });
+          }}
           focusSearchSeq={focusSearchSeq}
           revealRequest={revealRequest}
           dirtyDirs={dirtyDirs}
@@ -322,12 +559,23 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
           activePath={state?.activePath}
           rootPath={currentCwd}
           maximized={viewerMaximized}
+          gitChangedPaths={gitChangedPaths}
           onSelectTab={(path) => {
             const s = getState(sid);
             s.activePath = path;
             persistStates();
             const target = s.tabs.find((t) => t.path === path);
-            if (target && !target.data && !target.loading && !target.error) {
+            if (target?.viewMode === "diff") {
+              if (!target.diffData && !target.diffLoading && !target.diffError) {
+                const matched = gitChangedPaths.get(target.path);
+                void fetchDiffIntoTab(sid, path, {
+                  oldPath: matched?.oldPath ?? target.gitOldPath,
+                  gitStatus: matched?.status ?? target.gitStatus,
+                });
+              } else {
+                syncLayout();
+              }
+            } else if (target && !target.data && !target.loading && !target.error) {
               void fetchIntoTab(sid, path);
             } else {
               syncLayout();
@@ -335,14 +583,38 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
           }}
           onCloseTab={(path) => closeTab(sid, path)}
           onCloseAll={() => closeAllTabs(sid)}
-          onRefresh={(path) => void fetchIntoTab(sid, path)}
+          onRefresh={(path) => {
+            const s = getState(sid);
+            const target = s.tabs.find((t) => t.path === path);
+            if (target?.viewMode === "diff") {
+              const matched = gitChangedPaths.get(target.path);
+              void fetchDiffIntoTab(sid, path, {
+                oldPath: matched?.oldPath ?? target.gitOldPath,
+                gitStatus: matched?.status ?? target.gitStatus,
+              });
+            } else {
+              void fetchIntoTab(sid, path);
+            }
+          }}
           onSetViewMode={(path, mode) => {
             const s = getState(sid);
             const tab = s.tabs.find((t) => t.path === path);
             if (!tab) return;
             tab.viewMode = mode;
             persistStates();
-            syncLayout();
+            if (mode === "diff") {
+              const matched = gitChangedPaths.get(tab.path);
+              void fetchDiffIntoTab(sid, path, {
+                oldPath: matched?.oldPath ?? tab.gitOldPath,
+                gitStatus: matched?.status ?? tab.gitStatus,
+                silent: Boolean(tab.diffData),
+              });
+              if (tab.diffData) syncLayout();
+            } else if (!tab.data && !tab.loading) {
+              void fetchIntoTab(sid, path, { keepViewMode: mode });
+            } else {
+              syncLayout();
+            }
           }}
           onSelectLineRange={(path, lineStart, lineEnd) => {
             const s = getState(sid);
@@ -352,6 +624,9 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
             tab.lineEnd = lineEnd;
             persistStates();
             syncLayout();
+          }}
+          onOpenFileAtLine={(path, line) => {
+            void fetchIntoTab(sid, path, { lineStart: line });
           }}
           onToggleMaximize={() => {
             viewerMaximized = !viewerMaximized;
@@ -381,6 +656,8 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
 
   function revealInTree(targetPath: string, isDir: boolean): void {
     if (!currentSessionId) return;
+    getState(currentSessionId).explorerMode = "files";
+    persistStates();
     revealRequest = { path: targetPath, isDir, seq: ++revealSeq };
     setExplorerOpen(true);
   }
@@ -418,12 +695,15 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     for (const key of tabRequests.keys()) {
       if (key.startsWith(prefix)) tabRequests.delete(key);
     }
+    for (const key of diffRequests.keys()) {
+      if (key.startsWith(prefix)) diffRequests.delete(key);
+    }
     if (removed?.cwd) {
       let stillReferenced = false;
       for (const state of sessionStates.values()) {
         if (state.cwd === removed.cwd) { stillReferenced = true; break; }
       }
-      if (!stillReferenced) dropExplorerCache(removed.cwd);
+      if (!stillReferenced) { dropExplorerCache(removed.cwd); gitCache.delete(removed.cwd); }
     }
     if (currentSessionId === sessionId) {
       currentSessionId = undefined;
@@ -446,7 +726,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
   async function fetchIntoTab(
     sessionId: string,
     requestedPath: string,
-    opts?: { baseDir?: string; lineStart?: number; lineEnd?: number },
+    opts?: { baseDir?: string; lineStart?: number; lineEnd?: number; keepViewMode?: FileViewMode },
   ): Promise<void> {
     const state = getState(sessionId);
     const guessedPath = resolveClientPath(requestedPath, opts?.baseDir);
@@ -474,6 +754,10 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       tab.lineEnd = opts.lineEnd;
       tab.lineFocusSeq = ++lineFocusSeq;
       tab.viewMode = "raw";
+    } else if (opts?.keepViewMode) {
+      tab.viewMode = opts.keepViewMode;
+    } else if (tab.viewMode === "diff") {
+      tab.viewMode = undefined;
     }
     tab.loading = true;
     tab.error = undefined;
@@ -640,6 +924,22 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     setExplorerOpen(!isExplorerVisible());
   });
 
+  els.gitBtn?.addEventListener("click", () => {
+    if (!currentSessionId) return;
+    if (isExplorerVisible() && getExplorerMode() === "changes") {
+      setExplorerOpen(false);
+    } else {
+      getState(currentSessionId).explorerMode = "changes";
+      persistStates();
+      setExplorerOpen(true);
+      if (currentCwd) void fetchGitStatus(currentCwd, { silent: gitCache.has(currentCwd), skipDiffRefresh: true });
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") scheduleGitRefresh();
+  });
+
   mobileQuery.addEventListener("change", () => {
     if (!mobileQuery.matches) mobileExplorerOpen = false;
     syncLayout();
@@ -658,6 +958,8 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       }
       if (key === "p") {
         ev.preventDefault();
+        getState(currentSessionId).explorerMode = "files";
+        persistStates();
         focusSearchSeq++;
         setExplorerOpen(true);
         return;
@@ -681,8 +983,10 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
   return {
     setSession(sessionId, cwd) {
       if (currentSessionId !== sessionId) watchedExplorerDirs = [];
+      if (gitRefreshTimer !== undefined) { window.clearTimeout(gitRefreshTimer); gitRefreshTimer = undefined; }
       currentSessionId = sessionId;
       currentCwd = cwd;
+      gitError = undefined;
       if (sessionId && cwd) {
         const existing = sessionStates.get(sessionId);
         if (existing) existing.cwd = cwd;
@@ -690,10 +994,20 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       mobileExplorerOpen = false;
       viewerMaximized = false;
       syncLayout();
+      if (sessionId && cwd) {
+        void fetchGitStatus(cwd, { silent: gitCache.has(cwd), skipDiffRefresh: true });
+      }
       if (sessionId) {
         const restored = sessionStates.get(sessionId);
         const activeTab = restored?.tabs.find((t) => t.path === restored.activePath) ?? restored?.tabs[0];
-        if (activeTab && !activeTab.data && !activeTab.loading && !activeTab.error) {
+        if (activeTab?.viewMode === "diff") {
+          if (!activeTab.diffData && !activeTab.diffLoading && !activeTab.diffError) {
+            void fetchDiffIntoTab(sessionId, activeTab.path, {
+              oldPath: activeTab.gitOldPath,
+              gitStatus: activeTab.gitStatus,
+            });
+          }
+        } else if (activeTab && !activeTab.data && !activeTab.loading && !activeTab.error) {
           void fetchIntoTab(sessionId, activeTab.path);
         }
       }
@@ -703,11 +1017,14 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       if (existing) existing.cwd = cwd;
       if (currentSessionId !== sessionId || currentCwd === cwd) return;
       currentCwd = cwd;
+      gitError = undefined;
       syncLayout();
+      if (cwd) void fetchGitStatus(cwd, { silent: gitCache.has(cwd), skipDiffRefresh: true });
     },
     dropSession,
     pruneSessions,
     openReference,
+    scheduleGitRefresh,
     toggleExplorer() {
       setExplorerOpen(!isExplorerVisible());
     },

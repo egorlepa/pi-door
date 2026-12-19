@@ -231,6 +231,20 @@ html, body {
 .top-bar-title-group { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
 #session-title { margin: 0; min-width: 0; font-size: 1em; font-weight: 600; }
 .top-bar-scope { flex: 0 1 auto; max-width: 40%; padding: 2px 7px; border: 1px solid var(--pi-border); border-radius: 999px; font-size: 0.78em; color: var(--pi-fg-muted); }
+.top-bar-git {
+  flex: 0 1 auto; max-width: 220px; display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; border: 1px solid var(--pi-border); border-radius: 999px;
+  background: transparent; color: var(--pi-fg-muted); font-size: 0.78em; line-height: 1.4; cursor: pointer;
+  &:hover { background: var(--pi-list-hover-bg); color: var(--pi-fg); }
+  &.is-active { background: var(--pi-toolbar-hover-bg); border-color: var(--pi-focus-border); color: var(--pi-accent-blue); }
+}
+.top-bar-git-icon { flex: none; display: block; }
+.top-bar-git-branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--pi-font-mono); }
+.top-bar-git-count {
+  flex: none; min-inline-size: 16px; padding: 0 5px; border-radius: 999px;
+  background: color-mix(in srgb, var(--pi-warning-fg) 22%, var(--pi-sidebar-bg));
+  color: var(--pi-warning-fg); font-family: var(--pi-font-mono); font-size: 0.92em; font-weight: 600; text-align: center;
+}
 #connection:not(:empty) { flex-shrink: 0; color: var(--pi-fg-muted); }
 #reconnect-session { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 32px; height: 30px; padding: 0; color: var(--pi-fg-muted); }
 
@@ -1144,6 +1158,93 @@ dialog.lightbox {
   .session-archive-summary::after { border-top-color: var(--pi-border); }
 }
 
+
+/* === Git Changes & Diff Viewer === */
+.fe-tabs {
+  flex: none; display: flex; align-items: stretch; gap: 2px; padding: 4px 8px 0;
+  border-block-end: 1px solid var(--pi-border);
+}
+.fe-tab {
+  position: relative; flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 5px 8px 6px; border: 0; border-radius: 5px 5px 0 0; background: transparent;
+  color: var(--pi-fg-muted); font-size: 0.9em; font-weight: 500; cursor: pointer;
+  &:hover { color: var(--pi-fg); background: var(--pi-list-hover-bg); }
+  &.is-active {
+    color: var(--pi-fg-ui);
+    &::after {
+      content: ""; position: absolute; inset: auto 4px 0; border-block-end: 2px solid var(--pi-focus-border);
+    }
+  }
+}
+.fe-tab-badge {
+  min-inline-size: 18px; padding: 0 5px; border-radius: 999px;
+  background: color-mix(in srgb, var(--pi-warning-fg) 20%, var(--pi-input-bg));
+  color: var(--pi-warning-fg); font-family: var(--pi-font-mono); font-size: 0.84em; line-height: 1.4;
+}
+.fe-icon-branch { color: var(--pi-accent-cyan); }
+.fe-git-sync {
+  flex: none; padding: 0 5px; border-radius: 999px; border: 1px solid var(--pi-border);
+  font-family: var(--pi-font-mono); font-size: 0.8em; font-weight: 500; color: var(--pi-fg-muted);
+}
+.fe-changes-list { list-style: none; margin: 0; padding: 2px 4px; }
+.fe-change-item {
+  display: flex; align-items: center; gap: 7px; inline-size: 100%; padding: 5px 8px;
+  border: 0; border-radius: 5px; background: transparent; color: var(--pi-fg-ui);
+  font-size: 1em; line-height: 1.35; text-align: start; cursor: pointer;
+  &:hover { background: var(--pi-list-hover-bg); }
+  &:focus-visible { outline: 2px solid var(--pi-focus-border); outline-offset: -2px; }
+  &.is-active { background: var(--pi-menu-selection-bg); color: var(--pi-button-fg); }
+  &.is-active .fe-entry-icon, &.is-active .fe-search-dir { color: inherit; opacity: 0.9; }
+}
+.fe-git-badge {
+  flex: none; margin-inline-start: auto; inline-size: 16px; text-align: center;
+  font-family: var(--pi-font-mono); font-size: 0.84em; font-weight: 700;
+  &.is-modified { color: var(--pi-warning-fg); }
+  &.is-added, &.is-untracked { color: var(--pi-success-fg); }
+  &.is-deleted, &.is-conflict { color: var(--pi-error-fg); }
+  &.is-renamed { color: var(--pi-accent-cyan); }
+}
+.fe-row.is-active .fe-git-badge, .fe-change-item.is-active .fe-git-badge { color: inherit; opacity: 0.95; }
+
+.fv-meta-deleted { color: var(--pi-error-fg); border-color: color-mix(in srgb, var(--pi-error-fg) 45%, var(--pi-border)); }
+.fv-diff-stats { display: inline-flex; align-items: center; gap: 6px; font-family: var(--pi-font-mono); font-weight: 600; }
+.fv-stat-add { color: var(--pi-success-fg); }
+.fv-stat-del { color: var(--pi-error-fg); }
+
+.fv-diff-ln {
+  display: table-cell; vertical-align: top; padding: 0 7px; border: 0; background: transparent;
+  color: var(--pi-fg-muted); opacity: 0.55; text-align: end; user-select: none; font: inherit;
+}
+.fv-diff-ln-old { inline-size: calc(var(--fv-old-ch, 3) * 1ch + 14px); }
+.fv-diff-ln-new {
+  inline-size: calc(var(--fv-new-ch, 3) * 1ch + 14px);
+  border-inline-end: 1px solid color-mix(in srgb, var(--pi-border) 55%, transparent);
+  &.is-clickable { cursor: pointer; &:hover { opacity: 1; color: var(--pi-accent-blue); } }
+}
+.fv-diff-sign {
+  display: table-cell; vertical-align: top; inline-size: 20px; padding-inline: 5px 4px;
+  text-align: center; user-select: none; color: var(--pi-fg-muted); opacity: 0.7;
+}
+.fv-diff-hunk {
+  background: color-mix(in srgb, var(--pi-accent-blue) 12%, var(--pi-sidebar-bg));
+  & .fv-diff-hunk-text { color: var(--pi-accent-blue); opacity: 0.9; padding-block: 3px; }
+}
+.fv-diff-add {
+  background: color-mix(in srgb, var(--pi-success-fg) 13%, transparent);
+  & .fv-diff-sign { color: var(--pi-success-fg); opacity: 1; }
+  & .fv-diff-ln-new { color: var(--pi-success-fg); opacity: 0.85; }
+}
+.fv-diff-del {
+  background: color-mix(in srgb, var(--pi-error-fg) 14%, transparent);
+  & .fv-diff-sign { color: var(--pi-error-fg); opacity: 1; }
+  & .fv-diff-ln-old { color: var(--pi-error-fg); opacity: 0.85; }
+}
+.fv-diff-meta {
+  & .fv-diff-meta-text { color: var(--pi-fg-muted); font-style: italic; opacity: 0.85; }
+}
+.fv-code-scroll.is-wrapped .fv-diff-ln,
+.fv-code-scroll.is-wrapped .fv-diff-sign { flex: none; display: block; }
+
 @media (forced-colors: active) {
   .tool-dot, .pill-dot { forced-color-adjust: none; border: 1px solid CanvasText; }
   .popover-item-selected, .thinking-steps button[aria-pressed="true"], .icon-btn-active, .pill-active {
@@ -1211,6 +1312,7 @@ dialog.lightbox {
 @media (max-width: 600px) {
   .top-bar { gap: 10px; }
   .top-bar-scope, .folder-selected-preview { display: none; }
+  .top-bar-git { max-width: 120px; padding: 2px 6px; }
   #new-session, #toggle-notifications, #reconnect-session { width: 40px; height: 38px; }
   .draft-scope-trigger, .draft-secondary-btn, #folder-ancestors button, .tree-row, .shortcut-btn { min-height: 36px; }
   #folder-path { font-size: 16px; }
@@ -1564,7 +1666,7 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; }
 }
 
 @media (forced-colors: active) {
-  .fe-row.is-active, .fe-search-item.is-active, .fv-mode-btn.is-active {
+  .fe-row.is-active, .fe-search-item.is-active, .fe-change-item.is-active, .fv-mode-btn.is-active {
     background: SelectedItem; color: SelectedItemText; forced-color-adjust: none;
   }
   .fv-line.is-highlighted { outline: 1px solid Highlight; }
@@ -1593,7 +1695,7 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; }
     padding-inline-start: env(safe-area-inset-left); padding-inline-end: env(safe-area-inset-right);
     padding-bottom: env(safe-area-inset-bottom);
   }
-  .fe-row, .fe-search-item { min-block-size: 38px; }
+  .fe-row, .fe-search-item, .fe-change-item { min-block-size: 38px; }
   .fe-search-input { font-size: 16px; }
   .fe-icon-btn, .fv-icon-btn { inline-size: 34px; block-size: 34px; }
   .fv-meta-group { display: none; }

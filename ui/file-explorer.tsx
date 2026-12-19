@@ -3,6 +3,7 @@ import { pathBasename, webApi } from "../shared/client";
 import {
   ancestorDirsBetween, type FileSearchResponse, type FileSearchResult, type FileTreeEntry, type FileTreeResponse,
 } from "../shared/files";
+import type { GitChangedFile, GitChangeStatus, GitStatusResponse } from "../shared/git";
 import { CloseIcon } from "./icons";
 
 export interface RevealRequest {
@@ -16,9 +17,18 @@ export interface DirtyDirsEvent {
   seq: number;
 }
 
+export type ExplorerMode = "files" | "changes";
+
 export interface FileExplorerProps {
   rootPath?: string;
   activeFilePath?: string;
+  mode?: ExplorerMode;
+  onModeChange?(mode: ExplorerMode): void;
+  gitStatus?: GitStatusResponse;
+  gitLoading?: boolean;
+  gitError?: string;
+  onRefreshGit?(): void;
+  onOpenDiff?(file: GitChangedFile): void;
   focusSearchSeq?: number;
   revealRequest?: RevealRequest;
   dirtyDirs?: DirtyDirsEvent;
@@ -115,9 +125,58 @@ const SearchSvg = () => (
   </svg>
 );
 
+const GitBranchSvg = () => (
+  <svg class="fe-entry-icon fe-icon-branch" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="5" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.35" />
+    <circle cx="5" cy="12.5" r="1.75" stroke="currentColor" stroke-width="1.35" />
+    <circle cx="11.5" cy="6" r="1.75" stroke="currentColor" stroke-width="1.35" />
+    <path d="M5 5.25v5.5M5 10.75c0-2.5 6.5-1.5 6.5-3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+  </svg>
+);
+
+const RefreshSvg = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+    <path d="M21 3v6h-6" />
+  </svg>
+);
+
+function gitStatusClass(status: GitChangeStatus): string {
+  switch (status) {
+    case "A": return "is-added";
+    case "D": return "is-deleted";
+    case "R":
+    case "C": return "is-renamed";
+    case "U": return "is-conflict";
+    case "?": return "is-untracked";
+    default: return "is-modified";
+  }
+}
+
+function gitStatusTitle(file: GitChangedFile): string {
+  const labels: Record<GitChangeStatus, string> = {
+    M: "Modified",
+    A: "Added",
+    D: "Deleted",
+    R: "Renamed",
+    C: "Copied",
+    U: "Unmerged",
+    "?": "Untracked",
+  };
+  const suffix = file.oldPath ? ` (from ${file.oldPath})` : "";
+  return `${file.path} - ${labels[file.status]}${suffix}`;
+}
+
 export function FileExplorer({
   rootPath,
   activeFilePath,
+  mode = "files",
+  onModeChange,
+  gitStatus,
+  gitLoading,
+  gitError,
+  onRefreshGit,
+  onOpenDiff,
   focusSearchSeq,
   revealRequest,
   dirtyDirs,
@@ -132,6 +191,7 @@ export function FileExplorer({
   const [focusedPath, setFocusedPath] = useState<string | undefined>(undefined);
 
   const [query, setQuery] = useState("");
+  const [changesFilter, setChangesFilter] = useState("");
   const [searchResults, setSearchResults] = useState<FileSearchResult[]>([]);
   const [searchTruncated, setSearchTruncated] = useState(false);
   const [searchLoading, setSearchLoading] = useState(false);
@@ -211,6 +271,7 @@ export function FileExplorer({
   // Load root directory whenever rootPath changes
   useEffect(() => {
     setQuery("");
+    setChangesFilter("");
     setSearchResults([]);
     setSearchError(undefined);
     setDirErrors(new Map());
@@ -482,39 +543,193 @@ export function FileExplorer({
   const rootListing = rootPath ? rootCache?.dirs.get(rootPath) : undefined;
   const rootLoading = Boolean(rootPath && loadingDirs.has(rootPath) && !rootListing);
   const rootError = rootPath ? dirErrors.get(rootPath) : undefined;
+  const isGitRepo = Boolean(gitStatus?.isRepo);
+  const effectiveMode: ExplorerMode = isGitRepo && mode === "changes" ? "changes" : "files";
+  const gitStatusByPath = useMemo(() => {
+    const map = new Map<string, GitChangeStatus>();
+    if (gitStatus?.isRepo) {
+      for (const f of gitStatus.files) map.set(f.absPath, f.status);
+    }
+    return map;
+  }, [gitStatus]);
+
+  const filteredChanges = useMemo(() => {
+    const files = gitStatus?.files ?? [];
+    const needle = changesFilter.trim().toLowerCase();
+    if (!needle) return files;
+    return files.filter((f) => f.path.toLowerCase().includes(needle) || (f.oldPath?.toLowerCase().includes(needle) ?? false));
+  }, [gitStatus, changesFilter]);
+
   const rootLabel = rootPath ? pathBasename(rootPath) : "Files";
-  const inSearch = query.trim().length > 0;
+  const inSearch = effectiveMode === "files" && query.trim().length > 0;
   const effectiveFocused = focusedPath && flatRows.some((r) => r.entry.path === focusedPath)
     ? focusedPath
     : (activeFilePath && flatRows.some((r) => r.entry.path === activeFilePath) ? activeFilePath : flatRows[0]?.entry.path);
 
+  const branchLabel = gitStatus?.branch || "HEAD";
+  const syncParts: string[] = [];
+  if (gitStatus?.ahead) syncParts.push(`↑${gitStatus.ahead}`);
+  if (gitStatus?.behind) syncParts.push(`↓${gitStatus.behind}`);
+  const syncLabel = syncParts.join(" ");
+
   return (
     <div class="fe-shell">
       <header class="fe-header">
-        <div class="fe-title-wrap" title={rootPath || "Files"}>
-          <FolderSvg open={false} />
-          <span class="fe-title">{rootLabel}</span>
-        </div>
+        {effectiveMode === "changes" ? (
+          <div class="fe-title-wrap" title={gitStatus?.repoRoot || rootPath || "Git"}>
+            <GitBranchSvg />
+            <span class="fe-title">{branchLabel}</span>
+            {syncLabel && <span class="fe-git-sync" title="Commits ahead/behind upstream">{syncLabel}</span>}
+          </div>
+        ) : (
+          <div class="fe-title-wrap" title={rootPath || "Files"}>
+            <FolderSvg open={false} />
+            <span class="fe-title">{rootLabel}</span>
+          </div>
+        )}
         <div class="fe-actions">
-          <button
-            type="button"
-            class={`fe-icon-btn${showHidden ? " is-active" : ""}`}
-            aria-pressed={showHidden}
-            title={showHidden ? "Hide dotfiles" : "Show dotfiles"}
-            aria-label={showHidden ? "Hide dotfiles" : "Show dotfiles"}
-            onClick={() => setShowHidden((v) => !v)}
-          >
-            <HiddenSvg />
-          </button>
-          <button type="button" class="fe-icon-btn" title="Collapse all folders" aria-label="Collapse all folders" onClick={handleCollapseAll}>
-            <CollapseSvg />
-          </button>
+          {effectiveMode === "changes" ? (
+            <button
+              type="button"
+              class="fe-icon-btn"
+              title="Refresh git status"
+              aria-label="Refresh git status"
+              onClick={() => onRefreshGit?.()}
+            >
+              <RefreshSvg />
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                class={`fe-icon-btn${showHidden ? " is-active" : ""}`}
+                aria-pressed={showHidden}
+                title={showHidden ? "Hide dotfiles" : "Show dotfiles"}
+                aria-label={showHidden ? "Hide dotfiles" : "Show dotfiles"}
+                onClick={() => setShowHidden((v) => !v)}
+              >
+                <HiddenSvg />
+              </button>
+              <button type="button" class="fe-icon-btn" title="Collapse all folders" aria-label="Collapse all folders" onClick={handleCollapseAll}>
+                <CollapseSvg />
+              </button>
+            </>
+          )}
           <button type="button" class="fe-icon-btn" title="Close explorer" aria-label="Close explorer" onClick={onClose}>
             <CloseIcon size={13} />
           </button>
         </div>
       </header>
 
+      {isGitRepo && (
+        <div class="fe-tabs" role="tablist" aria-label="Explorer view">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveMode === "files"}
+            class={`fe-tab${effectiveMode === "files" ? " is-active" : ""}`}
+            onClick={() => onModeChange?.("files")}
+          >
+            Files
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveMode === "changes"}
+            class={`fe-tab${effectiveMode === "changes" ? " is-active" : ""}`}
+            onClick={() => onModeChange?.("changes")}
+          >
+            <span>Changes</span>
+            {(gitStatus?.totalCount ?? 0) > 0 && (
+              <span class="fe-tab-badge">{gitStatus!.totalCount}</span>
+            )}
+          </button>
+        </div>
+      )}
+
+      {effectiveMode === "changes" ? (
+        <>
+          {(gitStatus?.files.length ?? 0) > 0 && (
+            <div class="fe-search-bar">
+              <SearchSvg />
+              <input
+                type="text"
+                class="fe-search-input"
+                value={changesFilter}
+                onInput={(ev) => setChangesFilter((ev.currentTarget as HTMLInputElement).value)}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Escape" && changesFilter) {
+                    ev.preventDefault();
+                    setChangesFilter("");
+                  }
+                }}
+                placeholder="Filter changes…"
+                aria-label="Filter changed files"
+                autocapitalize="none"
+                spellcheck={false}
+                autocomplete="off"
+              />
+              {changesFilter && (
+                <button
+                  type="button"
+                  class="fe-search-clear"
+                  aria-label="Clear filter"
+                  onClick={() => setChangesFilter("")}
+                >
+                  <CloseIcon size={11} />
+                </button>
+              )}
+            </div>
+          )}
+          <div class="fe-body" role="region" aria-label="Git changed files">
+            {gitError ? (
+              <div class="fe-empty fe-error">
+                <p>{gitError}</p>
+                <button type="button" class="fe-retry-btn" onClick={() => onRefreshGit?.()}>Retry</button>
+              </div>
+            ) : gitLoading && !gitStatus ? (
+              <div class="fe-empty">Loading…</div>
+            ) : (gitStatus?.files.length ?? 0) === 0 ? (
+              <div class="fe-empty">Working tree clean.</div>
+            ) : filteredChanges.length === 0 ? (
+              <div class="fe-empty">No matching changes.</div>
+            ) : (
+              <ul class="fe-changes-list" role="listbox" aria-label="Changed files">
+                {filteredChanges.map((file) => {
+                  const name = pathBasename(file.path) || file.path;
+                  const dirPart = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "";
+                  const isActive = file.absPath === activeFilePath;
+                  return (
+                    <li key={file.path} role="presentation">
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={isActive}
+                        class={`fe-change-item${isActive ? " is-active" : ""}`}
+                        title={gitStatusTitle(file)}
+                        onClick={() => (onOpenDiff ? onOpenDiff(file) : onOpenFile(file.absPath))}
+                      >
+                        <FileSvg name={name} />
+                        <span class="fe-search-text">
+                          <span class="fe-search-name">{name}</span>
+                          {dirPart && <span class="fe-search-dir">{dirPart}</span>}
+                        </span>
+                        <span class={`fe-git-badge ${gitStatusClass(file.status)}`} aria-hidden="true">
+                          {file.status}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+                {gitStatus?.truncated && (
+                  <li class="fe-notice">Showing {gitStatus.files.length} of {gitStatus.totalCount} changes</li>
+                )}
+              </ul>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
       <div class="fe-search-bar">
         <SearchSvg />
         <input
@@ -624,6 +839,11 @@ export function FileExplorer({
                       {isDir ? <FolderSvg open={row.isExpanded} /> : <FileSvg name={row.entry.name} />}
                       <span class="fe-name">{row.entry.name}</span>
                       {row.entry.isSymlink && <span class="fe-symlink-tag" aria-label="symlink">→</span>}
+                      {!isDir && gitStatusByPath.has(row.entry.path) && (
+                        <span class={`fe-git-badge ${gitStatusClass(gitStatusByPath.get(row.entry.path)!)}`} aria-hidden="true">
+                          {gitStatusByPath.get(row.entry.path)}
+                        </span>
+                      )}
                     </button>
                     {row.isLoading && (
                       <div class="fe-inline-note" style={{ "--fe-depth": String(row.depth + 1) } as Record<string, string>}>
@@ -649,6 +869,8 @@ export function FileExplorer({
             </>
           )}
         </div>
+      )}
+        </>
       )}
     </div>
   );
