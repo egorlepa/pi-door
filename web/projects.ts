@@ -1,6 +1,6 @@
 import { mountDraftComposer } from "../ui/index";
 import { mountSessionList } from "../ui/session-list";
-import type { HostToWebviewMessage, ImageContent, WebviewToHostMessage } from "../shared/protocol";
+import type { ImageContent, SessionCommand, SessionUiMessage } from "../shared/protocol";
 import {
   clampThinkingLevel,
   isAbsoluteFolderInput,
@@ -187,8 +187,8 @@ export function mountProjects(
   let scopeOpenedByTouch = false;
 
   const hasNativePopover = typeof scopeMenu.showPopover === "function";
-  const draftListeners = new Set<(message: HostToWebviewMessage) => void>();
-  const emitDraft = (message: HostToWebviewMessage) => {
+  const draftListeners = new Set<(message: SessionUiMessage) => void>();
+  const emitDraft = (message: SessionUiMessage) => {
     for (const listener of draftListeners) listener(message);
   };
 
@@ -223,7 +223,7 @@ export function mountProjects(
     applyDraftModelsCatalog(bootstrap.models);
   }
 
-  function draftInitPayload(): HostToWebviewMessage {
+  function draftInitPayload(): SessionUiMessage {
     return {
       type: "init",
       state: {
@@ -814,8 +814,6 @@ export function mountProjects(
     mountSessionList(list, {
       items: sessions,
       selectedId: sessionId,
-      showScope: true,
-      sortByAttention: true,
       open: (id) => { navigate(`/sessions/${id}`); },
       archive: (item) => { void archiveFromList(item); },
       emptyText,
@@ -913,7 +911,7 @@ export function mountProjects(
       draftMounted = true;
       let needsReadySync = !modelsLoaded;
       mountDraftComposer(draftComposerRoot, {
-      send(message: WebviewToHostMessage) {
+      send(message: SessionCommand) {
         switch (message.type) {
           case "ready":
             if (needsReadySync) {

@@ -784,13 +784,12 @@ test("stats_update refreshes mid-turn after assistant message_end and after set_
   }
 }, 25_000);
 
-test("SSE gzip, image externalization, thinkingSignature stripping, inlineImages, and live compaction sync", async () => {
+test("SSE gzip, image externalization, thinkingSignature stripping, and live compaction sync", async () => {
   const temp = await mkdtemp(join(tmpdir(), "pi-door-opt-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const model = mockModelServer();
   let app: Awaited<ReturnType<typeof startWeb>> | undefined;
   let browserStream: Awaited<ReturnType<typeof connect>> | undefined;
-  let vscodeStream: Awaited<ReturnType<typeof connect>> | undefined;
   let freshStream: Awaited<ReturnType<typeof connect>> | undefined;
 
   // Minimal valid 1x1 PNGs with distinct payloads.
@@ -948,47 +947,13 @@ test("SSE gzip, image externalization, thinkingSignature stripping, inlineImages
     expect(plainRes.headers.get("content-encoding")).toBeNull();
     await plainRes.body?.cancel();
 
-    // 5. ?inlineImages=1 (VS Code) receives inline base64 images and preserves the flag across /reload.
-    const vsRes = await fetch(new URL(`api/sessions/${sessionId}/events?inlineImages=1`, app.url));
-    expect(vsRes.status).toBe(200);
-    const vsReader = vsRes.body!.getReader();
-    let vsBuf = "";
-    vscodeStream = {
-      async until(match: (message: ServerEvent) => boolean, timeoutMs = 9_000) {
-        const timeout = setTimeout(() => void vsReader.cancel(), timeoutMs);
-        try {
-          for (;;) {
-            const end = vsBuf.indexOf("\n\n");
-            if (end >= 0) {
-              const frame = vsBuf.slice(0, end);
-              vsBuf = vsBuf.slice(end + 2);
-              if (!frame.startsWith("data: ")) continue;
-              const message = JSON.parse(frame.slice(6)) as ServerEvent;
-              if (match(message)) return message;
-              continue;
-            }
-            const next = await vsReader.read();
-            if (next.done) throw new Error("Stream ended before the expected event arrived.");
-            vsBuf += decoder.decode(next.value, { stream: true });
-          }
-        } finally {
-          clearTimeout(timeout);
-        }
-      },
-      close: () => vsReader.cancel(),
-    };
-    const vsInit = await vscodeStream.until((m) => m.type === "init");
-    expect(JSON.stringify(vsInit)).toContain(pngA);
-    expect(JSON.stringify(vsInit)).toContain(pngB);
-    expect(JSON.stringify(vsInit)).not.toContain("thinkingSignature");
-
+    // 5. /reload re-emits init with externalized image URLs.
     const action = `api/sessions/${sessionId}/action`;
     const reloadRes = await post(app.url, action, { type: "send", message: "/reload", clientId: "opt-reload" });
     expect(reloadRes.status).toBe(200);
-    const vsAfterReload = await vscodeStream.until((m) => m.type === "init");
-    expect(JSON.stringify(vsAfterReload)).toContain(pngA);
-    expect(JSON.stringify(vsAfterReload)).not.toContain("/images/");
-    await browserStream.until((m) => m.type === "init");
+    const browserAfterReload = await browserStream.until((m) => m.type === "init");
+    expect(JSON.stringify(browserAfterReload)).not.toContain(pngA);
+    expect(JSON.stringify(browserAfterReload)).toContain("/images/");
 
     // 6. Successful live compaction emits messages_replaced with pi post-compaction projection and trims snapshot for new clients.
     const compactRes = await post(app.url, action, { type: "compact" });
@@ -1001,10 +966,6 @@ test("SSE gzip, image externalization, thinkingSignature stripping, inlineImages
     expect(JSON.stringify(replaced.messages)).not.toContain("OLD_TURN_ONE");
     expect(JSON.stringify(replaced.messages)).not.toContain("thinkingSignature");
 
-    const vsReplaced = await vscodeStream.until((m) => m.type === "messages_replaced");
-    expect(vsReplaced.type === "messages_replaced" && vsReplaced.messages[0]?.role === "compactionSummary").toBe(true);
-    expect(vsReplaced.type === "messages_replaced" && vsReplaced.messages.at(-1)?.role === "compactionPoint").toBe(true);
-
     // Fresh client connecting after live compaction receives the trimmed history in init.
     freshStream = await connect(app.url, sessionId);
     const freshInit = await freshStream.until((m) => m.type === "init");
@@ -1013,7 +974,6 @@ test("SSE gzip, image externalization, thinkingSignature stripping, inlineImages
     expect(JSON.stringify(freshInit)).not.toContain("OLD_TURN_ONE");
   } finally {
     await freshStream?.close();
-    await vscodeStream?.close();
     await browserStream?.close();
     await app?.close();
     await model.server.stop(true);

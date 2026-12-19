@@ -26,7 +26,7 @@ import {
 import { loadDraftModels, supportedThinkingLevels } from "./models";
 import { loadScopesCatalog, resolveSessionScope } from "./scopes";
 import { PushService, PushStorageError, type PushSender } from "./push";
-import { WebSession, type SubscribeOptions } from "./session";
+import { WebSession } from "./session";
 
 interface Options {
   stateDir?: string;
@@ -514,7 +514,7 @@ export async function startWeb(options: Options) {
   const evicting = new Map<string, Promise<void>>();
   const evictingActive = new Set<string>();
   const emptyTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const sessionSubscribers = new Map<string, Map<(message: ServerEvent) => void, SubscribeOptions>>();
+  const sessionSubscribers = new Map<string, Set<(message: ServerEvent) => void>>();
   const reloadRequests = new Map<string, Promise<ServerEvent>>();
   const listeners = new Set<() => void>();
   let catalogRevision = 0;
@@ -699,16 +699,15 @@ export async function startWeb(options: Options) {
     id: string,
     session: WebSession,
     send: (message: ServerEvent) => void,
-    options: SubscribeOptions = {},
   ): () => void => {
-    let map = sessionSubscribers.get(id);
-    if (!map) sessionSubscribers.set(id, map = new Map());
-    map.set(send, options);
+    let subscribers = sessionSubscribers.get(id);
+    if (!subscribers) sessionSubscribers.set(id, subscribers = new Set());
+    subscribers.add(send);
     const active = sessions.get(id) ?? session;
-    active.subscribe(send, options);
+    active.subscribe(send);
     return () => {
-      map.delete(send);
-      if (map.size === 0) sessionSubscribers.delete(id);
+      subscribers.delete(send);
+      if (subscribers.size === 0) sessionSubscribers.delete(id);
       const current = sessions.get(id);
       current?.unsubscribe(send);
       if (current !== active) active.unsubscribe(send);
@@ -718,16 +717,15 @@ export async function startWeb(options: Options) {
   const subscribeArchivedClient = (
     id: string,
     send: (message: ServerEvent) => void,
-    options: SubscribeOptions,
     initialEvents: ServerEvent[],
   ): () => void => {
-    let map = sessionSubscribers.get(id);
-    if (!map) sessionSubscribers.set(id, map = new Map());
-    map.set(send, options);
+    let subscribers = sessionSubscribers.get(id);
+    if (!subscribers) sessionSubscribers.set(id, subscribers = new Set());
+    subscribers.add(send);
     for (const event of initialEvents) send(event);
     return () => {
-      map.delete(send);
-      if (map.size === 0) sessionSubscribers.delete(id);
+      subscribers.delete(send);
+      if (subscribers.size === 0) sessionSubscribers.delete(id);
       sessions.get(id)?.unsubscribe(send);
     };
   };
@@ -770,7 +768,7 @@ export async function startWeb(options: Options) {
         };
         const subscribers = sessionSubscribers.get(id);
         if (subscribers) {
-          for (const send of subscribers.keys()) send(event);
+          for (const send of subscribers) send(event);
         }
         catalogChanged();
       })().finally(() => {
@@ -794,7 +792,7 @@ export async function startWeb(options: Options) {
     };
     const subscribers = sessionSubscribers.get(id);
     if (subscribers) {
-      for (const send of subscribers.keys()) send(event);
+      for (const send of subscribers) send(event);
     }
     catalogChanged();
     return { ok: true, discarded: !hasFile };
@@ -817,8 +815,8 @@ export async function startWeb(options: Options) {
     const session = await open({ ...record, sessionFile }, true);
     const subscribers = sessionSubscribers.get(id);
     if (subscribers) {
-      for (const [send, subOptions] of subscribers) {
-        if (!session.hasSubscriber(send)) session.subscribe(send, subOptions);
+      for (const send of subscribers) {
+        if (!session.hasSubscriber(send)) session.subscribe(send);
       }
     }
     catalogChanged();
@@ -849,8 +847,8 @@ export async function startWeb(options: Options) {
     const ready = spawnWorker(record, previous, (session) => {
       const live = sessionSubscribers.get(record.id);
       if (!live) return;
-      for (const [send, options] of live) {
-        session.subscribe(send, options);
+      for (const send of live) {
+        session.subscribe(send);
         send({ type: "ui_notice", level: "info", message: "Session reloaded." });
       }
     });
@@ -860,7 +858,7 @@ export async function startWeb(options: Options) {
         const message = error instanceof Error ? error.message : String(error);
         const live = sessionSubscribers.get(record.id);
         if (live) {
-          for (const send of live.keys()) send({ type: "error", message: `Reload failed: ${message}` });
+          for (const send of live) send({ type: "error", message: `Reload failed: ${message}` });
         }
         return { type: "send_result", clientId, ok: false, error: message };
       },
@@ -1388,15 +1386,14 @@ export async function startWeb(options: Options) {
       }
       if (request.method === "GET" && match[2] === "events") {
         server.timeout(request, 0);
-        const inlineImages = url.searchParams.get("inlineImages") === "1";
         const live = sessions.get(record.id);
         const isLive = Boolean(starting.has(record.id) || (live && !live.stopped));
         if (!isLive && record.lifecycle === "archived") {
           const initialEvents = await buildArchivedSessionEvents(record, loadScopesCatalog());
-          return events(request, (send) => subscribeArchivedClient(record.id, send, { inlineImages }, initialEvents));
+          return events(request, (send) => subscribeArchivedClient(record.id, send, initialEvents));
         }
         const session = await open(record, true);
-        return events(request, (send) => subscribeClient(record.id, session, send, { inlineImages }));
+        return events(request, (send) => subscribeClient(record.id, session, send));
       }
       if (request.method === "POST" && match[2] === "archive") {
         const body = await readBody(request);

@@ -328,10 +328,6 @@ export type ServerEvent =
   | { type: "ui_dialog_closed"; id: string }
   | { type: "ui_notice"; level: "info" | "warning" | "error"; message: string };
 
-export type HostToWebviewMessage =
-  | SessionUiMessage
-  | { type: "copy_result"; requestId: string; ok: boolean };
-
 export type SessionAction =
   | { type: "respond_dialog"; id: string; response: DialogResponse }
   | { type: "refresh_mcp" }
@@ -344,13 +340,10 @@ export type SessionAction =
   | { type: "send_steer_now" }
   | { type: "compact" };
 
-export type WebviewToHostMessage =
+export type SessionCommand =
   | Exclude<SessionAction, { type: "respond_dialog" }>
   | { type: "ready" }
-  | { type: "copy_text"; text: string; requestId?: string }
-  | { type: "save_markdown"; text: string }
   | { type: "open_file"; href: string }
-  | { type: "open_external"; href: string }
   | { type: "archive"; reason?: string; force?: boolean }
   | { type: "reopen" };
 

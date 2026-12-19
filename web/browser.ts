@@ -1,7 +1,6 @@
 import { mountChat } from "../ui/index";
-import type { HostToWebviewMessage, ServerEvent, SessionAction, SessionLifecycle, WebviewToHostMessage } from "../shared/protocol";
+import type { ServerEvent, SessionAction, SessionCommand, SessionLifecycle, SessionUiMessage } from "../shared/protocol";
 import {
-  isAllowedExternalUrl,
   isSessionId,
   sessionScopeDisplay,
   webApi,
@@ -23,35 +22,6 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function copyText(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return;
-    } catch {
-      /* fall through to legacy copy */
-    }
-  }
-
-  const previous = document.activeElement;
-  const field = document.createElement("textarea");
-  field.value = text;
-  field.readOnly = true;
-  field.tabIndex = -1;
-  field.style.position = "fixed";
-  field.style.insetBlockStart = "0";
-  field.style.opacity = "0";
-  document.body.append(field);
-  try {
-    field.focus({ preventScroll: true });
-    field.select();
-    if (!document.execCommand("copy")) throw new Error("Could not copy text to the clipboard.");
-  } finally {
-    field.remove();
-    if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
-  }
-}
-
 function readBootstrap(): WebBootstrapData | undefined {
   const node = document.getElementById("pi-bootstrap");
   if (!node?.textContent) return undefined;
@@ -66,7 +36,7 @@ function readBootstrap(): WebBootstrapData | undefined {
   return undefined;
 }
 
-function isHostMessage(event: ServerEvent): event is Extract<ServerEvent, HostToWebviewMessage> {
+function isSessionUiMessage(event: ServerEvent): event is SessionUiMessage {
   return event.type !== "session_meta"
     && event.type !== "session_notification"
     && event.type !== "ui_dialog"
@@ -162,8 +132,8 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   let seenInFlight = false;
   let seenQueued = false;
 
-  const listeners = new Set<(message: HostToWebviewMessage) => void>();
-  const respond = (message: HostToWebviewMessage) => {
+  const listeners = new Set<(message: SessionUiMessage) => void>();
+  const respond = (message: SessionUiMessage) => {
     if (disposed) return;
     for (const listener of listeners) listener(message);
   };
@@ -196,12 +166,12 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     renderHeaderMeta(meta);
   };
 
-  const initialMessages: HostToWebviewMessage[] = [];
+  const initialMessages: SessionUiMessage[] = [];
   if (options.initialEvents?.length) {
     for (const event of options.initialEvents) {
       if (event.type === "session_meta") {
         cachedMeta = event.session;
-      } else if (isHostMessage(event)) {
+      } else if (isSessionUiMessage(event)) {
         if (event.type === "init") {
           lastLifecycle = event.lifecycle ?? "active";
         }
@@ -258,7 +228,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
 
   const dialogs = browserDialogs((dialogId, response) => {
     if (disposed) return;
-    return webApi<{ message?: HostToWebviewMessage }>(`${base}/action`, {
+    return webApi<{ message?: SessionUiMessage }>(`${base}/action`, {
       type: "respond_dialog",
       id: dialogId,
       response,
@@ -324,7 +294,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
         for (const ev of body.events) {
           if (ev.type === "session_meta") {
             applySessionMeta(ev.session);
-          } else if (isHostMessage(ev)) {
+          } else if (isSessionUiMessage(ev)) {
             if (ev.type === "init") {
               hasLoadedData = true;
               lastLifecycle = ev.lifecycle ?? "active";
@@ -439,7 +409,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   async function sendAction(message: SessionAction): Promise<void> {
     if (disposed) return;
     try {
-      const answer = await webApi<{ message?: HostToWebviewMessage }>(`${base}/action`, message);
+      const answer = await webApi<{ message?: SessionUiMessage }>(`${base}/action`, message);
       if (!disposed && answer.message) respond(answer.message);
     } catch (error) {
       if (disposed) return;
@@ -451,51 +421,15 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     }
   }
 
-  async function send(message: WebviewToHostMessage): Promise<void> {
+  async function send(message: SessionCommand): Promise<void> {
     if (disposed) return;
     switch (message.type) {
       case "ready":
         connect(options.summary);
         return;
-      case "copy_text": {
-        let ok = false;
-        try {
-          await copyText(message.text);
-          ok = true;
-        } catch (error) {
-          if (!message.requestId) respond({ type: "error", message: describe(error) });
-        }
-        if (message.requestId) respond({ type: "copy_result", requestId: message.requestId, ok });
-        return;
-      }
-      case "save_markdown": {
-        const href = URL.createObjectURL(new Blob([message.text], { type: "text/markdown;charset=utf-8" }));
-        const anchor = document.createElement("a");
-        anchor.href = href;
-        anchor.download = "pi-answer.md";
-        anchor.click();
-        setTimeout(() => URL.revokeObjectURL(href), 10_000);
-        return;
-      }
       case "open_file":
         respond({ type: "error", message: `This link refers to a file on the Pi host: ${message.href}` });
         return;
-      case "open_external": {
-        const trimmed = message.href.trim();
-        if (!isAllowedExternalUrl(trimmed)) return;
-        let url: URL;
-        try {
-          url = new URL(trimmed);
-        } catch {
-          return;
-        }
-        if (url.protocol === "mailto:") {
-          location.assign(url.href);
-        } else {
-          window.open(url.href, "_blank", "noopener,noreferrer");
-        }
-        return;
-      }
       case "archive":
         try {
           await webApi(`${base}/archive`, {

@@ -101,7 +101,7 @@ test("excludes the cancelled prompt while keeping duplicate texts and external i
   expect(plan.held.has("dup-1")).toBe(false);
 });
 
-test("toQueuedPromptItem preserves attached images for webview queue preview", () => {
+test("toQueuedPromptItem preserves attached images for queue preview", () => {
   const img = { type: "image" as const, data: "abc", mimeType: "image/png" };
   expect(toQueuedPromptItem({ id: "q-1", text: "with image", images: [img], origin: "rpc" })).toEqual({
     id: "q-1",

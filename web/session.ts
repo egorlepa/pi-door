@@ -6,7 +6,7 @@ import type {
   RpcSessionState, ServerEvent, SessionAction, SessionLifecycle, SessionMeta, SessionNotification, SessionStats, SkillItem, SubagentItem,
 } from "../shared/protocol";
 import { parseUserMessage } from "../shared/attached-files";
-import { initialSessionState, reduceHostMessage } from "../shared/session-state";
+import { initialSessionState, reduceSessionMessage } from "../shared/session-state";
 import { parseMcpStatusMessage } from "./mcp-status";
 import { loadScopesCatalog, resolveSessionScope } from "./scopes";
 import { enrichSessionMessages, filterModelsByPatterns, readEnabledModelPatterns } from "./sessions";
@@ -17,9 +17,6 @@ import type { SessionAttention, SessionRecord, SessionSummary } from "../shared/
 
 type RpcRecord = Record<string, unknown>;
 type Send = (message: ServerEvent) => void;
-export interface SubscribeOptions {
-  inlineImages?: boolean;
-}
 export interface StoredImage {
   mimeType: string;
   bytes: Buffer;
@@ -51,7 +48,7 @@ function parseBackgroundTasks(raw: unknown): BackgroundTaskItem[] {
 
 export class WebSession {
   private readonly rpc: PiRpcClient;
-  private readonly subscribers = new Map<Send, Required<SubscribeOptions>>();
+  private readonly subscribers = new Set<Send>();
   private readonly images = new Map<string, StoredImage>();
   private readonly imageUrlPrefix: string;
   private readonly activeTools = new Map<string, RpcRecord>();
@@ -262,105 +259,6 @@ export class WebSession {
     return next;
   }
 
-  private materializeImage(image: ImageContent): ImageContent {
-    if (image.data || !image.url || !image.url.startsWith(this.imageUrlPrefix)) return image;
-    const hash = image.url.slice(this.imageUrlPrefix.length);
-    const stored = this.images.get(hash);
-    if (!stored) return image;
-    return { type: "image", mimeType: stored.mimeType, data: stored.bytes.toString("base64") };
-  }
-
-  private materializeContentArray(content: unknown[]): unknown[] {
-    let changed = false;
-    const next = content.map((item) => {
-      if (!item || typeof item !== "object") return item;
-      const block = item as Record<string, unknown>;
-      if (block.type === "image" && typeof block.url === "string" && !block.data) {
-        const hydrated = this.materializeImage(block as unknown as ImageContent);
-        if (hydrated !== item) changed = true;
-        return hydrated;
-      }
-      return item;
-    });
-    return changed ? next : content;
-  }
-
-  private materializeMessage<T extends AgentMessage>(message: T): T {
-    if (!message || typeof message !== "object") return message;
-    const raw = message as unknown as { content?: unknown };
-    if (!Array.isArray(raw.content)) return message;
-    const content = this.materializeContentArray(raw.content);
-    return content === raw.content ? message : { ...message, content } as T;
-  }
-
-  private materializeResultContainer(value: unknown): unknown {
-    if (!value || typeof value !== "object") return value;
-    const container = value as { content?: unknown };
-    if (!Array.isArray(container.content)) return value;
-    const content = this.materializeContentArray(container.content);
-    return content === container.content ? value : { ...container, content };
-  }
-
-  private materializeEvent(message: ServerEvent): ServerEvent {
-    switch (message.type) {
-      case "init": {
-        let changed = false;
-        const messages = message.messages.map((item) => {
-          const hydrated = this.materializeMessage(item);
-          if (hydrated !== item) changed = true;
-          return hydrated;
-        });
-        return changed ? { ...message, messages } : message;
-      }
-      case "messages_replaced": {
-        let changed = false;
-        const messages = message.messages.map((item) => {
-          const hydrated = this.materializeMessage(item);
-          if (hydrated !== item) changed = true;
-          return hydrated;
-        });
-        return changed ? { ...message, messages } : message;
-      }
-      case "queue_state": {
-        let changed = false;
-        const items = message.items.map((item) => {
-          if (!item.images?.length) return item;
-          let imagesChanged = false;
-          const images = item.images.map((img) => {
-            const hydrated = this.materializeImage(img);
-            if (hydrated !== img) imagesChanged = true;
-            return hydrated;
-          });
-          if (!imagesChanged) return item;
-          changed = true;
-          return { ...item, images };
-        });
-        return changed ? { ...message, items } : message;
-      }
-      case "rpc_event": {
-        const event = message.event;
-        let next = event;
-        const set = (key: string, value: unknown) => {
-          if (value === next[key]) return;
-          if (next === event) next = { ...event };
-          next[key] = value;
-        };
-        if (event.message && typeof event.message === "object") {
-          set("message", this.materializeMessage(event.message as AgentMessage));
-        }
-        if (event.partialResult && typeof event.partialResult === "object") {
-          set("partialResult", this.materializeResultContainer(event.partialResult));
-        }
-        if (event.result && typeof event.result === "object") {
-          set("result", this.materializeResultContainer(event.result));
-        }
-        return next === event ? message : { ...message, event: next };
-      }
-      default:
-        return message;
-    }
-  }
-
   private queuedPromptItems() {
     return this.queue.map((item) => {
       const queued = toQueuedPromptItem(item);
@@ -485,7 +383,7 @@ export class WebSession {
       { models: this.availableModels, currentModel: this.rpcState.model },
     );
     if (enrichedMessages.length > 0) this.hasActivity = true;
-    this.view = reduceHostMessage(this.view, {
+    this.view = reduceSessionMessage(this.view, {
       ...this.snapshot(),
       messages: enrichedMessages,
       models: filterModelsByPatterns(available.models, enabledModels, state.model).map(publicModel),
@@ -532,30 +430,26 @@ export class WebSession {
     this.emit({ type: "session_meta", session: this.meta() });
   }
 
-  initialEvents(options?: SubscribeOptions): ServerEvent[] {
-    const inlineImages = options?.inlineImages === true;
-    const events: ServerEvent[] = [];
-    const push = (message: ServerEvent) => {
-      events.push(inlineImages ? this.materializeEvent(message) : message);
-    };
-    push(this.snapshot());
-    push({ type: "session_meta", session: this.meta() });
+  initialEvents(): ServerEvent[] {
+    const events: ServerEvent[] = [
+      this.snapshot(),
+      { type: "session_meta", session: this.meta() },
+    ];
     if (this.view.streamingMsg) {
-      push({ type: "rpc_event", event: { type: "message_start", message: this.view.streamingMsg } });
+      events.push({ type: "rpc_event", event: { type: "message_start", message: this.view.streamingMsg } });
     }
-    for (const event of this.activeTools.values()) push({ type: "rpc_event", event });
-    push({ type: "queue_state", items: this.queuedPromptItems() });
-    for (const { dialog } of this.dialogs.values()) push({ type: "ui_dialog", dialog });
-    push({ type: "mcp_servers", servers: this.view.mcpServers });
-    if (this.view.errorMsg) push({ type: "error", message: this.view.errorMsg });
-    if (this.exit) push(this.exit);
+    for (const event of this.activeTools.values()) events.push({ type: "rpc_event", event });
+    events.push({ type: "queue_state", items: this.queuedPromptItems() });
+    for (const { dialog } of this.dialogs.values()) events.push({ type: "ui_dialog", dialog });
+    events.push({ type: "mcp_servers", servers: this.view.mcpServers });
+    if (this.view.errorMsg) events.push({ type: "error", message: this.view.errorMsg });
+    if (this.exit) events.push(this.exit);
     return events;
   }
 
-  subscribe(send: Send, options?: SubscribeOptions): () => void {
-    const inlineImages = options?.inlineImages === true;
-    for (const event of this.initialEvents(options)) send(event);
-    this.subscribers.set(send, { inlineImages });
+  subscribe(send: Send): () => void {
+    for (const event of this.initialEvents()) send(event);
+    this.subscribers.add(send);
     this.syncIdleState();
     return () => { this.unsubscribe(send); };
   }
@@ -575,17 +469,9 @@ export class WebSession {
   }
 
   private emit(message: ServerEvent): void {
-    this.view = reduceHostMessage(this.view, message);
+    this.view = reduceSessionMessage(this.view, message);
     this.syncIdleState();
-    let materialized: ServerEvent | undefined;
-    for (const [send, { inlineImages }] of this.subscribers) {
-      if (inlineImages) {
-        materialized ??= this.materializeEvent(message);
-        send(materialized);
-      } else {
-        send(message);
-      }
-    }
+    for (const send of this.subscribers) send(message);
   }
 
   private notify(kind: SessionNotification["kind"], body: string): void {

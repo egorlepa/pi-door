@@ -1,11 +1,11 @@
 :root {
   color-scheme: dark;
   --pi-bg: #1e1e1e;
-  --pi-fg: #d4d4d4;
+  --pi-fg: #bbbbbb;
   --pi-fg-ui: #ccc;
   --pi-font-family: system-ui, "Apple Color Emoji", "Noto Color Emoji", "Segoe UI Emoji", sans-serif;
   --pi-font-size: 14px;
-  --pi-font-mono: ui-monospace, monospace;
+  --pi-font-mono: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, monospace;
   --pi-sidebar-bg: #252526;
   --pi-sidebar-fg: #ccc;
   --pi-border: #3b3b3b;
@@ -35,8 +35,8 @@
   --pi-button-fg: #fff;
   --pi-error-fg: #f48771;
   --pi-warning-fg: #cca700;
-  --pi-link-fg: #4daafc;
-  --pi-link-active-fg: #79c0ff;
+  --pi-link-fg: #61afe1;
+  --pi-link-active-fg: #7cc0ec;
   --pi-code-block-bg: #252526;
   --pi-code-inline-fg: #d7ba7d;
   --pi-code-inline-bg: #ffffff1a;
@@ -418,6 +418,9 @@ a { color: var(--pi-link-fg); }
   min-height: 0;
   min-width: 0;
   background: var(--pi-sidebar-bg);
+  color: var(--pi-sidebar-fg);
+  font-family: var(--pi-font-family);
+  font-size: var(--pi-font-size);
   border-inline-start: 1px solid var(--pi-border);
 }
 .project-header {

@@ -1,6 +1,6 @@
 import type { RefObject } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
-import { useViewActive } from "./host";
+import { useViewActive } from "./session-client";
 
 interface Connector {
   id: string;

@@ -1,5 +1,5 @@
 import { attachLightDismissFallback } from "./dialog";
-import { useHostBridge, useViewActive, type ResolvedHostFiles } from "./host";
+import { useSessionClient, useViewActive } from "./session-client";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { McpAction, McpServerItem, PiModel, SessionStats, SubagentItem } from "../shared/protocol";
@@ -8,7 +8,7 @@ import { findSkillTrigger } from "./autocomplete";
 import { AutocompletePopup, useComposerAutocomplete } from "./composer-autocomplete";
 import {
   canSubmit, formatCost, formatElapsed, formatTokens, getContextTone, shortModelName,
-  type WebviewSessionState,
+  type SessionState,
 } from "../shared/session-state";
 
 function SendIcon() {
@@ -582,11 +582,10 @@ type Menu = "context" | "agents" | "mcp" | "model";
 
 let nextComposerUid = 0;
 
-export function Composer({ state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, onSubmit, onMcpAction, previewImage, onPreviewImage, onClosePreview, draftMode = false }: {
-  state: WebviewSessionState;
+export function Composer({ state, setDraftText, addFiles, removeImage, removeFile, onSubmit, onMcpAction, previewImage, onPreviewImage, onClosePreview, draftMode = false }: {
+  state: SessionState;
   setDraftText: (text: string) => void;
   addFiles: (files: Iterable<File>) => Promise<void>;
-  addResolvedFiles: (pending: Promise<ResolvedHostFiles>) => Promise<void>;
   removeImage: (id: string) => void;
   removeFile: (id: string) => void;
   onSubmit: () => void;
@@ -596,7 +595,7 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   onClosePreview: () => void;
   draftMode?: boolean;
 }) {
-  const host = useHostBridge();
+  const host = useSessionClient();
   const {
     loaded, isStreaming, isCompacting, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
     statuses, widgets, subagents, backgroundTasks, mcpServers, mcpBusy, skills, stats, postCompactTokens,
@@ -654,15 +653,6 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   const completionCaret = useRef<number | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const pasteFallbackTimer = useRef<number | null>(null);
-  const clearPasteFallback = () => {
-    if (pasteFallbackTimer.current !== null) {
-      window.clearTimeout(pasteFallbackTimer.current);
-      pasteFallbackTimer.current = null;
-    }
-  };
-  useEffect(() => clearPasteFallback, []);
-
   const getMenuElements = (menu: Menu): { popover: HTMLDialogElement | null; trigger: HTMLButtonElement | null } => {
     switch (menu) {
       case "context": return { popover: contextPopoverRef.current, trigger: contextTriggerRef.current };
@@ -833,7 +823,6 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
   }, [editorFocusRequest]);
 
   const handlePaste = (ev: ClipboardEvent) => {
-    clearPasteFallback();
     const dt = ev.clipboardData;
     if (!dt) return;
     const files: File[] = [];
@@ -851,14 +840,6 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
     if (files.length > 0) {
       ev.preventDefault();
       void addFiles(files);
-      return;
-    }
-    if (!dt.getData("text/plain") && !dt.getData("text/html")) {
-      const resolveClipboardFiles = host.resolveClipboardFiles;
-      if (resolveClipboardFiles) {
-        ev.preventDefault();
-        void addResolvedFiles(resolveClipboardFiles());
-      }
     }
   };
 
@@ -930,17 +911,6 @@ export function Composer({ state, setDraftText, addFiles, addResolvedFiles, remo
           autocomplete.close();
           return;
       }
-    }
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && (ev.code === "KeyV" || ev.key.toLowerCase() === "v")) {
-      const resolveClipboardFiles = host.resolveClipboardFiles;
-      if (resolveClipboardFiles) {
-        clearPasteFallback();
-        pasteFallbackTimer.current = window.setTimeout(() => {
-          pasteFallbackTimer.current = null;
-          void addResolvedFiles(resolveClipboardFiles());
-        }, 60);
-      }
-      return;
     }
     if (ev.key === "Enter" && !ev.shiftKey && !touch) {
       ev.preventDefault();

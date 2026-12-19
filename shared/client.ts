@@ -293,25 +293,3 @@ export async function webApi<T>(url: URL | string, body?: unknown, signal?: Abor
   return data as T;
 }
 
-export async function* readWebEvents<T = ServerEvent>(response: Response): AsyncGenerator<T> {
-  if (!response.ok || !response.body) throw new Error(`Unable to connect to the session (${response.status}).`);
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      buffer += decoder.decode(value, { stream: true });
-      let boundary: number;
-      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-        const event = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        if (event.startsWith("data: ")) yield JSON.parse(event.slice(6)) as T;
-      }
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}

@@ -8,7 +8,6 @@ import type {
   BackgroundTaskItem,
   ExtensionUiStatus,
   ExtensionUiWidget,
-  HostToWebviewMessage,
   ServerEvent,
   ImageContent,
   McpServerItem,
@@ -607,7 +606,7 @@ function finishAssistantMessage(message: AssistantAgentMessage, streaming: Assis
   };
 }
 
-function finishRun(state: WebviewSessionState, aborted = false): WebviewSessionState {
+function finishRun(state: SessionState, aborted = false): SessionState {
   const { streamingMsg, toolRuns } = state;
   const unfinishedStatus: ToolExecutionState["status"] = aborted ? "stopped" : "error";
   const running = new Map(toolRuns);
@@ -674,7 +673,7 @@ interface SubmittedDraft {
   files: PendingFile[];
 }
 
-export interface WebviewSessionState {
+export interface SessionState {
   loaded: boolean;
   messages: AgentMessage[];
   streamingMsg: AssistantAgentMessage | null;
@@ -707,7 +706,7 @@ export interface WebviewSessionState {
   editorFocusRequest: number;
 }
 
-export const initialSessionState: WebviewSessionState = {
+export const initialSessionState: SessionState = {
   loaded: false,
   messages: [],
   streamingMsg: null,
@@ -739,7 +738,7 @@ export const initialSessionState: WebviewSessionState = {
   editorFocusRequest: 0,
 };
 
-function applySessionSnapshot(state: WebviewSessionState, snapshot: RpcSessionState, thinkingLevels = state.thinkingLevels) {
+function applySessionSnapshot(state: SessionState, snapshot: RpcSessionState, thinkingLevels = state.thinkingLevels) {
   return {
     ...state,
     currentModel: snapshot.model,
@@ -750,7 +749,7 @@ function applySessionSnapshot(state: WebviewSessionState, snapshot: RpcSessionSt
   };
 }
 
-function restoreSubmittedDraft(state: WebviewSessionState): Draft {
+function restoreSubmittedDraft(state: SessionState): Draft {
   if (!state.pendingSend) return state.draft;
   const { text, images, files } = state.pendingSend;
   return {
@@ -761,7 +760,7 @@ function restoreSubmittedDraft(state: WebviewSessionState): Draft {
   };
 }
 
-function reduceRpcEvent(state: WebviewSessionState, ev: Record<string, unknown>): WebviewSessionState {
+function reduceRpcEvent(state: SessionState, ev: Record<string, unknown>): SessionState {
   switch (ev.type) {
     case "agent_start":
       return { ...state, isStreaming: true, turnFinished: false, errorMsg: null };
@@ -908,7 +907,7 @@ function reduceRpcEvent(state: WebviewSessionState, ev: Record<string, unknown>)
   }
 }
 
-export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | HostToWebviewMessage): WebviewSessionState {
+export function reduceSessionState(state: SessionState, msg: ServerEvent): SessionState {
   if (state.exited && msg.type !== "restore_draft" && msg.type !== "init" && msg.type !== "session_lifecycle") return state;
   switch (msg.type) {
     case "init":
@@ -1083,13 +1082,13 @@ export function reduceHostState(state: WebviewSessionState, msg: ServerEvent | H
   }
 }
 
-export function reduceHostMessage(state: WebviewSessionState, msg: ServerEvent | HostToWebviewMessage): WebviewSessionState {
-  const next = reduceHostState(state, msg);
+export function reduceSessionMessage(state: SessionState, msg: ServerEvent): SessionState {
+  const next = reduceSessionState(state, msg);
   const runStartedAt = next.isStreaming || next.isCompacting ? next.runStartedAt ?? Date.now() : null;
   return runStartedAt === next.runStartedAt ? next : { ...next, runStartedAt };
 }
 
-export function getActivityLabel(state: WebviewSessionState): string | null {
+export function getActivityLabel(state: SessionState): string | null {
   if (state.isCompacting) return "Compacting...";
   if (!state.isStreaming || state.turnFinished) return null;
   let runningTool: ToolExecutionState | undefined;
@@ -1104,7 +1103,7 @@ export function getActivityLabel(state: WebviewSessionState): string | null {
   return "Working...";
 }
 
-export function canSubmit(state: WebviewSessionState): boolean {
+export function canSubmit(state: SessionState): boolean {
   const { loaded, exited, lifecycle, pendingSend, draft } = state;
   return loaded && !exited && lifecycle !== "archived" && !pendingSend && draft.decodingCount === 0 &&
     (draft.text.trim().length > 0 || draft.images.length > 0 || draft.files.length > 0);

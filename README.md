@@ -1,10 +1,10 @@
 # Pi Door
 
-Extensions for [pi](https://github.com/earendil-works/pi) with a shared browser and VS Code chat. Pi Door adds on-demand loading for tools and skills, tool output limits, background commands, subagents, and directory-specific configuration.
+Extensions and a web frontend for [pi](https://github.com/earendil-works/pi). Pi Door adds on-demand loading for tools and skills, tool output limits, background commands, subagents, and directory-specific configuration.
 
 ## 1. Install pi
 
-You need Node.js 22.19 or later and Git. Install Bun for the browser and VS Code session service. The editor client requires VS Code 1.95 or later.
+You need Node.js 22.19 or later and Git. Install Bun for the web session service.
 
 ```sh
 npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
@@ -40,7 +40,7 @@ Web search and in-session compaction are included in the installed package as op
 - `git/github.com/egorlepa/pi-door/extensions/web-search.ts` ([source](extensions/web-search.ts)) uses Gemini. Set `GEMINI_API_KEY` in pi's environment. Optional settings go in `~/.pi/agent/web-search.json`. To customize the search instructions, copy [config/web-search.md](config/web-search.md) to `~/.pi/agent/` and edit it there.
 - `git/github.com/egorlepa/pi-door/extensions/in-session-compaction.ts` ([source](extensions/in-session-compaction.ts)) customizes compaction within the current session. It uses a built-in template by default. To override the template, copy [config/compaction.md](config/compaction.md) to `~/.pi/agent/`.
 
-## 4. Use the browser or VS Code
+## 4. Use the web frontend
 
 Start the session service directly from the package installed in step 2. No separate clone or extra dependency install is needed.
 
@@ -48,26 +48,16 @@ Start the session service directly from the package installed in step 2. No sepa
 bun ~/.pi/agent/git/github.com/egorlepa/pi-door/web/server.ts
 ```
 
-Open `http://127.0.0.1:3737` in a browser. Use **Open folder** to select a project on the Pi host, then click **+** to start a session. See the [service guide](web/README.md) for Linux autostart, trusted LAN access, HTTPS/PWA, and Web Push.
-
-For VS Code, download `pi-door-vscode-0.3.0.vsix` from the [v0.3.0 release](https://github.com/egorlepa/pi-door/releases/tag/v0.3.0) and install it from the download directory.
-
-```sh
-code --install-extension ./pi-door-vscode-0.3.0.vsix
-```
-
-Open a project folder and use the **Pi Door** sidebar to start or open a session. The browser and VS Code can join the same running session. If you change the service port, set `piDoor.webServicePort` to match. The service keeps the session running when you close a client.
+Open `http://127.0.0.1:3737` in a browser. Use **Open folder** to select a project on the Pi host, then click **+** to start a session. The service keeps the session running when you close the browser. See the [service guide](web/README.md) for Linux autostart, trusted LAN access, HTTPS/PWA, and Web Push.
 
 ## Update or roll back
 
 1. Finish active work before restarting the service. Check [Releases](https://github.com/egorlepa/pi-door/releases) for the compatible Pi version and any settings changes.
 2. In `~/.pi/agent/settings.json`, change the tag in the Pi Door entry under `packages`. If the entry is an object, edit `source` and keep its resource filters. Run `pi update` with the full new source, then check `pi list`.
-3. If the session service is running, restart it (for example, `systemctl --user restart pi-door-web.service`) so it picks up the updated checkout and dependencies. If you use VS Code, install the matching VSIX with `code --install-extension ./pi-door-vscode-<version>.vsix --force`.
+3. If the session service is running, restart it (for example, `systemctl --user restart pi-door-web.service`) so it picks up the updated checkout and dependencies.
 
 When upgrading from `v0.2.0`, if you previously set `PI_DOOR_WEB_ROOT` in `~/.config/pi-door-web/service.env` to a separate clone, you can point it and the systemd symlink to `$HOME/.pi/agent/git/github.com/egorlepa/pi-door` and remove the extra clone.
 
-When upgrading from `v0.1.2`, start the service from step 4 before opening a session in the new VS Code extension. The `piDoor.piPath` setting previously used by the extension is now `PI_DOOR_WEB_PI` in the service environment. See the [service guide](web/README.md) for that setting and for history locations.
-
-To roll back, repeat the version switch with the previous tag and restore any personal settings you changed for the upgrade. When rolling back to `v0.2.0` from a single-checkout setup, run `bun install --cwd ui --frozen-lockfile` inside the checkout before restarting the service. When rolling back to `v0.1.2`, stop the service and install the older VSIX. That version starts Pi directly.
+To roll back, repeat the version switch with the previous tag and restore any personal settings you changed for the upgrade. When rolling back to `v0.2.0` from a single-checkout setup, run `bun install --cwd ui --frozen-lockfile` inside the checkout before restarting the service.
 
 [Build and publish a release](RELEASING.md).

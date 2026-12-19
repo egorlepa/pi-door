@@ -1,10 +1,10 @@
 import { render } from "preact";
 import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { HostToWebviewMessage } from "../shared/protocol";
+import type { SessionUiMessage } from "../shared/protocol";
 import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
-import { HostBridgeContext, ViewActiveContext, useViewActive, type HostBridge } from "./host";
+import { SessionClientContext, ViewActiveContext, useViewActive, type SessionClient } from "./session-client";
 
-export { ViewActiveContext, useViewActive } from "./host";
+export { ViewActiveContext, useViewActive } from "./session-client";
 
 export interface MountedChat {
   unmount(): void;
@@ -13,8 +13,8 @@ export interface MountedChat {
 import { useSessionState } from "./session-state";
 import { Transcript } from "./transcript";
 
-function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMessage[] }) {
-  const { state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState(initialMessages);
+function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[] }) {
+  const { state, setDraftText, addFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState(initialMessages);
   const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
   const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
   const closePreview = useCallback(() => setPreviewImage(null), []);
@@ -141,7 +141,6 @@ function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMess
         state={state}
         setDraftText={setDraftText}
         addFiles={addFiles}
-        addResolvedFiles={addResolvedFiles}
         removeImage={removeImage}
         removeFile={removeFile}
         onSubmit={handleSubmit}
@@ -154,8 +153,8 @@ function App({ initialMessages }: { initialMessages?: readonly HostToWebviewMess
   );
 }
 
-function DraftApp({ initialMessages }: { initialMessages?: readonly HostToWebviewMessage[] }) {
-  const { state, setDraftText, addFiles, addResolvedFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState(initialMessages);
+function DraftApp({ initialMessages }: { initialMessages?: readonly SessionUiMessage[] }) {
+  const { state, setDraftText, addFiles, removeImage, removeFile, submit, runMcpAction } = useSessionState(initialMessages);
   const [previewImage, setPreviewImage] = useState<ImagePreview | null>(null);
   const openPreview = useCallback<OpenImagePreview>((src, trigger) => setPreviewImage({ src, trigger }), []);
   const closePreview = useCallback(() => setPreviewImage(null), []);
@@ -165,7 +164,6 @@ function DraftApp({ initialMessages }: { initialMessages?: readonly HostToWebvie
       state={state}
       setDraftText={setDraftText}
       addFiles={addFiles}
-      addResolvedFiles={addResolvedFiles}
       removeImage={removeImage}
       removeFile={removeFile}
       onSubmit={() => { submit(); }}
@@ -180,18 +178,18 @@ function DraftApp({ initialMessages }: { initialMessages?: readonly HostToWebvie
 
 export function mountChat(
   root: HTMLElement,
-  host: HostBridge,
-  initialMessages?: readonly HostToWebviewMessage[],
+  client: SessionClient,
+  initialMessages?: readonly SessionUiMessage[],
   sessionKey?: string,
 ): MountedChat {
   let currentActive = true;
   const renderMounted = (active: boolean) => {
     render(
-      <HostBridgeContext.Provider key={sessionKey} value={host}>
+      <SessionClientContext.Provider key={sessionKey} value={client}>
         <ViewActiveContext.Provider value={active}>
           <App initialMessages={initialMessages} />
         </ViewActiveContext.Provider>
-      </HostBridgeContext.Provider>,
+      </SessionClientContext.Provider>,
       root,
     );
   };
@@ -210,13 +208,13 @@ export function mountChat(
 
 export function mountDraftComposer(
   root: HTMLElement,
-  host: HostBridge,
-  initialMessages?: readonly HostToWebviewMessage[],
+  client: SessionClient,
+  initialMessages?: readonly SessionUiMessage[],
 ): () => void {
   render(
-    <HostBridgeContext.Provider value={host}>
+    <SessionClientContext.Provider value={client}>
       <DraftApp initialMessages={initialMessages} />
-    </HostBridgeContext.Provider>,
+    </SessionClientContext.Provider>,
     root,
   );
   return () => render(null, root);

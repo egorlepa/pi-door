@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { readWebEvents } from "../../shared/client";
 import { startWeb } from "../server";
 import { openResilientEventSource, type EventSourceLike, type ReconnectReason } from "../sse";
 
@@ -173,7 +172,7 @@ test("resilient SSE keeps alive on ping, reconnects when stale, and ignores hidd
   expect(win.listenerCount("online")).toBe(0);
 });
 
-test("server emits named ping heartbeats that readWebEvents skips without disrupting data events", async () => {
+test("server emits named ping heartbeats alongside data events", async () => {
   const web = await startWeb({ port: 0, heartbeatIntervalMs: 30 });
   const rawController = new AbortController();
   try {
@@ -192,17 +191,6 @@ test("server emits named ping heartbeats that readWebEvents skips without disrup
     await reader.cancel().catch(() => {});
     expect(raw).toMatch(/data: \{"changed":true,"revision":\d+\}\n\n/);
     expect(raw).toContain("event: ping\ndata: \n\n");
-
-    const synthetic = new Response(
-      ": connected\n\n" +
-      "data: {\"seq\":1}\n\n" +
-      "event: ping\ndata: \n\n" +
-      "data: {\"seq\":2}\n\n",
-      { headers: { "Content-Type": "text/event-stream" } },
-    );
-    const received: unknown[] = [];
-    for await (const item of readWebEvents<{ seq: number }>(synthetic)) received.push(item);
-    expect(received).toEqual([{ seq: 1 }, { seq: 2 }]);
   } finally {
     rawController.abort();
     await web.close();

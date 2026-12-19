@@ -6,16 +6,16 @@ import {
   MAX_IMAGE_ENCODED_BYTES,
   MAX_IMAGES_PER_MESSAGE,
   MAX_TOTAL_IMAGE_ENCODED_BYTES,
-  type HostToWebviewMessage,
   type McpAction,
+  type SessionUiMessage,
 } from "../shared/protocol";
 import {
   canSubmit,
   initialSessionState,
-  reduceHostMessage,
+  reduceSessionMessage,
   type PendingFile,
   type PendingImage,
-  type WebviewSessionState,
+  type SessionState,
 } from "../shared/session-state";
 import { randomClientId } from "../shared/client-id";
 import {
@@ -28,7 +28,7 @@ import {
   SUPPORTED_IMAGE_MIMES,
   targetCanvasMime,
 } from "./attachments";
-import { useHostBridge, type ResolvedHostFiles } from "./host";
+import { useSessionClient } from "./session-client";
 
 const ATTACHMENT_COUNT_LIMIT = `Attachments are limited to ${MAX_ATTACHMENTS} files.`;
 const IMAGE_COUNT_LIMIT = `At most ${MAX_IMAGES_PER_MESSAGE} images can be attached per message.`;
@@ -111,17 +111,17 @@ type DecodedAttachment =
   | { kind: "image"; value: PendingImage }
   | { kind: "file"; value: PendingFile };
 
-export function useSessionState(initialMessages?: readonly HostToWebviewMessage[]) {
-  const host = useHostBridge();
+export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
+  const client = useSessionClient();
   const [state, setState] = useState(() => {
     let next = initialSessionState;
     if (initialMessages) {
-      for (const msg of initialMessages) next = reduceHostMessage(next, msg);
+      for (const msg of initialMessages) next = reduceSessionMessage(next, msg);
     }
     return next;
   });
   const current = useRef(state);
-  const updateState = (update: (previous: WebviewSessionState) => WebviewSessionState) => {
+  const updateState = (update: (previous: SessionState) => SessionState) => {
     const next = update(current.current);
     if (next === current.current) return;
     current.current = next;
@@ -129,17 +129,17 @@ export function useSessionState(initialMessages?: readonly HostToWebviewMessage[
   };
 
   useEffect(() => {
-    const unsubscribe = host.onMessage((msg) => {
-      updateState((previous) => reduceHostMessage(previous, msg));
+    const unsubscribe = client.onMessage((msg) => {
+      updateState((previous) => reduceSessionMessage(previous, msg));
     });
-    host.send({ type: "ready" });
+    client.send({ type: "ready" });
     return unsubscribe;
-  }, [host]);
+  }, [client]);
 
   const runMcpAction = (action: McpAction, serverName: string) => {
     if (current.current.exited || current.current.mcpBusy.has(serverName)) return;
     updateState((previous) => ({ ...previous, mcpBusy: new Set(previous.mcpBusy).add(serverName) }));
-    host.send({ type: "mcp_action", action, serverName });
+    client.send({ type: "mcp_action", action, serverName });
   };
 
   const setDraftText = (text: string) => {
@@ -243,38 +243,6 @@ export function useSessionState(initialMessages?: readonly HostToWebviewMessage[
     });
   };
 
-  const addResolvedFiles = async (pending: Promise<ResolvedHostFiles>) => {
-    const { draft, exited } = current.current;
-    if (exited) return;
-    updateState((previous) => ({
-      ...previous,
-      draft: { ...previous.draft, decodingCount: previous.draft.decodingCount + 1 },
-      errorMsg: null,
-    }));
-    let resolved: ResolvedHostFiles | undefined;
-    let error: string | undefined;
-    try {
-      resolved = await pending;
-    } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
-    }
-    let stale = false;
-    updateState((previous) => {
-      if (previous.draft.generation !== draft.generation) {
-        stale = true;
-        return previous;
-      }
-      return {
-        ...previous,
-        draft: { ...previous.draft, decodingCount: previous.draft.decodingCount - 1 },
-        errorMsg: error ?? previous.errorMsg,
-      };
-    });
-    if (!stale && resolved) {
-      await addFiles(resolved.files, resolved.errors);
-    }
-  };
-
   const submit = (): boolean => {
     const state = current.current;
     if (!canSubmit(state)) return false;
@@ -289,14 +257,14 @@ export function useSessionState(initialMessages?: readonly HostToWebviewMessage[
       errorMsg: null,
     }));
     try {
-      host.send({
+      client.send({
         type: "send",
         clientId,
         message,
         images: images.length > 0 ? images : undefined,
       });
     } catch (error) {
-      updateState((previous) => reduceHostMessage(previous, {
+      updateState((previous) => reduceSessionMessage(previous, {
         type: "send_result",
         clientId,
         ok: false,
@@ -307,5 +275,5 @@ export function useSessionState(initialMessages?: readonly HostToWebviewMessage[
     return true;
   };
 
-  return { state, setDraftText, removeImage, removeFile, addFiles, addResolvedFiles, submit, runMcpAction };
+  return { state, setDraftText, removeImage, removeFile, addFiles, submit, runMcpAction };
 }

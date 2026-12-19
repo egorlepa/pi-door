@@ -1,7 +1,3 @@
 node_modules/
 .DS_Store
 *.log
-vscode/dist/
-vscode/node_modules/
-
-*.vsix

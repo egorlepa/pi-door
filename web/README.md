@@ -1,6 +1,6 @@
 # Pi Door session service
 
-The local service runs your installed Pi. VS Code and the browser use the same catalogue and can connect to the same running session.
+The local service runs your installed Pi and serves the browser UI.
 
 ## Start the service
 
@@ -22,11 +22,10 @@ Open `http://127.0.0.1:3737` on the host. The browser app is a single-page appli
 - **Unified Inbox**: lists sessions across all folders, ordered by attention state (`dialog`, `error`, `done`), active work, recency, and archived status. Opening a session clears its `done`/`error` attention mark via `/api/sessions/:id/seen`.
 - **Scopes**: optional `~/.pi/agent/scopes.json` groups session labels and composer presets (with a built-in `General` preset for the home directory).
 - **Draft Composer**: opens at `/` (or `/?new=1` / `/?folder=<path>`) to pick a folder, model, and thinking level before starting a session on the first send. Use the folder picker to browse directories, pick a recent path, or complete an absolute/`~/` path.
-- **VS Code**: use the sidebar **+** or **Pi Door: New Session in Folder...**. The folder is on the computer running Pi.
 
 ## Start automatically on Linux
 
-Use the included [systemd user unit](pi-door-web.service) to keep the server independent of the editor. Point `PI_DOOR_ROOT` to the package directory installed by `pi install` (or to your local repository root after running `bun install --frozen-lockfile`), create the local configuration, and link the unit once.
+Use the included [systemd user unit](pi-door-web.service) to keep the server running in the background. Point `PI_DOOR_ROOT` to the package directory installed by `pi install` (or to your local repository root after running `bun install --frozen-lockfile`), create the local configuration, and link the unit once.
 
 ```sh
 PI_DOOR_ROOT="$HOME/.pi/agent/git/github.com/egorlepa/pi-door"
@@ -45,18 +44,18 @@ Set `PI_DOOR_WEB_LAN_HOST` to the host's LAN IPv4 address in the service environ
 
 Allow the port in the host firewall for the networks you use. LAN access gives clients access to Pi sessions without a login, so use it on a trusted network.
 
-To enable HTTPS on the LAN listener (required for full PWA installation and Web Push on mobile browsers while keeping loopback `127.0.0.1` on plain HTTP for VS Code), set `PI_DOOR_WEB_TLS_CERT` and `PI_DOOR_WEB_TLS_KEY` to PEM files readable by the service. Use a certificate trusted by each client device, with the LAN IP address or hostname used in the URL listed in `subjectAltName`. For a local CA, install its CA certificate on the client device. A browser may show the page after a certificate warning while still refusing to register the service worker required for Web Push. VAPID keys and browser push subscriptions are stored with mode `0600` in `<PI_DOOR_WEB_STATE_DIR>/push.json`. Push endpoints are checked against IP literals and localhost only; the LAN listener is trusted, so DNS names resolving to private addresses are not blocked.
+To enable HTTPS on the LAN listener (required for full PWA installation and Web Push on mobile browsers while keeping loopback `127.0.0.1` on plain HTTP), set `PI_DOOR_WEB_TLS_CERT` and `PI_DOOR_WEB_TLS_KEY` to PEM files readable by the service. Use a certificate trusted by each client device, with the LAN IP address or hostname used in the URL listed in `subjectAltName`. For a local CA, install its CA certificate on the client device. A browser may show the page after a certificate warning while still refusing to register the service worker required for Web Push. VAPID keys and browser push subscriptions are stored with mode `0600` in `<PI_DOOR_WEB_STATE_DIR>/push.json`. Push endpoints are checked against IP literals and localhost only; the LAN listener is trusted, so DNS names resolving to private addresses are not blocked.
 
 ## Session lifetime and history
 
-Closing a page or an editor window detaches that client. The session process continues running with the service. Connecting again restores the transcript and the latest partial reply. A scavenger runs once a minute and stops detached sessions that have been idle for `PI_DOOR_WEB_IDLE_MINUTES` (default `10`; set `0` to disable) with no connected clients, active streaming/compaction, queued prompts, pending dialogs, running subagents, or background tasks/monitors. Archived sessions can be viewed read-only and reopened via `/api/sessions/:id/reopen`. A service restart interrupts current operations. Reopening a saved session starts a new Pi from its history file. Sending `/reload` in an idle session restarts its Pi worker in place on the same history file to pick up updated configs, extensions, skills, and MCP servers without restarting the service.
+Closing the page detaches the browser client. The session process continues running with the service. Connecting again restores the transcript and the latest partial reply. A scavenger runs once a minute and stops detached sessions that have been idle for `PI_DOOR_WEB_IDLE_MINUTES` (default `10`; set `0` to disable) with no connected clients, active streaming/compaction, queued prompts, pending dialogs, running subagents, or background tasks/monitors. Archived sessions can be viewed read-only and reopened via `/api/sessions/:id/reopen`. A service restart interrupts current operations. Reopening a saved session starts a new Pi from its history file. Sending `/reload` in an idle session restarts its Pi worker in place on the same history file to pick up updated configs, extensions, skills, and MCP servers without restarting the service.
 
-Pi writes new histories in its native session directory. The catalogue also opens histories from the previous web prototype at their existing paths. Saved histories from the standard Pi session directory are available in both clients. An empty new chat becomes persistent when Pi writes its first history file.
+Pi writes new histories in its native session directory. The catalogue also opens histories from the previous web prototype at their existing paths. Saved histories from the standard Pi session directory appear in the session list. An empty new chat becomes persistent when Pi writes its first history file.
 
 | Environment variable | Purpose |
 | --- | --- |
 | `PI_DOOR_WEB_ROOT` | Installed Pi Door package directory (or repository root) used by `pi-door-web.service` to run `web/server.ts`. |
-| `PI_DOOR_WEB_PORT` | HTTP port (`1`-`65535`). Defaults to `3737`. Set `piDoor.webServicePort` to match in VS Code. |
+| `PI_DOOR_WEB_PORT` | HTTP port (`1`-`65535`). Defaults to `3737`. |
 | `PI_DOOR_WEB_LAN_HOST` | Optional additional listener on a specific LAN IPv4 address. |
 | `PI_DOOR_WEB_ALLOWED_HOSTS` | Optional comma-separated Host/Origin aliases accepted on the LAN listener (for example, a VPN NAT alias). |
 | `PI_DOOR_WEB_TLS_CERT` | Optional PEM certificate file enabling HTTPS on the LAN listener (requires `PI_DOOR_WEB_LAN_HOST` and `PI_DOOR_WEB_TLS_KEY`). |

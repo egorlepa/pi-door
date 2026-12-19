@@ -1,7 +1,8 @@
 import DOMPurify from "dompurify";
 import { isAllowedExternalUrl } from "../shared/client";
 import { attachLightDismissFallback } from "./dialog";
-import { useHostBridge, useViewActive } from "./host";
+import { copyText, openExternalUrl, saveMarkdown } from "./browser-actions";
+import { useSessionClient, useViewActive } from "./session-client";
 import { randomClientId } from "../shared/client-id";
 import type { ComponentChildren, RefObject } from "preact";
 import { memo } from "preact/compat";
@@ -16,7 +17,7 @@ import { parseUserMessage, type AttachedFileBlock, type SkillBlock } from "../sh
 import { CloseIcon, FileIcon, PreviewableImage, type OpenImagePreview } from "./composer";
 import {
   extractImages, extractTextOnly, formatDuration, formatElapsed, formatModelDisplayName, formatTokens, getActivityLabel, imageSrc,
-  summarizeCustomEvent, summarizeToolArgs, type ToolRuns, type WebviewSessionState,
+  summarizeCustomEvent, summarizeToolArgs, type SessionState, type ToolRuns,
 } from "../shared/session-state";
 
 function escapeHtml(raw: string): string {
@@ -248,12 +249,12 @@ export function renderMarkdown(md: string): {
 }
 
 function MarkdownBlock({ text }: { text: string }) {
-  const host = useHostBridge();
+  const client = useSessionClient();
   const rendered = useMemo(() => renderMarkdown(text), [text]);
   const containerRef = useRef<HTMLDivElement>(null);
-  const pendingCopies = useRef(new Map<string, { requestId: string; button: HTMLButtonElement }>());
+  const nextCopyToken = useRef(0);
+  const copyTokens = useRef(new Map<HTMLButtonElement, number>());
   const feedbackTimers = useRef(new Map<HTMLButtonElement, number>());
-  const unsubscribeCopyResults = useRef<(() => void) | null>(null);
 
   useLayoutEffect(() => {
     const el = containerRef.current;
@@ -262,9 +263,7 @@ function MarkdownBlock({ text }: { text: string }) {
   }, [rendered]);
 
   useLayoutEffect(() => () => {
-    unsubscribeCopyResults.current?.();
-    unsubscribeCopyResults.current = null;
-    pendingCopies.current.clear();
+    copyTokens.current.clear();
     for (const timer of feedbackTimers.current.values()) window.clearTimeout(timer);
     feedbackTimers.current.clear();
   }, [rendered]);
@@ -305,7 +304,8 @@ function MarkdownBlock({ text }: { text: string }) {
     if (linkAction) {
       ev.preventDefault();
       ev.stopPropagation();
-      host.send(linkAction);
+      if (linkAction.type === "open_external") openExternalUrl(linkAction.href);
+      else client.send({ type: "open_file", href: linkAction.href });
       return;
     }
 
@@ -319,31 +319,19 @@ function MarkdownBlock({ text }: { text: string }) {
     ev.stopPropagation();
 
     if (feedbackTimers.current.has(button)) resetCopyButton(button);
-    const requestId = randomClientId();
-    const bridge = host;
-    pendingCopies.current.set(copyId, { requestId, button });
-    unsubscribeCopyResults.current ??= bridge.onMessage((msg) => {
-      if (msg.type !== "copy_result") return;
-      for (const [id, pending] of pendingCopies.current) {
-        if (pending.requestId !== msg.requestId) continue;
-        pendingCopies.current.delete(id);
-        if (pending.button.isConnected) {
-          const ok = Boolean(msg.ok);
-          const statusText = ok ? "Copied" : "Copy failed";
-          pending.button.dataset.copyState = ok ? "copied" : "failed";
-          pending.button.title = statusText;
-          const live = getLiveRegion(pending.button);
-          if (live) live.textContent = formatCopyAnnouncement(statusText);
-          feedbackTimers.current.set(pending.button, window.setTimeout(() => resetCopyButton(pending.button), 1500));
-        }
-        break;
-      }
-      if (pendingCopies.current.size === 0) {
-        unsubscribeCopyResults.current?.();
-        unsubscribeCopyResults.current = null;
-      }
+    const token = ++nextCopyToken.current;
+    copyTokens.current.set(button, token);
+    void copyText(code).then((ok) => {
+      if (copyTokens.current.get(button) !== token || !button.isConnected) return;
+      const statusText = ok ? "Copied" : "Copy failed";
+      button.dataset.copyState = ok ? "copied" : "failed";
+      button.title = statusText;
+      const live = getLiveRegion(button);
+      if (live) live.textContent = formatCopyAnnouncement(statusText);
+      feedbackTimers.current.set(button, window.setTimeout(() => {
+        if (copyTokens.current.get(button) === token) resetCopyButton(button);
+      }, 1500));
     });
-    bridge.send({ type: "copy_text", text: code, requestId });
   };
 
   const handleMouseDown = (ev: MouseEvent) => {
@@ -358,7 +346,7 @@ function MarkdownBlock({ text }: { text: string }) {
     if (linkAction?.type !== "open_external") return;
     ev.preventDefault();
     ev.stopPropagation();
-    host.send(linkAction);
+    openExternalUrl(linkAction.href);
   };
 
   const handleKeyDown = (ev: KeyboardEvent) => {
@@ -371,7 +359,8 @@ function MarkdownBlock({ text }: { text: string }) {
     if (!activates) return;
     ev.preventDefault();
     ev.stopPropagation();
-    host.send(linkAction);
+    if (linkAction.type === "open_external") openExternalUrl(linkAction.href);
+    else client.send({ type: "open_file", href: linkAction.href });
   };
 
   return (
@@ -833,31 +822,41 @@ function ToolCallCard({
 }
 
 function AssistantMessageActions({ text }: { text: string }) {
-  const host = useHostBridge();
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [copyAnnouncement, setCopyAnnouncement] = useState("");
-  const cleanupCopy = useRef<() => void>();
+  const mountedRef = useRef(true);
+  const copyTokenRef = useRef(0);
+  const resetTimerRef = useRef<number | null>(null);
 
-  useLayoutEffect(() => () => cleanupCopy.current?.(), []);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      copyTokenRef.current++;
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const copy = () => {
-    cleanupCopy.current?.();
-    const requestId = randomClientId();
-    const bridge = host;
-    const unsubscribe = bridge.onMessage((msg) => {
-      if (msg.type !== "copy_result" || msg.requestId !== requestId) return;
-      unsubscribe();
-      const ok = Boolean(msg.ok);
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+    const token = ++copyTokenRef.current;
+    void copyText(text).then((ok) => {
+      if (!mountedRef.current || copyTokenRef.current !== token) return;
       setCopyState(ok ? "copied" : "failed");
       setCopyAnnouncement(formatCopyAnnouncement(ok ? "Copied" : "Copy failed"));
-      const timer = window.setTimeout(() => {
+      resetTimerRef.current = window.setTimeout(() => {
+        resetTimerRef.current = null;
+        if (!mountedRef.current || copyTokenRef.current !== token) return;
         setCopyState("idle");
         setCopyAnnouncement("");
       }, 1500);
-      cleanupCopy.current = () => window.clearTimeout(timer);
     });
-    cleanupCopy.current = unsubscribe;
-    bridge.send({ type: "copy_text", text, requestId });
   };
 
   const copyTitle = copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed" : "Copy response";
@@ -878,7 +877,7 @@ function AssistantMessageActions({ text }: { text: string }) {
         type="button"
         title="Save to Markdown"
         aria-label="Save to Markdown"
-        onClick={() => host.send({ type: "save_markdown", text })}
+        onClick={() => saveMarkdown(text)}
       >
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path
@@ -1457,13 +1456,13 @@ export function Transcript({
   onBeforeProgrammaticScroll,
   onPreviewImage,
 }: {
-  state: WebviewSessionState;
+  state: SessionState;
   innerRef: RefObject<HTMLDivElement>;
   scrollContainerRef?: RefObject<HTMLDivElement>;
   onBeforeProgrammaticScroll?: () => void;
   onPreviewImage: OpenImagePreview;
 }) {
-  const host = useHostBridge();
+  const host = useSessionClient();
   const { loaded, messages, models, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
   const activeBackgroundTasks = useMemo(
     () => new Map(backgroundTasks.map((task) => [task.id, task])),
