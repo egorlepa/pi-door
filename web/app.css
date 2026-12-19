@@ -326,6 +326,7 @@ html, body {
   --messages-inline-padding: 56px;
   height: 100%; overflow-y: auto; overflow-x: hidden; overflow-anchor: none;
   padding: 20px var(--messages-inline-padding) 28px;
+  &:focus { outline: none; }
 }
 .messages-inner { position: relative; display: flex; flex-direction: column; gap: 24px; width: 100%; }
 .messages-inner > *, .msg > * { flex-shrink: 0; }
@@ -937,6 +938,7 @@ button.popover-item:hover, .autocomplete-active { background: var(--pi-menu-sele
 .tool-value-header h1, .folder-picker-header h1 { margin: 0; font-size: 1em; font-weight: 600; text-wrap: balance; }
 .tool-value-body {
   min-height: 0; overflow: auto; overflow-wrap: anywhere; padding: 12px 16px 16px;
+  &:focus { outline: none; }
   & pre { margin: 0; font-family: var(--pi-font-mono); white-space: pre-wrap; }
 }
 
