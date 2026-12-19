@@ -1,3 +1,4 @@
+import { mountFileWorkspace } from "../ui/file-workspace";
 import { mountChat } from "../ui/index";
 import type { ServerEvent, SessionAction, SessionLifecycle, SessionUiMessage } from "../shared/protocol";
 import {
@@ -67,10 +68,14 @@ interface OpenChatOptions {
   onNavigate: NavigateFn;
   onRefreshSessions: () => Promise<void>;
   onClosed: (view: SessionView) => void;
+  onOpenFile: (href: string, cwd?: string) => void;
+  onCwdChange: (id: string, cwd?: string) => void;
+  onDisposed: (id: string) => void;
 }
 
 interface SessionView {
   readonly id: string;
+  readonly cwd: string | undefined;
   readonly container: HTMLDivElement;
   readonly disposed: boolean;
   canKeepWarm(summary: SessionSummary | undefined): boolean;
@@ -130,7 +135,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     }
     if (document.title !== docTitle) document.title = docTitle;
   };
-  const applySessionMeta = (meta: SessionMetaSummary) => { cachedMeta = meta; renderHeaderMeta(meta); };
+  const applySessionMeta = (meta: SessionMetaSummary) => { cachedMeta = meta; renderHeaderMeta(meta); options.onCwdChange(id, meta.cwd); };
 
   const initialMessages: SessionUiMessage[] = [];
   for (const event of options.initialEvents ?? []) {
@@ -219,6 +224,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     listeners.clear();
     mountedApp.unmount();
     container.remove();
+    options.onDisposed(id);
   };
 
   const closeSession = () => {
@@ -348,13 +354,14 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     sendAction: (action) => { void sendAction(action); },
     archive: (opts) => { void archive(opts); },
     reopen: () => { void reopen(); },
-    openFile: (href) => { if (!disposed) respond({ type: "error", message: `This link refers to a file on the Pi host: ${href}` }); },
+    openFile: (href) => { if (!disposed) options.onOpenFile(href, cachedMeta?.cwd); },
     onMessage(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   }, initialMessages.length > 0 ? initialMessages : undefined);
   connect(options.summary);
 
   const view: SessionView = {
     id, container,
+    get cwd() { return cachedMeta?.cwd; },
     get disposed() { return disposed; },
     canKeepWarm: (summary) => !disposed && !stopped && lastLifecycle !== "archived" && isWarmableSession(summary),
     activate(summary) {
@@ -415,6 +422,20 @@ const MAX_CHAT_CACHE_SIZE = 6;
 const chatCache = new Map<string, SessionView>();
 let activeChat: SessionView | undefined;
 let projects: ProjectsController | undefined;
+const fileWorkspace = mountFileWorkspace({
+  workspace: element("workspace"),
+  conversationBody: element("conversation-body"),
+  explorerPanel: element("explorer-panel"),
+  explorerResizer: element("explorer-resizer"),
+  viewerPanel: element("file-viewer-panel"),
+  paneResizer: element("pane-resizer"),
+  toggleExplorerBtn: element<HTMLButtonElement>("toggle-explorer"),
+  openWatch: (url, handlers) => openResilientEventSource({
+    url,
+    onMessage: (ev) => handlers.onMessage(ev.data),
+    onReconnect: () => handlers.onReconnect(),
+  }),
+});
 
 function dropCached(id: string): void {
   const cached = chatCache.get(id);
@@ -451,13 +472,17 @@ function releaseActiveChat(): void {
 
 function syncChatCache(sessions: readonly SessionSummary[]): void {
   const byId = new Map(sessions.map((item) => [item.id, item]));
+  const liveIds = new Set<string>();
+  for (const item of sessions) if (isWarmableSession(item)) liveIds.add(item.id);
   for (const [id, chat] of chatCache) {
     if (chat !== activeChat && !chat.canKeepWarm(byId.get(id))) dropCached(id);
   }
+  fileWorkspace.pruneSessions(liveIds);
 }
 
 function applyRoute(route: AppRoute, options?: { initialBootstrap?: WebBootstrapData; isInitial?: boolean }): void {
   projects?.closeOverlays();
+  fileWorkspace.closeMobileOverlays();
   if (!options?.isInitial) projects?.setRoute(route);
   if (route.sessionId) {
     const summary = projects?.getSession(route.sessionId);
@@ -477,18 +502,26 @@ function applyRoute(route: AppRoute, options?: { initialBootstrap?: WebBootstrap
           onRefreshSessions: () => projects?.refresh() ?? Promise.resolve(),
           onClosed: (closed) => {
             if (chatCache.get(closed.id) === closed) chatCache.delete(closed.id);
-            if (activeChat === closed) activeChat = undefined;
+            if (activeChat === closed) {
+              activeChat = undefined;
+              fileWorkspace.setSession(undefined, undefined);
+            }
           },
+          onOpenFile: (href, cwd) => fileWorkspace.openReference(href, cwd),
+          onCwdChange: (sid, cwd) => fileWorkspace.updateCwd(sid, cwd),
+          onDisposed: (sid) => fileWorkspace.dropSession(sid),
         });
         activeChat = next;
         touchChatCache(route.sessionId, next);
       }
     }
+    fileWorkspace.setSession(route.sessionId, activeChat?.cwd ?? summary?.cwd);
     if (!options?.isInitial && !mobileQuery.matches) {
       activeChat?.container.querySelector<HTMLTextAreaElement>("textarea.prompt-input")?.focus({ preventScroll: true });
     }
   } else {
     releaseActiveChat();
+    fileWorkspace.setSession(undefined, undefined);
     connection.textContent = "";
     conversation.hidden = true;
     if (!options?.isInitial) projects?.focusInitial();

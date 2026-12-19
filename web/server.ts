@@ -13,6 +13,7 @@ import {
   type DraftModelsResponse, type FolderEntry, type FolderListing, type FolderSearchResponse,
   type ScopesResponse, type SessionAttention, type SessionRecord, type SessionSummary, type WebBootstrapData,
 } from "../shared/client";
+import { FileRequestError, listFileTree, openRawFileResponse, readFilePreview, searchWorkspaceFiles, subscribeFileWatch } from "./files";
 import { expandHome, isFsRoot, lruSet, mapWithConcurrency } from "./fs-utils";
 import { loadDraftModels, supportedThinkingLevels } from "./models";
 import { loadScopesCatalog, resolveSessionScope } from "./scopes";
@@ -950,6 +951,31 @@ export async function startWeb(options: Options) {
             ? json({ path: await canonicalDirectory(folder) })
             : json(await listFolders(folder, url.searchParams.get("complete") === "1"));
         }
+        if (path === "/api/files/tree") {
+          const dir = url.searchParams.get("path") ?? "";
+          return json(await listFileTree(dir, url.searchParams.get("hidden") === "1"));
+        }
+        if (path === "/api/files/search") {
+          const root = url.searchParams.get("root") ?? "";
+          const q = url.searchParams.get("q") ?? "";
+          return json(await searchWorkspaceFiles(root, q, url.searchParams.get("hidden") === "1", request.signal));
+        }
+        if (path === "/api/files/content") {
+          const filePath = url.searchParams.get("path") ?? "";
+          const base = url.searchParams.get("base") ?? undefined;
+          return json(await readFilePreview(filePath, base));
+        }
+        if (path === "/api/files/raw") {
+          const filePath = url.searchParams.get("path") ?? "";
+          const base = url.searchParams.get("base") ?? undefined;
+          return await openRawFileResponse(filePath, base, url.searchParams.get("download") === "1", HEADERS);
+        }
+        if (path === "/api/files/watch") {
+          server.timeout(request, 0);
+          const dirs = url.searchParams.getAll("dir").slice(0, 64);
+          const files = url.searchParams.getAll("file").slice(0, 24);
+          return events(request, (push) => subscribeFileWatch(dirs, files, push), false);
+        }
         if (path === "/api/sessions/events") {
           server.timeout(request, 0);
           return events(request, (push) => {
@@ -1038,7 +1064,7 @@ export async function startWeb(options: Options) {
       }
       return json({ error: "Method not allowed." }, 405);
     } catch (error) {
-      return json({ error: errMessage(error) }, error instanceof RequestError ? error.status : 502);
+      return json({ error: errMessage(error) }, error instanceof RequestError || error instanceof FileRequestError ? error.status : 502);
     }
   };
 

@@ -1,9 +1,7 @@
-import type { LanguageFn } from "highlight.js";
-import hljs from "highlight.js/lib/core";
 import { Marked, Renderer } from "marked";
 import type { ComponentChildren, RefObject } from "preact";
 import { memo } from "preact/compat";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { parseUserMessage, type AttachedFileBlock, type SkillBlock } from "../shared/attached-files";
 import { isAllowedExternalUrl } from "../shared/client";
 import type {
@@ -18,121 +16,9 @@ import { copyText, openExternalUrl, saveMarkdown } from "./browser-actions";
 import { PreviewableImage, type OpenImagePreview } from "./composer";
 import { attachLightDismissFallback } from "./dialog";
 import { CHECK_ICON_HTML, CheckIcon, CloseIcon, COPY_ICON_HTML, CopyIcon, ERROR_ICON_HTML, FileIcon } from "./icons";
-import { useSessionClient, useViewActive } from "./session-client";
+import { ensureLanguage, escapeHtml, highlightCached, isLanguageLoaded, resolveLanguage, subscribeLanguage } from "./highlight";
+import { SessionClientContext, useSessionClient, useViewActive } from "./session-client";
 import { TranscriptConnectors } from "./transcript-connectors";
-
-const HTML_ESCAPE: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const escapeHtml = (raw: string): string => raw.replace(/[&<>"']/g, (c) => HTML_ESCAPE[c]);
-
-const LANGUAGE_LOADERS: Record<string, () => Promise<{ default: LanguageFn }>> = {
-  xml: () => import("highlight.js/lib/languages/xml"),
-  bash: () => import("highlight.js/lib/languages/bash"),
-  c: () => import("highlight.js/lib/languages/c"),
-  cpp: () => import("highlight.js/lib/languages/cpp"),
-  csharp: () => import("highlight.js/lib/languages/csharp"),
-  css: () => import("highlight.js/lib/languages/css"),
-  markdown: () => import("highlight.js/lib/languages/markdown"),
-  diff: () => import("highlight.js/lib/languages/diff"),
-  ruby: () => import("highlight.js/lib/languages/ruby"),
-  go: () => import("highlight.js/lib/languages/go"),
-  graphql: () => import("highlight.js/lib/languages/graphql"),
-  ini: () => import("highlight.js/lib/languages/ini"),
-  java: () => import("highlight.js/lib/languages/java"),
-  javascript: () => import("highlight.js/lib/languages/javascript"),
-  json: () => import("highlight.js/lib/languages/json"),
-  kotlin: () => import("highlight.js/lib/languages/kotlin"),
-  less: () => import("highlight.js/lib/languages/less"),
-  lua: () => import("highlight.js/lib/languages/lua"),
-  makefile: () => import("highlight.js/lib/languages/makefile"),
-  perl: () => import("highlight.js/lib/languages/perl"),
-  objectivec: () => import("highlight.js/lib/languages/objectivec"),
-  php: () => import("highlight.js/lib/languages/php"),
-  "php-template": () => import("highlight.js/lib/languages/php-template"),
-  plaintext: () => import("highlight.js/lib/languages/plaintext"),
-  python: () => import("highlight.js/lib/languages/python"),
-  "python-repl": () => import("highlight.js/lib/languages/python-repl"),
-  r: () => import("highlight.js/lib/languages/r"),
-  rust: () => import("highlight.js/lib/languages/rust"),
-  scss: () => import("highlight.js/lib/languages/scss"),
-  shell: () => import("highlight.js/lib/languages/shell"),
-  sql: () => import("highlight.js/lib/languages/sql"),
-  swift: () => import("highlight.js/lib/languages/swift"),
-  yaml: () => import("highlight.js/lib/languages/yaml"),
-  typescript: () => import("highlight.js/lib/languages/typescript"),
-  vbnet: () => import("highlight.js/lib/languages/vbnet"),
-  wasm: () => import("highlight.js/lib/languages/wasm"),
-};
-
-const LANGUAGE_ALIASES: Record<string, string> = {};
-for (const entry of [
-  "xml:html xhtml rss atom xjb xsd xsl plist wsf svg", "bash:sh zsh",
-  "cpp:cc c++ h++ hpp h hh hxx cxx", "csharp:cs c#", "markdown:md mkdown mkd", "diff:patch",
-  "ruby:rb gemspec podspec thor irb", "go:golang", "graphql:gql", "ini:toml", "java:jsp",
-  "javascript:js jsx mjs cjs", "json:jsonc json5", "kotlin:kt kts ktm ktx", "lua:pluto",
-  "makefile:mk mak make", "perl:pl pm", "objectivec:mm objc obj-c obj-c++ objective-c++",
-  "plaintext:text txt", "python:py gyp ipython", "python-repl:pycon", "rust:rs",
-  "shell:console shellsession", "yaml:yml", "typescript:ts tsx mts cts", "vbnet:vb",
-]) {
-  const [target, list] = entry.split(":");
-  for (const alias of list.split(" ")) LANGUAGE_ALIASES[alias] = target;
-}
-
-function resolveLanguage(raw: string): string | undefined {
-  const lower = raw.toLowerCase();
-  if (Object.hasOwn(LANGUAGE_LOADERS, lower)) return lower;
-  return Object.hasOwn(LANGUAGE_ALIASES, lower) ? LANGUAGE_ALIASES[lower] : undefined;
-}
-
-const languagePromises = new Map<string, Promise<boolean>>();
-const languageListeners = new Map<string, Set<() => void>>();
-
-function subscribeLanguage(lang: string, listener: () => void): () => void {
-  let set = languageListeners.get(lang);
-  if (!set) languageListeners.set(lang, set = new Set());
-  set.add(listener);
-  return () => {
-    set!.delete(listener);
-    if (set!.size === 0) languageListeners.delete(lang);
-  };
-}
-
-function ensureLanguage(lang: string): void {
-  if (hljs.getLanguage(lang) || languagePromises.has(lang)) return;
-  const loader = Object.hasOwn(LANGUAGE_LOADERS, lang) ? LANGUAGE_LOADERS[lang] : undefined;
-  if (!loader) return;
-  const promise = loader()
-    .then((mod) => {
-      if (!hljs.getLanguage(lang)) hljs.registerLanguage(lang, mod.default ?? (mod as unknown as LanguageFn));
-      const listeners = languageListeners.get(lang);
-      if (listeners) {
-        languageListeners.delete(lang);
-        for (const listener of listeners) listener();
-      }
-      return true;
-    })
-    .catch(() => { languagePromises.delete(lang); return false; });
-  languagePromises.set(lang, promise);
-}
-
-const HIGHLIGHT_CACHE_LIMIT = 256;
-const highlightCache = new Map<string, string>();
-
-function highlightCached(text: string, canonical: string): string {
-  const key = `${canonical}\0${text}`;
-  const cached = highlightCache.get(key);
-  if (cached !== undefined) {
-    highlightCache.delete(key);
-    highlightCache.set(key, cached);
-    return cached;
-  }
-  const value = hljs.highlight(text, { language: canonical, ignoreIllegals: true }).value;
-  if (highlightCache.size >= HIGHLIGHT_CACHE_LIMIT) {
-    const oldest = highlightCache.keys().next().value;
-    if (oldest !== undefined) highlightCache.delete(oldest);
-  }
-  highlightCache.set(key, value);
-  return value;
-}
 
 const COPY_RESET_MS = 1500;
 let lastCopyAnnouncement = "";
@@ -294,7 +180,7 @@ export function renderMarkdown(md: string): {
     let highlighted = escapeHtml(text);
     let codeClass = "";
     if (canonical) {
-      if (hljs.getLanguage(canonical)) {
+      if (isLanguageLoaded(canonical)) {
         try {
           highlighted = highlightCached(text, canonical);
           codeClass = ` class="hljs language-${escapeHtml(cleanLang)}"`;
@@ -325,8 +211,8 @@ export function renderMarkdown(md: string): {
   }
 }
 
-const MarkdownBlock = memo(function MarkdownBlock({ text }: { text: string }) {
-  const client = useSessionClient();
+export const MarkdownBlock = memo(function MarkdownBlock({ text, onOpenFile }: { text: string; onOpenFile?: (href: string) => void }) {
+  const client = useContext(SessionClientContext);
   const [langVersion, setLangVersion] = useState(0);
   const rendered = useMemo(() => renderMarkdown(text), [text, langVersion]);
   const pendingKey = rendered.pendingLanguages.join(",");
@@ -339,7 +225,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ text }: { text: string }) {
     const unsubs: Array<() => void> = [];
     let alreadyLoaded = false;
     for (const lang of pendingKey.split(",")) {
-      if (hljs.getLanguage(lang)) alreadyLoaded = true;
+      if (isLanguageLoaded(lang)) alreadyLoaded = true;
       else { unsubs.push(subscribeLanguage(lang, onLoaded)); ensureLanguage(lang); }
     }
     if (alreadyLoaded) onLoaded();
@@ -366,7 +252,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ text }: { text: string }) {
     return undefined;
   };
   const openLink = (action: { type: "open_file" | "open_external"; href: string }) =>
-    action.type === "open_external" ? openExternalUrl(action.href) : client.openFile?.(action.href);
+    action.type === "open_external" ? openExternalUrl(action.href) : (onOpenFile ?? client?.openFile)?.(action.href);
 
   const handleClick = (ev: MouseEvent) => {
     const linkAction = resolveLink(ev.target);
