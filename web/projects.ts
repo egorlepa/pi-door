@@ -31,11 +31,26 @@ function writeStorage(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* Storage can be blocked. */ }
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
 function createEl<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function createCheckIcon(className: string): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  for (const [k, v] of [["class", className], ["width", "13"], ["height", "13"], ["viewBox", "0 0 16 16"], ["fill", "none"], ["aria-hidden", "true"]] as const) {
+    svg.setAttribute(k, v);
+  }
+  const path = document.createElementNS(SVG_NS, "path");
+  for (const [k, v] of [["d", "M3.5 8.5L6.5 11.5L12.5 4.5"], ["stroke", "currentColor"], ["stroke-width", "1.7"], ["stroke-linecap", "round"], ["stroke-linejoin", "round"]] as const) {
+    path.setAttribute(k, v);
+  }
+  svg.append(path);
+  return svg;
 }
 
 const byId = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -401,10 +416,12 @@ export function mountProjects(
         btn.setAttribute("role", "option");
         btn.setAttribute("aria-selected", "false");
         btn.dataset.path = item.key;
-        if (item.key === current) btn.dataset.current = "true";
+        const isCurrent = item.key === current;
+        if (isCurrent) btn.dataset.current = "true";
         const row = createEl("span", "scope-menu-row");
         row.append(createEl("span", "scope-menu-label", item.label));
         if (item.badge) row.append(createEl("span", "scope-menu-badge", item.badge));
+        if (isCurrent) row.append(createCheckIcon("scope-menu-check"));
         btn.append(row);
         if (item.detail) btn.append(createEl("span", "scope-menu-detail", item.detail));
         nodes.push(btn);
