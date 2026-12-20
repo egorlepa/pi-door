@@ -56,6 +56,7 @@ html, body {
   background: var(--pi-bg); color: var(--pi-fg);
   font-family: var(--pi-font-family); font-size: var(--pi-font-size); line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+  touch-action: pan-x pan-y;
 }
 
 :where(a:any-link, button, summary, input, select, textarea, [tabindex="0"]):focus-visible {

@@ -440,6 +440,9 @@ if (viewport) {
   viewport.addEventListener("resize", resize);
   resize();
 }
+if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) {
+  document.addEventListener("gesturestart", (event) => event.preventDefault(), { passive: false });
+}
 
 const MAX_CHAT_CACHE_SIZE = 6;
 const chatCache = new Map<string, SessionView>();
