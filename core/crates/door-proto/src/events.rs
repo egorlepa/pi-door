@@ -1,0 +1,534 @@
+use crate::ids::{EntryId, MsgId, NodeId, SessionId};
+use crate::message::{ContentBlock, Entry, ModelRef, StopReason, TokenUsage};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifecycle {
+    Active,
+    Archived,
+}
+
+impl SessionLifecycle {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SessionLifecycle::Active => "active",
+            SessionLifecycle::Archived => "archived",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "archived" => SessionLifecycle::Archived,
+            _ => SessionLifecycle::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Saved,
+    Idle,
+    Running,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAttention {
+    None,
+    Done,
+    Error,
+    Dialog,
+}
+
+impl SessionAttention {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SessionAttention::None => "none",
+            SessionAttention::Done => "done",
+            SessionAttention::Error => "error",
+            SessionAttention::Dialog => "dialog",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "done" => SessionAttention::Done,
+            "error" => SessionAttention::Error,
+            "dialog" => SessionAttention::Dialog,
+            _ => SessionAttention::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Starting,
+    Running,
+    Idle,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSummary {
+    pub id: SessionId,
+    pub node_id: NodeId,
+    pub r#ref: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    pub status: SubagentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_tool: Option<String>,
+    pub turns: u32,
+    pub tokens: u64,
+    pub started_at: i64,
+    pub active_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_started_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTaskSummary {
+    pub id: String,
+    pub kind: String,
+    pub command: String,
+    pub started_at: i64,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerStatus {
+    pub name: String,
+    pub status: String,
+    pub transport: String,
+    pub tool_count: usize,
+    #[serde(default)]
+    pub oauth_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAction {
+    Reconnect,
+    Disconnect,
+    Login,
+    Logout,
+    Trust,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    pub tokens: Option<u64>,
+    pub context_window: usize,
+    pub percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStats {
+    pub user_messages: usize,
+    pub assistant_messages: usize,
+    pub tool_calls: usize,
+    pub tool_results: usize,
+    pub total_messages: usize,
+    pub tokens: TokenUsage,
+    pub cost: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedPromptItem {
+    pub id: String,
+    pub mode: String,
+    pub text: String,
+    pub image_count: usize,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionUiStatus {
+    pub key: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionUiWidget {
+    pub key: String,
+    pub lines: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionDialog {
+    Confirm {
+        id: String,
+        title: String,
+        message: String,
+    },
+    Select {
+        id: String,
+        title: String,
+        options: Vec<String>,
+    },
+    Input {
+        id: String,
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+    },
+    #[serde(rename = "oauth")]
+    OAuth {
+        id: String,
+        title: String,
+        url: String,
+        #[serde(rename = "serverName")]
+        server_name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DialogResponse {
+    Confirm { confirmed: bool },
+    Select { value: Option<String> },
+    Input { value: Option<String> },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub id: SessionId,
+    pub node_id: NodeId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_node_id: Option<NodeId>,
+    pub cwd: String,
+    pub title: String,
+    pub status: SessionStatus,
+    pub lifecycle: SessionLifecycle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_reason: Option<String>,
+    pub attention: SessionAttention,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attention_at: Option<i64>,
+    pub active_work: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_root: Option<String>,
+    pub model: ModelRef,
+    pub thinking_level: String,
+    pub last_seq: u64,
+    pub last_seen_seq: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMeta {
+    pub id: SessionId,
+    pub node_id: NodeId,
+    pub cwd: String,
+    pub title: String,
+    pub lifecycle: SessionLifecycle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshot {
+    pub meta: SessionMeta,
+    pub status: SessionStatus,
+    pub model: ModelRef,
+    pub thinking_level: String,
+    pub thinking_levels: Vec<String>,
+    pub is_streaming: bool,
+    pub is_compacting: bool,
+    pub last_seq: u64,
+    pub entries: Vec<Entry>,
+    pub models: Vec<ModelRef>,
+    pub queue: Vec<QueuedPromptItem>,
+    pub statuses: Vec<ExtensionUiStatus>,
+    pub widgets: Vec<ExtensionUiWidget>,
+    pub subagents: Vec<SubagentSummary>,
+    pub background_tasks: Vec<BackgroundTaskSummary>,
+    pub skills: Vec<SkillSummary>,
+    pub mcp_servers: Vec<McpServerStatus>,
+    pub stats: SessionStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_dialog: Option<SessionDialog>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "deltaType", rename_all = "snake_case")]
+pub enum StreamDelta {
+    Text { text: String },
+    Thinking { thinking: String },
+    ToolCallStart { id: String, name: String },
+    ToolCallArgs {
+        #[serde(rename = "partialJson")]
+        partial_json: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionEventPayload {
+    TurnStarted {
+        #[serde(rename = "entryId")]
+        entry_id: EntryId,
+    },
+    ContentDelta {
+        #[serde(rename = "entryId")]
+        entry_id: EntryId,
+        #[serde(rename = "blockIndex")]
+        block_index: usize,
+        delta: StreamDelta,
+    },
+    TurnEnded {
+        #[serde(rename = "entryId")]
+        entry_id: EntryId,
+        #[serde(rename = "stopReason")]
+        stop_reason: StopReason,
+        usage: TokenUsage,
+        #[serde(rename = "errorMessage", skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
+    },
+    EntryAppended {
+        entry: Entry,
+    },
+    EntriesReplaced {
+        entries: Vec<Entry>,
+    },
+    ToolStarted {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        #[serde(rename = "toolName")]
+        tool_name: String,
+        #[ts(type = "Record<string, unknown>")]
+        args: Value,
+    },
+    ToolOutputDelta {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        chunk: String,
+    },
+    ToolFinished {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        #[serde(rename = "toolName")]
+        tool_name: String,
+        #[serde(rename = "isError")]
+        is_error: bool,
+        #[serde(rename = "durationMs")]
+        duration_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(type = "Record<string, unknown> | undefined")]
+        details: Option<Value>,
+    },
+    QueueUpdated {
+        items: Vec<QueuedPromptItem>,
+    },
+    CompactionState {
+        active: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    SubagentsUpdated {
+        agents: Vec<SubagentSummary>,
+    },
+    BackgroundTasksUpdated {
+        tasks: Vec<BackgroundTaskSummary>,
+    },
+    McpServersUpdated {
+        servers: Vec<McpServerStatus>,
+    },
+    StatusesUpdated {
+        statuses: Vec<ExtensionUiStatus>,
+    },
+    WidgetsUpdated {
+        widgets: Vec<ExtensionUiWidget>,
+    },
+    StatsUpdated {
+        stats: SessionStats,
+    },
+    SessionMetaUpdated {
+        meta: SessionMeta,
+        model: ModelRef,
+        #[serde(rename = "thinkingLevel")]
+        thinking_level: String,
+        #[serde(rename = "thinkingLevels")]
+        thinking_levels: Vec<String>,
+        status: SessionStatus,
+    },
+    DialogRequested {
+        dialog: SessionDialog,
+    },
+    DialogClosed {
+        id: String,
+    },
+    Notice {
+        level: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEvent {
+    pub session_id: SessionId,
+    pub seq: u64,
+    pub ts: i64,
+    pub payload: SessionEventPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionAction {
+    Send {
+        message: String,
+        #[serde(default)]
+        images: Vec<ContentBlock>,
+        #[serde(rename = "clientId")]
+        client_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+    },
+    Abort,
+    SetModel {
+        provider: String,
+        #[serde(rename = "modelId")]
+        model_id: String,
+    },
+    SetThinkingLevel {
+        level: String,
+    },
+    CancelQueued {
+        id: String,
+    },
+    SendSteerNow,
+    Compact,
+    Reload,
+    RefreshMcp,
+    McpAction {
+        action: McpAction,
+        #[serde(rename = "serverName")]
+        server_name: String,
+    },
+    RespondDialog {
+        id: String,
+        response: DialogResponse,
+    },
+    Fork {
+        #[serde(rename = "entryId")]
+        entry_id: EntryId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionCommand {
+    Action(SessionAction),
+    DeliverAgentMessage {
+        msg_id: MsgId,
+        from_session_id: SessionId,
+        from_label: String,
+        content: String,
+        mode: String,
+    },
+    DeliverSubagentResult {
+        msg_id: MsgId,
+        subagent_id: SessionId,
+        subagent_ref: String,
+        output: String,
+        is_error: bool,
+    },
+    DeliverBgEvent {
+        task_id: String,
+        kind: String,
+        text: String,
+        exit_code: Option<i32>,
+    },
+    Archive {
+        reason: Option<String>,
+        force: bool,
+    },
+    MarkSeen,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionAck {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionRequest {
+    pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_message: Option<String>,
+    #[serde(default)]
+    pub initial_images: Vec<ContentBlock>,
+}

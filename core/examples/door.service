@@ -1,0 +1,16 @@
+[Unit]
+Description=Door Agent Runtime and Web Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/door serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+Environment=DOOR_LOG_LEVEL=info
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

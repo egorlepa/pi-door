@@ -1,0 +1,22 @@
+# Global MCP server definitions (~/.config/door/mcp.toml)
+# Additional drop-in files can be placed in ~/.config/door/mcp.d/*.toml (merged in sorted order).
+
+[servers]
+
+# Example stdio MCP server:
+# [servers.filesystem]
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# eager_tools = []
+# disabled = false
+
+# Example Streamable HTTP MCP server with OAuth 2.1:
+# Authenticate via: door mcp login example-remote
+# [servers.example-remote]
+# transport = "http"
+# url = "https://mcp.example.com/mcp"
+# oauth = true
+# oauth_redirect_port = 18765
+# eager_tools = []
+# disabled = false

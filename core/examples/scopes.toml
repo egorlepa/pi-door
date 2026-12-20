@@ -1,0 +1,17 @@
+# Workspace scopes (~/.config/door/scopes.toml)
+# Scopes classify sessions by cwd and attach optional scope-specific skills, agents, or hints.
+
+[[scopes]]
+id = "general"
+label = "General"
+roots = ["~"]
+is_general = true
+
+# Example project scope:
+# [[scopes]]
+# id = "projects"
+# label = "Projects"
+# roots = ["~/projects"]
+# skills_dirs = ["~/projects/.door/skills"]
+# agents_dirs = ["~/projects/.door/agents"]
+# system_hint = "Prefer concise diffs and run unit tests after edits."

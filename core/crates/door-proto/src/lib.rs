@@ -1,0 +1,25 @@
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod ids;
+pub mod message;
+pub mod traits;
+pub mod workspace;
+
+pub use config::*;
+pub use error::*;
+pub use events::*;
+pub use ids::*;
+pub use message::*;
+pub use traits::*;
+pub use workspace::*;
+
+pub const MAX_IMAGE_DIMENSION: u32 = 1568;
+pub const MAX_IMAGE_INPUT_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_IMAGE_ENCODED_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_IMAGES_PER_MESSAGE: usize = 8;
+pub const MAX_MESSAGE_CHARS: usize = 512_000;
+pub const MAX_FILE_PREVIEW_BYTES: usize = 512 * 1024;
+pub const MAX_TREE_ENTRIES: usize = 1000;
+pub const MAX_GIT_STATUS_FILES: usize = 500;
+pub const MAX_GIT_DIFF_BYTES: usize = 512 * 1024;

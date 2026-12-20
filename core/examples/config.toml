@@ -1,0 +1,68 @@
+# Door configuration (~/.config/door/config.toml)
+# Override config/data paths with --config-dir / --data-dir or DOOR_CONFIG_DIR / DOOR_DATA_DIR.
+
+node_id = "local"
+default_provider = "magpie"
+default_model = "agy-cli/gemini-4-neon"
+default_thinking_level = "high"
+session_eviction_secs = 1800
+
+# Optional allowlist of models shown in the UI picker (empty = show all discovered/static models).
+enabled_models = []
+
+[model_aliases]
+# neon = "magpie/agy-cli/gemini-4-neon"
+# opus = "magpie/claude/claude-opus-4-6"
+
+[per_model_thinking]
+# "agy-cli/gemini-4-neon" = "high"
+
+[server]
+host = "127.0.0.1"
+port = 7700
+# Optional second listener (e.g. LAN or VPN IP) with automatic backoff retry:
+# lan_host = "192.0.2.10"
+# allowed_hosts = ["198.51.100.10"]
+# tls_cert = "~/.config/door/tls/lan.crt"
+# tls_key = "~/.config/door/tls/lan.key"
+# Path to built core/dist-ui bundle (auto-detected if omitted):
+# ui_dist_dir = "/path/to/pi-door/core/dist-ui"
+vapid_subject = "https://github.com/egorlepa/pi-door"
+
+[output_guard]
+max_bytes = 32768
+max_lines = 600
+mcp_max_bytes = 20480
+
+[compaction]
+enabled = true
+reserve_tokens = 16384
+keep_recent_tokens = 20000
+auto_trigger_percent = 85.0
+
+[auto_title]
+enabled = true
+# Optional dedicated stateless model for generating session titles:
+# provider = "magpie"
+# model = "local/qwen3-8b"
+max_input_chars = 1000
+max_tokens = 256
+
+[web_search]
+enabled = false
+# provider = "magpie"
+# model = "agy-cli/gemini-4-neon"
+
+[subagent]
+max_result_bytes = 0
+max_concurrent = 16
+
+[background]
+auto_background_secs = 60
+default_timeout_secs = 1800
+monitor_batch_ms = 500
+monitor_max_events_per_min = 30
+
+[hooks]
+enabled = true
+timeout_ms = 5000

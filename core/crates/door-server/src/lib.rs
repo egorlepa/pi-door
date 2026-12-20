@@ -1,0 +1,488 @@
+pub mod assets;
+pub mod error;
+pub mod push;
+pub mod routes;
+pub mod tls;
+
+#[cfg(test)]
+mod tests;
+
+pub use assets::{CachedAsset, UiAssets};
+pub use error::{ApiError, ErrorBody};
+pub use push::{KV_VAPID_PRIVATE_PEM, KV_VAPID_PUBLIC_KEY, PushSendReport, PushService};
+
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::header::{HeaderName, HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use door_proto::{
+    DoorError, DoorResult, NodePort, PushPayload, ServerConfig, SessionAttention, SessionId,
+    SessionLifecycle, SessionSummary,
+};
+use door_store::DoorStore;
+use futures::StreamExt;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tower_http::compression::CompressionLayer;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::trace::TraceLayer;
+use tracing::{error, info, warn};
+
+/// Maximum HTTP request body size (16 MiB to support multi-image prompt uploads).
+pub const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct DoorServerState {
+    pub node: Arc<dyn NodePort>,
+    pub store: DoorStore,
+    pub push: Arc<PushService>,
+    pub assets: Arc<UiAssets>,
+    pub config: ServerConfig,
+}
+
+impl DoorServerState {
+    pub fn new(
+        node: Arc<dyn NodePort>,
+        store: DoorStore,
+        config: ServerConfig,
+    ) -> DoorResult<Self> {
+        let push = Arc::new(PushService::new(store.clone(), config.vapid_subject.clone())?);
+        let assets = Arc::new(UiAssets::new(config.ui_dist_dir.clone()));
+        Ok(Self {
+            node,
+            store,
+            push,
+            assets,
+            config,
+        })
+    }
+}
+
+/// Builds the Axum router serving the v2 REST/SSE API and static UI bundle.
+pub fn build_router(state: DoorServerState) -> Router {
+    let api_router = Router::new()
+        .route("/health", get(routes::health))
+        .route(
+            "/sessions",
+            get(routes::list_sessions).post(routes::create_session),
+        )
+        .route("/sessions/events", get(routes::catalog_events))
+        .route("/sessions/{id}/snapshot", get(routes::session_snapshot))
+        .route("/sessions/{id}/events", get(routes::session_events))
+        .route("/sessions/{id}/action", post(routes::session_action))
+        .route("/sessions/{id}/seen", post(routes::session_seen))
+        .route("/sessions/{id}/archive", post(routes::session_archive))
+        .route("/sessions/{id}/reopen", post(routes::session_reopen))
+        .route("/search", get(routes::search_entries))
+        .route("/scopes", get(routes::get_scopes))
+        .route("/models", get(routes::get_models))
+        .route("/folders", get(routes::folders))
+        .route("/files/tree", get(routes::files_tree))
+        .route("/files/search", get(routes::files_search))
+        .route("/files/content", get(routes::files_content))
+        .route("/files/raw", get(routes::files_raw))
+        .route("/files/watch", get(routes::files_watch))
+        .route("/git/status", get(routes::git_status))
+        .route("/git/diff", get(routes::git_diff))
+        .route("/blobs/{sha256}", get(routes::read_blob))
+        .route("/push/vapid-key", get(routes::push_vapid_key))
+        .route("/push/subscribe", post(routes::push_subscribe))
+        .route("/push/unsubscribe", post(routes::push_unsubscribe))
+        .fallback(routes::api_not_found);
+
+    Router::new()
+        .nest("/api", api_router)
+        .route("/", get(routes::serve_index))
+        .route("/s/{id}", get(routes::serve_index))
+        .route("/s/{id}/{*rest}", get(routes::serve_index))
+        .route("/sessions/{id}", get(routes::serve_index))
+        .route("/sessions/{id}/{*rest}", get(routes::serve_index))
+        .route("/sw.js", get(routes::serve_sw))
+        .route("/manifest.json", get(routes::serve_manifest))
+        .route("/assets/{*path}", get(routes::serve_assets_wildcard))
+        .route("/icons/{*path}", get(routes::serve_icons_wildcard))
+        .fallback(routes::serve_fallback_asset)
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
+        // DefaultPredicate excludes `text/event-stream`, images, and small bodies.
+        .layer(CompressionLayer::new())
+        .layer(middleware::from_fn(security_headers))
+        .layer(TraceLayer::new_for_http())
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    insert_if_missing(
+        headers,
+        X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    insert_if_missing(
+        headers,
+        REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+fn insert_if_missing(
+    headers: &mut axum::http::HeaderMap,
+    name: HeaderName,
+    value: HeaderValue,
+) {
+    if !headers.contains_key(&name) {
+        headers.insert(name, value);
+    }
+}
+
+/// Runs the HTTP/SSE server until `cancel` is triggered.
+///
+/// - Binds the primary listener (`config.host:config.port`).
+/// - Optionally binds `config.lan_host:config.port` in the background with exponential backoff retry.
+/// - Installs a Unix `SIGHUP` handler to hot-reload `UiAssets` without dropping active sessions.
+/// - Runs a background catalog attention watcher that dispatches Web Push notifications on
+///   transitions to `Done`, `Error`, or `Dialog`.
+pub async fn serve(state: DoorServerState, cancel: CancellationToken) -> DoorResult<()> {
+    let primary_addr = format_bind_addr(&state.config.host, state.config.port);
+    let primary_listener = TcpListener::bind(&primary_addr).await.map_err(|e| {
+        DoorError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to bind primary listener {primary_addr}: {e}"),
+        ))
+    })?;
+    let local_addr = primary_listener.local_addr()?;
+    info!(addr = %local_addr, node_id = %state.node.node_id(), "door-server listening");
+
+    let lan_host_trimmed = state
+        .config
+        .lan_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && *h != state.config.host.as_str())
+        .map(str::to_string);
+
+    let lan_tls = tls::load_tls_acceptor(
+        state.config.tls_cert.as_deref(),
+        state.config.tls_key.as_deref(),
+    )?;
+    if lan_tls.is_some() && lan_host_trimmed.is_none() {
+        return Err(DoorError::InvalidArgument(
+            "server.tls_cert and server.tls_key require server.lan_host".to_string(),
+        ));
+    }
+
+    let router = build_router(state.clone());
+
+    let lan_handle = lan_host_trimmed.map(|lan_host| {
+        let lan_addr = format_bind_addr(&lan_host, state.config.port);
+        let lan_router = if state.config.allowed_hosts.is_empty() {
+            router.clone()
+        } else {
+            let mut accepted: HashSet<String> = HashSet::new();
+            accepted.insert(lan_host.to_ascii_lowercase());
+            for h in &state.config.allowed_hosts {
+                let h = h.trim().to_ascii_lowercase();
+                if !h.is_empty() {
+                    accepted.insert(h);
+                }
+            }
+            let accepted = Arc::new(accepted);
+            router.clone().layer(middleware::from_fn(move |req: Request, next: Next| {
+                let accepted = accepted.clone();
+                async move {
+                    let hostname = req
+                        .headers()
+                        .get(axum::http::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(strip_host_port)
+                        .or_else(|| req.uri().host())
+                        .map(|h| h.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase());
+                    let allowed = hostname.as_deref().is_some_and(|h| accepted.contains(h));
+                    if !allowed {
+                        return (
+                            axum::http::StatusCode::FORBIDDEN,
+                            axum::Json(serde_json::json!({
+                                "error": "This service only accepts its configured addresses."
+                            })),
+                        )
+                            .into_response();
+                    }
+                    next.run(req).await
+                }
+            }))
+        };
+        spawn_lan_listener(lan_addr, lan_router, lan_tls, cancel.clone())
+    });
+
+    #[cfg(unix)]
+    let sighup_handle = spawn_sighup_reloader(state.assets.clone(), cancel.clone());
+
+    let watcher_handle =
+        spawn_attention_watcher(state.node.clone(), state.push.clone(), cancel.clone());
+
+    let serve_result = axum::serve(primary_listener, router)
+        .with_graceful_shutdown(cancel.clone().cancelled_owned())
+        .await;
+
+    // Ensure background tasks stop once primary listener exits.
+    cancel.cancel();
+
+    let _ = watcher_handle.await;
+    #[cfg(unix)]
+    let _ = sighup_handle.await;
+    if let Some(handle) = lan_handle {
+        let _ = handle.await;
+    }
+
+    serve_result.map_err(DoorError::Io)?;
+    info!("door-server stopped gracefully");
+    Ok(())
+}
+
+fn format_bind_addr(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+fn strip_host_port(host: &str) -> &str {
+    let trimmed = host.trim();
+    if let Some(bracketed) = trimmed.strip_prefix('[') {
+        if let Some(end) = bracketed.find(']') {
+            return &bracketed[..end];
+        }
+        return trimmed;
+    }
+    match trimmed.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => trimmed,
+    }
+}
+
+fn spawn_lan_listener(
+    lan_addr: String,
+    router: Router,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        let max_backoff = Duration::from_secs(30);
+
+        while !cancel.is_cancelled() {
+            let bind_result = tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = TcpListener::bind(&lan_addr) => res,
+            };
+
+            match bind_result {
+                Ok(listener) => {
+                    backoff = Duration::from_secs(1);
+                    let bound = listener
+                        .local_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|_| lan_addr.clone());
+                    info!(addr = %bound, tls = tls.is_some(), "door-server LAN listener active");
+
+                    let serve_res = if let Some(ref acceptor) = tls {
+                        tls::serve_tls(listener, acceptor.clone(), router.clone(), cancel.clone())
+                            .await
+                    } else {
+                        axum::serve(listener, router.clone())
+                            .with_graceful_shutdown(cancel.clone().cancelled_owned())
+                            .await
+                    };
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    if let Err(err) = serve_res {
+                        warn!(addr = %lan_addr, error = %err, "LAN listener exited; will retry");
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        addr = %lan_addr,
+                        error = %err,
+                        retry_in_secs = backoff.as_secs(),
+                        "failed to bind LAN listener; backing off"
+                    );
+                }
+            }
+
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(max_backoff);
+        }
+    })
+}
+
+#[cfg(unix)]
+fn spawn_sighup_reloader(
+    assets: Arc<UiAssets>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut sighup = match signal(SignalKind::hangup()) {
+            Ok(sig) => sig,
+            Err(err) => {
+                error!(error = %err, "failed to install SIGHUP handler for UI asset reload");
+                return;
+            }
+        };
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                recv = sighup.recv() => {
+                    if recv.is_none() {
+                        break;
+                    }
+                    match assets.reload() {
+                        Ok(count) => info!(assets = count, "reloaded static UI assets on SIGHUP"),
+                        Err(err) => warn!(error = %err, "failed to reload static UI assets on SIGHUP"),
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub(crate) fn spawn_attention_watcher(
+    node: Arc<dyn NodePort>,
+    push: Arc<PushService>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut prev_attention: HashMap<SessionId, SessionAttention> = HashMap::new();
+        let mut seeded = false;
+        let mut retry_delay = Duration::from_secs(1);
+
+        while !cancel.is_cancelled() {
+            let stream_res = tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = node.subscribe_catalog() => res,
+            };
+
+            let mut catalog_stream = match stream_res {
+                Ok(stream) => {
+                    retry_delay = Duration::from_secs(1);
+                    stream
+                }
+                Err(err) => {
+                    warn!(error = %err, "attention watcher failed to subscribe to catalog");
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(retry_delay) => {}
+                    }
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(15));
+                    continue;
+                }
+            };
+
+            // Seed initial state once after subscribing so existing attention states do not
+            // re-trigger push notifications on server startup.
+            if !seeded {
+                if let Ok(initial) = node.list_sessions().await {
+                    for s in initial {
+                        prev_attention.insert(s.id, s.attention);
+                    }
+                }
+                seeded = true;
+            }
+
+            loop {
+                let next_batch = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    item = catalog_stream.next() => item,
+                };
+
+                let Some(sessions) = next_batch else {
+                    break;
+                };
+
+                let payloads = collect_attention_transitions(&mut prev_attention, &sessions);
+                for payload in payloads {
+                    let push_clone = push.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = push_clone.send_notification(&payload).await {
+                            warn!(
+                                session_id = %payload.session_id,
+                                error = %err,
+                                "failed to dispatch attention web push"
+                            );
+                        }
+                    });
+                }
+            }
+
+            if !cancel.is_cancelled() {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        }
+    })
+}
+
+pub(crate) fn collect_attention_transitions(
+    prev_attention: &mut HashMap<SessionId, SessionAttention>,
+    sessions: &[SessionSummary],
+) -> Vec<PushPayload> {
+    let mut active_ids = HashSet::with_capacity(sessions.len());
+    let mut payloads = Vec::new();
+
+    for session in sessions {
+        active_ids.insert(session.id.clone());
+        let previous = prev_attention.insert(session.id.clone(), session.attention);
+        let transitioned = previous != Some(session.attention);
+        if transitioned
+            && session.lifecycle == SessionLifecycle::Active
+            && session.parent_session_id.is_none()
+            && let Some(payload) = build_attention_push_payload(session)
+        {
+            payloads.push(payload);
+        }
+    }
+
+    prev_attention.retain(|id, _| active_ids.contains(id));
+    payloads
+}
+
+pub(crate) fn build_attention_push_payload(session: &SessionSummary) -> Option<PushPayload> {
+    let (kind, body) = match session.attention {
+        SessionAttention::None => return None,
+        SessionAttention::Done => ("done", "Session finished"),
+        SessionAttention::Error => ("error", "Session encountered an error"),
+        SessionAttention::Dialog => ("dialog", "Session needs your input"),
+    };
+
+    let title = if session.title.trim().is_empty() {
+        "Pi Door".to_string()
+    } else {
+        session.title.trim().to_string()
+    };
+
+    Some(PushPayload {
+        title,
+        body: body.to_string(),
+        url: format!("/s/{}", session.id),
+        tag: format!("door-session-{}", session.id),
+        session_id: session.id.to_string(),
+        kind: kind.to_string(),
+    })
+}

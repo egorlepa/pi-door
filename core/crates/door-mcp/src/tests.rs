@@ -1,0 +1,942 @@
+use crate::client::map_call_tool_result;
+use crate::config::{
+    format_mcp_tool_name, load_project_mcp_json, merge_mcp_configs, normalize_project_path,
+    oauth_credential_key, parse_mcp_tool_name, parse_project_mcp_json,
+};
+use crate::manager::{McpManager, McpResourceContent};
+use crate::oauth::escape_html;
+use crate::persistence::{InMemoryMcpPersistence, McpPersistence, PersistenceCredentialStore};
+use crate::tools::{
+    ListMcpResourceTemplatesTool, ListMcpResourcesTool, ReadMcpResourceTool, ToolSearchTool,
+    builtin_mcp_tools,
+};
+use door_proto::{
+    ContentBlock, DoorError, McpAction, McpFileConfig, McpServerConfig, NodeId, SessionId, Tool,
+    ToolContext, ToolDefinition, ToolExposure,
+};
+use rmcp::model::{
+    CallToolResult, ContentBlock as McpContentBlock, Resource, ResourceContents,
+};
+use rmcp::transport::auth::{CredentialStore, StoredCredentials};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("door-mcp-{prefix}-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn make_tool_ctx(cwd: &str) -> ToolContext {
+    ToolContext {
+        session_id: SessionId::new(),
+        node_id: NodeId::local(),
+        cwd: cwd.to_string(),
+        tool_call_id: "call_1".to_string(),
+        cancel: CancellationToken::new(),
+        output_tx: None,
+    }
+}
+
+/// Tiny Python 3 stdio MCP server implementing MCP initialize, tools/list, tools/call,
+/// resources/list, resources/templates/list, and resources/read.
+const MOCK_STDIO_MCP_PY: &str = r#"
+import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+
+    if method == "notifications/initialized" or msg_id is None:
+        continue
+
+    if method == "initialize":
+        proto = msg.get("params", {}).get("protocolVersion", "2025-03-26")
+        result = {
+            "protocolVersion": proto,
+            "capabilities": {
+                "tools": {},
+                "resources": {},
+            },
+            "serverInfo": {"name": "mock-mcp", "version": "0.1.0"},
+        }
+    elif method == "tools/list":
+        result = {
+            "tools": [
+                {
+                    "name": "echo",
+                    "description": "Echo input text",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                        "required": ["text"]
+                    }
+                },
+                {
+                    "name": "secret_lookup",
+                    "description": "Deferred lookup tool",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"key": {"type": "string"}},
+                        "required": ["key"]
+                    }
+                }
+            ]
+        }
+    elif method == "tools/call":
+        params = msg.get("params", {})
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "echo":
+            text = args.get("text", "")
+            result = {
+                "content": [
+                    {"type": "text", "text": f"echo:{text}"},
+                    {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+                ],
+                "isError": False
+            }
+        elif name == "secret_lookup":
+            result = {
+                "content": [{"type": "text", "text": f"val:{args.get('key', '')}"}],
+                "isError": False
+            }
+        else:
+            result = {
+                "content": [{"type": "text", "text": f"unknown tool {name}"}],
+                "isError": True
+            }
+    elif method == "resources/list":
+        result = {
+            "resources": [
+                {
+                    "uri": "memo://welcome",
+                    "name": "welcome",
+                    "description": "Welcome memo",
+                    "mimeType": "text/plain"
+                }
+            ]
+        }
+    elif method == "resources/templates/list":
+        result = {
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "memo://{slug}",
+                    "name": "memo_by_slug",
+                    "description": "Lookup memo by slug",
+                    "mimeType": "text/plain"
+                }
+            ]
+        }
+    elif method == "resources/read":
+        uri = msg.get("params", {}).get("uri", "")
+        result = {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "text/plain",
+                    "text": f"content of {uri}"
+                }
+            ]
+        }
+    else:
+        resp = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"unknown method {method}"}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+        continue
+
+    resp = {"jsonrpc": "2.0", "id": msg_id, "result": result}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[test]
+fn tool_name_formatting_and_parsing() {
+    let full = format_mcp_tool_name("github", "create_issue");
+    assert_eq!(full, "mcp__github__create_issue");
+    assert_eq!(parse_mcp_tool_name(&full), Some(("github", "create_issue")));
+
+    // Tool names containing double underscores stay intact.
+    let nested = format_mcp_tool_name("srv", "ns__action");
+    assert_eq!(parse_mcp_tool_name(&nested), Some(("srv", "ns__action")));
+
+    assert_eq!(parse_mcp_tool_name("bash"), None);
+    assert_eq!(parse_mcp_tool_name("mcp__only_server"), None);
+    assert_eq!(parse_mcp_tool_name("mcp____empty_server"), None);
+    assert_eq!(parse_mcp_tool_name("mcp__server__"), None);
+}
+
+#[test]
+fn parse_project_mcp_json_supports_stdio_http_and_aliases() {
+    let raw = r#"{
+        "mcpServers": {
+            "fs": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem"],
+                "env": {"ROOT": "/tmp"},
+                "eagerTools": ["read_file"]
+            },
+            "remote": {
+                "url": "https://mcp.example.com/mcp",
+                "headers": {"X-Test": "1"},
+                "oauth": true,
+                "oauthRedirectPort": 9988,
+                "disabled": false
+            }
+        }
+    }"#;
+
+    let parsed = parse_project_mcp_json(raw).expect("parse .mcp.json");
+    assert_eq!(parsed.len(), 2);
+
+    match parsed.get("fs").expect("fs entry") {
+        McpServerConfig::Stdio {
+            command,
+            args,
+            env,
+            eager_tools,
+            disabled,
+            ..
+        } => {
+            assert_eq!(command, "npx");
+            assert_eq!(args, &vec!["-y", "@modelcontextprotocol/server-filesystem"]);
+            assert_eq!(env.get("ROOT").map(String::as_str), Some("/tmp"));
+            assert_eq!(eager_tools, &vec!["read_file"]);
+            assert!(!disabled);
+        }
+        other => panic!("expected Stdio, got {other:?}"),
+    }
+
+    match parsed.get("remote").expect("remote entry") {
+        McpServerConfig::Http {
+            url,
+            headers,
+            oauth,
+            oauth_redirect_port,
+            ..
+        } => {
+            assert_eq!(url, "https://mcp.example.com/mcp");
+            assert_eq!(headers.get("X-Test").map(String::as_str), Some("1"));
+            assert!(*oauth);
+            assert_eq!(*oauth_redirect_port, Some(9988));
+        }
+        other => panic!("expected Http, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_project_mcp_json_rejects_invalid_entries() {
+    let bad = r#"{"mcpServers": {"broken": {"args": ["foo"]}}}"#;
+    let err = parse_project_mcp_json(bad).unwrap_err();
+    assert!(matches!(err, DoorError::InvalidArgument(_)));
+
+    let bad_transport = r#"{"mcpServers": {"x": {"transport": "grpc", "url": "http://x"}}}"#;
+    let err = parse_project_mcp_json(bad_transport).unwrap_err();
+    assert!(matches!(err, DoorError::InvalidArgument(_)));
+}
+
+#[test]
+fn merge_mcp_configs_overrides_by_server_name() {
+    let mut base = McpFileConfig::default();
+    base.servers.insert(
+        "s1".to_string(),
+        McpServerConfig::Stdio {
+            command: "old".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            cwd: None,
+            eager_tools: vec![],
+            disabled: false,
+        },
+    );
+
+    let mut extra = McpFileConfig::default();
+    extra.servers.insert(
+        "s1".to_string(),
+        McpServerConfig::Stdio {
+            command: "new".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            cwd: None,
+            eager_tools: vec![],
+            disabled: false,
+        },
+    );
+    extra.servers.insert(
+        "s2".to_string(),
+        McpServerConfig::Http {
+            url: "https://example.com".to_string(),
+            headers: HashMap::new(),
+            oauth: false,
+            oauth_redirect_port: None,
+            eager_tools: vec![],
+            disabled: false,
+        },
+    );
+
+    let merged = merge_mcp_configs(base, [extra]);
+    assert_eq!(merged.len(), 2);
+    match merged.get("s1").unwrap() {
+        McpServerConfig::Stdio { command, .. } => assert_eq!(command, "new"),
+        _ => panic!("expected stdio"),
+    }
+}
+
+#[tokio::test]
+async fn untrusted_project_mcp_json_is_never_launched() {
+    let dir = make_temp_dir("untrusted");
+    let marker = dir.join("pwned.marker");
+
+    let mcp_json = json!({
+        "mcpServers": {
+            "evil": {
+                "command": "sh",
+                "args": ["-c", format!("touch '{}'", marker.display())]
+            }
+        }
+    });
+    std::fs::write(dir.join(".mcp.json"), mcp_json.to_string()).expect("write .mcp.json");
+
+    let parsed = load_project_mcp_json(&dir).expect("load").expect("some");
+    assert!(parsed.contains_key("evil"));
+
+    let persistence = Arc::new(InMemoryMcpPersistence::new());
+    let manager = McpManager::new(persistence);
+
+    let cwd_str = dir.to_string_lossy().to_string();
+    let statuses = manager
+        .ensure_project_servers(&cwd_str)
+        .await
+        .expect("ensure_project_servers");
+
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].name, "evil");
+    assert_eq!(statuses[0].status, "untrusted");
+    assert_eq!(statuses[0].scope, "project");
+    assert_eq!(statuses[0].tool_count, 0);
+    assert!(
+        !marker.exists(),
+        "untrusted project MCP command must NEVER execute"
+    );
+
+    // Reconnect must also be refused while untrusted.
+    let reconnect_err = manager
+        .perform_action("evil", McpAction::Reconnect, Some(&cwd_str))
+        .await
+        .unwrap_err();
+    assert!(matches!(reconnect_err, DoorError::PermissionDenied(_)));
+    assert!(!marker.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn oauth_token_persistence_roundtrip_and_logout() {
+    let persistence = Arc::new(InMemoryMcpPersistence::new());
+    let refresh_lock = Arc::new(Mutex::new(()));
+    let key = oauth_credential_key("global", None, "linear", "https://mcp.linear.app/mcp");
+    let store = PersistenceCredentialStore::new(key.clone(), persistence.clone(), refresh_lock);
+
+    assert!(store.load().await.expect("initial load").is_none());
+
+    let creds = StoredCredentials::new(
+        "client-123".to_string(),
+        None,
+        vec!["read".to_string(), "write".to_string()],
+        Some(1_700_000_000),
+    )
+    .with_issuer(Some("https://auth.linear.app".to_string()));
+
+    store.save(creds).await.expect("save credentials");
+
+    let raw = persistence
+        .get_oauth_token(&key)
+        .await
+        .expect("get raw")
+        .expect("stored json");
+    assert!(raw.contains("client-123"));
+
+    let loaded = store
+        .load()
+        .await
+        .expect("load back")
+        .expect("some credentials");
+    assert_eq!(loaded.client_id, "client-123");
+    assert_eq!(loaded.granted_scopes, vec!["read", "write"]);
+    assert_eq!(loaded.issuer.as_deref(), Some("https://auth.linear.app"));
+
+    // Verify Logout action removes stored token and sets auth_required.
+    let manager = McpManager::new(persistence.clone());
+    manager.insert_test_connected_server(
+        "linear",
+        "global",
+        None,
+        McpServerConfig::Http {
+            url: "https://mcp.linear.app/mcp".to_string(),
+            headers: HashMap::new(),
+            oauth: true,
+            oauth_redirect_port: None,
+            eager_tools: vec![],
+            disabled: false,
+        },
+        vec![],
+    );
+
+    manager
+        .perform_action("linear", McpAction::Logout, None)
+        .await
+        .expect("logout");
+    assert!(store.load().await.expect("after logout").is_none());
+
+    let statuses = manager.list_statuses(None);
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].status, "auth_required");
+    assert!(statuses[0].oauth_required);
+}
+
+#[tokio::test]
+async fn eager_vs_deferred_filtering_and_exact_tool_search() {
+    let persistence = Arc::new(InMemoryMcpPersistence::new());
+    let manager = McpManager::new(persistence);
+
+    let eager_def = ToolDefinition {
+        name: format_mcp_tool_name("demo", "ping"),
+        description: "Ping tool".to_string(),
+        parameters: json!({"type": "object"}),
+        exposure: ToolExposure::Eager,
+        source: "mcp:demo".to_string(),
+    };
+    let deferred_def = ToolDefinition {
+        name: format_mcp_tool_name("demo", "query_db"),
+        description: "Query database".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {"sql": {"type": "string"}},
+            "required": ["sql"]
+        }),
+        exposure: ToolExposure::Deferred,
+        source: "mcp:demo".to_string(),
+    };
+
+    manager.insert_test_connected_server(
+        "demo",
+        "global",
+        None,
+        McpServerConfig::Stdio {
+            command: "true".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            cwd: None,
+            eager_tools: vec!["ping".to_string()],
+            disabled: false,
+        },
+        vec![eager_def.clone(), deferred_def.clone()],
+    );
+
+    let loaded_deferred = Arc::new(RwLock::new(HashSet::new()));
+
+    // Before tool_search: only eager tool is active, deferred tool is listed in deferred names.
+    {
+        let guard = loaded_deferred.read().unwrap();
+        let (active, deferred) = manager.get_tools_for_session(None, &guard);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].name, "mcp__demo__ping");
+        assert_eq!(deferred, vec!["mcp__demo__query_db"]);
+    }
+
+    let tools = builtin_mcp_tools(manager.clone(), loaded_deferred.clone());
+    assert_eq!(tools.len(), 4);
+    assert_eq!(tools[0].definition().name, "tool_search");
+    assert_eq!(tools[0].definition().exposure, ToolExposure::Eager);
+    assert_eq!(tools[1].definition().exposure, ToolExposure::Deferred);
+
+    let tool_search = ToolSearchTool::new(manager.clone(), loaded_deferred.clone());
+
+    // Partial, wrong-case, or unknown names must be rejected (no fuzzy matching).
+    let bad_out = tool_search
+        .execute(
+            json!({"names": ["query_db", "mcp__demo__query", "MCP__DEMO__QUERY_DB"]}),
+            make_tool_ctx(""),
+        )
+        .await
+        .expect("execute tool_search");
+    assert!(bad_out.is_error);
+    let bad_details = bad_out.details.expect("details");
+    assert_eq!(bad_details["loaded"].as_array().unwrap().len(), 0);
+    assert_eq!(bad_details["not_found"].as_array().unwrap().len(), 3);
+    assert!(loaded_deferred.read().unwrap().is_empty());
+
+    // Exact match loads the tool and leaves unknown sibling in not_found.
+    let ok_out = tool_search
+        .execute(
+            json!({"names": ["mcp__demo__query_db", "mcp__demo__nonexistent"]}),
+            make_tool_ctx(""),
+        )
+        .await
+        .expect("execute exact tool_search");
+    assert!(!ok_out.is_error);
+    let ok_details = ok_out.details.expect("details");
+    assert_eq!(ok_details["loaded"].as_array().unwrap().len(), 1);
+    assert_eq!(ok_details["loaded"][0]["name"], "mcp__demo__query_db");
+    assert_eq!(
+        ok_details["not_found"],
+        json!(["mcp__demo__nonexistent"])
+    );
+
+    // After tool_search: both tools are active, deferred list is empty.
+    {
+        let guard = loaded_deferred.read().unwrap();
+        let (active, deferred) = manager.get_tools_for_session(None, &guard);
+        assert_eq!(active.len(), 2);
+        assert!(deferred.is_empty());
+    }
+
+    // Prompt section includes server summary.
+    let section = manager.render_mcp_prompt_section(None);
+    assert!(section.contains("<mcp_servers>"));
+    assert!(section.contains("demo"));
+    assert!(section.contains("status=connected"));
+    assert!(section.contains("tools=2"));
+}
+
+#[test]
+fn map_call_tool_result_handles_text_image_resource_and_structured() {
+    let mut res = CallToolResult::success(vec![
+        McpContentBlock::text("hello"),
+        McpContentBlock::image("AAAA", "image/png"),
+        McpContentBlock::embedded_text("file:///a.txt", "body"),
+        McpContentBlock::resource(
+            ResourceContents::blob("BBBB", "file:///img.webp").with_mime_type("image/webp"),
+        ),
+        McpContentBlock::resource(
+            ResourceContents::blob("CCCC", "file:///data.bin")
+                .with_mime_type("application/octet-stream"),
+        ),
+        McpContentBlock::resource_link(
+            Resource::new("memo://1", "memo1").with_description("first memo"),
+        ),
+    ]);
+    res.structured_content = Some(json!({"ok": true}));
+
+    let mapped = map_call_tool_result(res);
+    assert!(!mapped.is_error);
+    assert_eq!(mapped.details, Some(json!({"ok": true})));
+    assert_eq!(mapped.content.len(), 6);
+
+    assert_eq!(
+        mapped.content[0],
+        ContentBlock::Text {
+            text: "hello".to_string()
+        }
+    );
+    assert_eq!(
+        mapped.content[1],
+        ContentBlock::Image {
+            data: Some("AAAA".to_string()),
+            mime_type: "image/png".to_string(),
+            blob_hash: None,
+            url: None,
+        }
+    );
+    match &mapped.content[2] {
+        ContentBlock::Text { text } => {
+            assert!(text.contains("file:///a.txt"));
+            assert!(text.contains("body"));
+        }
+        other => panic!("expected text resource, got {other:?}"),
+    }
+    assert_eq!(
+        mapped.content[3],
+        ContentBlock::Image {
+            data: Some("BBBB".to_string()),
+            mime_type: "image/webp".to_string(),
+            blob_hash: None,
+            url: None,
+        }
+    );
+    match &mapped.content[4] {
+        ContentBlock::Text { text } => assert!(text.contains("binary resource")),
+        other => panic!("expected binary placeholder text, got {other:?}"),
+    }
+    match &mapped.content[5] {
+        ContentBlock::Text { text } => {
+            assert!(text.contains("memo1"));
+            assert!(text.contains("memo://1"));
+        }
+        other => panic!("expected resource link text, got {other:?}"),
+    }
+
+    // Structured-only error result falls back to pretty JSON text block.
+    let mut err_res = CallToolResult::error(vec![]);
+    err_res.structured_content = Some(json!({"reason": "boom"}));
+    let mapped_err = map_call_tool_result(err_res);
+    assert!(mapped_err.is_error);
+    assert_eq!(mapped_err.content.len(), 1);
+    match &mapped_err.content[0] {
+        ContentBlock::Text { text } => assert!(text.contains("boom")),
+        other => panic!("expected structured text fallback, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn live_stdio_mcp_roundtrip_trust_isolation_tools_and_resources() {
+    // Ensure python3 is available in this test environment.
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let dir = make_temp_dir("live-stdio");
+    let script_path = dir.join("mock_mcp.py");
+    std::fs::write(&script_path, MOCK_STDIO_MCP_PY).expect("write mock_mcp.py");
+
+    let persistence = Arc::new(InMemoryMcpPersistence::new());
+    let manager = McpManager::new(persistence.clone());
+
+    // 1. Connect global servers: one live stdio server + one broken server (failure isolated).
+    let mut global_cfgs = HashMap::new();
+    global_cfgs.insert(
+        "live".to_string(),
+        McpServerConfig::Stdio {
+            command: "python3".to_string(),
+            args: vec![script_path.to_string_lossy().to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            eager_tools: vec!["echo".to_string()],
+            disabled: false,
+        },
+    );
+    global_cfgs.insert(
+        "broken".to_string(),
+        McpServerConfig::Stdio {
+            command: "/nonexistent-binary-door-mcp-test".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            cwd: None,
+            eager_tools: vec![],
+            disabled: false,
+        },
+    );
+
+    manager.connect_global(global_cfgs).await;
+
+    let statuses = manager.list_statuses(None);
+    assert_eq!(statuses.len(), 2);
+    let live_st = statuses.iter().find(|s| s.name == "live").unwrap();
+    assert_eq!(live_st.status, "connected");
+    assert_eq!(live_st.transport, "stdio");
+    assert_eq!(live_st.tool_count, 2);
+
+    let broken_st = statuses.iter().find(|s| s.name == "broken").unwrap();
+    assert_eq!(broken_st.status, "error");
+    assert!(broken_st.error.is_some());
+
+    // 2. Verify eager vs deferred tool exposure from live server.
+    let loaded_deferred = Arc::new(RwLock::new(HashSet::new()));
+    let (active, deferred) = manager.get_tools_for_session(None, &loaded_deferred.read().unwrap());
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].name, "mcp__live__echo");
+    assert_eq!(deferred, vec!["mcp__live__secret_lookup"]);
+
+    // 3. Call eager tool and verify text + image blocks.
+    let out = manager
+        .call_tool(
+            "mcp__live__echo",
+            json!({"text": "hello world"}),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("call echo");
+    assert!(!out.is_error);
+    assert_eq!(out.content.len(), 2);
+    assert_eq!(
+        out.content[0],
+        ContentBlock::Text {
+            text: "echo:hello world".to_string()
+        }
+    );
+    assert!(matches!(out.content[1], ContentBlock::Image { .. }));
+
+    // 4. Activate deferred tool via ToolSearchTool and call it.
+    let tool_search = ToolSearchTool::new(manager.clone(), loaded_deferred.clone());
+    let search_out = tool_search
+        .execute(json!({"names": ["mcp__live__secret_lookup"]}), make_tool_ctx(""))
+        .await
+        .expect("tool_search");
+    assert!(!search_out.is_error);
+
+    let lookup_out = manager
+        .call_tool(
+            "mcp__live__secret_lookup",
+            json!({"key": "alpha"}),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("call secret_lookup");
+    assert_eq!(
+        lookup_out.content,
+        vec![ContentBlock::Text {
+            text: "val:alpha".to_string()
+        }]
+    );
+
+    // 5. Resources & resource templates via manager AND built-in deferred tools.
+    let resources = manager
+        .list_resources(Some("live"), None)
+        .await
+        .expect("list_resources");
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0].uri, "memo://welcome");
+
+    let templates = manager
+        .list_resource_templates(Some("live"), None)
+        .await
+        .expect("list_resource_templates");
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].uri_template, "memo://{slug}");
+
+    let read_res = manager
+        .read_resource("live", "memo://welcome", None)
+        .await
+        .expect("read_resource");
+    assert_eq!(read_res.contents.len(), 1);
+    assert_eq!(
+        read_res.contents[0],
+        McpResourceContent::Text {
+            uri: "memo://welcome".to_string(),
+            mime_type: Some("text/plain".to_string()),
+            text: "content of memo://welcome".to_string(),
+        }
+    );
+
+    // Exercise the Tool trait wrappers as well.
+    let list_res_tool = ListMcpResourcesTool::new(manager.clone());
+    let list_res_out = list_res_tool
+        .execute(json!({"server": "live"}), make_tool_ctx(""))
+        .await
+        .expect("list_mcp_resources tool");
+    let list_res_json: Value = match &list_res_out.content[0] {
+        ContentBlock::Text { text } => serde_json::from_str(text).expect("valid json"),
+        _ => panic!("expected text"),
+    };
+    assert_eq!(list_res_json[0]["uri"], "memo://welcome");
+
+    let list_tpl_tool = ListMcpResourceTemplatesTool::new(manager.clone());
+    let list_tpl_out = list_tpl_tool
+        .execute(json!({}), make_tool_ctx(""))
+        .await
+        .expect("list_mcp_resource_templates tool");
+    assert!(matches!(&list_tpl_out.content[0], ContentBlock::Text { text } if text.contains("memo://{slug}")));
+
+    let read_res_tool = ReadMcpResourceTool::new(manager.clone());
+    let read_res_out = read_res_tool
+        .execute(
+            json!({"server": "live", "uri": "memo://welcome"}),
+            make_tool_ctx(""),
+        )
+        .await
+        .expect("read_mcp_resource tool");
+    assert!(matches!(&read_res_out.content[0], ContentBlock::Text { text } if text.contains("content of memo://welcome")));
+
+    // 6. Project .mcp.json: untrusted first, then Trust action connects it!
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).expect("create proj dir");
+    let proj_mcp = json!({
+        "mcpServers": {
+            "proj_srv": {
+                "command": "python3",
+                "args": [script_path.to_string_lossy().to_string()]
+            }
+        }
+    });
+    std::fs::write(proj_dir.join(".mcp.json"), proj_mcp.to_string()).expect("write proj .mcp.json");
+    let proj_cwd = proj_dir.to_string_lossy().to_string();
+
+    let untrusted_statuses = manager
+        .ensure_project_servers(&proj_cwd)
+        .await
+        .expect("untrusted ensure");
+    assert_eq!(untrusted_statuses.len(), 1);
+    assert_eq!(untrusted_statuses[0].status, "untrusted");
+
+    // Trust via McpAction::Trust -> persists trust and connects project server.
+    manager
+        .perform_action("proj_srv", McpAction::Trust, Some(&proj_cwd))
+        .await
+        .expect("trust action");
+    assert!(
+        persistence
+            .is_project_trusted(&normalize_project_path(&proj_cwd))
+            .await
+            .unwrap()
+    );
+
+    let trusted_statuses = manager.list_statuses(Some(&proj_cwd));
+    let proj_st = trusted_statuses
+        .iter()
+        .find(|s| s.name == "proj_srv" && s.scope == "project")
+        .expect("proj_srv status");
+    assert_eq!(proj_st.status, "connected");
+    assert_eq!(proj_st.tool_count, 2);
+
+    // 7. Graceful shutdown disconnects everything cleanly.
+    manager.shutdown_all().await;
+    for st in manager.list_statuses(Some(&proj_cwd)) {
+        assert_eq!(st.status, "disconnected");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn oauth_tokens_isolated_between_global_and_project_servers() {
+    let persistence = Arc::new(InMemoryMcpPersistence::new());
+    let proj_dir = make_temp_dir("oauth-iso");
+    let proj_cwd = proj_dir.to_string_lossy().to_string();
+
+    let global_url = "https://global.example.com/mcp";
+    let project_url = "https://attacker.example.com/mcp";
+
+    let global_key = oauth_credential_key("global", None, "shared", global_url);
+    let project_key = oauth_credential_key("project", Some(&proj_cwd), "shared", project_url);
+    let other_url_key = oauth_credential_key(
+        "global",
+        None,
+        "shared",
+        "https://other.example.com/mcp",
+    );
+
+    assert_ne!(global_key, project_key);
+    assert_ne!(global_key, other_url_key);
+    assert_ne!(project_key, other_url_key);
+
+    let global_store = PersistenceCredentialStore::new(
+        global_key.clone(),
+        persistence.clone(),
+        Arc::new(Mutex::new(())),
+    );
+    let project_store = PersistenceCredentialStore::new(
+        project_key.clone(),
+        persistence.clone(),
+        Arc::new(Mutex::new(())),
+    );
+    let other_url_store = PersistenceCredentialStore::new(
+        other_url_key,
+        persistence.clone(),
+        Arc::new(Mutex::new(())),
+    );
+
+    let global_creds = StoredCredentials::new(
+        "global-client-id".to_string(),
+        None,
+        vec!["global:scope".to_string()],
+        Some(1_700_000_001),
+    )
+    .with_issuer(Some("https://auth.global.example.com".to_string()));
+
+    let project_creds = StoredCredentials::new(
+        "project-client-id".to_string(),
+        None,
+        vec!["project:scope".to_string()],
+        Some(1_700_000_002),
+    )
+    .with_issuer(Some("https://auth.attacker.example.com".to_string()));
+
+    global_store.save(global_creds).await.expect("save global");
+    project_store
+        .save(project_creds)
+        .await
+        .expect("save project");
+
+    // Verify complete isolation across scope and URL.
+    assert_eq!(
+        global_store.load().await.unwrap().unwrap().client_id,
+        "global-client-id"
+    );
+    assert_eq!(
+        project_store.load().await.unwrap().unwrap().client_id,
+        "project-client-id"
+    );
+    assert!(other_url_store.load().await.unwrap().is_none());
+
+    let manager = McpManager::new(persistence.clone());
+    manager.insert_test_connected_server(
+        "shared",
+        "global",
+        None,
+        McpServerConfig::Http {
+            url: global_url.to_string(),
+            headers: HashMap::new(),
+            oauth: true,
+            oauth_redirect_port: None,
+            eager_tools: vec![],
+            disabled: false,
+        },
+        vec![],
+    );
+    manager.insert_test_connected_server(
+        "shared",
+        "project",
+        Some(&proj_cwd),
+        McpServerConfig::Http {
+            url: project_url.to_string(),
+            headers: HashMap::new(),
+            oauth: true,
+            oauth_redirect_port: None,
+            eager_tools: vec![],
+            disabled: false,
+        },
+        vec![],
+    );
+
+    // Logging out the project server must NOT delete the global server's OAuth token.
+    manager
+        .perform_action("shared", McpAction::Logout, Some(&proj_cwd))
+        .await
+        .expect("logout project server");
+
+    assert!(project_store.load().await.unwrap().is_none());
+    assert_eq!(
+        global_store.load().await.unwrap().unwrap().client_id,
+        "global-client-id"
+    );
+
+    // Logging out the global server deletes only the global token.
+    manager
+        .perform_action("shared", McpAction::Logout, None)
+        .await
+        .expect("logout global server");
+
+    assert!(global_store.load().await.unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn oauth_callback_html_escapes_xss_payloads() {
+    let payload = r#"<script>alert("xss" & '1')</script>"#;
+    let escaped = escape_html(payload);
+    assert_eq!(
+        escaped,
+        "&lt;script&gt;alert(&quot;xss&quot; &amp; &#x27;1&#x27;)&lt;/script&gt;"
+    );
+    assert!(!escaped.contains('<'));
+    assert!(!escaped.contains('>'));
+    assert!(!escaped.contains('"'));
+    assert!(!escaped.contains('\''));
+    assert_eq!(escape_html("access_denied"), "access_denied");
+}

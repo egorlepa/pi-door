@@ -1,0 +1,57 @@
+# LLM providers and wire-protocol routes (~/.config/door/providers.toml)
+# Models are discovered dynamically from GET /v1/models when discover_models = true.
+
+[providers.magpie]
+base_url = "http://127.0.0.1:3425"
+default_protocol = "openai-completions"
+supports_mid_convo_system_messages = true
+discover_models = true
+
+[[providers.magpie.protocol_routes]]
+pattern = "*agy-cli/*"
+protocol = "anthropic-messages"
+reasoning = true
+thinking_levels = ["off", "low", "medium", "high", "xhigh"]
+context_window = 1000000
+max_tokens = 65536
+
+[[providers.magpie.protocol_routes]]
+pattern = "*claude*"
+protocol = "anthropic-messages"
+reasoning = true
+thinking_levels = ["off", "low", "medium", "high", "max"]
+context_window = 200000
+max_tokens = 32768
+
+[[providers.magpie.protocol_routes]]
+pattern = "*codex/*"
+protocol = "openai-responses"
+reasoning = true
+thinking_levels = ["off", "low", "medium", "high", "xhigh"]
+context_window = 400000
+max_tokens = 32768
+
+[[providers.magpie.protocol_routes]]
+pattern = "*openai/*"
+protocol = "openai-responses"
+reasoning = true
+thinking_levels = ["off", "low", "medium", "high"]
+context_window = 200000
+max_tokens = 32768
+
+# Example direct provider with API key from environment or command:
+# [providers.anthropic]
+# base_url = "https://api.anthropic.com"
+# default_protocol = "anthropic-messages"
+# api_key_env = "ANTHROPIC_API_KEY"
+# # api_key_cmd = ["secret-tool", "lookup", "service", "anthropic", "user", "api-key"]
+# supports_mid_convo_system_messages = true
+# discover_models = false
+#
+# [[providers.anthropic.models]]
+# id = "claude-sonnet-4-6"
+# name = "Claude Sonnet 4.6"
+# reasoning = true
+# thinking_levels = ["off", "low", "medium", "high"]
+# context_window = 200000
+# max_tokens = 32768
