@@ -312,7 +312,7 @@ pub struct McpFileConfig {
     pub servers: HashMap<String, McpServerConfig>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "kebab-case")]
 pub enum McpServerConfig {
     Stdio {

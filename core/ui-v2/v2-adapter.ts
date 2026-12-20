@@ -325,9 +325,10 @@ export function adaptDialog(dialog: V2SessionDialog): SessionDialog {
     case "oauth":
       return {
         id: dialog.id,
-        method: "confirm",
+        method: "oauth",
         title: dialog.title,
-        message: `Authorize ${dialog.serverName}: ${dialog.url}`,
+        message: `Open the authorization page for ${dialog.serverName}. This dialog closes automatically once login completes.`,
+        url: dialog.url,
       };
   }
 }

@@ -838,9 +838,10 @@ describe("V2EventTranslator", () => {
         type: "ui_dialog",
         dialog: {
           id: "dlg-2",
-          method: "confirm",
+          method: "oauth",
           title: "MCP Login",
-          message: "Authorize linear: https://example.com/auth",
+          message: "Open the authorization page for linear. This dialog closes automatically once login completes.",
+          url: "https://example.com/auth",
         },
       },
     ]);

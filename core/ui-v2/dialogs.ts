@@ -75,7 +75,27 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
       event.preventDefault();
       accept?.();
     });
-    if (dialog.method === "confirm") {
+    if (dialog.method === "oauth") {
+      let safeHref: string | null = null;
+      if (dialog.url) {
+        try {
+          const parsed = new URL(dialog.url);
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") safeHref = parsed.href;
+        } catch { /* ignore invalid URL */ }
+      }
+      if (safeHref) {
+        const link = document.createElement("a");
+        link.className = "session-dialog-link";
+        link.href = safeHref;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Open authorization page";
+        link.autofocus = true;
+        buttons.append(link);
+      } else {
+        cancelBtn.autofocus = true;
+      }
+    } else if (dialog.method === "confirm") {
       button("No", () => respond({ confirmed: false }));
       button("Yes", () => respond({ confirmed: true }));
     } else {

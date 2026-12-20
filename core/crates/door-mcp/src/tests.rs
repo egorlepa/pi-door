@@ -1047,3 +1047,99 @@ fn parse_trusted_vs_project_mcp_json_bang_command_boundary() {
         other => panic!("expected http config, got {other:?}"),
     }
 }
+
+
+#[tokio::test]
+async fn scope_servers_preserve_global_and_stay_isolated_by_root() {
+    let persistence = Arc::new(InMemoryMcpPersistence::new());
+    let manager = McpManager::new(persistence);
+
+    let root = std::env::temp_dir().join(format!("door-mcp-scope-test-{}", uuid::Uuid::new_v4()));
+    let work_dir = root.join("work");
+    let work_sub = work_dir.join("repo");
+    let other_dir = root.join("personal");
+    std::fs::create_dir_all(&work_sub).expect("create work_sub");
+    std::fs::create_dir_all(&other_dir).expect("create other_dir");
+
+    let disabled_stdio = || McpServerConfig::Stdio {
+        command: "true".to_string(),
+        args: Vec::new(),
+        env: HashMap::new(),
+        cwd: None,
+        eager_tools: Vec::new(),
+        disabled: true,
+    };
+
+    let mut global_cfgs = HashMap::new();
+    global_cfgs.insert("global_srv".to_string(), disabled_stdio());
+    manager.connect_global(global_cfgs).await;
+
+    let mut work_cfgs = HashMap::new();
+    work_cfgs.insert("work_srv".to_string(), disabled_stdio());
+    manager
+        .ensure_scope_servers(
+            "work",
+            vec![work_dir.display().to_string()],
+            work_cfgs,
+        )
+        .await;
+
+    let mut other_cfgs = HashMap::new();
+    other_cfgs.insert("other_srv".to_string(), disabled_stdio());
+    manager
+        .ensure_scope_servers(
+            "other",
+            vec![other_dir.display().to_string()],
+            other_cfgs,
+        )
+        .await;
+
+    // Unrelated directory sees global + other, never work.
+    let other_statuses = manager.list_statuses(Some(&other_dir.display().to_string()));
+    let other_names: Vec<(&str, &str)> = other_statuses
+        .iter()
+        .map(|s| (s.name.as_str(), s.scope.as_str()))
+        .collect();
+    assert_eq!(
+        other_names,
+        vec![("global_srv", "global"), ("other_srv", "scope")]
+    );
+
+    // Subdirectory under work sees global + work, never other.
+    let work_statuses = manager.list_statuses(Some(&work_sub.display().to_string()));
+    let work_names: Vec<(&str, &str)> = work_statuses
+        .iter()
+        .map(|s| (s.name.as_str(), s.scope.as_str()))
+        .collect();
+    assert_eq!(
+        work_names,
+        vec![("global_srv", "global"), ("work_srv", "scope")]
+    );
+
+    // Same server name in scope overrides global cleanly without duplicates.
+    let mut override_cfgs = HashMap::new();
+    override_cfgs.insert("global_srv".to_string(), disabled_stdio());
+    override_cfgs.insert("work_srv".to_string(), disabled_stdio());
+    manager
+        .ensure_scope_servers(
+            "work",
+            vec![work_dir.display().to_string()],
+            override_cfgs,
+        )
+        .await;
+    let work_overridden = manager.list_statuses(Some(&work_sub.display().to_string()));
+    let work_overridden_names: Vec<(&str, &str)> = work_overridden
+        .iter()
+        .map(|s| (s.name.as_str(), s.scope.as_str()))
+        .collect();
+    assert_eq!(
+        work_overridden_names,
+        vec![("global_srv", "scope"), ("work_srv", "scope")]
+    );
+    // Global remains intact outside work.
+    let outside = manager.list_statuses(Some(&other_dir.display().to_string()));
+    assert!(outside.iter().any(|s| s.name == "global_srv" && s.scope == "global"));
+
+    manager.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

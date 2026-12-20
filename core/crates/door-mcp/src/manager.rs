@@ -178,14 +178,58 @@ impl ServerSlot {
     }
 }
 
+struct ScopeServerGroup {
+    roots: RwLock<Vec<String>>,
+    servers: DashMap<String, Arc<ServerSlot>>,
+}
+
+impl ScopeServerGroup {
+    fn new(roots: Vec<String>) -> Self {
+        Self {
+            roots: RwLock::new(roots),
+            servers: DashMap::new(),
+        }
+    }
+
+    fn set_roots(&self, roots: Vec<String>) {
+        let mut guard = self.roots.write().unwrap_or_else(|e| e.into_inner());
+        *guard = roots;
+    }
+
+    fn matches_cwd(&self, norm_cwd: &str) -> bool {
+        let guard = self.roots.read().unwrap_or_else(|e| e.into_inner());
+        scope_matches_cwd(&guard, norm_cwd)
+    }
+}
+
+fn scope_matches_cwd(roots: &[String], norm_cwd: &str) -> bool {
+    if norm_cwd.is_empty() {
+        return false;
+    }
+    let cwd_path = Path::new(norm_cwd);
+    roots
+        .iter()
+        .any(|root| !root.is_empty() && cwd_path.starts_with(Path::new(root)))
+}
+
+fn scope_sort_rank(scope: &str) -> u8 {
+    match scope {
+        "global" => 0,
+        "scope" => 1,
+        "project" => 2,
+        _ => 3,
+    }
+}
+
 struct McpManagerInner {
     persistence: Arc<dyn McpPersistence>,
     global_servers: DashMap<String, Arc<ServerSlot>>,
+    scope_servers: DashMap<String, Arc<ScopeServerGroup>>,
     project_servers: DashMap<String, DashMap<String, Arc<ServerSlot>>>,
     active_logins: DashMap<String, CancellationToken>,
 }
 
-/// Manages global and trust-gated per-project MCP server connections.
+/// Manages global, scope-configured, and trust-gated per-project MCP server connections.
 ///
 /// Cloning [`McpManager`] is cheap (Arc-backed) and shares the same connection pool.
 #[derive(Clone)]
@@ -199,6 +243,7 @@ impl McpManager {
             inner: Arc::new(McpManagerInner {
                 persistence,
                 global_servers: DashMap::new(),
+                scope_servers: DashMap::new(),
                 project_servers: DashMap::new(),
                 active_logins: DashMap::new(),
             }),
@@ -257,6 +302,127 @@ impl McpManager {
             if let Some(old) = self.inner.global_servers.insert(name, slot.clone()) {
                 disconnect_slot(&old, "disconnected").await;
             }
+
+            let persistence = self.inner.persistence.clone();
+            join_set.spawn(async move {
+                connect_slot(&slot, persistence).await;
+            });
+        }
+
+        while join_set.join_next().await.is_some() {}
+    }
+
+    /// Ensures MCP servers configured via `scopes.toml` (`mcp_files`) for `scope_id`
+    /// without disturbing `global_servers` or other scopes.
+    ///
+    /// Already connected or in-flight servers with unchanged config are kept as-is.
+    /// Servers in `auth_required` are only re-probed when a stored OAuth token now exists.
+    pub async fn ensure_scope_servers(
+        &self,
+        scope_id: &str,
+        roots: Vec<String>,
+        configs: HashMap<String, McpServerConfig>,
+    ) {
+        let norm_roots: Vec<String> = roots
+            .into_iter()
+            .map(|r| normalize_project_path(&r))
+            .filter(|r| !r.is_empty())
+            .collect();
+
+        if configs.is_empty() || norm_roots.is_empty() {
+            if let Some((_, old_group)) = self.inner.scope_servers.remove(scope_id) {
+                for entry in old_group.servers.iter() {
+                    disconnect_slot(entry.value(), "disconnected").await;
+                }
+            }
+            return;
+        }
+
+        let group = self
+            .inner
+            .scope_servers
+            .entry(scope_id.to_string())
+            .or_insert_with(|| Arc::new(ScopeServerGroup::new(norm_roots.clone())))
+            .value()
+            .clone();
+        group.set_roots(norm_roots);
+
+        let stale_names: Vec<String> = group
+            .servers
+            .iter()
+            .filter(|e| !configs.contains_key(e.key()))
+            .map(|e| e.key().clone())
+            .collect();
+        for name in stale_names {
+            if let Some((_, slot)) = group.servers.remove(&name) {
+                disconnect_slot(&slot, "disconnected").await;
+            }
+        }
+
+        let mut join_set = JoinSet::new();
+        for (name, cfg) in configs {
+            if cfg.is_disabled() {
+                let slot = Arc::new(ServerSlot::new(
+                    name.clone(),
+                    "scope",
+                    None,
+                    cfg,
+                    "disabled",
+                ));
+                if let Some(old) = group.servers.insert(name, slot) {
+                    disconnect_slot(&old, "disabled").await;
+                }
+                continue;
+            }
+
+            let maybe_existing = group.servers.get(&name).map(|e| e.value().clone());
+            let slot = if let Some(existing) = maybe_existing {
+                let (same_cfg, status, has_conn, oauth_key) = {
+                    let st = existing.read_state();
+                    (
+                        st.config == cfg,
+                        st.status.clone(),
+                        st.connection.is_some(),
+                        st.oauth_credential_key(),
+                    )
+                };
+                if same_cfg && ((status == "connected" && has_conn) || status == "connecting") {
+                    continue;
+                }
+                if same_cfg && status == "auth_required" {
+                    let has_token = match oauth_key {
+                        Some(key) => self
+                            .inner
+                            .persistence
+                            .get_oauth_token(&key)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some(),
+                        None => false,
+                    };
+                    if !has_token {
+                        continue;
+                    }
+                }
+                {
+                    let mut st = existing.write_state();
+                    st.config = cfg;
+                    st.status = "connecting".to_string();
+                    st.error = None;
+                }
+                existing
+            } else {
+                let slot = Arc::new(ServerSlot::new(
+                    name.clone(),
+                    "scope",
+                    None,
+                    cfg,
+                    "connecting",
+                ));
+                group.servers.insert(name, slot.clone());
+                slot
+            };
 
             let persistence = self.inner.persistence.clone();
             join_set.spawn(async move {
@@ -402,21 +568,43 @@ impl McpManager {
         Ok(statuses)
     }
 
-    /// Returns statuses for all global servers plus project servers for `cwd` (if provided).
+    /// Returns statuses for all global servers plus matching scope and project servers for `cwd`.
+    /// When the same server name exists in multiple layers, precedence is `project > scope > global`.
     pub fn list_statuses(&self, cwd: Option<&str>) -> Vec<McpServerStatus> {
-        let mut statuses = Vec::new();
+        let mut by_name: HashMap<String, McpServerStatus> = HashMap::new();
         for entry in self.inner.global_servers.iter() {
-            statuses.push(entry.value().read_state().to_status());
+            let st = entry.value().read_state().to_status();
+            by_name.insert(st.name.clone(), st);
         }
         if let Some(raw_cwd) = cwd {
             let norm_cwd = normalize_project_path(raw_cwd);
+            let mut matching_groups: Vec<(String, Arc<ScopeServerGroup>)> = self
+                .inner
+                .scope_servers
+                .iter()
+                .filter(|entry| entry.value().matches_cwd(&norm_cwd))
+                .map(|entry| (entry.key().clone(), entry.value().clone()))
+                .collect();
+            matching_groups.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, group) in matching_groups {
+                for entry in group.servers.iter() {
+                    let st = entry.value().read_state().to_status();
+                    by_name.insert(st.name.clone(), st);
+                }
+            }
             if let Some(project_map) = self.inner.project_servers.get(&norm_cwd) {
                 for entry in project_map.iter() {
-                    statuses.push(entry.value().read_state().to_status());
+                    let st = entry.value().read_state().to_status();
+                    by_name.insert(st.name.clone(), st);
                 }
             }
         }
-        statuses.sort_by(|a, b| a.scope.cmp(&b.scope).then_with(|| a.name.cmp(&b.name)));
+        let mut statuses: Vec<McpServerStatus> = by_name.into_values().collect();
+        statuses.sort_by(|a, b| {
+            scope_sort_rank(&a.scope)
+                .cmp(&scope_sort_rank(&b.scope))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         statuses
     }
 
@@ -521,6 +709,44 @@ impl McpManager {
         .await
     }
 
+    /// Starts an OAuth 2.1 login flow using the server's configured `oauth_redirect_port` (or ephemeral port).
+    pub async fn start_oauth_login_for_server(
+        &self,
+        server_name: &str,
+        cwd: Option<&str>,
+    ) -> DoorResult<OAuthLoginFlow> {
+        let slot = self
+            .find_server_slot(server_name, cwd)
+            .ok_or_else(|| DoorError::NotFound(format!("MCP server '{server_name}'")))?;
+        let redirect_port = match &slot.read_state().config {
+            McpServerConfig::Http {
+                oauth_redirect_port,
+                ..
+            } => oauth_redirect_port.unwrap_or(0),
+            McpServerConfig::Stdio { .. } => {
+                return Err(DoorError::InvalidArgument(format!(
+                    "MCP server '{server_name}' uses stdio transport and does not support OAuth login"
+                )));
+            }
+        };
+        self.start_oauth_login_in_scope(server_name, redirect_port, cwd)
+            .await
+    }
+
+    /// Cancels an active OAuth login listener for `server_name`, if any.
+    pub fn cancel_oauth_login(&self, server_name: &str, cwd: Option<&str>) {
+        if let Some(slot) = self.find_server_slot(server_name, cwd) {
+            let project_cwd = slot.read_state().project_cwd.clone();
+            let login_key = match project_cwd {
+                Some(pcwd) => format!("project:{pcwd}:{server_name}"),
+                None => format!("global:{server_name}"),
+            };
+            if let Some((_, token)) = self.inner.active_logins.remove(&login_key) {
+                token.cancel();
+            }
+        }
+    }
+
     /// Executes a user-initiated MCP lifecycle action (`Reconnect`, `Disconnect`, `Logout`, `Trust`, `Login`).
     /// For `Login`, spawns the callback listener in the background and returns `Ok(Some(authorization_url))`.
     pub async fn perform_action(
@@ -622,24 +848,7 @@ impl McpManager {
                 Ok(None)
             }
             McpAction::Login => {
-                let slot = self
-                    .find_server_slot(server_name, cwd)
-                    .ok_or_else(|| DoorError::NotFound(format!("MCP server '{server_name}'")))?;
-                let redirect_port = match &slot.read_state().config {
-                    McpServerConfig::Http {
-                        oauth_redirect_port,
-                        ..
-                    } => oauth_redirect_port.unwrap_or(0),
-                    McpServerConfig::Stdio { .. } => {
-                        return Err(DoorError::InvalidArgument(format!(
-                            "MCP server '{server_name}' uses stdio transport and does not support OAuth login"
-                        )));
-                    }
-                };
-
-                let flow = self
-                    .start_oauth_login_in_scope(server_name, redirect_port, cwd)
-                    .await?;
+                let flow = self.start_oauth_login_for_server(server_name, cwd).await?;
                 let auth_url = flow.authorization_url.clone();
                 let log_server = server_name.to_string();
                 tokio::spawn(async move {
@@ -923,6 +1132,11 @@ impl McpManager {
         for entry in self.inner.global_servers.iter() {
             slots.push(entry.value().clone());
         }
+        for scope_entry in self.inner.scope_servers.iter() {
+            for entry in scope_entry.value().servers.iter() {
+                slots.push(entry.value().clone());
+            }
+        }
         for project_entry in self.inner.project_servers.iter() {
             for entry in project_entry.value().iter() {
                 slots.push(entry.value().clone());
@@ -950,6 +1164,24 @@ impl McpManager {
         }
         if let Some(raw_cwd) = cwd {
             let norm_cwd = normalize_project_path(raw_cwd);
+            let mut matching_groups: Vec<(String, Arc<ScopeServerGroup>)> = self
+                .inner
+                .scope_servers
+                .iter()
+                .filter(|entry| entry.value().matches_cwd(&norm_cwd))
+                .map(|entry| (entry.key().clone(), entry.value().clone()))
+                .collect();
+            matching_groups.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, group) in matching_groups {
+                for entry in group.servers.iter() {
+                    let st = entry.value().read_state();
+                    if st.status == "connected" {
+                        for tool in &st.tools {
+                            by_name.insert(tool.name.clone(), tool.clone());
+                        }
+                    }
+                }
+            }
             if let Some(project_map) = self.inner.project_servers.get(&norm_cwd) {
                 for entry in project_map.iter() {
                     let st = entry.value().read_state();
@@ -972,11 +1204,29 @@ impl McpManager {
             {
                 return Some(slot.value().clone());
             }
+            let mut matching_groups: Vec<(String, Arc<ScopeServerGroup>)> = self
+                .inner
+                .scope_servers
+                .iter()
+                .filter(|entry| entry.value().matches_cwd(&norm_cwd))
+                .map(|entry| (entry.key().clone(), entry.value().clone()))
+                .collect();
+            matching_groups.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, group) in matching_groups.into_iter().rev() {
+                if let Some(slot) = group.servers.get(server_name) {
+                    return Some(slot.value().clone());
+                }
+            }
         }
         if let Some(slot) = self.inner.global_servers.get(server_name) {
             return Some(slot.value().clone());
         }
         if cwd.is_none() {
+            for scope_entry in self.inner.scope_servers.iter() {
+                if let Some(slot) = scope_entry.value().servers.get(server_name) {
+                    return Some(slot.value().clone());
+                }
+            }
             for project_entry in self.inner.project_servers.iter() {
                 if let Some(slot) = project_entry.value().get(server_name) {
                     return Some(slot.value().clone());
@@ -1027,6 +1277,24 @@ impl McpManager {
         }
         if let Some(raw_cwd) = cwd {
             let norm_cwd = normalize_project_path(raw_cwd);
+            let mut matching_groups: Vec<(String, Arc<ScopeServerGroup>)> = self
+                .inner
+                .scope_servers
+                .iter()
+                .filter(|entry| entry.value().matches_cwd(&norm_cwd))
+                .map(|entry| (entry.key().clone(), entry.value().clone()))
+                .collect();
+            matching_groups.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, group) in matching_groups {
+                for entry in group.servers.iter() {
+                    let st = entry.value().read_state();
+                    if st.status == "connected"
+                        && let Some(conn) = &st.connection
+                    {
+                        targets.insert(st.name.clone(), conn.clone());
+                    }
+                }
+            }
             if let Some(project_map) = self.inner.project_servers.get(&norm_cwd) {
                 for entry in project_map.iter() {
                     let st = entry.value().read_state();

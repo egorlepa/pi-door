@@ -258,9 +258,10 @@ export type QueuedPromptItem = { id: string; text: string; images?: ImageContent
 
 export interface SessionDialog {
   id: string;
-  method: "confirm" | "select" | "input" | "editor";
+  method: "confirm" | "select" | "input" | "editor" | "oauth";
   title: string;
   message?: string;
+  url?: string;
   options?: string[];
   placeholder?: string;
   prefill?: string;

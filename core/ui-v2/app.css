@@ -1097,7 +1097,12 @@ dialog.lightbox {
   border: 1px solid var(--pi-widget-border); border-radius: 8px; padding: 16px;
   &::backdrop { background: #0008; }
   & h1 { margin: 0 0 12px; font-size: 1.1em; text-wrap: balance; }
-  & footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  & footer { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 14px; }
+  & .session-dialog-link {
+    display: inline-flex; align-items: center; padding: 6px 12px; border-radius: 6px;
+    background: var(--pi-button-bg); color: var(--pi-button-fg); text-decoration: none; font-weight: 500;
+    &:hover { background: var(--pi-button-hover-bg); }
+  }
   & input, & textarea, & select { width: 100%; }
 }
 

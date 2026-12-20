@@ -25,7 +25,7 @@ use door_tools::{
 };
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
@@ -55,7 +55,6 @@ pub struct NodeRuntime {
     actors: DashMap<SessionId, Arc<SessionHandle>>,
     spawn_lock: Mutex<()>,
     trusted_hook_dirs: std::sync::Mutex<Vec<PathBuf>>,
-    loaded_scope_mcp_files: std::sync::Mutex<HashSet<PathBuf>>,
     catalog_tx: broadcast::Sender<Vec<SessionSummary>>,
     shutdown_cancel: CancellationToken,
     self_weak: Weak<NodeRuntime>,
@@ -115,7 +114,6 @@ impl NodeRuntime {
             actors: DashMap::new(),
             spawn_lock: Mutex::new(()),
             trusted_hook_dirs: std::sync::Mutex::new(Vec::new()),
-            loaded_scope_mcp_files: std::sync::Mutex::new(HashSet::new()),
             catalog_tx,
             shutdown_cancel: shutdown_cancel.clone(),
             self_weak: weak.clone(),
@@ -404,71 +402,67 @@ impl NodeRuntime {
 
     pub(crate) async fn ensure_scope_mcp_files(&self, cwd: &str) {
         let scopes = self.scopes_snapshot();
-        let cwd_path = expand_home(cwd);
-        let mut raw_files: Vec<String> = Vec::new();
+        let cwd_expanded = expand_home(cwd);
+        let norm_cwd = normalize_project_path(&cwd_expanded.to_string_lossy());
+        let cwd_path = Path::new(&norm_cwd);
+
         for scope in &scopes.scopes {
-            let matches = scope.roots.iter().any(|root| {
-                let root_path = expand_home(root);
-                cwd_path.starts_with(&root_path)
-            });
-            if matches {
-                raw_files.extend(scope.mcp_files.iter().cloned());
+            let norm_roots: Vec<String> = scope
+                .roots
+                .iter()
+                .map(|root| normalize_project_path(&expand_home(root).to_string_lossy()))
+                .filter(|root| !root.is_empty())
+                .collect();
+            let matches = norm_roots
+                .iter()
+                .any(|root| cwd_path.starts_with(Path::new(root)));
+            if !matches {
+                continue;
             }
-        }
-        if raw_files.is_empty() {
-            return;
-        }
 
-        let mut merged: HashMap<String, McpServerConfig> = HashMap::new();
-        for raw_file in &raw_files {
-            let trimmed = raw_file.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let expanded = expand_home(trimmed);
-            let path = if expanded.is_relative() {
-                self.paths.config_dir.join(expanded)
-            } else {
-                expanded
-            };
-            if !path.is_file() {
-                continue;
-            }
-            let newly_seen = self
-                .loaded_scope_mcp_files
-                .lock()
-                .map(|mut s| s.insert(path.clone()))
-                .unwrap_or(false);
-            if !newly_seen {
-                continue;
-            }
-            let Ok(raw) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if ext == "json" {
-                match parse_trusted_mcp_json(&raw) {
-                    Ok(cfgs) => merged.extend(cfgs),
-                    Err(err) => {
-                        warn!(path = %path.display(), error = %err, "failed to parse scope JSON mcp_file");
-                    }
+            let mut merged: HashMap<String, McpServerConfig> = HashMap::new();
+            for raw_file in &scope.mcp_files {
+                let trimmed = raw_file.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-            } else {
-                match parse_toml_str::<McpFileConfig>(&raw) {
-                    Ok(cfg) => merged.extend(cfg.servers),
-                    Err(err) => {
-                        warn!(path = %path.display(), error = %err, "failed to parse scope TOML mcp_file");
+                let expanded = expand_home(trimmed);
+                let path = if expanded.is_relative() {
+                    self.paths.config_dir.join(expanded)
+                } else {
+                    expanded
+                };
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "json" {
+                    match parse_trusted_mcp_json(&raw) {
+                        Ok(cfgs) => merged.extend(cfgs),
+                        Err(err) => {
+                            warn!(path = %path.display(), error = %err, "failed to parse scope JSON mcp_file");
+                        }
+                    }
+                } else {
+                    match parse_toml_str::<McpFileConfig>(&raw) {
+                        Ok(cfg) => merged.extend(cfg.servers),
+                        Err(err) => {
+                            warn!(path = %path.display(), error = %err, "failed to parse scope TOML mcp_file");
+                        }
                     }
                 }
             }
-        }
 
-        if !merged.is_empty() {
-            self.mcp.connect_global(merged).await;
+            self.mcp
+                .ensure_scope_servers(&scope.id, norm_roots, merged)
+                .await;
         }
     }
 

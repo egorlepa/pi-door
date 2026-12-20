@@ -50,7 +50,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const EVENT_BROADCAST_CAPACITY: usize = 512;
@@ -144,6 +144,11 @@ enum InternalEvent {
     },
     BackgroundTasksChanged(Vec<BackgroundTaskSummary>),
     RefreshSubagents,
+    OAuthFinished {
+        dialog_id: String,
+        server_name: String,
+        error: Option<String>,
+    },
 }
 
 type ActionEnvelope = (SessionAction, oneshot::Sender<DoorResult<ActionAck>>);
@@ -716,17 +721,19 @@ impl SessionActor {
             tokio::spawn(async move {
                 rt_clone.ensure_scope_mcp_files(&cwd).await;
                 let mcp = rt_clone.mcp();
-                if let Ok(statuses) = mcp.ensure_project_servers(&cwd).await {
-                    if let Ok(mut v) = live.write() {
-                        v.mcp_servers = statuses.clone();
-                    }
-                    let _ = event_tx.send(SessionEvent {
-                        session_id: sid,
-                        seq: seq.load(Ordering::SeqCst),
-                        ts: Utc::now().timestamp_millis(),
-                        payload: SessionEventPayload::McpServersUpdated { servers: statuses },
-                    });
+                if let Err(err) = mcp.ensure_project_servers(&cwd).await {
+                    warn!(session_id = %sid, cwd = %cwd, error = %err, "failed to load project MCP servers");
                 }
+                let statuses = mcp.list_statuses(Some(&cwd));
+                if let Ok(mut v) = live.write() {
+                    v.mcp_servers = statuses.clone();
+                }
+                let _ = event_tx.send(SessionEvent {
+                    session_id: sid,
+                    seq: seq.load(Ordering::SeqCst),
+                    ts: Utc::now().timestamp_millis(),
+                    payload: SessionEventPayload::McpServersUpdated { servers: statuses },
+                });
             });
         }
 
@@ -1132,7 +1139,9 @@ impl SessionActor {
             SessionAction::RefreshMcp => {
                 let rt = self.upgrade_runtime()?;
                 let cwd = self.current_cwd();
-                let statuses = rt.mcp().ensure_project_servers(&cwd).await?;
+                rt.ensure_scope_mcp_files(&cwd).await;
+                rt.mcp().ensure_project_servers(&cwd).await?;
+                let statuses = rt.mcp().list_statuses(Some(&cwd));
                 if let Ok(mut v) = self.live.write() {
                     v.mcp_servers = statuses.clone();
                 }
@@ -1149,15 +1158,16 @@ impl SessionActor {
             } => {
                 let rt = self.upgrade_runtime()?;
                 let cwd = self.current_cwd();
-                let auth_url = rt
-                    .mcp()
-                    .perform_action(&server_name, action, Some(&cwd))
-                    .await?;
-                if let Some(url) = auth_url {
+                if matches!(action, McpAction::Login) {
+                    let flow = rt
+                        .mcp()
+                        .start_oauth_login_for_server(&server_name, Some(&cwd))
+                        .await?;
+                    let dialog_id = Uuid::new_v4().to_string();
                     let dialog = SessionDialog::OAuth {
-                        id: Uuid::new_v4().to_string(),
+                        id: dialog_id.clone(),
                         title: format!("Authorize MCP server '{server_name}'"),
-                        url,
+                        url: flow.authorization_url().to_string(),
                         server_name: server_name.clone(),
                     };
                     if let Ok(mut v) = self.live.write() {
@@ -1174,11 +1184,41 @@ impl SessionActor {
                         .await;
                     self.emit_ephemeral(SessionEventPayload::DialogRequested { dialog });
                     rt.notify_catalog_changed();
-                } else if matches!(action, McpAction::Trust) {
-                    // Re-scan skills and load trusted project hooks once project is trusted.
-                    let _ = self.refresh_skills().await;
-                    rt.ensure_trusted_project_hooks(&cwd).await;
-                    let _ = self.lua.reload(&rt.ext_catalog()).await;
+
+                    let internal_tx = self.internal_tx.clone();
+                    let log_server = server_name.clone();
+                    tokio::spawn(async move {
+                        let error = match flow.wait_for_completion().await {
+                            Ok(()) => {
+                                info!(server = %log_server, "MCP OAuth login completed");
+                                None
+                            }
+                            Err(DoorError::Aborted) => {
+                                info!(server = %log_server, "MCP OAuth login cancelled");
+                                None
+                            }
+                            Err(err) => {
+                                warn!(server = %log_server, "MCP OAuth login failed: {err}");
+                                Some(err.to_string())
+                            }
+                        };
+                        let _ = internal_tx.send(InternalEvent::OAuthFinished {
+                            dialog_id,
+                            server_name: log_server,
+                            error,
+                        });
+                    });
+                } else {
+                    let _ = rt
+                        .mcp()
+                        .perform_action(&server_name, action, Some(&cwd))
+                        .await?;
+                    if matches!(action, McpAction::Trust) {
+                        // Re-scan skills and load trusted project hooks once project is trusted.
+                        let _ = self.refresh_skills().await;
+                        rt.ensure_trusted_project_hooks(&cwd).await;
+                        let _ = self.lua.reload(&rt.ext_catalog()).await;
+                    }
                 }
                 let statuses = rt.mcp().list_statuses(Some(&cwd));
                 if let Ok(mut v) = self.live.write() {
@@ -1192,6 +1232,7 @@ impl SessionActor {
                 })
             }
             SessionAction::RespondDialog { id, response } => {
+                let is_cancelled = matches!(response, DialogResponse::Cancelled);
                 if let Some((pending_id, tx)) = self.pending_dialog_tx.take() {
                     if pending_id == id {
                         let _ = tx.send(response);
@@ -1199,13 +1240,13 @@ impl SessionActor {
                         self.pending_dialog_tx = Some((pending_id, tx));
                     }
                 }
-                let matched = self
-                    .live
-                    .read()
-                    .ok()
-                    .and_then(|v| v.active_dialog.as_ref().map(|d| dialog_id(d) == id))
-                    .unwrap_or(false);
-                if matched {
+                let matched_dialog = self.live.read().ok().and_then(|v| {
+                    v.active_dialog
+                        .as_ref()
+                        .filter(|d| dialog_id(d) == id)
+                        .cloned()
+                });
+                if let Some(dialog) = matched_dialog {
                     if let Ok(mut v) = self.live.write() {
                         v.active_dialog = None;
                         if v.attention == SessionAttention::Dialog {
@@ -1214,6 +1255,12 @@ impl SessionActor {
                         }
                     }
                     if let Some(rt) = self.runtime.upgrade() {
+                        if is_cancelled
+                            && let SessionDialog::OAuth { server_name, .. } = dialog
+                        {
+                            let cwd = self.current_cwd();
+                            rt.mcp().cancel_oauth_login(&server_name, Some(&cwd));
+                        }
                         let _ = rt
                             .store()
                             .update_session_attention_async(
@@ -2013,6 +2060,58 @@ impl SessionActor {
             }
             InternalEvent::RefreshSubagents => {
                 self.refresh_subagents_now().await;
+                false
+            }
+            InternalEvent::OAuthFinished {
+                dialog_id: finished_dialog_id,
+                server_name,
+                error,
+            } => {
+                let matched = self
+                    .live
+                    .read()
+                    .ok()
+                    .and_then(|v| {
+                        v.active_dialog
+                            .as_ref()
+                            .map(|d| dialog_id(d) == finished_dialog_id)
+                    })
+                    .unwrap_or(false);
+                if matched {
+                    if let Ok(mut v) = self.live.write() {
+                        v.active_dialog = None;
+                        if v.attention == SessionAttention::Dialog {
+                            v.attention = SessionAttention::None;
+                            v.attention_at = None;
+                        }
+                    }
+                    if let Some(rt) = self.runtime.upgrade() {
+                        let _ = rt
+                            .store()
+                            .update_session_attention_async(
+                                self.session_id.clone(),
+                                SessionAttention::None,
+                            )
+                            .await;
+                        rt.notify_catalog_changed();
+                    }
+                    self.emit_ephemeral(SessionEventPayload::DialogClosed {
+                        id: finished_dialog_id,
+                    });
+                }
+                if let Some(rt) = self.runtime.upgrade() {
+                    let cwd = self.current_cwd();
+                    let statuses = rt.mcp().list_statuses(Some(&cwd));
+                    if let Ok(mut v) = self.live.write() {
+                        v.mcp_servers = statuses.clone();
+                    }
+                    self.emit_ephemeral(SessionEventPayload::McpServersUpdated {
+                        servers: statuses,
+                    });
+                }
+                if let Some(err) = error {
+                    self.emit_notice("warning", format!("MCP login failed for '{server_name}': {err}"));
+                }
                 false
             }
         }

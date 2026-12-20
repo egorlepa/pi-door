@@ -2524,3 +2524,182 @@ async fn test_auto_title_empty_output_and_timeout_emit_warning() {
     let msg2 = saw_bad_model.expect("expected warning notice for unknown auto-title model");
     assert!(msg2.contains("Auto-title failed (missing-provider/nonexistent-model)"), "got: {msg2}");
 }
+
+
+#[tokio::test]
+async fn test_session_startup_and_refresh_mcp_preserve_global_and_scope_servers() {
+    let dir = std::env::temp_dir().join(format!("door-rt-mcp-test-{}", Uuid::new_v4()));
+    let config_dir = dir.join("config");
+    let data_dir = dir.join("data");
+    let personal_dir = dir.join("personal");
+    let work_dir = dir.join("work");
+    let work_sub = work_dir.join("service-a");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&personal_dir).unwrap();
+    std::fs::create_dir_all(&work_sub).unwrap();
+
+    // Scope MCP JSON file (disabled server so no external process/network is spawned).
+    std::fs::write(
+        config_dir.join("mcp-work.json"),
+        r#"{
+            "mcpServers": {
+                "work_srv": {
+                    "command": "true",
+                    "disabled": true
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let runtime_dir = dir.join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let paths = DoorPaths {
+        config_dir: config_dir.clone(),
+        data_dir: data_dir.clone(),
+        runtime_dir,
+    };
+    let store = DoorStore::open(paths.db_path(), paths.blobs_dir()).unwrap();
+    let catalog = ModelCatalog::new(ProvidersConfig {
+        providers: HashMap::new(),
+    });
+    let llm: Arc<dyn LlmTransport> = MockLlmTransport::from_queue(Vec::new());
+    let mcp = McpManager::new(Arc::new(InMemoryMcpPersistence::new()));
+
+    let mut global_cfgs = HashMap::new();
+    global_cfgs.insert(
+        "global_srv".to_string(),
+        door_proto::McpServerConfig::Stdio {
+            command: "true".to_string(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            cwd: None,
+            eager_tools: Vec::new(),
+            disabled: true,
+        },
+    );
+    mcp.connect_global(global_cfgs).await;
+
+    let scopes = ScopesConfig {
+        scopes: vec![
+            door_proto::ScopeConfig {
+                id: "personal".to_string(),
+                label: "Personal".to_string(),
+                roots: vec![personal_dir.display().to_string()],
+                is_general: false,
+                skills_dirs: Vec::new(),
+                agents_dirs: Vec::new(),
+                mcp_files: Vec::new(),
+                system_hint: None,
+            },
+            door_proto::ScopeConfig {
+                id: "work".to_string(),
+                label: "Work".to_string(),
+                roots: vec![work_dir.display().to_string()],
+                is_general: false,
+                skills_dirs: Vec::new(),
+                agents_dirs: Vec::new(),
+                mcp_files: vec!["mcp-work.json".to_string()],
+                system_hint: None,
+            },
+        ],
+    };
+
+    let runtime = NodeRuntime::new(
+        TestEnv::default_config(),
+        paths,
+        store,
+        catalog,
+        llm,
+        mcp,
+        Arc::new(LuaExtCatalog::empty()),
+        scopes,
+    );
+
+    // 1. Personal session (no .mcp.json, no scope mcp_files) must keep global_srv after startup & refresh.
+    let personal_sess = runtime
+        .create_session(CreateSessionRequest {
+            cwd: personal_dir.display().to_string(),
+            title: Some("Personal MCP".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // Give actor startup task time to run, then trigger RefreshMcp explicitly.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    runtime
+        .send_action(&personal_sess.id, SessionAction::RefreshMcp)
+        .await
+        .unwrap();
+
+    let personal_snap = runtime.get_snapshot(&personal_sess.id).await.unwrap();
+    let personal_names: Vec<(&str, &str)> = personal_snap
+        .mcp_servers
+        .iter()
+        .map(|s| (s.name.as_str(), s.scope.as_str()))
+        .collect();
+    assert_eq!(personal_names, vec![("global_srv", "global")]);
+
+    // 2. Work session must load work_srv WITHOUT wiping global_srv.
+    let work_sess = runtime
+        .create_session(CreateSessionRequest {
+            cwd: work_sub.display().to_string(),
+            title: Some("Work MCP".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    wait_until(2000, || {
+        let rt = runtime.clone();
+        let sid = work_sess.id.clone();
+        async move {
+            rt.get_snapshot(&sid)
+                .await
+                .map(|s| s.mcp_servers.iter().any(|m| m.name == "work_srv"))
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    runtime
+        .send_action(&work_sess.id, SessionAction::RefreshMcp)
+        .await
+        .unwrap();
+    let work_snap = runtime.get_snapshot(&work_sess.id).await.unwrap();
+    let work_names: Vec<(&str, &str)> = work_snap
+        .mcp_servers
+        .iter()
+        .map(|s| (s.name.as_str(), s.scope.as_str()))
+        .collect();
+    assert_eq!(
+        work_names,
+        vec![("global_srv", "global"), ("work_srv", "scope")]
+    );
+
+    // 3. Re-refreshing personal session still shows global_srv and does NOT leak work_srv.
+    runtime
+        .send_action(&personal_sess.id, SessionAction::RefreshMcp)
+        .await
+        .unwrap();
+    let personal_snap_after = runtime.get_snapshot(&personal_sess.id).await.unwrap();
+    let personal_names_after: Vec<(&str, &str)> = personal_snap_after
+        .mcp_servers
+        .iter()
+        .map(|s| (s.name.as_str(), s.scope.as_str()))
+        .collect();
+    assert_eq!(personal_names_after, vec![("global_srv", "global")]);
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
