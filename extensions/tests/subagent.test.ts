@@ -274,6 +274,13 @@ describe("subagent dormant sessions", () => {
 
         expect(listDormant().map((x) => x.ref)).toEqual(["123456"]);
 
+        // RPC mode publishes subagents_data including id and cwd for read-only transcript resolution.
+        const statuses: Record<string, string | undefined> = {};
+        await mock.emit("session_start", {}, { ...ctx, mode: "rpc", ui: { ...ctx.ui, setStatus(k: string, v: string | undefined) { statuses[k] = v; } } });
+        const published = JSON.parse(statuses.subagents_data ?? "[]") as Array<{ id?: string; ref?: string; cwd?: string }>;
+        expect(published).toHaveLength(1);
+        expect(published[0]).toMatchObject({ id: registryData.id, ref: "123456", cwd: workDir });
+
         // Temporarily remove session file; explicit list omits it without permanently deleting.
         fs.renameSync(childFile, childBackup);
         expect(listDormant()).toEqual([]);

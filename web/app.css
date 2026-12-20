@@ -75,7 +75,7 @@ html, body {
 }
 
 /* Shared truncation & surface helpers */
-#draft-scope-label, #session-title, .top-bar-scope, .session-list-scope, .session-list-title,
+#draft-scope-label, #session-title, .top-bar-scope, .session-list-scope, .session-list-title, .session-subagent-name,
 .compaction-point-label, .model-change-label, .user-skill-path, .user-file-name,
 .attachment-file-name, .archived-banner-reason, .pill-main, .popover-label,
 .autocomplete-description, .agent-name, .agent-meta, .scope-menu-label, .scope-menu-detail,
@@ -255,7 +255,11 @@ html, body {
 
 /* === Session List === */
 .session-list { display: flex; flex-direction: column; gap: 2px; list-style: none; margin: 0; padding: 6px; }
-.session-list-item { position: relative; display: flex; align-items: center; &:hover .session-list-row { background: var(--pi-list-hover-bg); } }
+.session-list-item { display: flex; flex-direction: column; }
+.session-list-head {
+  position: relative; display: flex; align-items: center; min-width: 0;
+  &:has(.session-list-row:hover, .session-list-archive-btn:hover, .session-list-expand-btn:hover) .session-list-row:not([aria-current="page"]) { background: var(--pi-list-hover-bg); }
+}
 .session-list-row {
   box-sizing: border-box; display: flex; align-items: flex-start; gap: 8px; flex: 1; min-width: 0; width: 100%;
   padding: 7px 10px; border: 0; border-radius: 6px; background: transparent; color: inherit;
@@ -266,9 +270,22 @@ html, body {
 }
 .session-list-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .session-list-primary { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.session-list-scope { font-size: 0.78em; line-height: 1.25; color: var(--pi-fg-muted); opacity: 0.85; }
+.session-list-secondary {
+  display: flex; align-items: baseline; gap: 6px; min-width: 0;
+  font-size: 0.78em; line-height: 1.25; color: var(--pi-fg-muted);
+}
+.session-list-scope { min-width: 0; opacity: 0.85; }
+.session-list-agents {
+  flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; opacity: 0.85;
+  &::before { content: "\00B7"; content: "\00B7" / ""; margin-inline-end: 6px; }
+}
+.session-list-agents-live { color: var(--pi-success-fg); }
+.session-list-row[aria-current="page"], .session-subagent-row[aria-current="page"] {
+  & .session-list-secondary, & .session-list-meta:not([class*="session-list-meta-"]) { color: color-mix(in oklab, var(--pi-button-fg) 74%, transparent); }
+  & .session-list-scope, & .session-list-agents { opacity: 1; }
+}
 .session-list-archive-btn {
-  position: absolute; top: 6px; right: 6px; width: 24px; height: 24px; min-inline-size: 24px; min-block-size: 24px;
+  position: absolute; top: 4px; right: 6px; width: 22px; height: 22px; min-inline-size: 22px; min-block-size: 22px;
   padding: 0; border: 0; border-radius: 5px; align-items: center; justify-content: center;
   background: var(--pi-list-hover-bg); color: var(--pi-fg-muted); cursor: pointer;
   &:hover { color: var(--pi-fg); background: var(--pi-toolbar-hover-bg); }
@@ -297,6 +314,61 @@ html, body {
 .session-list-meta-error { color: var(--pi-error-fg); font-weight: 600; }
 .session-list-meta-done { color: var(--pi-accent-blue); font-weight: 500; }
 .session-list-meta-running { color: var(--pi-success-fg); }
+
+/* Subagent tree: the marker column (status dot on line 1, chevron on line 2) doubles as the tree rail,
+   so plain rows keep their geometry and the guide line drops straight from the chevron. */
+.session-list-expand-btn {
+  position: absolute; inset-inline-start: 2.5px; bottom: 2px;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 24px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: var(--pi-fg-muted); cursor: pointer;
+  &:hover { color: var(--pi-fg); background: var(--pi-toolbar-hover-bg); }
+  &:focus-visible { outline: 2px solid var(--pi-focus-border); outline-offset: -2px; }
+  &[aria-expanded="true"] .session-list-expand-chevron { rotate: 0deg; }
+}
+.session-list-expand-chevron { flex-shrink: 0; rotate: -90deg; }
+.session-list-head:has(.session-list-row[aria-current="page"]) .session-list-expand-btn {
+  color: color-mix(in oklab, var(--pi-button-fg) 80%, transparent);
+  &:hover { color: var(--pi-button-fg); background: color-mix(in oklab, var(--pi-button-fg) 16%, transparent); }
+}
+.session-list-head:has(.session-list-row[aria-current="page"]) .session-list-archive-btn {
+  background: var(--pi-menu-selection-bg);
+  color: color-mix(in oklab, var(--pi-button-fg) 85%, transparent);
+  &:hover { color: var(--pi-button-fg); background: color-mix(in oklab, var(--pi-button-fg) 16%, var(--pi-menu-selection-bg)); }
+}
+/* Archived rows have no status dot; reserve the marker column only when this list has a tree. */
+.session-list.has-tree .session-list-row:not(:has(> .session-list-dot)) { padding-inline-start: 25px; }
+.session-list-item.is-tree-open:not(:last-child) { margin-block-end: 6px; }
+
+.session-subagent-list {
+  display: flex; flex-direction: column; gap: 1px; list-style: none;
+  margin: 2px 0 0 13px; padding: 0 0 0 3px;
+  border-inline-start: 1px solid color-mix(in oklab, var(--pi-fg-muted) 22%, transparent);
+}
+.session-list-item:has([aria-current="page"]) > .session-subagent-list { border-inline-start-color: color-mix(in oklab, var(--pi-fg-muted) 45%, transparent); }
+.session-subagent-item { display: flex; min-width: 0; }
+.session-subagent-row, .session-subagent-fold {
+  box-sizing: border-box; display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; width: 100%;
+  padding: 4px 10px 4px 8px; border: 0; border-radius: 5px; background: transparent; color: inherit;
+  font-size: 0.88em; line-height: 1.3; text-align: start; cursor: pointer;
+  &:focus-visible { outline: 2px solid var(--pi-focus-border); outline-offset: -2px; }
+}
+.session-subagent-row {
+  &:hover:not(:disabled) { background: var(--pi-list-hover-bg); }
+  &[aria-current="page"] { background: var(--pi-menu-selection-bg); color: var(--pi-button-fg); }
+  &:disabled { opacity: 0.6; cursor: default; }
+}
+.session-subagent-dot { margin-top: 0; width: 6px; height: 6px; }
+.session-subagent-name { flex: 1; min-width: 0; }
+.session-subagent-item-stopped .session-subagent-name { opacity: 0.78; }
+.session-subagent-fold {
+  color: var(--pi-fg-muted);
+  & > span { font-size: 0.92em; }
+  &:hover { background: var(--pi-list-hover-bg); color: var(--pi-fg); }
+  &.is-open .session-subagent-fold-chevron { rotate: 180deg; }
+}
+/* Sits in the 6px dot slot so the label lines up with subagent names. */
+.session-subagent-fold-chevron { flex: none; margin-inline: -2px; }
 
 .session-archive-fold {
   margin-top: 4px;
@@ -765,6 +837,20 @@ html, body {
   &:hover:not(:disabled) { background: var(--pi-button-hover-bg); }
   &:disabled { opacity: 0.55; cursor: default; }
 }
+.subagent-banner-heading { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.subagent-banner-badge {
+  font-size: 0.76em; padding: 1px 6px; border-radius: 999px;
+  border: 1px solid var(--pi-border); color: var(--pi-fg-muted); flex-shrink: 0;
+}
+.subagent-banner-meta { font-variant-numeric: tabular-nums; }
+.subagent-parent-btn {
+  flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 11px 0 7px; border-radius: 6px;
+  border: 1px solid var(--pi-border); background: transparent; color: var(--pi-fg);
+  font-size: 0.88em; font-weight: 500; cursor: pointer;
+  &:hover { background: var(--pi-toolbar-hover-bg); }
+  &:focus-visible { outline: 2px solid var(--pi-focus-border); outline-offset: 2px; }
+}
+.subagent-parent-chevron { flex: none; rotate: 180deg; color: var(--pi-fg-muted); }
 
 /* === Popovers, Menus & Context Ring === */
 .popover-menu {
@@ -825,6 +911,10 @@ button.popover-item:hover, .autocomplete-active { background: var(--pi-menu-sele
 }
 .agents-list { display: flex; flex-direction: column; max-height: 260px; overflow-y: auto; padding: 4px; gap: 2px; }
 .agent-row { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 6px; &:hover { background: var(--pi-list-hover-bg); } }
+.agent-row-btn {
+  width: 100%; border: 0; background: transparent; color: inherit; text-align: start; cursor: pointer;
+  &:focus-visible { outline: 2px solid var(--pi-focus-border); outline-offset: -2px; }
+}
 .agent-row-stopped { opacity: 0.72; }
 .agent-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .agent-top { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
@@ -1102,19 +1192,24 @@ dialog.lightbox {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .session-list-item:hover, .session-list-item:focus-within {
+  .session-list-head:has(.session-list-archive-btn):has(.session-list-row:hover, .session-list-row:focus-visible, .session-list-archive-btn:hover, .session-list-archive-btn:focus-visible, .session-list-expand-btn:hover) {
     & .session-list-archive-btn { display: inline-flex; }
     & .session-list-meta { opacity: 0; }
   }
 }
 
 @media (hover: none), (pointer: coarse) {
-  .session-list-item:has(.session-list-archive-btn) .session-list-row { padding-inline-end: 4px; }
+  .session-list-head:has(.session-list-archive-btn) .session-list-row { padding-inline-end: 4px; }
   .session-list-archive-btn {
     position: static; display: inline-flex; flex: none; margin-inline-end: 4px;
     width: 32px; height: 32px; min-inline-size: 32px; min-block-size: 32px;
     background: transparent; opacity: 0.72;
   }
+  .session-list-expand-btn { inset-inline-start: 0; bottom: 0; width: 28px; height: 28px; }
+  .session-subagent-row { min-height: 36px; }
+  .session-subagent-fold { min-height: 32px; }
+  /* Keep subagent meta in the same column as session meta, left of the static archive button. */
+  .session-list-item:has(> .session-list-head .session-list-archive-btn) .session-subagent-row { padding-inline-end: 40px; }
 }
 
 @media (pointer: coarse) {
@@ -1139,6 +1234,7 @@ dialog.lightbox {
   .context-ring-fill { transition: stroke-dashoffset 0.25s ease; }
   .context-progress::-webkit-progress-value, .context-progress::-moz-progress-bar { transition: inline-size 0.25s ease; }
   .session-archive-chevron { transition: rotate 0.16s ease; }
+  .session-list-expand-chevron, .session-subagent-fold-chevron { transition: rotate 0.14s ease; }
   .draft-scope-caret, .tree-chevron svg { transition: rotate 0.14s ease; }
   .session-archive-fold::details-content { transition: block-size 0.2s ease, content-visibility 0.2s ease; transition-behavior: allow-discrete; }
   .user-file-card {
@@ -1272,8 +1368,8 @@ dialog.lightbox {
   .context-progress { border: 1px solid CanvasText; &::-webkit-progress-value, &::-moz-progress-bar { background: Highlight; } }
   :where(a:any-link, button, summary, input, select, textarea, [tabindex="0"]):focus-visible,
   .compaction-point-link:focus-visible, .compaction-summary:focus-visible, .user-skill-chip:focus-visible { outline: 2px solid Highlight; }
-  .session-list-row[aria-current="page"] { outline: 1px solid Highlight; outline-offset: -1px; }
-  .session-list-row:focus-visible, .session-archive-summary:focus-visible, .session-list-archive-btn:focus-visible, .tree-row:focus-visible {
+  .session-list-row[aria-current="page"], .session-subagent-row[aria-current="page"] { outline: 1px solid Highlight; outline-offset: -1px; }
+  .session-list-row:focus-visible, .session-subagent-row:focus-visible, .session-list-expand-btn:focus-visible, .session-subagent-fold:focus-visible, .session-archive-summary:focus-visible, .session-list-archive-btn:focus-visible, .tree-row:focus-visible {
     outline-color: Highlight;
   }
   .session-list-dot { border: 1px solid CanvasText; opacity: 1; }

@@ -1,4 +1,4 @@
-import type { PiModel, ServerEvent, SessionLifecycle } from "./protocol";
+import type { PiModel, ServerEvent, SessionLifecycle, SubagentItem } from "./protocol";
 
 export interface SessionRecord {
   id: string;
@@ -24,6 +24,7 @@ export interface SessionSummary extends SessionRecord {
   activeWork?: boolean;
   scopeLabel?: string;
   scopeRoot?: string;
+  subagents?: SubagentItem[];
 }
 
 export interface ScopePreset {
@@ -104,6 +105,57 @@ export function sortInboxSessions(items: readonly SessionSummary[]): SessionSumm
     sessionAttentionRank(a) - sessionAttentionRank(b)
     || sessionSortTime(b) - sessionSortTime(a)
     || a.id.localeCompare(b.id));
+}
+
+const isLiveSubagent = (status: SubagentItem["status"]): boolean => status !== "stopped";
+
+/** Live (starting/running/idle) first in launch order so rows never jump on status flips; stopped newest first. */
+export function sortSubagents<T extends Pick<SubagentItem, "status" | "startedAt" | "ref">>(items: readonly T[]): T[] {
+  return items.toSorted((a, b) => {
+    const aLive = isLiveSubagent(a.status);
+    if (aLive !== isLiveSubagent(b.status)) return aLive ? -1 : 1;
+    return (aLive ? a.startedAt - b.startedAt : b.startedAt - a.startedAt) || a.ref.localeCompare(b.ref);
+  });
+}
+
+/** Newest stopped subagents kept visible when a session has no live ones. */
+export const SUBAGENT_STOPPED_PREVIEW = 5;
+
+export interface SubagentFold {
+  /** "stopped": tail behind live subagents; "older": stopped beyond the newest preview. */
+  kind: "stopped" | "older";
+  count: number;
+  open: boolean;
+}
+
+export interface SubagentTreeView<T> {
+  visible: T[];
+  /** Absent when nothing is folded or a selected subagent forces the tail open. */
+  fold?: SubagentFold;
+}
+
+/**
+ * Decides which subagents of an expanded session are rendered. Expects `sortSubagents` order.
+ * Live present: live only, stopped folded. Only stopped: newest preview, older folded.
+ * A fold never replaces a single row, and a selected subagent in the tail keeps it open.
+ */
+export function subagentTreeView<T extends Pick<SubagentItem, "status"> & { id?: string }>(
+  sorted: readonly T[],
+  options: { showAll?: boolean; selectedId?: string } = {},
+): SubagentTreeView<T> {
+  const live = sorted.filter((s) => isLiveSubagent(s.status));
+  const stopped = sorted.filter((s) => !isLiveSubagent(s.status));
+  const kind = live.length > 0 ? "stopped" : "older";
+  const keep = kind === "stopped" ? 0 : SUBAGENT_STOPPED_PREVIEW;
+  const count = stopped.length - keep;
+  if (count < 2) return { visible: [...sorted] };
+  const forced = Boolean(options.selectedId) && stopped.findIndex((s) => s.id === options.selectedId) >= keep;
+  if (forced) return { visible: [...live, ...stopped] };
+  const open = Boolean(options.showAll);
+  return {
+    visible: open ? [...live, ...stopped] : [...live, ...stopped.slice(0, keep)],
+    fold: { kind, count, open },
+  };
 }
 
 export const normalizeComparePath = (value: string): string =>

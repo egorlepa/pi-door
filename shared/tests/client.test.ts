@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionScopeDisplay,
-  shortenPath, sortInboxSessions, webApi, type SessionSummary,
+  shortenPath, sortInboxSessions,
+  sortSubagents, subagentTreeView, webApi, type SessionSummary,
 } from "../client";
 
 const originalFetch = globalThis.fetch;
@@ -120,4 +121,51 @@ test("scoreScopeMatch ranks exact, prefix, word boundary, substring, multi-token
   expect(boundary!).toBeLessThan(substring!);
   expect(substring!).toBeLessThan(multiToken!);
   expect(multiToken!).toBeLessThan(fuzzy!);
+});
+
+test("sortSubagents keeps live subagents in launch order and lists stopped newest first", () => {
+  const ordered = sortSubagents([
+    { ref: "s2", status: "stopped", startedAt: 200 },
+    { ref: "i1", status: "idle", startedAt: 150 },
+    { ref: "r2", status: "running", startedAt: 300 },
+    { ref: "s1", status: "stopped", startedAt: 100 },
+    { ref: "r1", status: "starting", startedAt: 250 },
+    { ref: "i2", status: "idle", startedAt: 150 },
+  ]);
+  // idle and running share one group so rows never jump when a live subagent finishes a turn.
+  expect(ordered.map((x) => x.ref)).toEqual(["i1", "i2", "r1", "r2", "s2", "s1"]);
+});
+
+test("subagentTreeView folds old stopped batches so 20 subagents never flood the Inbox", () => {
+  type Sub = { id: string; ref: string; status: "running" | "idle" | "stopped"; startedAt: number };
+  const batch = (status: Sub["status"], from: number, count: number): Sub[] =>
+    Array.from({ length: count }, (_, i) => ({ id: `s${from + i}`, ref: `r${from + i}`, status, startedAt: from + i }));
+  const ids = (items: readonly Sub[]) => items.map((s) => s.id);
+
+  // 5 live + 15 stopped: live only, stopped tail folded behind one control.
+  const mixed = sortSubagents([...batch("stopped", 0, 15), ...batch("running", 15, 3), ...batch("idle", 18, 2)]);
+  const mixedView = subagentTreeView(mixed);
+  expect(ids(mixedView.visible)).toEqual(["s15", "s16", "s17", "s18", "s19"]);
+  expect(mixedView.fold).toEqual({ kind: "stopped", count: 15, open: false });
+  const mixedOpen = subagentTreeView(mixed, { showAll: true });
+  expect(mixedOpen.visible).toHaveLength(20);
+  expect(ids(mixedOpen.visible).slice(5, 7)).toEqual(["s14", "s13"]);
+  expect(mixedOpen.fold).toEqual({ kind: "stopped", count: 15, open: true });
+
+  // 20 stopped: newest preview, older folded.
+  const stopped = sortSubagents(batch("stopped", 0, 20));
+  const stoppedView = subagentTreeView(stopped);
+  expect(ids(stoppedView.visible)).toEqual(["s19", "s18", "s17", "s16", "s15"]);
+  expect(stoppedView.fold).toEqual({ kind: "older", count: 15, open: false });
+
+  // Selecting an old subagent (direct link) forces the tail open without a fold control.
+  const selected = subagentTreeView(stopped, { selectedId: "s2" });
+  expect(selected.visible).toHaveLength(20);
+  expect(selected.fold).toBeUndefined();
+  expect(subagentTreeView(stopped, { selectedId: "s17" }).fold?.open).toBe(false);
+
+  // A fold never replaces a single row.
+  expect(subagentTreeView(sortSubagents(batch("stopped", 0, 6))).visible).toHaveLength(6);
+  expect(subagentTreeView(sortSubagents([...batch("stopped", 0, 1), ...batch("running", 1, 2)])).fold).toBeUndefined();
+  expect(subagentTreeView(sortSubagents(batch("stopped", 0, 3))).fold).toBeUndefined();
 });

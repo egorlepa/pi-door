@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage } from "../protocol";
-import { buildToolRunsFromMessages, canSubmit, formatModelDisplayName, initialSessionState, normalizeModelChangeMessages, reduceSessionMessage } from "../session-state";
+import { buildToolRunsFromMessages, canSubmit, formatModelDisplayName, getActivityLabel, initialSessionState, normalizeModelChangeMessages, reduceSessionMessage } from "../session-state";
 
 test("buildToolRunsFromMessages marks unexecuted aborted tool calls as stopped while preserving results", () => {
   const messages: AgentMessage[] = [
@@ -501,4 +501,81 @@ test("session_lifecycle transitions disable submission on archive without settin
   expect(reopened.lifecycle).toBe("active");
   expect(reopened.archiveReason).toBeUndefined();
   expect(canSubmit(reopened)).toBe(true);
+});
+
+test("subagent read-only view disables submit, marks trailing pending toolCalls as running, and updates on subagent_view_update", () => {
+  const subMeta = {
+    parentId: "parent-1",
+    parentTitle: "Main task",
+    id: "sub-1",
+    ref: "sub111",
+    name: "fixer",
+    model: "magpie/gemini-4-neon",
+    status: "running" as const,
+    currentTool: "bash: bun test",
+    turns: 1,
+    tokens: 1200,
+    startedAt: 1000,
+    activeMs: 500,
+    runStartedAt: 2000,
+  };
+  let state = reduceSessionMessage(initialSessionState, {
+    type: "init",
+    state: {
+      thinkingLevel: "high",
+      isStreaming: true,
+      isCompacting: false,
+      sessionId: "sub-1",
+      sessionName: "fixer",
+      messageCount: 2,
+      pendingMessageCount: 0,
+    },
+    messages: [
+      { role: "user", content: "Fix bug", timestamp: 10 },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "bun test" } }],
+        timestamp: 20,
+      },
+    ],
+    models: [],
+    thinkingLevels: [],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    backgroundTasks: [],
+    skills: [],
+    lifecycle: "active",
+    subagent: subMeta,
+  });
+
+  state = { ...state, draft: { ...state.draft, text: "should not send" } };
+  expect(state.subagentView).toEqual(subMeta);
+  expect(state.editorFocusRequest).toBe(0);
+  expect(state.isStreaming).toBe(true);
+  expect(state.runStartedAt).toBe(2000);
+  expect(state.toolRuns.get("tc-1")?.status).toBe("running");
+  expect(getActivityLabel(state)).toBe("Running bash: bun test...");
+  expect(canSubmit(state)).toBe(false);
+
+  state = reduceSessionMessage(state, {
+    type: "messages_replaced",
+    messages: [
+      ...state.messages,
+      { role: "toolResult", toolCallId: "tc-1", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 30 },
+      { role: "assistant", content: [{ type: "toolCall", id: "tc-2", name: "read", arguments: { path: "a.ts" } }], timestamp: 40 },
+    ],
+  });
+  expect(state.toolRuns.get("tc-1")?.status).toBe("done");
+  expect(state.toolRuns.get("tc-2")?.status).toBe("running");
+
+  state = reduceSessionMessage(state, {
+    type: "subagent_view_update",
+    subagent: { ...subMeta, status: "idle", currentTool: undefined, runStartedAt: undefined, turns: 2, activeMs: 3500 },
+  });
+  expect(state.isStreaming).toBe(false);
+  expect(state.runStartedAt).toBeNull();
+  expect(state.toolRuns.get("tc-2")?.status).toBe("done");
+  expect(getActivityLabel(state)).toBeNull();
+  expect(canSubmit(state)).toBe(false);
 });

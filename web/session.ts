@@ -55,6 +55,8 @@ function parseBackgroundTasks(raw: unknown): BackgroundTaskItem[] {
 export class WebSession {
   private readonly rpc: PiRpcClient;
   private readonly subscribers = new Set<Send>();
+  private readonly subagentListeners = new Set<() => void>();
+  private lastSubagentsCatalogKey = "";
   private readonly images = new Map<string, StoredImage>();
   private storedImageBytes = 0;
   private readonly imageUrlPrefix: string;
@@ -129,12 +131,13 @@ export class WebSession {
       this.exit = { type: "process_exit", code, signal };
       this.backgroundStatuses.clear();
       this.clearDialogs();
-      if (this.closingByServer) return;
+      if (this.closingByServer) { this.notifySubagentListeners(); return; }
       if (this.lifecycle === "archived" || this.pendingArchive) {
         this.lifecycle = "archived";
         const reason = this.archiveReason ?? this.pendingArchive?.reason;
         this.archiveReason = reason;
         this.emit({ type: "session_lifecycle", lifecycle: "archived", ...(reason ? { reason } : {}) });
+        this.notifySubagentListeners();
         this.onArchived?.(this);
         this.catalogChanged();
         return;
@@ -143,6 +146,7 @@ export class WebSession {
         this.attention = { state: "error", at: Date.now() };
       }
       this.emit(this.exit);
+      this.notifySubagentListeners();
       this.catalogChanged();
     });
     this.rpc.start();
@@ -150,6 +154,17 @@ export class WebSession {
   }
 
   get stopped(): boolean { return Boolean(this.exit); }
+  get currentSubagents(): readonly SubagentItem[] {
+    if (!this.stopped) return this.view.subagents;
+    return this.view.subagents.map((a) => a.status === "stopped" ? a : { ...a, status: "stopped", currentTool: undefined, runStartedAt: undefined });
+  }
+  subscribeSubagents(listener: () => void): () => void {
+    this.subagentListeners.add(listener);
+    return () => { this.subagentListeners.delete(listener); };
+  }
+  private notifySubagentListeners(): void {
+    for (const listener of this.subagentListeners) listener();
+  }
   get currentLifecycle(): SessionLifecycle { return this.pendingArchive ? "archived" : this.lifecycle; }
   get currentModel(): PiModel | undefined { return this.rpcState?.model; }
   get currentThinkingLevel(): string | undefined { return this.rpcState?.thinkingLevel; }
@@ -315,6 +330,7 @@ export class WebSession {
       ...(this.archiveReason ? { archiveReason: this.archiveReason } : {}),
       ...(attention ? { attention, ...(attentionAt ? { attentionAt } : {}) } : {}),
       ...(!isArchived && this.hasActiveWork ? { activeWork: true } : {}),
+      ...(this.currentSubagents.length > 0 ? { subagents: [...this.currentSubagents] } : {}),
     };
   }
 
@@ -543,7 +559,14 @@ export class WebSession {
         if (key === "background_data") { this.emit({ type: "background_tasks", tasks: parseBackgroundTasks(parseJsonStatus(text)) }); break; }
         if (key === "subagents_data") {
           const parsed = parseJsonStatus(text);
-          this.emit({ type: "subagents", agents: Array.isArray(parsed) ? parsed as SubagentItem[] : [] });
+          const agents = Array.isArray(parsed) ? parsed as SubagentItem[] : [];
+          this.emit({ type: "subagents", agents });
+          this.notifySubagentListeners();
+          const catalogKey = agents.map((a) => `${a.id ?? a.ref}:${a.status}:${a.name}`).join("\0");
+          if (catalogKey !== this.lastSubagentsCatalogKey) {
+            this.lastSubagentsCatalogKey = catalogKey;
+            if (!this.isEmpty) this.onCatalogChange();
+          }
           break;
         }
         if (key === "lifecycle_data") {

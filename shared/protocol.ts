@@ -217,9 +217,11 @@ export interface SessionStats {
 }
 
 export interface SubagentItem {
+  id?: string;
   ref: string;
   name: string;
   type?: string;
+  cwd?: string;
   model?: string;
   thinking?: string;
   status: "starting" | "running" | "idle" | "stopped";
@@ -268,6 +270,25 @@ export type DialogResponse = { cancelled: true } | { confirmed: boolean } | { va
 
 export type SessionLifecycle = "active" | "archived";
 
+export interface SubagentViewMeta {
+  parentId: string;
+  parentTitle?: string;
+  id: string;
+  ref: string;
+  name: string;
+  type?: string;
+  cwd?: string;
+  model?: string;
+  thinking?: string;
+  status: SubagentItem["status"];
+  currentTool?: string;
+  turns: number;
+  tokens: number;
+  startedAt: number;
+  activeMs: number;
+  runStartedAt?: number;
+}
+
 export interface SessionMeta {
   id: string;
   cwd: string;
@@ -277,6 +298,7 @@ export interface SessionMeta {
   archiveReason?: string;
   scopeLabel?: string;
   scopeRoot?: string;
+  subagent?: SubagentViewMeta;
 }
 
 export type SessionUiMessage =
@@ -294,6 +316,7 @@ export type SessionUiMessage =
       stats?: SessionStats;
       lifecycle?: SessionLifecycle;
       archiveReason?: string;
+      subagent?: SubagentViewMeta;
     }
   | { type: "messages_replaced"; messages: AgentMessage[] }
   | { type: "queue_state"; items: QueuedPromptItem[] }
@@ -303,6 +326,7 @@ export type SessionUiMessage =
   | { type: "statuses"; statuses: ExtensionUiStatus[] }
   | { type: "widgets"; widgets: ExtensionUiWidget[] }
   | { type: "subagents"; agents: SubagentItem[] }
+  | { type: "subagent_view_update"; subagent: SubagentViewMeta }
   | { type: "background_tasks"; tasks: BackgroundTaskItem[] }
   | { type: "mcp_servers"; servers: McpServerItem[] }
   | { type: "mcp_action_result"; serverName: string }

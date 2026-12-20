@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readdir, realpath, stat } from "node:fs/promises";
+import { watch as fsWatch, type FSWatcher } from "node:fs";
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGzip, gzipSync, constants as zlibConstants } from "node:zlib";
-import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction } from "../shared/protocol";
+import { MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_CHARS, MAX_REQUEST_BYTES, type ImageContent, type ServerEvent, type SessionAction, type SubagentItem, type SubagentViewMeta } from "../shared/protocol";
 import { listSavedSessions } from "./catalog";
-import { appendSessionLifecycle, readArchivedSessionSnapshot, type ArchivedSessionSnapshot } from "./sessions";
+import { appendSessionLifecycle, getSubagentsDirForSessionFile, readArchivedSessionSnapshot, readSubagentRegistry, type ArchivedSessionSnapshot } from "./sessions";
 import {
   clampThinkingLevel, isSessionId, scoreScopeMatch, shortenPath,
   type DraftModelsResponse, type FolderEntry, type FolderListing, type FolderSearchResponse,
@@ -50,8 +51,9 @@ const SSE_HIGH_WATER_MARK_BYTES = 4 * 1024 * 1024;
 const SSE_INIT_MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
 const SSE_INIT_MIN_DESIRED_SIZE = SSE_HIGH_WATER_MARK_BYTES - SSE_INIT_MAX_BUFFERED_BYTES;
 const COMPRESSIBLE_ASSET_PATHS = new Set(["/manifest.json", "/sw.js", "/icons/icon.svg"]);
-const SESSION_PAGE_RE = /^\/sessions\/([A-Za-z0-9_-]{1,128})$/;
+const SESSION_PAGE_RE = /^\/sessions\/([A-Za-z0-9_-]{1,128})(?:\/subagents\/([A-Za-z0-9_-]{1,128}))?$/;
 const SESSION_API_RE = /^\/api\/sessions\/([^/]+)\/(?:(events|action|archive|reopen|seen|snapshot)|images\/([0-9a-f]{32}))$/;
+const SUBAGENT_API_RE = /^\/api\/sessions\/([^/]+)\/subagents\/([^/]+)\/(events|snapshot)$/;
 const FOLDER_IO_CONCURRENCY = 12;
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_EMPTY_IDLE_TIMEOUT_MS = 15_000;
@@ -454,13 +456,58 @@ export async function startWeb(options: Options) {
   const reloadRequests = new Map<string, Promise<ServerEvent>>();
   const listeners = new Set<() => void>();
   const streams = new Set<() => void>();
+  const subagentWatchers = new Map<string, { watcher: FSWatcher; listeners: Map<string, Set<() => void>> }>();
+
+  const watchSubagentFile = (filePath: string, onChange: () => void): (() => void) => {
+    const dir = dirname(filePath);
+    const file = basename(filePath);
+    let entry = subagentWatchers.get(dir);
+    if (!entry) {
+      const fileListeners = new Map<string, Set<() => void>>();
+      let watcher: FSWatcher;
+      try {
+        watcher = fsWatch(dir, { persistent: false }, (_eventType, filename) => {
+          if (!filename) {
+            for (const set of fileListeners.values()) for (const cb of set) cb();
+            return;
+          }
+          const set = fileListeners.get(String(filename));
+          if (set) for (const cb of set) cb();
+        });
+      } catch {
+        return () => {};
+      }
+      entry = { watcher, listeners: fileListeners };
+      subagentWatchers.set(dir, entry);
+      watcher.on("error", () => {
+        if (subagentWatchers.get(dir) === entry) subagentWatchers.delete(dir);
+        try { watcher.close(); } catch { /* ignore */ }
+      });
+    }
+    let set = entry.listeners.get(file);
+    if (!set) { set = new Set(); entry.listeners.set(file, set); }
+    set.add(onChange);
+    return () => {
+      const current = subagentWatchers.get(dir);
+      if (!current) return;
+      const fileSet = current.listeners.get(file);
+      if (fileSet) {
+        fileSet.delete(onChange);
+        if (fileSet.size === 0) current.listeners.delete(file);
+      }
+      if (current.listeners.size === 0) {
+        subagentWatchers.delete(dir);
+        try { current.watcher.close(); } catch { /* ignore */ }
+      }
+    };
+  };
   const encoder = new TextEncoder();
   let catalogRevision = 0;
   let closing: Promise<void> | undefined;
-  let listing: Promise<SessionSummary[]> | undefined;
+  let listing: { revision: number; promise: Promise<SessionSummary[]> } | undefined;
   let evictSession: (id: string, session: WebSession) => void;
 
-  const catalogChanged = () => { catalogRevision++; for (const listen of listeners) listen(); };
+  const catalogChanged = () => { catalogRevision++; listing = undefined; for (const listen of listeners) listen(); };
   const ensureOpen = () => { if (closing) throw new RequestError("The service is shutting down.", 503); };
   const awaitEvicting = async (id: string) => { const pending = evicting.get(id); if (pending) await pending; };
   const isLiveSession = (id: string) => { const live = sessions.get(id); return Boolean(starting.has(id) || (live && !live.stopped)); };
@@ -718,19 +765,31 @@ export async function startWeb(options: Options) {
     return request;
   };
 
-  const listSessions = (scopesCatalog?: ScopesResponse): Promise<SessionSummary[]> => listing ??= (async () => {
-    const saved = await listSavedSessions(prototypeDirectory);
-    const resolvedScopes = scopesCatalog ?? loadScopesCatalog();
-    for (const [id, session] of sessions) if (!session.isEmpty || saved.has(id)) saved.set(id, session.summary());
-    const enriched: SessionSummary[] = [];
-    for (const item of saved.values()) {
-      const live = sessions.has(item.id);
-      const lifecycle = !live && evictingActive.has(item.id) ? "active" : item.lifecycle;
-      const remembered = !live && lifecycle !== "archived" ? rememberedAttention.get(item.id) : undefined;
-      enriched.push({ ...item, lifecycle, ...resolveSessionScope(item.cwd, resolvedScopes), ...(remembered && !item.attention ? remembered : {}) });
-    }
-    return enriched.sort((a, b) => b.updatedAt - a.updatedAt);
-  })().finally(() => { listing = undefined; });
+  const listSessions = (scopesCatalog?: ScopesResponse): Promise<SessionSummary[]> => {
+    const rev = catalogRevision;
+    if (listing && listing.revision === rev) return listing.promise;
+    const promise = (async () => {
+      const saved = await listSavedSessions(prototypeDirectory);
+      const resolvedScopes = scopesCatalog ?? loadScopesCatalog();
+      for (const [id, session] of sessions) {
+        const existing = saved.get(id);
+        if (!session.isEmpty || existing) {
+          const summary = session.summary();
+          saved.set(id, summary.subagents || !existing?.subagents ? summary : { ...summary, subagents: existing.subagents });
+        }
+      }
+      const enriched: SessionSummary[] = [];
+      for (const item of saved.values()) {
+        const live = sessions.has(item.id);
+        const lifecycle = !live && evictingActive.has(item.id) ? "active" : item.lifecycle;
+        const remembered = !live && lifecycle !== "archived" ? rememberedAttention.get(item.id) : undefined;
+        enriched.push({ ...item, lifecycle, ...resolveSessionScope(item.cwd, resolvedScopes), ...(remembered && !item.attention ? remembered : {}) });
+      }
+      return enriched.sort((a, b) => b.updatedAt - a.updatedAt);
+    })().finally(() => { if (listing?.promise === promise) listing = undefined; });
+    listing = { revision: rev, promise };
+    return promise;
+  };
 
   const findSessionRecord = async (id: string, includeStarting = false): Promise<SessionSummary | undefined> => {
     const live = (includeStarting ? await starting.get(id)?.ready.catch(() => undefined) : undefined) ?? sessions.get(id);
@@ -974,7 +1033,137 @@ export async function startWeb(options: Options) {
     });
   };
 
-  const renderPage = async (request: Request, url: URL, pageSessionId?: string): Promise<Response> => {
+  interface ResolvedSubagent {
+    parentId: string;
+    parentTitle: string;
+    parentCwd: string;
+    parentLive?: WebSession;
+    subagentId: string;
+    subagentFile: string;
+    meta: SubagentViewMeta;
+  }
+
+  const toSubagentViewMeta = (
+    parentId: string,
+    parentTitle: string,
+    parentCwd: string,
+    subagentId: string,
+    item: Pick<SubagentItem, "ref" | "name" | "type" | "cwd" | "model" | "thinking" | "status" | "currentTool" | "turns" | "tokens" | "startedAt" | "activeMs" | "runStartedAt">,
+  ): SubagentViewMeta => ({
+    parentId,
+    parentTitle,
+    id: subagentId,
+    ref: item.ref,
+    name: item.name,
+    ...(item.type ? { type: item.type } : {}),
+    cwd: item.cwd || parentCwd,
+    ...(item.model ? { model: item.model } : {}),
+    ...(item.thinking ? { thinking: item.thinking } : {}),
+    status: item.status,
+    ...(item.currentTool ? { currentTool: item.currentTool } : {}),
+    turns: item.turns,
+    tokens: item.tokens,
+    startedAt: item.startedAt,
+    activeMs: item.activeMs,
+    ...(item.runStartedAt !== undefined ? { runStartedAt: item.runStartedAt } : {}),
+  });
+
+  const resolveSubagentTarget = async (
+    parentId: string,
+    subagentId: string,
+    prefetchedParent?: SessionSummary,
+  ): Promise<ResolvedSubagent | undefined> => {
+    if (!isSessionId(parentId) || !isSessionId(subagentId)) return undefined;
+    const parentLive = sessions.get(parentId);
+    const parentSummary = parentLive?.summary() ?? prefetchedParent ?? await findSessionRecord(parentId);
+    if (!parentSummary?.sessionFile) return undefined;
+    const liveItem = parentLive?.currentSubagents.find((a) => a.id === subagentId);
+    let regItem: Awaited<ReturnType<typeof readSubagentRegistry>> extends Map<string, infer V> ? V | undefined : never;
+    if (!liveItem) {
+      const registry = await readSubagentRegistry(parentSummary.sessionFile);
+      regItem = registry.get(subagentId);
+    }
+    const source = liveItem ?? (regItem ? { ...regItem, status: "stopped" as const } : undefined);
+    if (!source) return undefined;
+    const subagentsDir = getSubagentsDirForSessionFile(parentSummary.sessionFile);
+    const subagentFile = join(subagentsDir, `${subagentId}.jsonl`);
+    const fileStat = await lstat(subagentFile).catch(() => undefined);
+    if (!fileStat?.isFile()) return undefined;
+    return {
+      parentId,
+      parentTitle: parentSummary.title,
+      parentCwd: parentSummary.cwd,
+      parentLive: parentLive && !parentLive.stopped ? parentLive : undefined,
+      subagentId,
+      subagentFile,
+      meta: toSubagentViewMeta(parentId, parentSummary.title, parentSummary.cwd, subagentId, source),
+    };
+  };
+
+  const buildSubagentSessionEvents = async (
+    target: ResolvedSubagent,
+    scopes: ScopesResponse,
+    forBootstrap = false,
+  ): Promise<ServerEvent[] | undefined> => {
+    const info = await lstat(target.subagentFile).catch(() => undefined);
+    if (!info?.isFile()) return undefined;
+    if (forBootstrap && info.size > MAX_BOOTSTRAP_SNAPSHOT_FILE_BYTES) return undefined;
+    const cwd = target.meta.cwd || target.parentCwd;
+    const isRunning = target.meta.status === "starting" || target.meta.status === "running";
+    if (info.size > MAX_ARCHIVED_SNAPSHOT_FILE_BYTES) {
+      const notice = `Subagent session file is too large to load (${Math.ceil(info.size / (1024 * 1024))} MiB, limit ${MAX_ARCHIVED_SNAPSHOT_FILE_BYTES / (1024 * 1024)} MiB).`;
+      return [
+        {
+          type: "init",
+          state: {
+            thinkingLevel: target.meta.thinking ?? "", isStreaming: isRunning, isCompacting: false,
+            sessionFile: target.subagentFile, sessionId: target.subagentId, sessionName: target.meta.name,
+            messageCount: 0, pendingMessageCount: 0,
+          },
+          messages: [], models: [], thinkingLevels: [], statuses: [], widgets: [], subagents: [],
+          backgroundTasks: [], skills: [], lifecycle: "active", subagent: target.meta,
+        },
+        {
+          type: "session_meta",
+          session: {
+            id: target.subagentId, cwd, title: target.meta.name, sessionFile: target.subagentFile,
+            lifecycle: "active", ...resolveSessionScope(cwd, scopes), subagent: target.meta,
+          },
+        },
+        { type: "error", message: notice },
+      ];
+    }
+    const snapshot = await readArchivedSessionSnapshot(target.subagentFile, {
+      id: target.subagentId, title: target.meta.name, lifecycle: "active",
+    });
+    const fallbackModel = snapshot.state.model
+      ? (snapshot.state.model.provider ? `${snapshot.state.model.provider}/${snapshot.state.model.id}` : snapshot.state.model.id)
+      : undefined;
+    const meta: SubagentViewMeta = {
+      ...target.meta,
+      ...(!target.meta.model && fallbackModel ? { model: fallbackModel } : {}),
+      ...(!target.meta.thinking && snapshot.state.thinkingLevel ? { thinking: snapshot.state.thinkingLevel } : {}),
+    };
+    const result: ServerEvent[] = [
+      {
+        type: "init",
+        state: { ...snapshot.state, isStreaming: isRunning, isCompacting: false, sessionName: meta.name },
+        messages: snapshot.messages, models: [], thinkingLevels: [], statuses: [], widgets: [],
+        subagents: [], backgroundTasks: [], skills: [], lifecycle: "active", subagent: meta,
+      },
+      {
+        type: "session_meta",
+        session: {
+          id: target.subagentId, cwd, title: meta.name, sessionFile: target.subagentFile,
+          lifecycle: "active", ...resolveSessionScope(cwd, scopes), subagent: meta,
+        },
+      },
+    ];
+    if (forBootstrap && exceedsJsonSizeEstimate(result, MAX_BOOTSTRAP_JSON_BYTES)) return undefined;
+    return result;
+  };
+
+  const renderPage = async (request: Request, url: URL, pageSessionId?: string, pageSubagentId?: string): Promise<Response> => {
     if (pageSessionId) await awaitEvicting(pageSessionId);
     const scopes = loadScopesCatalog();
     const sessionsRevision = catalogRevision;
@@ -984,7 +1173,17 @@ export async function startWeb(options: Options) {
     let showConversation = false;
     let pageTitle = "Pi Door";
     let status = 200;
-    if (pageSessionId) {
+    if (pageSessionId && pageSubagentId) {
+      workspaceClass = "workspace-chat";
+      showConversation = true;
+      const parentRecord = sessions.get(pageSessionId)?.summary() ?? allSessions.find((item) => item.id === pageSessionId);
+      const target = await resolveSubagentTarget(pageSessionId, pageSubagentId, parentRecord);
+      if (target) {
+        pageTitle = `${target.meta.name} - Pi Door`;
+        const sessionEvents = await buildSubagentSessionEvents(target, scopes, true);
+        if (sessionEvents?.length) bootstrap.sessionEvents = sessionEvents;
+      } else status = 404;
+    } else if (pageSessionId) {
       workspaceClass = "workspace-chat";
       showConversation = true;
       const record = sessions.get(pageSessionId)?.summary() ?? allSessions.find((item) => item.id === pageSessionId);
@@ -1049,7 +1248,7 @@ export async function startWeb(options: Options) {
     try {
       const { method } = request;
       if (method === "GET") {
-        if (isPageRoute) return await renderPage(request, url, pageMatch?.[1]);
+        if (isPageRoute) return await renderPage(request, url, pageMatch?.[1], pageMatch?.[2]);
         if (path === "/browser.js") return servePreparedAsset(request, url, assets.javascriptAsset);
         const asset = assets.staticAssets.get(path);
         if (asset) return servePreparedAsset(request, url, asset);
@@ -1121,6 +1320,109 @@ export async function startWeb(options: Options) {
           return json({ ok: true });
         }
         if (path === "/api/sessions") { server.timeout(request, 0); return json(await create(request), 201); }
+      }
+      const subagentMatch = SUBAGENT_API_RE.exec(path);
+      if (subagentMatch) {
+        if (method !== "GET") return json({ error: "Subagent views are read-only." }, 405);
+        const parentId = subagentMatch[1]!;
+        const subagentId = subagentMatch[2]!;
+        const action = subagentMatch[3]!;
+        if (!isSessionId(parentId) || !isSessionId(subagentId)) return notFound();
+        await awaitEvicting(parentId);
+        const target = await resolveSubagentTarget(parentId, subagentId);
+        if (!target) return notFound();
+        const scopes = loadScopesCatalog();
+        if (action === "snapshot") {
+          const initialEvents = await buildSubagentSessionEvents(target, scopes, false);
+          return initialEvents ? json({ events: initialEvents }) : notFound();
+        }
+        server.timeout(request, 0);
+        const initialStat = await lstat(target.subagentFile).catch(() => undefined);
+        const initialEvents = await buildSubagentSessionEvents(target, scopes, false);
+        if (!initialEvents) return notFound();
+        let lastSig = initialStat?.isFile() ? `${initialStat.size}:${initialStat.mtimeMs}` : "";
+        return events(request, (send) => {
+          for (const event of initialEvents) send(event);
+          let closed = false;
+          let syncTimer: ReturnType<typeof setTimeout> | undefined;
+          let syncInFlight = false;
+          let syncQueued = false;
+          let currentMeta = target.meta;
+          let unwatchFile: (() => void) | undefined;
+          let unsubParent: (() => void) | undefined;
+
+          const runSync = async () => {
+            if (closed) return;
+            if (syncInFlight) { syncQueued = true; return; }
+            syncInFlight = true;
+            try {
+              do {
+                syncQueued = false;
+                const st = await lstat(target.subagentFile).catch(() => undefined);
+                if (closed || !st?.isFile() || st.size > MAX_ARCHIVED_SNAPSHOT_FILE_BYTES) continue;
+                const sig = `${st.size}:${st.mtimeMs}`;
+                if (sig === lastSig) continue;
+                lastSig = sig;
+                const snapshot = await readArchivedSessionSnapshot(target.subagentFile, {
+                  id: target.subagentId, title: currentMeta.name, lifecycle: "active",
+                });
+                if (!closed) send({ type: "messages_replaced", messages: snapshot.messages });
+              } while (syncQueued && !closed);
+            } catch {
+            } finally {
+              syncInFlight = false;
+            }
+          };
+
+          const scheduleSync = (delayMs = 120) => {
+            if (closed) return;
+            if (syncTimer) clearTimeout(syncTimer);
+            syncTimer = setTimeout(() => { syncTimer = undefined; void runSync(); }, delayMs);
+            syncTimer.unref?.();
+          };
+
+          const parentLive = target.parentLive;
+          if (parentLive && !parentLive.stopped) {
+            unwatchFile = watchSubagentFile(target.subagentFile, () => scheduleSync(120));
+            unsubParent = parentLive.subscribeSubagents(() => {
+              if (closed) return;
+              const parentSummary = parentLive.summary();
+              const item = parentLive.currentSubagents.find((a) => a.id === target.subagentId);
+              const nextMeta: SubagentViewMeta = item
+                ? {
+                    ...toSubagentViewMeta(parentId, parentSummary.title, parentSummary.cwd, target.subagentId, item),
+                    ...(!item.model && currentMeta.model ? { model: currentMeta.model } : {}),
+                    ...(!item.thinking && currentMeta.thinking ? { thinking: currentMeta.thinking } : {}),
+                  }
+                : { ...currentMeta, parentTitle: parentSummary.title, status: "stopped", currentTool: undefined, runStartedAt: undefined };
+              const changed = nextMeta.status !== currentMeta.status
+                || nextMeta.currentTool !== currentMeta.currentTool
+                || nextMeta.turns !== currentMeta.turns
+                || nextMeta.tokens !== currentMeta.tokens
+                || nextMeta.activeMs !== currentMeta.activeMs
+                || nextMeta.runStartedAt !== currentMeta.runStartedAt
+                || nextMeta.name !== currentMeta.name
+                || nextMeta.model !== currentMeta.model
+                || nextMeta.thinking !== currentMeta.thinking
+                || nextMeta.parentTitle !== currentMeta.parentTitle;
+              const needsTranscriptSync = nextMeta.status !== currentMeta.status || nextMeta.turns !== currentMeta.turns;
+              currentMeta = nextMeta;
+              if (changed) send({ type: "subagent_view_update", subagent: nextMeta });
+              if (needsTranscriptSync || parentLive.stopped) scheduleSync(60);
+              if (parentLive.stopped) {
+                unwatchFile?.();
+                unwatchFile = undefined;
+              }
+            });
+          }
+
+          return () => {
+            closed = true;
+            if (syncTimer) clearTimeout(syncTimer);
+            unwatchFile?.();
+            unsubParent?.();
+          };
+        });
       }
       const match = SESSION_API_RE.exec(path);
       const id = match?.[1];
@@ -1248,6 +1550,8 @@ export async function startWeb(options: Options) {
         for (const timer of emptyTimers.values()) clearTimeout(timer);
         emptyTimers.clear();
         for (const dispose of streams) dispose();
+        for (const entry of subagentWatchers.values()) { try { entry.watcher.close(); } catch { /* ignore */ } }
+        subagentWatchers.clear();
         await Promise.all([
           server.stop(true), lan?.stop(true),
           Promise.allSettled([

@@ -1,6 +1,6 @@
 import { mountFileWorkspace } from "../ui/file-workspace";
 import { mountChat } from "../ui/index";
-import type { ServerEvent, SessionAction, SessionLifecycle, SessionUiMessage } from "../shared/protocol";
+import type { ServerEvent, SessionAction, SessionLifecycle, SessionUiMessage, SubagentViewMeta } from "../shared/protocol";
 import {
   isSessionId, sessionScopeDisplay, webApi,
   type SessionSummary, type WebBootstrapData,
@@ -54,6 +54,11 @@ function safeSameOriginPath(raw: string): string | undefined {
 function parseRoute(input: string | URL | Location): AppRoute {
   const url = input instanceof URL ? input : new URL(typeof input === "string" ? input : input.href, location.origin);
   const parts = url.pathname.split("/");
+  if (parts[1] === "sessions" && (parts.length === 5 || (parts.length === 6 && parts[5] === "")) && parts[3] === "subagents") {
+    const parentId = parts[2];
+    const subagentId = parts[4];
+    if (isSessionId(parentId) && isSessionId(subagentId)) return { sessionId: parentId, subagentId, newDraft: false };
+  }
   const routeId = parts[1] === "sessions" && (parts.length === 3 || (parts.length === 4 && parts[3] === ""))
     ? parts[2]
     : undefined;
@@ -62,9 +67,10 @@ function parseRoute(input: string | URL | Location): AppRoute {
   return { sessionId: undefined, newDraft: url.searchParams.get("new") === "1" || Boolean(folder), folder };
 }
 
-type SessionMetaSummary = Pick<SessionSummary, "title" | "cwd" | "scopeLabel" | "scopeRoot">;
+type SessionMetaSummary = Pick<SessionSummary, "title" | "cwd" | "scopeLabel" | "scopeRoot"> & { subagent?: SubagentViewMeta };
 
 interface OpenChatOptions {
+  subagentId?: string;
   initialEvents?: ServerEvent[];
   summary?: SessionSummary;
   onNavigate: NavigateFn;
@@ -76,7 +82,9 @@ interface OpenChatOptions {
 }
 
 interface SessionView {
+  readonly key: string;
   readonly id: string;
+  readonly subagentId?: string;
   readonly cwd: string | undefined;
   readonly container: HTMLDivElement;
   readonly disposed: boolean;
@@ -97,9 +105,15 @@ const scopeEl = document.getElementById("session-scope");
 const mobileQuery = window.matchMedia("(max-width: 900px)");
 
 function createSessionView(id: string, options: OpenChatOptions): SessionView {
-  const base = `/api/sessions/${encodeURIComponent(id)}`;
+  const subagentId = options.subagentId;
+  const isSubagent = Boolean(subagentId);
+  const viewKey = subagentId ? `${id}/subagents/${subagentId}` : id;
+  const base = subagentId
+    ? `/api/sessions/${encodeURIComponent(id)}/subagents/${encodeURIComponent(subagentId)}`
+    : `/api/sessions/${encodeURIComponent(id)}`;
   const container = Object.assign(document.createElement("div"), { className: "chat-view" });
   container.dataset.sessionId = id;
+  if (subagentId) container.dataset.subagentId = subagentId;
 
   let events: ResilientEventSource | undefined;
   let lastLifecycle: SessionLifecycle | undefined;
@@ -110,7 +124,14 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   let notFound = false;
   let receivedLiveEvent = false;
   let snapshotController: AbortController | undefined;
-  let cachedMeta: SessionMetaSummary | undefined = options.summary;
+  const initialSubagentItem = subagentId ? options.summary?.subagents?.find((s) => s.id === subagentId) : undefined;
+  let cachedMeta: SessionMetaSummary | undefined = isSubagent
+    ? (initialSubagentItem ? {
+        title: initialSubagentItem.name,
+        cwd: initialSubagentItem.cwd ?? options.summary?.cwd ?? "",
+        scopeLabel: options.summary?.title,
+      } : undefined)
+    : options.summary;
   let savedScrollTop: number | undefined;
   let unseenInTab = false;
   let seenInFlight = false;
@@ -124,10 +145,12 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
 
   const renderHeaderMeta = (meta: SessionMetaSummary | undefined) => {
     if (disposed || !active) return;
-    const title = meta ? meta.title : "Session";
+    const title = meta ? meta.title : (isSubagent ? "Subagent" : "Session");
     const cwd = meta ? meta.cwd : "";
-    const scope = meta ? sessionScopeDisplay(meta) : "";
-    const hidden = !meta;
+    const scope = isSubagent
+      ? (meta?.subagent?.parentTitle || meta?.scopeLabel || (meta?.subagent ? `Subagent · ${meta.subagent.ref}` : ""))
+      : (meta ? sessionScopeDisplay(meta) : "");
+    const hidden = !scope;
     const docTitle = meta ? `${meta.title} - Pi Door` : "Pi Door";
     if (titleEl.textContent !== title) titleEl.textContent = title;
     if (titleEl.title !== cwd) titleEl.title = cwd;
@@ -150,13 +173,13 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   }
   let hasLoadedData = initialMessages.length > 0;
   const connectionStatus = () =>
-    notFound ? "Session not found"
+    notFound ? (isSubagent ? "Subagent not found" : "Session not found")
       : !hasLoadedData ? "Connecting…"
-        : lastLifecycle === "archived" ? "Archived"
+        : !isSubagent && lastLifecycle === "archived" ? "Archived"
           : navigator.onLine === false ? "Offline" : "";
 
   const markSeen = () => {
-    if (disposed || !active || lastLifecycle === "archived") return;
+    if (isSubagent || disposed || !active || lastLifecycle === "archived") return;
     if (document.visibilityState !== "visible") { unseenInTab = true; return; }
     unseenInTab = false;
     if (seenInFlight) { seenQueued = true; return; }
@@ -201,8 +224,9 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     notFound = true;
     events?.pause();
     dialogs.reset();
-    connection.textContent = "Session not found";
-    respond({ type: "error", message: "Session not found." });
+    const label = isSubagent ? "Subagent not found" : "Session not found";
+    connection.textContent = label;
+    respond({ type: "error", message: `${label}.` });
   };
 
   const requestSnapshot = (onOk?: (res: Response) => void | Promise<void>) => {
@@ -259,7 +283,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
 
   const fetchSnapshot = (summary?: SessionSummary) => {
     if (hasLoadedData || disposed || !active || receivedLiveEvent) return;
-    const isCold = !summary || (summary.lifecycle !== "archived" && (summary.status === "saved" || summary.status === "stopped"));
+    const isCold = isSubagent || !summary || (summary.lifecycle !== "archived" && (summary.status === "saved" || summary.status === "stopped"));
     if (!isCold) return;
     requestSnapshot(applySnapshotResponse);
   };
@@ -329,6 +353,16 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
           } else if (message.event.type === "tool_execution_end") {
             options.onAgentActivity?.();
           }
+        } else if (message.type === "subagent_view_update") {
+          if (cachedMeta) {
+            cachedMeta = {
+              ...cachedMeta,
+              title: message.subagent.name,
+              cwd: message.subagent.cwd ?? cachedMeta.cwd,
+              subagent: message.subagent,
+            };
+            renderHeaderMeta(cachedMeta);
+          }
         } else if (message.type === "process_exit") {
           dialogs.reset();
           stopped = true;
@@ -367,22 +401,28 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     catch (error) { respond({ type: "error", message: describe(error) }); }
   }
 
-  const mountedApp = mountChat(container, {
+  const mountedApp = mountChat(container, isSubagent ? {
+    sendAction: () => {},
+    openParent: () => { if (!disposed) options.onNavigate(`/sessions/${encodeURIComponent(id)}`); },
+    openFile: (href) => { if (!disposed) options.onOpenFile(href, cachedMeta?.cwd); },
+    onMessage(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+  } : {
     sendAction: (action) => { void sendAction(action); },
     archive: (opts) => { void archive(opts); },
     reopen: () => { void reopen(); },
+    openSubagent: (sid) => { if (!disposed) options.onNavigate(`/sessions/${encodeURIComponent(id)}/subagents/${encodeURIComponent(sid)}`); },
     openFile: (href) => { if (!disposed) options.onOpenFile(href, cachedMeta?.cwd); },
     onMessage(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   }, initialMessages.length > 0 ? initialMessages : undefined);
   connect(options.summary);
 
   const view: SessionView = {
-    id, container,
+    key: viewKey, id, subagentId, container,
     get cwd() { return cachedMeta?.cwd; },
     get disposed() { return disposed; },
-    canKeepWarm: (summary) => !disposed && !stopped && lastLifecycle !== "archived" && isWarmableSession(summary),
+    canKeepWarm: (summary) => !isSubagent && !disposed && !stopped && lastLifecycle !== "archived" && isWarmableSession(summary),
     canPreserveDraft() {
-      if (disposed || stopped || lastLifecycle === "archived") return false;
+      if (isSubagent || disposed || stopped || lastLifecycle === "archived") return false;
       const textarea = container.querySelector<HTMLTextAreaElement>("textarea.prompt-input");
       if (textarea && textarea.value.trim().length > 0) return true;
       return container.querySelector(".attachments-strip") !== null;
@@ -508,7 +548,7 @@ function releaseActiveChat(): void {
   activeChat = undefined;
   const summary = projects?.getSession(current.id);
   if (current.canKeepWarm(summary) || (!summary && current.canPreserveDraft())) current.deactivate();
-  else { current.dispose(); chatCache.delete(current.id); }
+  else { current.dispose(); if (chatCache.get(current.id) === current) chatCache.delete(current.id); }
 }
 
 function syncChatCache(sessions: readonly SessionSummary[]): void {
@@ -532,38 +572,59 @@ function applyRoute(route: AppRoute, options?: { initialBootstrap?: WebBootstrap
   if (!options?.isInitial) projects?.setRoute(route);
   if (route.sessionId) {
     const summary = projects?.getSession(route.sessionId);
-    if (activeChat?.id !== route.sessionId) {
+    const subagentSummary = route.subagentId ? summary?.subagents?.find((s) => s.id === route.subagentId) : undefined;
+    const viewKey = route.subagentId ? `${route.sessionId}/subagents/${route.subagentId}` : route.sessionId;
+    if (activeChat?.key !== viewKey) {
       releaseActiveChat();
-      const cached = chatCache.get(route.sessionId);
-      if (cached && !cached.disposed && summary?.lifecycle !== "archived") {
-        activeChat = cached;
-        touchChatCache(route.sessionId, cached);
-        cached.activate(summary);
-      } else {
-        if (cached) dropCached(route.sessionId);
-        const next = createSessionView(route.sessionId, {
+      if (route.subagentId) {
+        activeChat = createSessionView(route.sessionId, {
+          subagentId: route.subagentId,
           initialEvents: options?.initialBootstrap?.sessionEvents,
           summary,
           onNavigate: navigate,
           onRefreshSessions: () => projects?.refresh() ?? Promise.resolve(),
           onClosed: (closed) => {
-            if (chatCache.get(closed.id) === closed) chatCache.delete(closed.id);
             if (activeChat === closed) {
               activeChat = undefined;
               fileWorkspace.setSession(undefined, undefined);
             }
-            fileWorkspace.dropSession(closed.id);
           },
           onOpenFile: (href, cwd) => fileWorkspace.openReference(href, cwd),
           onCwdChange: (sid, cwd) => fileWorkspace.updateCwd(sid, cwd),
           onAgentActivity: () => fileWorkspace.scheduleGitRefresh(),
         });
-        activeChat = next;
-        touchChatCache(route.sessionId, next);
+      } else {
+        const cached = chatCache.get(route.sessionId);
+        if (cached && !cached.disposed && summary?.lifecycle !== "archived") {
+          activeChat = cached;
+          touchChatCache(route.sessionId, cached);
+          cached.activate(summary);
+        } else {
+          if (cached) dropCached(route.sessionId);
+          const next = createSessionView(route.sessionId, {
+            initialEvents: options?.initialBootstrap?.sessionEvents,
+            summary,
+            onNavigate: navigate,
+            onRefreshSessions: () => projects?.refresh() ?? Promise.resolve(),
+            onClosed: (closed) => {
+              if (chatCache.get(closed.id) === closed) chatCache.delete(closed.id);
+              if (activeChat === closed) {
+                activeChat = undefined;
+                fileWorkspace.setSession(undefined, undefined);
+              }
+              fileWorkspace.dropSession(closed.id);
+            },
+            onOpenFile: (href, cwd) => fileWorkspace.openReference(href, cwd),
+            onCwdChange: (sid, cwd) => fileWorkspace.updateCwd(sid, cwd),
+            onAgentActivity: () => fileWorkspace.scheduleGitRefresh(),
+          });
+          activeChat = next;
+          touchChatCache(route.sessionId, next);
+        }
       }
     }
-    fileWorkspace.setSession(route.sessionId, activeChat?.cwd ?? summary?.cwd);
-    if (!options?.isInitial && !mobileQuery.matches) {
+    fileWorkspace.setSession(route.sessionId, activeChat?.cwd ?? subagentSummary?.cwd ?? summary?.cwd);
+    if (!route.subagentId && !options?.isInitial && !mobileQuery.matches) {
       activeChat?.container.querySelector<HTMLTextAreaElement>("textarea.prompt-input")?.focus({ preventScroll: true });
     }
   } else {

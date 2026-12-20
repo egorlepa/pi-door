@@ -2,7 +2,7 @@ import type {
   AgentListPeer, AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock,
   BackgroundTaskItem, ExtensionUiStatus, ExtensionUiWidget, ImageContent, McpServerItem,
   ModelChangeAgentMessage, PiModel, QueuedPromptItem, RpcSessionState, ServerEvent, SessionLifecycle,
-  SessionStats, SkillItem, SubagentItem, TextContent, ToolExecutionState, ToolResultAgentMessage,
+  SessionStats, SkillItem, SubagentItem, SubagentViewMeta, TextContent, ToolExecutionState, ToolResultAgentMessage,
 } from "./protocol";
 import { parseAttachedFiles } from "./attached-files";
 import { randomClientId } from "./client-id";
@@ -365,11 +365,22 @@ const toolRunFromResult = (msg: ToolResultAgentMessage, previous?: ToolExecution
   durationMs: msg.durationMs ?? previous?.durationMs,
 });
 
-export function buildToolRunsFromMessages(messages: AgentMessage[]): ToolRuns {
+export function buildToolRunsFromMessages(messages: AgentMessage[], markTrailingPendingAsRunning = false): ToolRuns {
   const runs = new Map<string, ToolExecutionState>();
-  for (const msg of messages) {
+  let trailingAssistantIdx = -1;
+  if (markTrailingPendingAsRunning) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const role = messages[i]?.role;
+      if (role === "toolResult") continue;
+      if (role === "assistant") trailingAssistantIdx = i;
+      break;
+    }
+  }
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
     if (msg.role === "assistant") {
-      const status: ToolExecutionState["status"] = msg.stopReason === "aborted" ? "stopped" : "done";
+      const isTrailingPending = i === trailingAssistantIdx && msg.stopReason !== "aborted" && msg.stopReason !== "error";
+      const status: ToolExecutionState["status"] = msg.stopReason === "aborted" ? "stopped" : isTrailingPending ? "running" : "done";
       for (const b of msg.content) {
         if (b?.type === "toolCall") runs.set(b.id, { toolCallId: b.id, toolName: b.name, args: b.arguments ?? {}, status, output: "" });
       }
@@ -476,6 +487,7 @@ export interface SessionState {
   exited: string | null;
   lifecycle: SessionLifecycle;
   archiveReason?: string;
+  subagentView: SubagentViewMeta | null;
   draft: Draft;
   pendingSend: SubmittedDraft | null;
   editorFocusRequest: number;
@@ -487,6 +499,7 @@ export const initialSessionState: SessionState = {
   queuedPrompts: [], models: [], thinkingLevels: [], thinkingLevel: "",
   statuses: [], widgets: [], subagents: [], backgroundTasks: [], skills: [], mcpServers: [], mcpBusy: new Set(),
   stats: null, postCompactTokens: null, errorMsg: null, exited: null, lifecycle: "active", archiveReason: undefined,
+  subagentView: null,
   draft: { text: "", images: [], files: [], decodingCount: 0, generation: 0 }, pendingSend: null, editorFocusRequest: 0,
 };
 
@@ -611,21 +624,30 @@ function reduceRpcEvent(state: SessionState, ev: Record<string, unknown>): Sessi
 function reduceSessionState(state: SessionState, msg: ServerEvent): SessionState {
   if (state.exited && msg.type !== "restore_draft" && msg.type !== "init" && msg.type !== "session_lifecycle") return state;
   switch (msg.type) {
-    case "init":
+    case "init": {
+      const subagentView = msg.subagent ?? null;
+      const subagentActive = subagentView !== null && (subagentView.status === "starting" || subagentView.status === "running");
+      const nextSnapshot = subagentView ? { ...msg.state, isStreaming: subagentActive, isCompacting: false } : msg.state;
       return {
-        ...applySessionSnapshot(state, msg.state, msg.thinkingLevels),
+        ...applySessionSnapshot(state, nextSnapshot, msg.thinkingLevels),
         messages: msg.messages, streamingMsg: null, pendingModelChange: null, errorMsg: null, exited: null,
-        lifecycle: msg.lifecycle ?? "active", archiveReason: msg.archiveReason,
-        toolRuns: buildToolRunsFromMessages(msg.messages), models: msg.models,
+        lifecycle: msg.lifecycle ?? "active", archiveReason: msg.archiveReason, subagentView,
+        runStartedAt: subagentView ? (subagentActive ? (subagentView.runStartedAt ?? subagentView.startedAt) : null) : state.runStartedAt,
+        toolRuns: buildToolRunsFromMessages(msg.messages, subagentActive), models: msg.models,
         statuses: msg.statuses, widgets: msg.widgets, subagents: msg.subagents ?? [],
         backgroundTasks: msg.backgroundTasks ?? [], skills: msg.skills, stats: msg.stats ?? null,
         postCompactTokens: msg.stats?.contextUsage?.tokens != null ? null : state.postCompactTokens,
-        loaded: true, editorFocusRequest: state.loaded ? state.editorFocusRequest : state.editorFocusRequest + 1,
+        loaded: true,
+        editorFocusRequest: state.loaded || subagentView ? state.editorFocusRequest : state.editorFocusRequest + 1,
       };
+    }
     case "messages_replaced": {
-      const rebuilt = buildToolRunsFromMessages(msg.messages) as Map<string, ToolExecutionState>;
-      for (const [id, run] of state.toolRuns) {
-        if (run.status === "running" && !rebuilt.has(id)) rebuilt.set(id, run);
+      const subagentActive = state.subagentView !== null && (state.subagentView.status === "starting" || state.subagentView.status === "running");
+      const rebuilt = buildToolRunsFromMessages(msg.messages, subagentActive) as Map<string, ToolExecutionState>;
+      if (!state.subagentView) {
+        for (const [id, run] of state.toolRuns) {
+          if (run.status === "running" && !rebuilt.has(id)) rebuilt.set(id, run);
+        }
       }
       return { ...state, messages: msg.messages, pendingModelChange: null, toolRuns: rebuilt };
     }
@@ -644,6 +666,13 @@ function reduceSessionState(state: SessionState, msg: ServerEvent): SessionState
     case "statuses": return { ...state, statuses: msg.statuses };
     case "widgets": return { ...state, widgets: msg.widgets };
     case "subagents": return { ...state, subagents: msg.agents ?? [] };
+    case "subagent_view_update": {
+      const subagent = msg.subagent;
+      const isStreaming = subagent.status === "starting" || subagent.status === "running";
+      const runStartedAt = isStreaming ? (subagent.runStartedAt ?? state.runStartedAt ?? subagent.startedAt) : null;
+      const toolRuns = isStreaming === state.isStreaming ? state.toolRuns : buildToolRunsFromMessages(state.messages, isStreaming);
+      return { ...state, subagentView: subagent, isStreaming, turnFinished: false, runStartedAt, toolRuns };
+    }
     case "background_tasks": return { ...state, backgroundTasks: msg.tasks ?? [] };
     case "mcp_servers": return { ...state, mcpServers: msg.servers };
     case "mcp_action_result": {
@@ -707,6 +736,10 @@ export function reduceSessionMessage(state: SessionState, msg: ServerEvent): Ses
 export function getActivityLabel(state: SessionState): string | null {
   if (state.isCompacting) return "Compacting...";
   if (!state.isStreaming || state.turnFinished) return null;
+  if (state.subagentView) {
+    if (state.subagentView.currentTool) return `Running ${state.subagentView.currentTool}...`;
+    if (state.subagentView.status === "starting") return "Starting...";
+  }
   let runningTool: ToolExecutionState | undefined;
   for (const run of state.toolRuns.values()) {
     if (run.status === "running") runningTool = run;
@@ -720,7 +753,7 @@ export function getActivityLabel(state: SessionState): string | null {
 }
 
 export function canSubmit(state: SessionState): boolean {
-  const { loaded, exited, lifecycle, pendingSend, draft } = state;
-  return loaded && !exited && lifecycle !== "archived" && !pendingSend && draft.decodingCount === 0
+  const { loaded, exited, lifecycle, subagentView, pendingSend, draft } = state;
+  return loaded && !exited && lifecycle !== "archived" && !subagentView && !pendingSend && draft.decodingCount === 0
     && (draft.text.trim().length > 0 || draft.images.length > 0 || draft.files.length > 0);
 }

@@ -172,7 +172,7 @@ const formatStderr = (c: LiveSubagent): string =>
 const projectSubagent = (c: LiveSubagent | DormantSubagent) => {
   const stopped = c.status === "stopped";
   return {
-    ref: c.ref, name: c.name, type: c.type, model: c.model, thinking: c.thinking, status: c.status,
+    id: c.id, ref: c.ref, name: c.name, type: c.type, cwd: c.cwd, model: c.model, thinking: c.thinking, status: c.status,
     currentTool: stopped ? undefined : c.currentTool,
     turns: stopped ? c.turns : c.usage.turns,
     tokens: stopped ? c.tokens : c.usage.contextTokens,

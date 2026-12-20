@@ -1,6 +1,10 @@
 import { render } from "preact";
-import { useEffect, useState } from "preact/hooks";
-import { sessionScopeDisplay, sortInboxSessions, type SessionSummary } from "../shared/client";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
+import {
+  sessionScopeDisplay, sortInboxSessions, sortSubagents, subagentTreeView, type SessionSummary, type SubagentFold,
+} from "../shared/client";
+import type { SubagentItem } from "../shared/protocol";
+import { formatTokens, shortModelName } from "../shared/session-state";
 import { ArchiveIcon } from "./icons";
 
 interface SessionListData {
@@ -10,7 +14,9 @@ interface SessionListData {
 
 type SessionListProps = SessionListData & {
   selectedId?: string;
+  selectedSubagentId?: string;
   open: (id: string) => void;
+  openSubagent?: (parentId: string, subagentId: string) => void;
   archive: (item: SessionSummary) => void;
 };
 
@@ -47,22 +53,85 @@ function describeRowState(
   return { dotClass, text: formatRelativeTime(item.updatedAt) };
 }
 
-function renderRow(
-  item: SessionSummary,
-  archived: boolean,
-  selectedId: string | undefined,
-  open: (id: string) => void,
-  archive: (item: SessionSummary) => void,
-) {
+function describeSubagentState(sub: SubagentItem): { dotClass: string; text: string; tone?: string } {
+  if (sub.status === "starting" || sub.status === "running") {
+    return { dotClass: "session-list-dot-running", text: sub.status, tone: "running" };
+  }
+  if (sub.status === "idle") {
+    return { dotClass: "session-list-dot-open", text: "idle" };
+  }
+  return {
+    dotClass: "session-list-dot-unloaded",
+    text: formatRelativeTime(sub.startedAt),
+  };
+}
+
+function subagentTooltip(sub: SubagentItem): string {
+  const details = [
+    sub.type,
+    sub.model ? shortModelName(sub.model) : undefined,
+    sub.turns > 0 ? `${sub.turns} turns` : undefined,
+    sub.tokens > 0 ? `${formatTokens(sub.tokens)} tok` : undefined,
+    sub.currentTool,
+  ].filter(Boolean);
+  const lines = [`${sub.name} (${sub.ref}) - ${sub.status}`];
+  if (details.length > 0) lines.push(details.join(" · "));
+  if (sub.cwd) lines.push(sub.cwd);
+  return lines.join("\n");
+}
+
+const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+function foldLabel(fold: SubagentFold): string {
+  return `${fold.open ? "Hide" : "Show"} ${fold.count} ${fold.kind}`;
+}
+
+const Chevron = ({ class: className, size }: { class: string; size: number }) => (
+  <svg class={className} width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+  </svg>
+);
+
+interface TreeState {
+  expanded: Readonly<Record<string, boolean>>;
+  showAll: Readonly<Record<string, boolean>>;
+  toggleExpanded: (id: string, next: boolean, defaultExpanded: boolean) => void;
+  toggleShowAll: (id: string) => void;
+  sublistBaseId: string;
+}
+
+interface RowContext extends TreeState {
+  selectedId?: string;
+  selectedSubagentId?: string;
+  open: (id: string) => void;
+  openSubagent?: (parentId: string, subagentId: string) => void;
+  archive: (item: SessionSummary) => void;
+}
+
+function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
+  const { selectedId, selectedSubagentId, open, openSubagent, archive } = ctx;
   const status = archived ? "archived" : (item.status === "idle" ? "open" : item.status);
   const attention = archived ? undefined : item.attention;
-  const attentionClass = attention ? ` session-list-item-attention-${attention}` : "";
   const titleParts = [item.title, item.cwd];
   if (archived && item.archiveReason) titleParts.push(`Archived: ${item.archiveReason}`);
   const title = titleParts.join("\n");
   const meta = describeRowState(item, archived);
   const scopeText = sessionScopeDisplay(item);
   const hasValidTime = Number.isFinite(item.updatedAt);
+  const subagents = item.subagents?.length ? sortSubagents(item.subagents) : [];
+  const hasSubagents = subagents.length > 0;
+  const liveCount = archived ? 0 : subagents.filter((s) => s.status !== "stopped").length;
+  const hasLiveChild = liveCount > 0;
+  const selectedChildId = selectedId === item.id ? selectedSubagentId : undefined;
+  const hasSelectedChild = Boolean(selectedChildId && subagents.some((s) => s.id === selectedChildId));
+  const expanded = hasSubagents && (hasSelectedChild || (ctx.expanded[item.id] ?? hasLiveChild));
+  const tree = expanded ? subagentTreeView(subagents, { showAll: ctx.showAll[item.id], selectedId: selectedChildId }) : undefined;
+  const sublistId = `${ctx.sublistBaseId}-${item.id}`;
+  const isParentSelected = selectedId === item.id && !selectedSubagentId;
+  const countTitle = hasLiveChild
+    ? `${liveCount} live, ${subagents.length - liveCount} stopped`
+    : plural(subagents.length, "subagent");
+
   const metaNode = meta.tone ? (
     <span class={`session-list-meta session-list-meta-${meta.tone}`}>{meta.text}</span>
   ) : hasValidTime ? (
@@ -77,38 +146,128 @@ function renderRow(
     <span class="session-list-meta">{meta.text}</span>
   );
 
+  const itemClass = [
+    "session-list-item",
+    `session-list-item-${status}`,
+    attention ? `session-list-item-attention-${attention}` : "",
+    hasSubagents ? "session-list-item-has-children" : "",
+    expanded ? "is-tree-open" : "",
+  ].filter(Boolean).join(" ");
+
   return (
-    <li key={item.id} class={`session-list-item session-list-item-${status}${attentionClass}`}>
-      <button type="button" class="session-list-row" data-session-id={item.id} title={title} aria-current={selectedId === item.id ? "page" : undefined} onClick={() => open(item.id)}>
-        {!archived && <span class={`session-list-dot ${meta.dotClass}`} aria-hidden="true" />}
-        <span class="session-list-body">
-          <span class="session-list-primary">
-            <span class="session-list-title">{item.title}</span>
-            {metaNode}
-          </span>
-          <span class="session-list-scope">{scopeText}</span>
-        </span>
-      </button>
-      {!archived && (
+    <li key={item.id} class={itemClass}>
+      <div class="session-list-head">
         <button
           type="button"
-          class="session-list-archive-btn"
-          title="Archive session"
-          aria-label={`Archive ${item.title}`}
-          onClick={(ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            archive(item);
-          }}
+          class="session-list-row"
+          data-session-id={item.id}
+          title={title}
+          aria-current={isParentSelected ? "page" : undefined}
+          onClick={() => open(item.id)}
         >
-          <ArchiveIcon size={14} strokeWidth={1.3} />
+          {!archived && <span class={`session-list-dot ${meta.dotClass}`} aria-hidden="true" />}
+          <span class="session-list-body">
+            <span class="session-list-primary">
+              <span class="session-list-title">{item.title}</span>
+              {metaNode}
+            </span>
+            <span class="session-list-secondary">
+              <span class="session-list-scope">{scopeText}</span>
+              {hasSubagents && !expanded && (
+                <span class="session-list-agents" title={countTitle}>
+                  {hasLiveChild
+                    ? <><span class="session-list-agents-live">{liveCount} live</span> / {subagents.length}</>
+                    : plural(subagents.length, "agent")}
+                </span>
+              )}
+            </span>
+          </span>
         </button>
+        {hasSubagents && (
+          <button
+            type="button"
+            class="session-list-expand-btn"
+            aria-expanded={expanded}
+            aria-controls={sublistId}
+            aria-label={`${plural(subagents.length, "subagent")} of ${item.title}`}
+            title={expanded ? "Hide subagents" : "Show subagents"}
+            onClick={(ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              ctx.toggleExpanded(item.id, !expanded, hasLiveChild);
+            }}
+          >
+            <Chevron class="session-list-expand-chevron" size={12} />
+          </button>
+        )}
+        {!archived && (
+          <button
+            type="button"
+            class="session-list-archive-btn"
+            title="Archive session"
+            aria-label={`Archive ${item.title}`}
+            onClick={(ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              archive(item);
+            }}
+          >
+            <ArchiveIcon size={14} strokeWidth={1.3} />
+          </button>
+        )}
+      </div>
+      {tree && (
+        <ul id={sublistId} class="session-subagent-list" aria-label={`Subagents of ${item.title}`}>
+          {tree.visible.map((sub) => {
+            const subState = describeSubagentState(sub);
+            const isSelected = Boolean(sub.id && selectedChildId === sub.id);
+            const canOpen = Boolean(sub.id && openSubagent);
+            return (
+              <li key={sub.id ?? sub.ref} class={`session-subagent-item session-subagent-item-${sub.status}`}>
+                <button
+                  type="button"
+                  class="session-subagent-row"
+                  data-parent-session-id={item.id}
+                  data-subagent-id={sub.id}
+                  title={subagentTooltip(sub)}
+                  disabled={!canOpen}
+                  aria-current={isSelected ? "page" : undefined}
+                  onClick={() => { if (sub.id && openSubagent) openSubagent(item.id, sub.id); }}
+                >
+                  <span class={`session-list-dot session-subagent-dot ${subState.dotClass}`} aria-hidden="true" />
+                  <span class="session-subagent-name">{sub.name}</span>
+                  <span class={`session-list-meta${subState.tone ? ` session-list-meta-${subState.tone}` : ""}`}>{subState.text}</span>
+                </button>
+              </li>
+            );
+          })}
+          {tree.fold && (
+            <li class="session-subagent-item session-subagent-fold-item">
+              <button
+                type="button"
+                class={`session-subagent-fold${tree.fold.open ? " is-open" : ""}`}
+                data-fold-kind={tree.fold.kind}
+                onClick={() => ctx.toggleShowAll(item.id)}
+              >
+                <Chevron class="session-subagent-fold-chevron" size={10} />
+                <span>{foldLabel(tree.fold)}</span>
+              </button>
+            </li>
+          )}
+        </ul>
       )}
     </li>
   );
 }
 
-function SessionList({ items, emptyText, selectedId, open, archive }: SessionListProps) {
+const withoutKey = <T,>(record: Readonly<Record<string, T>>, ids: readonly string[]): Readonly<Record<string, T>> => {
+  if (!ids.some((id) => id in record)) return record;
+  const copy = { ...record };
+  for (const id of ids) delete copy[id];
+  return copy;
+};
+
+function SessionList({ items, emptyText, selectedId, selectedSubagentId, open, openSubagent, archive }: SessionListProps) {
   const ordered = sortInboxSessions(items);
   const activeItems: SessionSummary[] = [];
   const archivedItems: SessionSummary[] = [];
@@ -118,17 +277,48 @@ function SessionList({ items, emptyText, selectedId, open, archive }: SessionLis
   }
   const selectedInArchive = Boolean(selectedId && archivedItems.some((item) => item.id === selectedId));
   const [archiveOpen, setArchiveOpen] = useState(selectedInArchive);
+  const [expanded, setExpanded] = useState<Readonly<Record<string, boolean>>>({});
+  const [showAll, setShowAll] = useState<Readonly<Record<string, boolean>>>({});
+  const prevLiveMapRef = useRef<Map<string, boolean>>(new Map());
+  const sublistBaseId = useId();
 
   useEffect(() => {
     if (selectedInArchive) setArchiveOpen(true);
   }, [selectedInArchive]);
 
+  // Once the last live subagent stops, drop manual overrides so the tree settles back to collapsed.
+  useEffect(() => {
+    const prevLive = prevLiveMapRef.current;
+    const nextLive = new Map<string, boolean>();
+    const settledIds: string[] = [];
+    for (const item of items) {
+      const hasLive = item.lifecycle !== "archived" && Boolean(item.subagents?.some((s) => s.status !== "stopped"));
+      nextLive.set(item.id, hasLive);
+      if (prevLive.get(item.id) === true && !hasLive) settledIds.push(item.id);
+    }
+    prevLiveMapRef.current = nextLive;
+    if (settledIds.length > 0) {
+      setExpanded((prev) => withoutKey(prev, settledIds));
+      setShowAll((prev) => withoutKey(prev, settledIds));
+    }
+  }, [items]);
+
+  const ctx: RowContext = {
+    selectedId, selectedSubagentId, open, openSubagent, archive, sublistBaseId, expanded, showAll,
+    toggleExpanded: (id, next, defaultExpanded) => {
+      setExpanded((prev) => next === defaultExpanded ? withoutKey(prev, [id]) : { ...prev, [id]: next });
+      if (!next) setShowAll((prev) => withoutKey(prev, [id]));
+    },
+    toggleShowAll: (id) => setShowAll((prev) => prev[id] ? withoutKey(prev, [id]) : { ...prev, [id]: true }),
+  };
+  const treeClass = (list: SessionSummary[]) => list.some((item) => item.subagents?.length) ? " has-tree" : "";
+
   return (
     <>
       {emptyText && <p class="session-list-message" role="status">{emptyText}</p>}
       {activeItems.length > 0 && (
-        <ul class="session-list" aria-label="Active sessions">
-          {activeItems.map((item) => renderRow(item, false, selectedId, open, archive))}
+        <ul class={`session-list${treeClass(activeItems)}`} aria-label="Active sessions">
+          {activeItems.map((item) => renderRow(item, false, ctx))}
         </ul>
       )}
       {archivedItems.length > 0 && (
@@ -138,14 +328,12 @@ function SessionList({ items, emptyText, selectedId, open, archive }: SessionLis
           onToggle={(ev) => setArchiveOpen((ev.currentTarget as HTMLDetailsElement).open)}
         >
           <summary class="session-archive-summary">
-            <svg class="session-archive-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
+            <Chevron class="session-archive-chevron" size={12} />
             <span>Archive</span>
             <span class="session-archive-count">{archivedItems.length}</span>
           </summary>
-          <ul class="session-list session-list-archived" aria-label="Archived sessions">
-            {archivedItems.map((item) => renderRow(item, true, selectedId, open, archive))}
+          <ul class={`session-list session-list-archived${treeClass(archivedItems)}`} aria-label="Archived sessions">
+            {archivedItems.map((item) => renderRow(item, true, ctx))}
           </ul>
         </details>
       )}

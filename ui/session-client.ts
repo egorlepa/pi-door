@@ -9,6 +9,8 @@ export interface SessionClient {
   archive?(options?: { reason?: string; force?: boolean }): void;
   reopen?(): void;
   openFile?(href: string): void;
+  openSubagent?(subagentId: string): void;
+  openParent?(): void;
   onMessage(listener: (message: SessionUiMessage) => void): () => void;
 }
 

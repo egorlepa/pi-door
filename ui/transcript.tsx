@@ -997,7 +997,13 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
     <div class="messages-inner" ref={innerRef}>
       <TranscriptConnectors innerRef={innerRef} />
       {!loaded && !errorMsg && !exited && <div class="empty-hint">Loading session...</div>}
-      {loaded && messages.length === 0 && !streamingMsg && !pendingSend && <div class="empty-hint">Type a prompt below to start.</div>}
+      {loaded && messages.length === 0 && !streamingMsg && !pendingSend && (
+        <div class="empty-hint">
+          {state.subagentView
+            ? (state.isStreaming ? "Waiting for subagent output..." : "No messages recorded.")
+            : "Type a prompt below to start."}
+        </div>
+      )}
       <MessageHistory
         messages={messages} models={models} toolRuns={toolRuns} activeBackgroundTasks={activeBackgroundTasks}
         onPreviewImage={onPreviewImage} revealRequest={revealRequest} summaryIds={summaryIds}

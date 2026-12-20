@@ -8,6 +8,7 @@ function saved({ cwd, info }: SessionMetadata): SessionSummary {
     id: info.id, cwd, sessionFile: info.filePath, title: info.title, status: "saved",
     lifecycle: info.lifecycle,
     ...(info.archiveReason ? { archiveReason: info.archiveReason } : {}),
+    ...(info.subagents?.length ? { subagents: info.subagents } : {}),
     createdAt: Date.parse(info.timestamp ?? "") || info.mtimeMs, updatedAt: info.mtimeMs,
   };
 }

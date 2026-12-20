@@ -1,7 +1,8 @@
 import type { ComponentChildren, Ref, RefObject } from "preact";
 import { memo } from "preact/compat";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { ExtensionUiWidget, McpAction, McpServerItem, SessionStats, SubagentItem } from "../shared/protocol";
+import { sortSubagents } from "../shared/client";
+import type { ExtensionUiWidget, McpAction, McpServerItem, SessionStats, SubagentItem, SubagentViewMeta } from "../shared/protocol";
 import {
   canSubmit, formatCost, formatElapsed, formatTokens, getContextTone, imageSrc, shortModelName,
   type SessionState,
@@ -10,7 +11,7 @@ import { formatFileSize } from "./attachments";
 import { findSkillTrigger } from "./autocomplete";
 import { AutocompletePopup, useComposerAutocomplete } from "./composer-autocomplete";
 import { attachLightDismissFallback } from "./dialog";
-import { ArchiveIcon, CloseIcon, FileIcon } from "./icons";
+import { ArchiveIcon, ChevronRightIcon, CloseIcon, FileIcon } from "./icons";
 import { useSessionClient, useViewActive } from "./session-client";
 
 const SendIcon = () => (
@@ -177,13 +178,62 @@ function ContextPopover({ binding, usage, stats, isBusy, onCompact, onClose }: {
   );
 }
 
-const agentStatusRank = (s: SubagentItem["status"]) => (s === "running" || s === "starting" ? 0 : s === "idle" ? 1 : 2);
+function SubagentReadOnlyBanner({ subagent, onOpenParent }: { subagent: SubagentViewMeta; onOpenParent?: () => void }) {
+  const isActive = subagent.status === "running" || subagent.status === "starting";
+  // Hooks must run unconditionally: status flips between running and stopped while mounted.
+  const viewActive = useViewActive();
+  const ticking = isActive && viewActive;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!ticking) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [ticking]);
+  const dotClass = isActive ? "dot-running" : subagent.status === "idle" ? "dot-done" : "dot-idle";
+  const statusLabel = subagent.status === "starting" ? "Starting" : subagent.status === "running" ? "Running" : subagent.status === "idle" ? "Idle" : "Stopped";
+  const elapsedMs = (subagent.activeMs || 0) + (subagent.runStartedAt ? Math.max(0, now - subagent.runStartedAt) : 0);
+  const metaParts: string[] = [];
+  if (subagent.type) metaParts.push(subagent.type);
+  if (subagent.model) metaParts.push(shortModelName(subagent.model));
+  if (subagent.thinking && subagent.thinking !== "off") metaParts.push(subagent.thinking);
+  if (subagent.turns > 0) metaParts.push(`${subagent.turns} ${subagent.turns === 1 ? "turn" : "turns"}`);
+  if (subagent.tokens > 0) metaParts.push(`${formatTokens(subagent.tokens)} tok`);
+  if (elapsedMs > 0 || isActive) metaParts.push(formatElapsed(elapsedMs));
+  if (isActive && subagent.currentTool) metaParts.push(subagent.currentTool);
+  return (
+    <div class="composer-wrap">
+      <div class="composer-card archived-card subagent-readonly-card">
+        <div class="archived-banner subagent-banner">
+          <div class="archived-banner-info">
+            <span class={`tool-dot ${dotClass}`} aria-hidden="true" />
+            <div class="archived-banner-text">
+              <span class="subagent-banner-heading">
+                <span class="archived-banner-title" role="status">Subagent · {statusLabel}</span>
+                <span class="subagent-banner-badge">Read-only</span>
+                <span class="agent-ref">{subagent.ref}</span>
+              </span>
+              {metaParts.length > 0 && <span class="archived-banner-reason subagent-banner-meta">{metaParts.join(" · ")}</span>}
+            </div>
+          </div>
+          {onOpenParent && (
+            <button type="button" class="subagent-parent-btn" onClick={onOpenParent} title={subagent.parentTitle ? `Back to ${subagent.parentTitle}` : "Back to parent session"}>
+              <ChevronRightIcon size={12} class="subagent-parent-chevron" />
+              Parent session
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
-function AgentsPopover({ binding, open, agents, hasRunning, summary, onClose }: {
+function AgentsPopover({ binding, open, agents, hasRunning, summary, onOpenSubagent, onClose }: {
   binding: PopoverDialogBinding; open: boolean; agents: SubagentItem[];
-  hasRunning: boolean; summary: string; onClose: () => void;
+  hasRunning: boolean; summary: string; onOpenSubagent?: (subagentId: string) => void; onClose: () => void;
 }) {
-  const ticking = open && useViewActive() && hasRunning;
+  const viewActive = useViewActive();
+  const ticking = open && viewActive && hasRunning;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!ticking) return;
@@ -204,13 +254,27 @@ function AgentsPopover({ binding, open, agents, hasRunning, summary, onClose }: 
           const meta = [shortModelName(a.model)];
           if (a.tokens > 0) meta.push(`${formatTokens(a.tokens)} tok`);
           if (elapsedMs > 0 || isActive) meta.push(formatElapsed(elapsedMs));
-          return (
-            <div class={`agent-row ${isStopped ? "agent-row-stopped" : ""}`} key={a.ref}>
-              <span class={`tool-dot ${dotClass}`} />
+          const inner = (
+            <>
+              <span class={`tool-dot ${dotClass}`} aria-hidden="true" />
               <div class="agent-info">
                 <div class="agent-top"><span class="agent-name">{a.name}</span><span class="agent-ref">{a.ref}</span></div>
                 <div class="agent-meta">{meta.join(" · ")}</div>
               </div>
+            </>
+          );
+          return a.id && onOpenSubagent ? (
+            <button
+              type="button"
+              class={`agent-row agent-row-btn ${isStopped ? "agent-row-stopped" : ""}`}
+              key={a.id}
+              onClick={() => { onClose(); onOpenSubagent(a.id!); }}
+            >
+              {inner}
+            </button>
+          ) : (
+            <div class={`agent-row ${isStopped ? "agent-row-stopped" : ""}`} key={a.id ?? a.ref}>
+              {inner}
             </div>
           );
         })}
@@ -334,7 +398,7 @@ const COMPOSER_STATE_KEYS = [
   "loaded", "isStreaming", "isCompacting", "models", "thinkingLevels", "currentModel",
   "thinkingLevel", "statuses", "widgets", "subagents", "backgroundTasks", "mcpServers",
   "mcpBusy", "skills", "stats", "postCompactTokens", "exited", "errorMsg", "lifecycle",
-  "archiveReason", "editorFocusRequest", "draft", "pendingSend",
+  "archiveReason", "subagentView", "editorFocusRequest", "draft", "pendingSend",
 ] as const;
 
 function areComposerPropsEqual(prev: ComposerProps, next: ComposerProps): boolean {
@@ -360,7 +424,7 @@ export const Composer = memo(function Composer({
   const {
     loaded, isStreaming, isCompacting, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
     statuses, widgets, subagents, backgroundTasks, mcpServers, mcpBusy, skills, stats, postCompactTokens,
-    exited, errorMsg, lifecycle, archiveReason, editorFocusRequest,
+    exited, errorMsg, lifecycle, archiveReason, subagentView, editorFocusRequest,
     draft: { text: input, images: pendingImages, files: pendingFiles },
   } = state;
   const [isDragOver, setIsDragOver] = useState(false);
@@ -594,7 +658,7 @@ export const Composer = memo(function Composer({
     }
     const parts = [running > 0 && `${running} running`, idle > 0 && `${idle} idle`, stopped > 0 && `${stopped} stopped`].filter(Boolean);
     return {
-      sorted: subagents.toSorted((a, b) => agentStatusRank(a.status) - agentStatusRank(b.status) || a.startedAt - b.startedAt),
+      sorted: sortSubagents(subagents),
       hasRunning: running > 0,
       summary: parts.join(", "),
       dot: running > 0 ? "dot-running" : idle > 0 ? "dot-done" : "dot-idle",
@@ -630,6 +694,15 @@ export const Composer = memo(function Composer({
     setArchiving(true);
     client.archive?.();
   };
+
+  if (subagentView) {
+    return (
+      <>
+        <SubagentReadOnlyBanner subagent={subagentView} onOpenParent={client.openParent} />
+        {previewImage && <ImageLightbox preview={previewImage} onClose={onClosePreview} fallbackFocus={inputRef} />}
+      </>
+    );
+  }
 
   if (lifecycle === "archived") {
     return (
@@ -826,7 +899,7 @@ export const Composer = memo(function Composer({
                       </svg>
                       <span>{subagents.length}<span class="agents-pill-label"> {subagents.length === 1 ? "agent" : "agents"}</span></span>
                     </button>
-                    <AgentsPopover binding={menuBindings.agents} open={openMenu === "agents"} agents={agentsInfo.sorted} hasRunning={agentsInfo.hasRunning} summary={agentsInfo.summary} onClose={() => closeMenu()} />
+                    <AgentsPopover binding={menuBindings.agents} open={openMenu === "agents"} agents={agentsInfo.sorted} hasRunning={agentsInfo.hasRunning} summary={agentsInfo.summary} onOpenSubagent={client.openSubagent} onClose={() => closeMenu()} />
                   </div>
                 )}
               </div>

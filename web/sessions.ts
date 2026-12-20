@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentMessage, CompactionPointAgentMessage, ModelChangeAgentMessage, PiModel, RpcSessionState, SessionLifecycle } from "../shared/protocol";
+import type { AgentMessage, CompactionPointAgentMessage, ModelChangeAgentMessage, PiModel, RpcSessionState, SessionLifecycle, SubagentItem } from "../shared/protocol";
+import { isSessionId } from "../shared/client";
 import { parseUserMessage } from "../shared/attached-files";
 import { isVisibleTranscriptMessage, normalizeModelChangeMessages, type ModelRef } from "../shared/session-state";
 import { expandHome, getAgentDir, lruSet, mapWithConcurrency } from "./fs-utils";
@@ -10,9 +11,12 @@ import { expandHome, getAgentDir, lruSet, mapWithConcurrency } from "./fs-utils"
 export { getAgentDir, readEnabledModelPatterns } from "./fs-utils";
 
 export const LIFECYCLE_ENTRY_TYPE = "pi-door:lifecycle";
+export const SUBAGENT_REGISTRY_ENTRY_TYPE = "subagent-registry";
 
 const SESSION_INFO_BUF = Buffer.from("\"session_info\"");
 const LIFECYCLE_BUF = Buffer.from(LIFECYCLE_ENTRY_TYPE);
+const SUBAGENT_REGISTRY_BUF = Buffer.from("\"subagent-registry\"");
+const MAX_INBOX_SUBAGENTS = 20;
 const MESSAGE_BUF = Buffer.from("\"message\"");
 const USER_ROLE_BUF = Buffer.from("\"user\"");
 const LINE_READ_CHUNK_BYTES = 64 * 1024;
@@ -20,6 +24,21 @@ const MAX_JSONL_LINE_BYTES = 32 * 1024 * 1024;
 const METADATA_CACHE_MAX = 1024;
 const FAST_PARSE_LIMIT_BYTES = 8192;
 const READ_FILE_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+export interface SubagentRegistryRecord {
+  id: string;
+  ref: string;
+  name: string;
+  type?: string;
+  cwd: string;
+  model?: string;
+  thinking?: string;
+  sessionFile: string;
+  turns: number;
+  tokens: number;
+  startedAt: number;
+  activeMs: number;
+}
 
 export interface SessionInfo {
   id: string;
@@ -29,6 +48,7 @@ export interface SessionInfo {
   timestamp?: string;
   lifecycle: SessionLifecycle;
   archiveReason?: string;
+  subagents?: SubagentItem[];
 }
 
 export interface SessionMetadata {
@@ -46,7 +66,13 @@ export interface ArchivedSessionSnapshot {
 
 type JsonEntry = Record<string, unknown>;
 type TranscriptMarker = ModelChangeAgentMessage | CompactionPointAgentMessage;
-interface SessionMetaFields { sessionName?: string; firstUserText?: string; lifecycle?: SessionLifecycle; archiveReason?: string; }
+interface SessionMetaFields {
+  sessionName?: string;
+  firstUserText?: string;
+  lifecycle?: SessionLifecycle;
+  archiveReason?: string;
+  subagents?: Map<string, SubagentRegistryRecord>;
+}
 interface ContextWindow {
   omittedPrefix: JsonEntry[];
   contextEntries: JsonEntry[];
@@ -55,6 +81,50 @@ interface ContextWindow {
 }
 
 const metadataCache = new Map<string, { ino: number; mtimeMs: number; size: number; result: Promise<SessionMetadata | null> }>();
+
+export function getSubagentsDirForSessionFile(parentSessionFile: string): string {
+  return path.resolve(path.dirname(parentSessionFile), `${path.basename(parentSessionFile, ".jsonl")}.subagents`);
+}
+
+function parseSubagentRegistryEntry(entry: JsonEntry, subagentsDir: string): SubagentRegistryRecord | undefined {
+  if (entry.type !== "custom" || entry.customType !== SUBAGENT_REGISTRY_ENTRY_TYPE) return undefined;
+  const data = entry.data as Record<string, unknown> | undefined;
+  if (!data || typeof data !== "object") return undefined;
+  const { id, ref, name, type, cwd, model, thinking, sessionFile, turns, tokens, startedAt, activeMs } = data;
+  if (!isSessionId(id) || typeof ref !== "string" || !ref || typeof name !== "string" || !name) return undefined;
+  if (typeof cwd !== "string" || !path.isAbsolute(cwd)) return undefined;
+  if (typeof sessionFile !== "string" || path.basename(sessionFile) !== `${id}.jsonl`) return undefined;
+  if (path.basename(path.dirname(sessionFile)) !== path.basename(subagentsDir)) return undefined;
+  if (typeof turns !== "number" || !Number.isFinite(turns) || typeof tokens !== "number" || !Number.isFinite(tokens)) return undefined;
+  if (typeof startedAt !== "number" || !Number.isFinite(startedAt) || typeof activeMs !== "number" || !Number.isFinite(activeMs)) return undefined;
+  return {
+    id,
+    ref,
+    name,
+    ...(typeof type === "string" && type ? { type } : {}),
+    cwd,
+    ...(typeof model === "string" && model ? { model } : {}),
+    ...(typeof thinking === "string" && thinking ? { thinking } : {}),
+    sessionFile: path.join(subagentsDir, `${id}.jsonl`),
+    turns,
+    tokens,
+    startedAt,
+    activeMs,
+  };
+}
+
+export async function readSubagentRegistry(parentSessionFile: string): Promise<Map<string, SubagentRegistryRecord>> {
+  const subagentsDir = getSubagentsDirForSessionFile(parentSessionFile);
+  const registry = new Map<string, SubagentRegistryRecord>();
+  await forEachJsonlLine(parentSessionFile, (lineBuf) => {
+    if (lineBuf.length === 0 || !lineBuf.includes(SUBAGENT_REGISTRY_BUF)) return;
+    const entry = parseEntry(lineBuf.toString("utf8"));
+    if (!entry) return;
+    const record = parseSubagentRegistryEntry(entry, subagentsDir);
+    if (record) registry.set(record.id, record);
+  }).catch(() => {});
+  return registry;
+}
 
 export function getSessionDirForCwd(cwd: string): string {
   const override = process.env.PI_CODING_AGENT_SESSION_DIR?.trim();
@@ -172,12 +242,15 @@ async function realpathOrResolved(filePath: string, memo?: Map<string, string>):
   return resolved;
 }
 
-function applyMetaEntry(entry: JsonEntry, meta: SessionMetaFields): void {
+function applyMetaEntry(entry: JsonEntry, meta: SessionMetaFields, subagentsDir?: string): void {
   if (entry.type === "session_info" && typeof entry.name === "string" && entry.name.trim()) {
     meta.sessionName = entry.name.trim();
   } else if (entry.type === "custom" && entry.customType === LIFECYCLE_ENTRY_TYPE) {
     const update = parseLifecycleUpdate(entry);
     if (update) { meta.lifecycle = update.state; meta.archiveReason = update.reason; }
+  } else if (subagentsDir && entry.type === "custom" && entry.customType === SUBAGENT_REGISTRY_ENTRY_TYPE) {
+    const record = parseSubagentRegistryEntry(entry, subagentsDir);
+    if (record) (meta.subagents ??= new Map()).set(record.id, record);
   } else if (!meta.firstUserText && entry.type === "message") {
     const msg = entry.message as JsonEntry | undefined;
     if (msg?.role === "user") {
@@ -193,6 +266,7 @@ async function readSessionMeta(filePath: string, mtimeMs: number, cwdMemo?: Map<
   let header: JsonEntry | undefined;
   let sawHeader = false;
   const meta: SessionMetaFields = {};
+  const subagentsDir = getSubagentsDirForSessionFile(filePath);
   const { exists } = await forEachJsonlLine(filePath, (lineBuf) => {
     if (lineBuf.length === 0) return;
     if (!sawHeader) {
@@ -209,12 +283,40 @@ async function readSessionMeta(filePath: string, mtimeMs: number, cwdMemo?: Map<
     if (
       !lineBuf.includes(SESSION_INFO_BUF)
       && !lineBuf.includes(LIFECYCLE_BUF)
+      && !lineBuf.includes(SUBAGENT_REGISTRY_BUF)
       && !(!meta.firstUserText && lineBuf.includes(MESSAGE_BUF) && lineBuf.includes(USER_ROLE_BUF))
     ) return;
     const entry = parseEntry(lineBuf.toString("utf8"));
-    if (entry) applyMetaEntry(entry, meta);
+    if (entry) applyMetaEntry(entry, meta, subagentsDir);
   });
   if (!exists || !header) return null;
+  let subagents: SubagentItem[] | undefined;
+  if (meta.subagents && meta.subagents.size > 0) {
+    const candidates = [...meta.subagents.values()].sort((a, b) => b.startedAt - a.startedAt);
+    const verified = await mapWithConcurrency(candidates, 8, async (record) => {
+      const st = await fs.lstat(record.sessionFile).catch(() => undefined);
+      return st?.isFile() ? record : undefined;
+    });
+    const list = verified
+      .filter((r): r is SubagentRegistryRecord => r !== undefined)
+      .slice(0, MAX_INBOX_SUBAGENTS)
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map((r): SubagentItem => ({
+        id: r.id,
+        ref: r.ref,
+        name: r.name,
+        ...(r.type ? { type: r.type } : {}),
+        cwd: r.cwd,
+        ...(r.model ? { model: r.model } : {}),
+        ...(r.thinking ? { thinking: r.thinking } : {}),
+        status: "stopped",
+        turns: r.turns,
+        tokens: r.tokens,
+        startedAt: r.startedAt,
+        activeMs: r.activeMs,
+      }));
+    if (list.length > 0) subagents = list;
+  }
   return {
     cwd: await realpathOrResolved(header.cwd as string, cwdMemo),
     info: {
@@ -225,6 +327,7 @@ async function readSessionMeta(filePath: string, mtimeMs: number, cwdMemo?: Map<
       timestamp: typeof header.timestamp === "string" ? header.timestamp : undefined,
       lifecycle: meta.lifecycle ?? "archived",
       ...(meta.archiveReason ? { archiveReason: meta.archiveReason } : {}),
+      ...(subagents ? { subagents } : {}),
     },
   };
 }

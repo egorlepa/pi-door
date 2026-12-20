@@ -80,7 +80,7 @@ function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
   });
 }
 
-export interface AppRoute { sessionId?: string; newDraft: boolean; folder?: string }
+export interface AppRoute { sessionId?: string; subagentId?: string; newDraft: boolean; folder?: string }
 export interface NavigateOptions { replace?: boolean; state?: unknown }
 export type NavigateFn = (to: string, options?: NavigateOptions) => void;
 export interface ProjectsController {
@@ -126,6 +126,7 @@ export function mountProjects(
   const scopeSearchStatus = byId("scope-search-status");
 
   let sessionId = initialRoute.sessionId;
+  let subagentId = initialRoute.subagentId;
   const initialQueryFolder = initialRoute.folder;
   let mobileDraftOpen = !sessionId && initialRoute.newDraft;
 
@@ -542,11 +543,19 @@ export function mountProjects(
 
   function render(): void {
     const activeSession = sessions.find((item) => item.id === sessionId);
+    const activeSubagent = subagentId ? activeSession?.subagents?.find((s) => s.id === subagentId) : undefined;
     if (draftStage) draftStage.hidden = Boolean(sessionId);
     shell.classList.toggle("workspace-chat", Boolean(sessionId));
     shell.classList.toggle("workspace-draft", !sessionId && mobileDraftOpen);
 
-    if (activeSession) {
+    if (activeSubagent && activeSession) {
+      title.textContent = activeSubagent.name;
+      title.title = activeSubagent.cwd ?? activeSession.cwd;
+      sessionScopeEl.textContent = activeSession.title;
+      sessionScopeEl.title = activeSession.cwd;
+      sessionScopeEl.hidden = false;
+      document.title = `${activeSubagent.name} - Pi Door`;
+    } else if (activeSession && !subagentId) {
       title.textContent = activeSession.title;
       title.title = activeSession.cwd;
       sessionScopeEl.textContent = sessionScopeDisplay(activeSession);
@@ -570,7 +579,9 @@ export function mountProjects(
     mountSessionList(list, {
       items: sessions,
       selectedId: sessionId,
+      selectedSubagentId: subagentId,
       open: (id) => navigate(`/sessions/${id}`),
+      openSubagent: (parentId, sid) => navigate(`/sessions/${parentId}/subagents/${sid}`),
       archive: (item) => { void archiveFromList(item); },
       emptyText,
     });
@@ -846,6 +857,7 @@ export function mountProjects(
   return {
     setRoute(route: AppRoute) {
       sessionId = route.sessionId;
+      subagentId = route.subagentId;
       mobileDraftOpen = !sessionId && route.newDraft;
       if (route.folder) {
         selectedScopePath = normalizeComparePath(route.folder);
