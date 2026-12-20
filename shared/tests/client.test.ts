@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import {
-  isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionScopeDisplay,
+  isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionDisplayTitle, sessionScopeDisplay,
   shortenPath, sortInboxSessions,
   sortSubagents, subagentTreeView, webApi, type SessionSummary,
 } from "../client";
@@ -168,4 +168,12 @@ test("subagentTreeView folds old stopped batches so 20 subagents never flood the
   expect(subagentTreeView(sortSubagents(batch("stopped", 0, 6))).visible).toHaveLength(6);
   expect(subagentTreeView(sortSubagents([...batch("stopped", 0, 1), ...batch("running", 1, 2)])).fold).toBeUndefined();
   expect(subagentTreeView(sortSubagents(batch("stopped", 0, 3))).fold).toBeUndefined();
+});
+
+test("sessionDisplayTitle falls back cleanly for empty or whitespace-only titles", () => {
+  expect(sessionDisplayTitle("")).toBe("New session");
+  expect(sessionDisplayTitle("   ")).toBe("New session");
+  expect(sessionDisplayTitle(undefined)).toBe("New session");
+  expect(sessionDisplayTitle("", "Subagent")).toBe("Subagent");
+  expect(sessionDisplayTitle("  Fix auth  ")).toBe("Fix auth");
 });

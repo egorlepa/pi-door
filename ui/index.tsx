@@ -33,7 +33,7 @@ function useComposerBinding(initialMessages?: readonly SessionUiMessage[]) {
 }
 
 function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[] }) {
-  const { state, submit, composerProps } = useComposerBinding(initialMessages);
+  const { state, submit, dismissWarning, composerProps } = useComposerBinding(initialMessages);
   const active = useViewActive();
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -108,7 +108,7 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
     <div class="shell">
       <div class="transcript-pane">
         <div class="messages" ref={listRef} onScroll={handleScroll} onWheel={handleWheel} role="region" aria-label="Conversation" tabIndex={-1}>
-          <Transcript state={state} innerRef={innerRef} scrollContainerRef={listRef} onBeforeProgrammaticScroll={detachFromBottom} onPreviewImage={composerProps.onPreviewImage} />
+          <Transcript state={state} innerRef={innerRef} scrollContainerRef={listRef} onBeforeProgrammaticScroll={detachFromBottom} onPreviewImage={composerProps.onPreviewImage} onDismissWarning={dismissWarning} />
         </div>
         {showJump && (
           <button

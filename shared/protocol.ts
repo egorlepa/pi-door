@@ -334,6 +334,7 @@ export type SessionUiMessage =
   | { type: "set_editor_text"; text: string }
   | { type: "restore_draft"; text: string; images?: ImageContent[] }
   | { type: "error"; message: string }
+  | { type: "ui_notice"; level: "info" | "warning" | "error"; message: string }
   | { type: "session_lifecycle"; lifecycle: SessionLifecycle; reason?: string }
   | { type: "process_exit"; code: number | null; signal: string | null };
 
@@ -341,8 +342,7 @@ export type ServerEvent =
   | SessionUiMessage
   | { type: "session_meta"; session: SessionMeta }
   | { type: "ui_dialog"; dialog: SessionDialog }
-  | { type: "ui_dialog_closed"; id: string }
-  | { type: "ui_notice"; level: "info" | "warning" | "error"; message: string };
+  | { type: "ui_dialog_closed"; id: string };
 
 export type SessionAction =
   | { type: "respond_dialog"; id: string; response: DialogResponse }

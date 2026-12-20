@@ -365,7 +365,7 @@ export function synthesizeSubagentViewMeta(
     ...(options?.parentTitle ? { parentTitle: options.parentTitle } : {}),
     id: snapshot.meta.id,
     ref: sub?.ref ?? snapshot.meta.id.slice(0, 8),
-    name: sub?.name ?? snapshot.meta.title,
+    name: sub?.name?.trim() || snapshot.meta.title.trim() || "Subagent",
     ...(sub?.type ? { type: sub.type } : {}),
     cwd: sub?.cwd ?? snapshot.meta.cwd,
     model: sub?.model ?? snapshot.model.id,

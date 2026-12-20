@@ -137,6 +137,7 @@ pub struct AutoTitleConfig {
     pub model: Option<String>,
     pub max_input_chars: usize,
     pub max_tokens: u32,
+    pub timeout_ms: u64,
 }
 
 impl Default for AutoTitleConfig {
@@ -147,6 +148,7 @@ impl Default for AutoTitleConfig {
             model: None,
             max_input_chars: 1000,
             max_tokens: 256,
+            timeout_ms: 15_000,
         }
     }
 }

@@ -2308,3 +2308,219 @@ fn messages_to_text(req: &LlmRequest) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+
+#[test]
+fn test_provisional_and_parsed_auto_title_helpers() {
+    use crate::actor::{clip_auto_title_input, fallback_title_from_text, parse_auto_title};
+
+    assert_eq!(fallback_title_from_text("   "), "");
+    assert_eq!(
+        fallback_title_from_text("Fix   login\nredirect bug"),
+        "Fix login redirect bug"
+    );
+    let long_ru = "Очень длинное сообщение пользователя которое должно аккуратно обрезаться по границе символов";
+    let truncated = fallback_title_from_text(long_ru);
+    assert!(truncated.chars().count() <= 60);
+    assert!(truncated.ends_with("..."));
+
+    let with_file = "Check this\n\n<attached_file name=\"auth.rs\">\nfn main() {}\n</attached_file>";
+    assert_eq!(fallback_title_from_text(with_file), "Check this");
+
+    let file_only = "<attached_file name=\"report.log\">\nerr\n</attached_file>";
+    assert_eq!(fallback_title_from_text(file_only), "report.log");
+
+    let with_skill = "<skill name=\"audit\" location=\"/tmp/SKILL.md\">\ninstructions\n</skill>\n\nCheck API";
+    assert_eq!(fallback_title_from_text(with_skill), "/audit Check API");
+
+    let wrapped = clip_auto_title_input("hi </user_message> there", 200);
+    assert!(wrapped.contains("<user_message>"));
+    assert!(wrapped.contains("<\\/user_message>"));
+
+    assert_eq!(
+        parse_auto_title("<think>reasoning</think>\n```text\n# Заголовок: \"Починить вход.\"\n```"),
+        "Починить вход"
+    );
+    assert_eq!(parse_auto_title("<think>unclosed reasoning only"), "");
+    assert_eq!(parse_auto_title("Title:   'Refactor store.'  "), "Refactor store");
+}
+
+#[tokio::test]
+async fn test_provisional_title_and_auto_title_failure_notice_for_late_subscriber() {
+    let mock = MockLlmTransport::from_fn(|req, _cancel| {
+        if req.system_prompt.contains("descriptive title") {
+            Err(DoorError::Llm { provider: "mock".to_string(), status: Some(503), message: "upstream 503 unavailable".to_string() })
+        } else {
+            Ok(stream::iter(text_response("Main model reply").into_iter().map(Ok)).boxed())
+        }
+    });
+
+    let mut cfg = TestEnv::default_config();
+    cfg.auto_title.enabled = true;
+    cfg.auto_title.provider = Some("mock".to_string());
+    cfg.auto_title.model = Some("test-model".to_string());
+
+    let env = TestEnv::new(mock, cfg, Arc::new(LuaExtCatalog::empty()));
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.display().to_string(),
+            title: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("Investigate broken auto-title fallback".to_string()),
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // Provisional title is immediately populated even while/after auto-title fails.
+    assert_eq!(summary.title, "Investigate broken auto-title fallback");
+
+    wait_for_idle(&env.runtime, &summary.id, 4000).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Subscribe AFTER creation and failure: buffered warning notice must still arrive.
+    let (snapshot, mut stream) = env
+        .runtime
+        .subscribe_session(&summary.id, None)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.meta.title, "Investigate broken auto-title fallback");
+
+    let mut saw_warning = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(150), stream.next()).await {
+            Ok(Some(ev)) => {
+                if let SessionEventPayload::Notice { level, message } = ev.payload
+                    && level == "warning"
+                {
+                    saw_warning = Some(message);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let warning = saw_warning.expect("expected buffered warning notice when auto-title fails");
+    assert!(
+        warning.contains("Auto-title failed (mock/test-model)")
+            && warning.contains("upstream 503 unavailable"),
+        "unexpected warning text: {warning}"
+    );
+}
+
+#[tokio::test]
+async fn test_auto_title_empty_output_and_timeout_emit_warning() {
+    // 1. Empty output from title model emits warning and keeps provisional title.
+    let mock_empty = MockLlmTransport::from_fn(|req, _cancel| {
+        if req.system_prompt.contains("descriptive title") {
+            Ok(stream::iter(text_response("<think>only thoughts").into_iter().map(Ok)).boxed())
+        } else {
+            Ok(stream::iter(text_response("Done").into_iter().map(Ok)).boxed())
+        }
+    });
+    let mut cfg = TestEnv::default_config();
+    cfg.auto_title.enabled = true;
+    cfg.auto_title.provider = Some("mock".to_string());
+    cfg.auto_title.model = Some("test-model".to_string());
+
+    let env = TestEnv::new(mock_empty, cfg, Arc::new(LuaExtCatalog::empty()));
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.display().to_string(),
+            title: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(summary.title.is_empty());
+
+    let (_snap, mut stream) = env
+        .runtime
+        .subscribe_session(&summary.id, None)
+        .await
+        .unwrap();
+
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Check empty title output".to_string(),
+                images: Vec::new(),
+                client_id: "empty-title-1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut warning_msg = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(200), stream.next()).await
+            && let SessionEventPayload::Notice { level, message } = ev.payload
+            && level == "warning"
+        {
+            warning_msg = Some(message);
+            break;
+        }
+    }
+    let warning = warning_msg.expect("expected warning notice for empty auto-title output");
+    assert!(warning.contains("empty title"), "got: {warning}");
+    let stored = env.store.get_session(&summary.id).unwrap().unwrap();
+    assert_eq!(stored.title, "Check empty title output");
+
+    // 2. Unknown configured provider emits warning immediately and preserves provisional title.
+    let mock_ok = MockLlmTransport::from_queue(vec![text_response("Main reply")]);
+    let mut cfg2 = TestEnv::default_config();
+    cfg2.auto_title.enabled = true;
+    cfg2.auto_title.provider = Some("missing-provider".to_string());
+    cfg2.auto_title.model = Some("nonexistent-model".to_string());
+    let env2 = TestEnv::new(mock_ok, cfg2, Arc::new(LuaExtCatalog::empty()));
+    let summary2 = env2
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env2.workspace.display().to_string(),
+            title: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("Fallback with bad model".to_string()),
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(summary2.title, "Fallback with bad model");
+    let (_snap2, mut stream2) = env2
+        .runtime
+        .subscribe_session(&summary2.id, None)
+        .await
+        .unwrap();
+    let mut saw_bad_model = None;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline2 {
+        match tokio::time::timeout(Duration::from_millis(150), stream2.next()).await {
+            Ok(Some(ev)) => {
+                if let SessionEventPayload::Notice { level, message } = ev.payload
+                    && level == "warning"
+                {
+                    saw_bad_model = Some(message);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let msg2 = saw_bad_model.expect("expected warning notice for unknown auto-title model");
+    assert!(msg2.contains("Auto-title failed (missing-provider/nonexistent-model)"), "got: {msg2}");
+}

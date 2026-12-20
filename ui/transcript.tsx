@@ -1119,12 +1119,13 @@ const AssistantStatusItem = memo(function AssistantStatusItem({ aborted, errorMe
   );
 });
 
-export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgrammaticScroll, onPreviewImage }: {
+export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgrammaticScroll, onPreviewImage, onDismissWarning }: {
   state: SessionState; innerRef: RefObject<HTMLDivElement>; scrollContainerRef: RefObject<HTMLDivElement>;
   onBeforeProgrammaticScroll: () => void; onPreviewImage: OpenImagePreview;
+  onDismissWarning?: (index: number) => void;
 }) {
   const client = useSessionClient();
-  const { loaded, messages, models, streamingMsg, toolRuns, subagents, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
+  const { loaded, messages, models, streamingMsg, toolRuns, subagents, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, warnings, errorMsg, exited } = state;
   const activeBackgroundTasks = useMemo(() => new Map(backgroundTasks.map((t) => [t.id, t])), [backgroundTasks]);
   const subagentsByRef = useMemo(() => new Map(subagents.map((a) => [a.ref, a])), [subagents]);
   const entries = useMemo(() => buildTranscriptEntries(messages, streamingMsg), [messages, streamingMsg]);
@@ -1241,6 +1242,21 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
           </div>
         </div>
       )}
+      {warnings.map((msg, idx) => (
+        <div class="warning-banner" role="status" key={`${idx}-${msg}`}>
+          <span class="warning-banner-text">{msg}</span>
+          {onDismissWarning && (
+            <button
+              type="button"
+              class="warning-banner-dismiss"
+              aria-label="Dismiss warning"
+              onClick={() => onDismissWarning(idx)}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      ))}
       {errorMsg && <div class="error-banner">{errorMsg}</div>}
       {exited && <div class="error-banner">{exited}</div>}
     </div>

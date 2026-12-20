@@ -47,6 +47,7 @@ enabled = true
 # model = "local/qwen3-8b"
 max_input_chars = 1000
 max_tokens = 256
+timeout_ms = 15000
 
 [web_search]
 enabled = false

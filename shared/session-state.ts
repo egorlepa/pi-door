@@ -483,6 +483,7 @@ export interface SessionState {
   mcpBusy: ReadonlySet<string>;
   stats: SessionStats | null;
   postCompactTokens: number | null;
+  warnings: string[];
   errorMsg: string | null;
   exited: string | null;
   lifecycle: SessionLifecycle;
@@ -498,7 +499,7 @@ export const initialSessionState: SessionState = {
   isStreaming: false, isCompacting: false, turnFinished: false, runStartedAt: null,
   queuedPrompts: [], models: [], thinkingLevels: [], thinkingLevel: "",
   statuses: [], widgets: [], subagents: [], backgroundTasks: [], skills: [], mcpServers: [], mcpBusy: new Set(),
-  stats: null, postCompactTokens: null, errorMsg: null, exited: null, lifecycle: "active", archiveReason: undefined,
+  stats: null, postCompactTokens: null, warnings: [], errorMsg: null, exited: null, lifecycle: "active", archiveReason: undefined,
   subagentView: null,
   draft: { text: "", images: [], files: [], decodingCount: 0, generation: 0 }, pendingSend: null, editorFocusRequest: 0,
 };
@@ -630,7 +631,7 @@ function reduceSessionState(state: SessionState, msg: ServerEvent): SessionState
       const nextSnapshot = subagentView ? { ...msg.state, isStreaming: subagentActive, isCompacting: false } : msg.state;
       return {
         ...applySessionSnapshot(state, nextSnapshot, msg.thinkingLevels),
-        messages: msg.messages, streamingMsg: null, pendingModelChange: null, errorMsg: null, exited: null,
+        messages: msg.messages, streamingMsg: null, pendingModelChange: null, warnings: [], errorMsg: null, exited: null,
         lifecycle: msg.lifecycle ?? "active", archiveReason: msg.archiveReason, subagentView,
         runStartedAt: subagentView ? (subagentActive ? (subagentView.runStartedAt ?? subagentView.startedAt) : null) : state.runStartedAt,
         toolRuns: buildToolRunsFromMessages(msg.messages, subagentActive), models: msg.models,
@@ -705,6 +706,15 @@ function reduceSessionState(state: SessionState, msg: ServerEvent): SessionState
         ? { ...state, pendingSend: null }
         : { ...state, pendingSend: null, draft: restoreSubmittedDraft(state), errorMsg: msg.error || "Failed to send message." };
     case "error": return { ...state, errorMsg: msg.message };
+    case "ui_notice": {
+      const text = msg.message.trim();
+      if (!text) return state;
+      if (msg.level === "error") return { ...state, errorMsg: text };
+      if (msg.level !== "warning") return state;
+      if (state.warnings.includes(text)) return state;
+      const warnings = state.warnings.length >= 5 ? [...state.warnings.slice(-4), text] : [...state.warnings, text];
+      return { ...state, warnings };
+    }
     case "session_lifecycle":
       return msg.lifecycle === "archived"
         ? { ...resetLiveWork(state), subagents: [], exited: null, lifecycle: "archived", archiveReason: msg.reason }

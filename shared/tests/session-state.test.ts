@@ -579,3 +579,45 @@ test("subagent read-only view disables submit, marks trailing pending toolCalls 
   expect(getActivityLabel(state)).toBeNull();
   expect(canSubmit(state)).toBe(false);
 });
+
+test("ui_notice warning persists across agent_start, deduplicates, and clears on init", () => {
+  let state = reduceSessionMessage(initialSessionState, {
+    type: "ui_notice",
+    level: "warning",
+    message: "Auto-title failed (local/qwen): connection refused",
+  });
+  expect(state.warnings).toEqual(["Auto-title failed (local/qwen): connection refused"]);
+  expect(state.errorMsg).toBeNull();
+
+  // Duplicate warning is ignored.
+  state = reduceSessionMessage(state, {
+    type: "ui_notice",
+    level: "warning",
+    message: "Auto-title failed (local/qwen): connection refused",
+  });
+  expect(state.warnings).toHaveLength(1);
+
+  // Starting a turn clears errorMsg but keeps warnings visible.
+  state = reduceSessionMessage(state, { type: "rpc_event", event: { type: "agent_start" } });
+  expect(state.warnings).toEqual(["Auto-title failed (local/qwen): connection refused"]);
+
+  // Error notice sets errorMsg without adding to warnings.
+  state = reduceSessionMessage(state, { type: "ui_notice", level: "error", message: "Rate limited" });
+  expect(state.errorMsg).toBe("Rate limited");
+  expect(state.warnings).toHaveLength(1);
+
+  // Re-init clears stale warnings.
+  state = reduceSessionMessage(state, {
+    type: "init",
+    state: { thinkingLevel: "off", isStreaming: false, isCompacting: false, sessionId: "s1", messageCount: 0, pendingMessageCount: 0 },
+    messages: [],
+    models: [],
+    thinkingLevels: [],
+    statuses: [],
+    widgets: [],
+    subagents: [],
+    skills: [],
+    lifecycle: "active",
+  });
+  expect(state.warnings).toEqual([]);
+});

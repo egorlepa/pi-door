@@ -303,6 +303,7 @@ html, body {
 .session-list-dot-unloaded { background: transparent; border: 1.5px solid var(--pi-fg-muted); opacity: 0.6; }
 
 .session-list-title { flex: 1; min-width: 0; line-height: 1.35; }
+.session-list-title-untitled { color: var(--pi-fg-muted); font-style: italic; }
 .session-list-item-attention-dialog .session-list-title,
 .session-list-item-attention-error .session-list-title,
 .session-list-item-attention-done .session-list-title { font-weight: 600; color: var(--pi-fg); }
@@ -668,6 +669,19 @@ html, body {
 }
 .activity-time { font-size: 0.85em; font-variant-numeric: tabular-nums; color: var(--pi-fg-muted); }
 .error-banner, .msg-error { padding: 6px 10px; border-radius: 4px; font-size: 0.9em; color: var(--pi-error-fg); border: 1px solid var(--pi-error-fg); }
+.warning-banner {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 6px 10px; border-radius: 4px; font-size: 0.9em;
+  color: var(--pi-warning-fg);
+  border: 1px solid color-mix(in srgb, var(--pi-warning-fg) 55%, var(--pi-border));
+  background: color-mix(in srgb, var(--pi-warning-fg) 8%, transparent);
+}
+.warning-banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.warning-banner-dismiss {
+  flex-shrink: 0; padding: 0 4px; border: none; border-radius: 3px;
+  background: transparent; color: inherit; cursor: pointer; font-size: 1.1em; line-height: 1; opacity: 0.8;
+  &:hover, &:focus-visible { opacity: 1; background: color-mix(in srgb, var(--pi-warning-fg) 15%, transparent); }
+}
 .msg-aborted { font-size: 0.85em; color: var(--pi-fg-muted); opacity: 0.8; }
 
 /* === User Attachments, Skills & Files === */

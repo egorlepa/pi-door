@@ -186,6 +186,11 @@ export function parseAllowedExternalUrl(raw: string): URL | undefined {
 
 export const isAllowedExternalUrl = (raw: string): boolean => parseAllowedExternalUrl(raw) !== undefined;
 
+export function sessionDisplayTitle(title: string | undefined, fallback = "New session"): string {
+  const trimmed = title?.trim();
+  return trimmed || fallback;
+}
+
 export function sessionScopeDisplay(item: Pick<SessionSummary, "cwd" | "scopeLabel" | "scopeRoot">): string {
   const folder = pathBasename(item.cwd);
   const label = item.scopeLabel?.trim();

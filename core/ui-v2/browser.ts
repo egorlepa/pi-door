@@ -11,6 +11,7 @@ import type {
 } from "../../shared/protocol";
 import {
   isSessionId,
+  sessionDisplayTitle,
   sessionScopeDisplay,
   webApi,
   type SessionSummary,
@@ -445,13 +446,15 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   const renderHeaderMeta = (meta: SessionMetaSummary | undefined) => {
     if (disposed || !active) return;
     const isSub = isSubagentView();
-    const title = meta ? meta.title : (isSub ? "Subagent" : "Session");
+    const title = meta
+      ? sessionDisplayTitle(meta.title, isSub ? "Subagent" : "New session")
+      : (isSub ? "Subagent" : "Session");
     const cwd = meta ? meta.cwd : "";
     const scope = isSub
-      ? (meta?.subagent?.parentTitle || meta?.scopeLabel || (meta?.subagent ? `Subagent · ${meta.subagent.ref}` : ""))
+      ? (meta?.subagent?.parentTitle?.trim() || meta?.scopeLabel || (meta?.subagent ? `Subagent · ${meta.subagent.ref}` : ""))
       : (meta ? sessionScopeDisplay(meta) : "");
     const hidden = !scope;
-    const docTitle = meta ? `${meta.title} - Pi Door` : "Pi Door";
+    const docTitle = meta ? `${title} - Pi Door` : "Pi Door";
     if (titleEl.textContent !== title) titleEl.textContent = title;
     if (titleEl.title !== cwd) titleEl.title = cwd;
     if (scopeEl) {
@@ -578,6 +581,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       }
       if (message.type === "ui_notice") {
         if (message.level === "info") connection.textContent = message.message;
+        else if (message.level === "warning") respond(message);
         else respond({ type: "error", message: message.message });
         continue;
       }

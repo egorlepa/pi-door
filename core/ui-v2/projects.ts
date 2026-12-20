@@ -3,7 +3,7 @@ import { mountSessionList } from "../../ui/session-list";
 import type { ImageContent, SessionUiMessage } from "../../shared/protocol";
 import {
   clampThinkingLevel, isAbsoluteFolderInput, normalizeComparePath, scoreScopeMatch,
-  sessionScopeDisplay, shortenPath, WebApiError, webApi,
+  sessionDisplayTitle, sessionScopeDisplay, shortenPath, WebApiError, webApi,
   type DraftModelOption, type DraftModelsResponse, type FolderEntry, type FolderListing,
   type FolderSearchResponse, type ScopePreset, type ScopesResponse, type SessionSummary,
   type WebBootstrapData,
@@ -549,19 +549,21 @@ export function mountProjects(
     shell.classList.toggle("workspace-draft", !sessionId && mobileDraftOpen);
 
     if (activeSubagent && activeSession) {
-      title.textContent = activeSubagent.name;
+      const subTitle = sessionDisplayTitle(activeSubagent.name, "Subagent");
+      title.textContent = subTitle;
       title.title = activeSubagent.cwd ?? activeSession.cwd;
-      sessionScopeEl.textContent = activeSession.title;
+      sessionScopeEl.textContent = sessionDisplayTitle(activeSession.title);
       sessionScopeEl.title = activeSession.cwd;
       sessionScopeEl.hidden = false;
-      document.title = `${activeSubagent.name} - Pi Door`;
+      document.title = `${subTitle} - Pi Door`;
     } else if (activeSession && !subagentId) {
-      title.textContent = activeSession.title;
+      const displayTitle = sessionDisplayTitle(activeSession.title);
+      title.textContent = displayTitle;
       title.title = activeSession.cwd;
       sessionScopeEl.textContent = sessionScopeDisplay(activeSession);
       sessionScopeEl.title = activeSession.cwd;
       sessionScopeEl.hidden = false;
-      document.title = `${activeSession.title} - Pi Door`;
+      document.title = `${displayTitle} - Pi Door`;
     }
 
     const attentionCount = sessions.filter((item) => item.lifecycle !== "archived" && Boolean(item.attention)).length;

@@ -118,6 +118,7 @@ pub(crate) struct SessionLiveView {
     pub subagent_ref: Option<String>,
     pub subagent_name: Option<String>,
     pub subagent_type: Option<String>,
+    pub pending_notices: Vec<SessionEvent>,
 }
 
 enum InternalEvent {
@@ -133,7 +134,14 @@ enum InternalEvent {
     CompactionFinished {
         error: Option<String>,
     },
-    TitleUpdated(String),
+    TitleUpdated {
+        title: String,
+        expected_provisional: Option<String>,
+    },
+    Notice {
+        level: String,
+        message: String,
+    },
     BackgroundTasksChanged(Vec<BackgroundTaskSummary>),
     RefreshSubagents,
 }
@@ -347,6 +355,11 @@ impl SessionHandle {
 
         // Subscribe before reading snapshot/entries so no events are missed in the gap.
         let rx = self.event_tx.subscribe();
+        let drained_notices = self
+            .live
+            .write()
+            .map(|mut v| std::mem::take(&mut v.pending_notices))
+            .unwrap_or_default();
         let snapshot = self.snapshot().await?;
 
         let mut replay_events: Vec<SessionEvent> = Vec::new();
@@ -371,6 +384,7 @@ impl SessionHandle {
                 });
             }
         }
+        replay_events.extend(drained_notices);
 
         let session_id = self.session_id.clone();
         let store = rt.store().clone();
@@ -592,6 +606,7 @@ impl SessionActor {
             subagent_ref: stored.subagent_ref.clone(),
             subagent_name: stored.subagent_name.clone(),
             subagent_type: stored.subagent_type.clone(),
+            pending_notices: Vec::new(),
         };
 
         let live = Arc::new(RwLock::new(live_view));
@@ -773,6 +788,30 @@ impl SessionActor {
             ts: Utc::now().timestamp_millis(),
             payload,
         });
+    }
+
+    fn emit_notice(&self, level: impl Into<String>, message: impl Into<String>) {
+        let ev = SessionEvent {
+            session_id: self.session_id.clone(),
+            seq: self.seq.load(Ordering::SeqCst),
+            ts: Utc::now().timestamp_millis(),
+            payload: SessionEventPayload::Notice {
+                level: level.into(),
+                message: message.into(),
+            },
+        };
+        if let Ok(mut v) = self.live.write() {
+            if self.event_tx.receiver_count() > 0 {
+                let _ = self.event_tx.send(ev);
+            } else {
+                if v.pending_notices.len() >= 8 {
+                    v.pending_notices.remove(0);
+                }
+                v.pending_notices.push(ev);
+            }
+        } else {
+            let _ = self.event_tx.send(ev);
+        }
     }
 
     fn emit_entry(&self, entry: Entry) {
@@ -1508,17 +1547,42 @@ impl SessionActor {
         self.emit_entry(entry);
 
         if trigger_auto_title && !self.auto_title_triggered {
-            let cfg = rt.config_snapshot();
-            if cfg.auto_title.enabled {
+            let provisional = fallback_title_from_text(&text);
+            if !provisional.is_empty() {
                 self.auto_title_triggered = true;
-                self.spawn_auto_title(&rt, text.clone());
+                if let Err(err) = rt
+                    .store()
+                    .update_session_title_async(self.session_id.clone(), provisional.clone())
+                    .await
+                {
+                    warn!(
+                        session_id = %self.session_id,
+                        error = %err,
+                        "failed to persist provisional session title"
+                    );
+                }
+                if let Ok(mut v) = self.live.write() {
+                    v.meta.title = provisional.clone();
+                }
+                self.emit_meta_updated();
+                rt.notify_catalog_changed();
+
+                let cfg = rt.config_snapshot();
+                if cfg.auto_title.enabled {
+                    self.spawn_auto_title(&rt, text.clone(), provisional);
+                }
             }
         }
 
         self.start_agent_turn(&rt, Some(text)).await
     }
 
-    fn spawn_auto_title(&self, rt: &Arc<NodeRuntime>, user_text: String) {
+    fn spawn_auto_title(
+        &self,
+        rt: &Arc<NodeRuntime>,
+        user_text: String,
+        expected_provisional: String,
+    ) {
         let cfg = rt.config_snapshot();
         let catalog = rt.catalog_snapshot();
 
@@ -1528,25 +1592,63 @@ impl SessionActor {
                 (p.trim().to_string(), m.trim().to_string())
             }
             (None, Some(m)) if !m.trim().is_empty() => catalog.resolve_alias(&cfg, m),
-            _ => return,
+            _ => {
+                warn!(
+                    session_id = %self.session_id,
+                    "auto-title enabled but provider/model is not configured"
+                );
+                self.emit_notice(
+                    "warning",
+                    "Auto-title skipped: auto_title.model is not configured.",
+                );
+                return;
+            }
         };
 
         if model_id.to_ascii_lowercase().contains("agy-cli") {
+            warn!(
+                session_id = %self.session_id,
+                provider = %provider,
+                model = %model_id,
+                "auto-title skipped: agy-cli models are not allowed"
+            );
+            self.emit_notice(
+                "warning",
+                format!(
+                    "Auto-title skipped: {provider}/{model_id} is not allowed for auto-title."
+                ),
+            );
             return;
         }
 
-        let Ok(resolved) = catalog.resolve(&provider, &model_id) else {
-            return;
+        let resolved = match catalog.resolve(&provider, &model_id) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                warn!(
+                    session_id = %self.session_id,
+                    provider = %provider,
+                    model = %model_id,
+                    error = %err,
+                    "auto-title model resolution failed"
+                );
+                self.emit_notice(
+                    "warning",
+                    format!("Auto-title failed ({provider}/{model_id}): {err}"),
+                );
+                return;
+            }
         };
 
         let max_chars = cfg.auto_title.max_input_chars.max(64);
-        let snippet: String = user_text.chars().take(max_chars).collect();
+        let wrapped_input = clip_auto_title_input(&user_text, max_chars);
         let system_prompt = load_auto_title_prompt(&rt.paths().config_dir);
         let mut req = resolved.into_request(
             system_prompt,
             vec![LlmMessage {
                 role: LlmRole::User,
-                content: vec![ContentBlock::Text { text: snippet }],
+                content: vec![ContentBlock::Text {
+                    text: wrapped_input,
+                }],
                 tool_call_id: None,
                 tool_name: None,
                 is_error: false,
@@ -1557,6 +1659,8 @@ impl SessionActor {
         );
         req.max_tokens = cfg.auto_title.max_tokens.max(16);
 
+        let timeout_ms = cfg.auto_title.timeout_ms.clamp(1_000, 120_000);
+        let timeout = Duration::from_millis(timeout_ms);
         let llm = rt.llm();
         let store = rt.store().clone();
         let session_id = self.session_id.clone();
@@ -1564,36 +1668,90 @@ impl SessionActor {
 
         tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            let Ok(mut stream) = llm.stream(req, cancel).await else {
-                return;
-            };
-            let mut raw = String::new();
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(LlmStreamEvent::TextDelta(t)) => raw.push_str(&t),
-                    Ok(LlmStreamEvent::Done { .. }) => break,
-                    Ok(_) => {}
-                    Err(_) => return,
+            let cancel_for_stream = cancel.clone();
+            let fetch_result = tokio::time::timeout(timeout, async move {
+                let mut stream = llm
+                    .stream(req, cancel_for_stream)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut raw = String::new();
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(LlmStreamEvent::TextDelta(t)) => raw.push_str(&t),
+                        Ok(LlmStreamEvent::Done { .. }) => break,
+                        Ok(_) => {}
+                        Err(e) => return Err(e.to_string()),
+                    }
                 }
-            }
-            let title = raw
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim()
-                .to_string();
-            if title.is_empty() {
-                return;
-            }
-            if store
-                .update_session_title_async(session_id, title.clone())
+                let title = parse_auto_title(&raw);
+                if title.is_empty() {
+                    return Err("model returned an empty title".to_string());
+                }
+                Ok(title)
+            })
+            .await;
+
+            let title = match fetch_result {
+                Ok(Ok(title)) => title,
+                Ok(Err(reason)) => {
+                    warn!(
+                        session_id = %session_id,
+                        provider = %provider,
+                        model = %model_id,
+                        error = %reason,
+                        "auto-title generation failed"
+                    );
+                    let _ = internal_tx.send(InternalEvent::Notice {
+                        level: "warning".to_string(),
+                        message: format!("Auto-title failed ({provider}/{model_id}): {reason}"),
+                    });
+                    return;
+                }
+                Err(_) => {
+                    cancel.cancel();
+                    let secs = (timeout_ms + 500) / 1_000;
+                    warn!(
+                        session_id = %session_id,
+                        provider = %provider,
+                        model = %model_id,
+                        timeout_ms,
+                        "auto-title generation timed out"
+                    );
+                    let _ = internal_tx.send(InternalEvent::Notice {
+                        level: "warning".to_string(),
+                        message: format!(
+                            "Auto-title failed ({provider}/{model_id}): timed out after {secs}s"
+                        ),
+                    });
+                    return;
+                }
+            };
+
+            match store
+                .update_session_title_async(session_id.clone(), title.clone())
                 .await
-                .is_ok()
             {
-                let _ = internal_tx.send(InternalEvent::TitleUpdated(title));
+                Ok(()) => {
+                    let _ = internal_tx.send(InternalEvent::TitleUpdated {
+                        title,
+                        expected_provisional: Some(expected_provisional),
+                    });
+                }
+                Err(err) => {
+                    warn!(
+                        session_id = %session_id,
+                        provider = %provider,
+                        model = %model_id,
+                        error = %err,
+                        "failed to save auto-generated title"
+                    );
+                    let _ = internal_tx.send(InternalEvent::Notice {
+                        level: "warning".to_string(),
+                        message: format!(
+                            "Auto-title failed ({provider}/{model_id}): failed to save title: {err}"
+                        ),
+                    });
+                }
             }
         });
     }
@@ -1816,14 +1974,31 @@ impl SessionActor {
                 }
                 false
             }
-            InternalEvent::TitleUpdated(title) => {
+            InternalEvent::TitleUpdated {
+                title,
+                expected_provisional,
+            } => {
+                let mut updated = false;
                 if let Ok(mut v) = self.live.write() {
-                    v.meta.title = title;
+                    let can_replace = match expected_provisional {
+                        None => true,
+                        Some(ref prev) => v.meta.title.is_empty() || v.meta.title == *prev,
+                    };
+                    if can_replace {
+                        v.meta.title = title;
+                        updated = true;
+                    }
                 }
-                self.emit_meta_updated();
-                if let Some(rt) = self.runtime.upgrade() {
-                    rt.notify_catalog_changed();
+                if updated {
+                    self.emit_meta_updated();
+                    if let Some(rt) = self.runtime.upgrade() {
+                        rt.notify_catalog_changed();
+                    }
                 }
+                false
+            }
+            InternalEvent::Notice { level, message } => {
+                self.emit_notice(level, message);
                 false
             }
             InternalEvent::BackgroundTasksChanged(tasks) => {
@@ -3394,5 +3569,195 @@ fn pct(tokens: u64, context_window: usize) -> f64 {
         0.0
     } else {
         (tokens as f64 / context_window as f64) * 100.0
+    }
+}
+
+const PROVISIONAL_TITLE_MAX_CHARS: usize = 60;
+const AUTO_TITLE_MAX_CHARS: usize = 80;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = text.chars().take(keep).collect();
+    format!("{}...", prefix.trim_end())
+}
+
+/// Derives an immediate fallback session title from the first user message.
+pub(crate) fn fallback_title_from_text(raw: &str) -> String {
+    let mut rest = raw.trim();
+    let mut skill_prefix: Option<String> = None;
+
+    if let Some(after_open) = rest.strip_prefix("<skill ")
+        && let Some(end_tag_pos) = after_open.find("</skill>")
+    {
+        if let Some(name_start) = after_open.find("name=\"") {
+            let after_name = &after_open[name_start + 6..];
+            if let Some(name_end) = after_name.find('"') {
+                let name = after_name[..name_end].trim();
+                if !name.is_empty() {
+                    skill_prefix = Some(format!("/{name}"));
+                }
+            }
+        }
+        rest = after_open[end_tag_pos + "</skill>".len()..].trim();
+    }
+
+    let mut cleaned = String::with_capacity(rest.len());
+    let mut attached_names: Vec<String> = Vec::new();
+    let mut cursor = rest;
+    while let Some(start) = cursor.find("<attached_file ") {
+        cleaned.push_str(&cursor[..start]);
+        let after_start = &cursor[start..];
+        if let Some(end) = after_start.find("</attached_file>") {
+            let tag_header_end = after_start.find('>').unwrap_or(end);
+            let header = &after_start[..tag_header_end];
+            if let Some(name_pos) = header.find("name=\"") {
+                let after_name = &header[name_pos + 6..];
+                if let Some(name_end) = after_name.find('"') {
+                    let name = after_name[..name_end].trim();
+                    if !name.is_empty() {
+                        attached_names.push(name.to_string());
+                    }
+                }
+            }
+            cursor = &after_start[end + "</attached_file>".len()..];
+        } else {
+            cleaned.push_str(after_start);
+            cursor = "";
+            break;
+        }
+    }
+    cleaned.push_str(cursor);
+
+    let body: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = match (skill_prefix, body.is_empty()) {
+        (Some(skill), true) => skill,
+        (Some(skill), false) => format!("{skill} {body}"),
+        (None, false) => body,
+        (None, true) => attached_names.join(", "),
+    };
+
+    let normalized: String = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return String::new();
+    }
+    truncate_chars(&normalized, PROVISIONAL_TITLE_MAX_CHARS)
+}
+
+/// Clips and wraps the user message excerpt inside `<user_message>` tags for `auto-title.md`.
+pub(crate) fn clip_auto_title_input(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let marker = "\n[...truncated...]\n";
+    let clipped = if chars.len() <= max_chars {
+        chars.into_iter().collect::<String>()
+    } else if max_chars <= marker.len() + 16 {
+        chars.into_iter().take(max_chars).collect::<String>()
+    } else {
+        let budget = max_chars - marker.len();
+        let head_len = (budget * 6) / 10;
+        let tail_len = budget - head_len;
+        let head: String = chars[..head_len].iter().collect();
+        let tail: String = chars[chars.len() - tail_len..].iter().collect();
+        format!("{}{marker}{}", head.trim_end(), tail.trim_start())
+    };
+    let escaped = clipped
+        .replace("</user_message>", "<\\/user_message>")
+        .replace("</USER_MESSAGE>", "<\\/USER_MESSAGE>");
+    format!("Title this user message.\n\n<user_message>\n{escaped}\n</user_message>")
+}
+
+fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find("<think>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        let lower_after = after_open.to_ascii_lowercase();
+        if let Some(end) = lower_after.find("</think>") {
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            // Unclosed reasoning block (e.g. truncated by max_tokens): drop remainder.
+            break;
+        }
+    }
+    out
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_chars = prefix.chars().count();
+    let mut iter = s.char_indices();
+    let mut end_byte = s.len();
+    for (i, (byte_idx, _)) in iter.by_ref().enumerate() {
+        if i == prefix_chars {
+            end_byte = byte_idx;
+            break;
+        }
+    }
+    if s.chars().count() < prefix_chars {
+        return None;
+    }
+    let head = &s[..end_byte];
+    if head.to_lowercase() == prefix {
+        Some(&s[end_byte..])
+    } else {
+        None
+    }
+}
+
+/// Cleans raw auto-title model output into a single-line plain-text title.
+pub(crate) fn parse_auto_title(raw: &str) -> String {
+    let without_think = strip_think_blocks(raw);
+    let trimmed = without_think.trim();
+    let without_fences = if let Some(after_open) = trimmed.strip_prefix("```") {
+        let after_lang = match after_open.find('\n') {
+            Some(idx) => &after_open[idx + 1..],
+            None => after_open,
+        };
+        after_lang.trim_end().trim_end_matches("```").trim()
+    } else {
+        trimmed
+    };
+
+    let Some(first_line) = without_fences
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    else {
+        return String::new();
+    };
+
+    let no_heading = first_line.trim_start_matches('#').trim();
+    let no_label = strip_prefix_ci(no_heading, "title:")
+        .or_else(|| strip_prefix_ci(no_heading, "заголовок:"))
+        .map(str::trim)
+        .unwrap_or(no_heading);
+
+    let quote_chars: &[char] = &['"', '\'', '`', '«', '»', '“', '”', '„'];
+    let no_quotes = no_label.trim_matches(quote_chars).trim();
+    let no_ctrl: String = no_quotes
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed: String = no_ctrl.split_whitespace().collect::<Vec<_>>().join(" ");
+    let no_period = collapsed.trim_end_matches('.').trim();
+    if no_period.is_empty() {
+        return String::new();
+    }
+    if no_period.chars().count() <= AUTO_TITLE_MAX_CHARS {
+        no_period.to_string()
+    } else {
+        no_period
+            .chars()
+            .take(AUTO_TITLE_MAX_CHARS)
+            .collect::<String>()
+            .trim()
+            .to_string()
     }
 }

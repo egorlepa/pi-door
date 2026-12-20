@@ -230,5 +230,12 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
     return true;
   }, [client, updateState]);
 
-  return { state, setDraftText, removeImage, removeFile, addFiles, submit, runMcpAction };
+  const dismissWarning = useCallback((index: number) => {
+    updateState((prev) => ({
+      ...prev,
+      warnings: prev.warnings.filter((_, i) => i !== index),
+    }));
+  }, [updateState]);
+
+  return { state, setDraftText, removeImage, removeFile, addFiles, submit, runMcpAction, dismissWarning };
 }

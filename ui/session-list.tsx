@@ -1,7 +1,7 @@
 import { render } from "preact";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import {
-  sessionScopeDisplay, sortInboxSessions, sortSubagents, subagentTreeView, type SessionSummary, type SubagentFold,
+  sessionDisplayTitle, sessionScopeDisplay, sortInboxSessions, sortSubagents, subagentTreeView, type SessionSummary, type SubagentFold,
 } from "../shared/client";
 import type { SubagentItem } from "../shared/protocol";
 import { formatTokens, shortModelName } from "../shared/session-state";
@@ -112,7 +112,9 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
   const { selectedId, selectedSubagentId, open, openSubagent, archive } = ctx;
   const status = archived ? "archived" : (item.status === "idle" ? "open" : item.status);
   const attention = archived ? undefined : item.attention;
-  const titleParts = [item.title, item.cwd];
+  const isUntitled = !item.title.trim();
+  const displayTitle = sessionDisplayTitle(item.title);
+  const titleParts = [displayTitle, item.cwd];
   if (archived && item.archiveReason) titleParts.push(`Archived: ${item.archiveReason}`);
   const title = titleParts.join("\n");
   const meta = describeRowState(item, archived);
@@ -168,7 +170,7 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
           {!archived && <span class={`session-list-dot ${meta.dotClass}`} aria-hidden="true" />}
           <span class="session-list-body">
             <span class="session-list-primary">
-              <span class="session-list-title">{item.title}</span>
+              <span class={isUntitled ? "session-list-title session-list-title-untitled" : "session-list-title"}>{displayTitle}</span>
               {metaNode}
             </span>
             <span class="session-list-secondary">
@@ -189,7 +191,7 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
             class="session-list-expand-btn"
             aria-expanded={expanded}
             aria-controls={sublistId}
-            aria-label={`${plural(subagents.length, "subagent")} of ${item.title}`}
+            aria-label={`${plural(subagents.length, "subagent")} of ${displayTitle}`}
             title={expanded ? "Hide subagents" : "Show subagents"}
             onClick={(ev) => {
               ev.preventDefault();
@@ -205,7 +207,7 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
             type="button"
             class="session-list-archive-btn"
             title="Archive session"
-            aria-label={`Archive ${item.title}`}
+            aria-label={`Archive ${displayTitle}`}
             onClick={(ev) => {
               ev.preventDefault();
               ev.stopPropagation();
@@ -217,7 +219,7 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
         )}
       </div>
       {tree && (
-        <ul id={sublistId} class="session-subagent-list" aria-label={`Subagents of ${item.title}`}>
+        <ul id={sublistId} class="session-subagent-list" aria-label={`Subagents of ${displayTitle}`}>
           {tree.visible.map((sub) => {
             const subState = describeSubagentState(sub);
             const isSelected = Boolean(sub.id && selectedChildId === sub.id);
