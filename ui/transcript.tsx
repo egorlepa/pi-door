@@ -793,9 +793,7 @@ export type TranscriptEntry =
   | { kind: "message"; key: string; msg: AgentMessage; index: number }
   | { kind: "assistantText"; key: string; text: string; actionsText?: string }
   | { kind: "assistantStatus"; key: string; aborted: boolean; errorMessage?: string }
-  | { kind: "thinking"; key: string; block: Extract<AssistantBlock, { type: "thinking" }> }
-  | { kind: "custom"; key: string; msg: CustomAgentMessage }
-  | { kind: "worklog"; key: string; items: WorklogItem[]; isLive: boolean };
+  | { kind: "worklog"; key: string; items: WorklogItem[] };
 
 export function buildTranscriptEntries(
   messages: readonly AgentMessage[],
@@ -804,27 +802,17 @@ export function buildTranscriptEntries(
   const entries: TranscriptEntry[] = [];
   let worklog: WorklogItem[] = [];
   let worklogKey = "";
-  let worklogHasStreaming = false;
 
   const flushWorklog = () => {
     if (worklog.length === 0) return;
-    const hasTool = worklog.some((item) => item.kind === "toolCall");
-    if (!hasTool && worklog.length === 1) {
-      const only = worklog[0]!;
-      if (only.kind === "thinking") entries.push({ kind: "thinking", key: worklogKey, block: only.block });
-      else if (only.kind === "custom") entries.push({ kind: "custom", key: worklogKey, msg: only.msg });
-    } else {
-      entries.push({ kind: "worklog", key: worklogKey, items: worklog, isLive: worklogHasStreaming });
-    }
+    entries.push({ kind: "worklog", key: worklogKey, items: worklog });
     worklog = [];
     worklogKey = "";
-    worklogHasStreaming = false;
   };
 
-  const pushWorklogItem = (item: WorklogItem, groupKey: string, fromStreaming: boolean) => {
+  const pushWorklogItem = (item: WorklogItem, groupKey: string) => {
     if (worklog.length === 0) worklogKey = groupKey;
     worklog.push(item);
-    if (fromStreaming) worklogHasStreaming = true;
   };
 
   const processAssistant = (msg: AssistantAgentMessage, msgIndex: number, isStreaming: boolean) => {
@@ -840,11 +828,11 @@ export function buildTranscriptEntries(
     for (const { index: blockIdx, block } of grouped) {
       if (block.type === "thinking") {
         const key = `wl-${msgIndex}-${msg.timestamp}-${blockIdx}`;
-        pushWorklogItem({ kind: "thinking", key, block, timestamp: msg.timestamp }, key, isStreaming);
+        pushWorklogItem({ kind: "thinking", key, block, timestamp: msg.timestamp }, key);
       } else if (block.type === "toolCall") {
         const key = block.id ? `tc-${block.id}` : `wl-${msgIndex}-${msg.timestamp}-${blockIdx}`;
         const groupKey = `wl-${msgIndex}-${msg.timestamp}-${blockIdx}`;
-        pushWorklogItem({ kind: "toolCall", key, block, aborted: isAborted, timestamp: msg.timestamp }, groupKey, isStreaming);
+        pushWorklogItem({ kind: "toolCall", key, block, aborted: isAborted, timestamp: msg.timestamp }, groupKey);
       } else if (block.type === "text") {
         flushWorklog();
         lastTextEntryIdx = entries.length;
@@ -873,7 +861,7 @@ export function buildTranscriptEntries(
     if (msg.role === "custom") {
       if (!isVisibleCustomMessage(msg)) continue;
       const key = `wl-${i}-${msg.timestamp}-c`;
-      pushWorklogItem({ kind: "custom", key, msg, timestamp: msg.timestamp }, key, false);
+      pushWorklogItem({ kind: "custom", key, msg, timestamp: msg.timestamp }, key);
       continue;
     }
     flushWorklog();
@@ -883,132 +871,6 @@ export function buildTranscriptEntries(
   if (streamingMsg) processAssistant(streamingMsg, messages.length, true);
   flushWorklog();
   return entries;
-}
-
-export interface WorklogSummary {
-  headline: string;
-  detail: string;
-  toolCount: number;
-  errorCount: number;
-  totalDurationMs: number;
-  earliestThinkingStart?: number;
-  hasRunningThinking: boolean;
-  runningTools: { name: string; text: string; mono: boolean }[];
-  activeBgTasks: BackgroundTaskItem[];
-  activeSubagentCount: number;
-}
-
-export function summarizeWorklog(
-  items: readonly WorklogItem[],
-  toolRuns: ToolRuns,
-  activeBackgroundTasks: ActiveBackgroundTasks,
-  subagentsByRef: SubagentsByRef,
-): WorklogSummary {
-  const toolCounts = new Map<string, number>();
-  const peerSenders: string[] = [];
-  const runningTools: { name: string; text: string; mono: boolean }[] = [];
-  const activeBgTasks: BackgroundTaskItem[] = [];
-  const seenBgIds = new Set<string>();
-  const seenSubRefs = new Set<string>();
-  let toolCount = 0;
-  let subagentResults = 0;
-  let bgEvents = 0;
-  let otherEvents = 0;
-  let errorCount = 0;
-  let totalDurationMs = 0;
-  let earliestThinkingStart: number | undefined;
-  let hasRunningThinking = false;
-  let activeSubagentCount = 0;
-
-  for (const item of items) {
-    if (item.kind === "thinking") {
-      if (item.block.streaming === true) hasRunningThinking = true;
-      if (item.block.durationMs !== undefined) totalDurationMs += item.block.durationMs;
-      if (item.block.startedAt !== undefined) {
-        earliestThinkingStart = earliestThinkingStart === undefined
-          ? item.block.startedAt : Math.min(earliestThinkingStart, item.block.startedAt);
-      }
-      continue;
-    }
-    if (item.kind === "toolCall") {
-      const { block } = item;
-      toolCount++;
-      toolCounts.set(block.name, (toolCounts.get(block.name) ?? 0) + 1);
-      const run = toolRuns.get(block.id);
-      const status = run?.status ?? (item.aborted ? "stopped" : block.partialJson !== undefined ? "running" : "done");
-      if (status === "running") {
-        const args = run?.args && Object.keys(run.args).length > 0 ? run.args : block.arguments;
-        const summary = summarizeToolArgs(block.name, args);
-        runningTools.push({ name: block.name, text: summary.text, mono: summary.mono });
-      } else if (status === "error") {
-        errorCount++;
-      }
-      if (run?.durationMs !== undefined) totalDurationMs += run.durationMs;
-      if (status === "done" && run?.backgroundTaskId && !seenBgIds.has(run.backgroundTaskId)) {
-        const bg = activeBackgroundTasks.get(run.backgroundTaskId);
-        if (bg) {
-          seenBgIds.add(run.backgroundTaskId);
-          activeBgTasks.push(bg);
-        }
-      }
-      if (status === "done" && run?.spawnedSubagentRef && !seenSubRefs.has(run.spawnedSubagentRef)) {
-        const sub = subagentsByRef.get(run.spawnedSubagentRef);
-        if (sub && (sub.status === "starting" || sub.status === "running")) {
-          seenSubRefs.add(run.spawnedSubagentRef);
-          activeSubagentCount++;
-        }
-      }
-      continue;
-    }
-    const { msg } = item;
-    const d = msg.details;
-    if (msg.customType === "subagent-result" && typeof d?.text === "string" && d.text.trim()) {
-      subagentResults++;
-      if (d.status === "error") errorCount++;
-    } else if (msg.customType === "background-task-event" && ((d?.kind === "bash" && d.event === "exit") || (d?.kind === "monitor" && (d.event === "stdout" || d.event === "ended")))) {
-      bgEvents++;
-      if (d.status === "failed" || d.status === "error") errorCount++;
-    } else if (msg.customType === "agent-message" && typeof d?.from === "string" && d.from && typeof d.text === "string") {
-      const fromName = typeof d.fromName === "string" ? d.fromName.trim() : "";
-      const label = fromName || d.from;
-      if (!peerSenders.includes(label)) peerSenders.push(label);
-    } else {
-      otherEvents++;
-    }
-  }
-
-  const headParts: string[] = [];
-  if (peerSenders.length > 0) headParts.push(`from ${peerSenders[0]}${peerSenders.length > 1 ? ` +${peerSenders.length - 1}` : ""}`);
-  if (subagentResults > 0) headParts.push(`${subagentResults} ${subagentResults === 1 ? "subagent" : "subagents"}`);
-  if (bgEvents > 0) headParts.push(`${bgEvents} bg ${bgEvents === 1 ? "event" : "events"}`);
-
-  let detail = "";
-  if (toolCount > 0) {
-    if (toolCounts.size === 1) {
-      const [[onlyTool]] = [...toolCounts.entries()];
-      headParts.push(`${toolCount} ${onlyTool}`);
-    } else {
-      headParts.push(`${toolCount} ${toolCount === 1 ? "call" : "calls"}`);
-      const sorted = [...toolCounts.entries()].sort((a, b) => b[1] - a[1]);
-      detail = sorted.slice(0, 3).map(([name, count]) => `${count} ${name}`).join(", ");
-      if (sorted.length > 3) detail += `, +${sorted.length - 3}`;
-    }
-  } else if (otherEvents > 0 && headParts.length === 0) {
-    headParts.push(`${otherEvents} ${otherEvents === 1 ? "event" : "events"}`);
-  }
-
-  return {
-    headline: headParts.join(" · ") || "Thinking",
-    detail,
-    toolCount,
-    errorCount,
-    totalDurationMs,
-    earliestThinkingStart,
-    hasRunningThinking,
-    runningTools,
-    activeBgTasks,
-    activeSubagentCount,
-  };
 }
 
 export function getIdleAsyncActivity(
@@ -1038,114 +900,39 @@ export function getIdleAsyncActivity(
 }
 
 const WorklogGroup = memo(function WorklogGroup({
-  items, isLive, runStartedAt, fallbackLiveTool, toolRuns, activeBackgroundTasks, subagentsByRef, onOpenSubagent, onPreviewImage,
+  items, toolRuns, activeBackgroundTasks, subagentsByRef, onOpenSubagent, onPreviewImage,
 }: {
-  items: WorklogItem[]; isLive: boolean; runStartedAt: number | null; fallbackLiveTool?: string;
-  toolRuns: ToolRuns; activeBackgroundTasks: ActiveBackgroundTasks; subagentsByRef: SubagentsByRef;
-  onOpenSubagent?: OpenSubagent; onPreviewImage: OpenImagePreview;
+  items: WorklogItem[]; toolRuns: ToolRuns; activeBackgroundTasks: ActiveBackgroundTasks;
+  subagentsByRef: SubagentsByRef; onOpenSubagent?: OpenSubagent; onPreviewImage: OpenImagePreview;
 }) {
-  const [open, setOpen] = useState(false);
-  const summary = summarizeWorklog(items, toolRuns, activeBackgroundTasks, subagentsByRef);
-  const effectiveLive = isLive || summary.runningTools.length > 0 || summary.hasRunningThinking;
-  const hasLiveAsync = summary.activeBgTasks.length > 0 || summary.activeSubagentCount > 0;
-  const liveStartedAt = runStartedAt ?? summary.earliestThinkingStart;
-  const liveElapsedMs = useLiveElapsed(effectiveLive && liveStartedAt !== undefined, liveStartedAt);
-  const singleBg = summary.activeBgTasks.length === 1 ? summary.activeBgTasks[0] : undefined;
-  const bgElapsedMs = useLiveElapsed(Boolean(singleBg), singleBg?.startedAt);
-
-  const dotClass = effectiveLive || hasLiveAsync ? "dot-running" : summary.errorCount > 0 ? "dot-warning" : "dot-done";
-  const metaText = effectiveLive
-    ? (liveStartedAt !== undefined ? formatElapsed(liveElapsedMs) : undefined)
-    : formatDuration(summary.totalDurationMs) || undefined;
-
-  let liveStep: ComponentChildren = null;
-  if (effectiveLive) {
-    if (summary.runningTools.length > 1) {
-      const first = summary.runningTools[0]!;
-      liveStep = (
-        <span class="worklog-live-step">
-          <span class="worklog-live-tool">Running {summary.runningTools.length} tools</span>
-          {first.text && <span class={first.mono ? "tool-arg-mono" : undefined}>{first.text}</span>}
-        </span>
-      );
-    } else if (summary.runningTools.length === 1) {
-      const cur = summary.runningTools[0]!;
-      liveStep = (
-        <span class="worklog-live-step">
-          <span class="worklog-live-tool">{cur.name}</span>
-          {cur.text && <span class={cur.mono ? "tool-arg-mono" : undefined}>{cur.text}</span>}
-        </span>
-      );
-    } else if (summary.hasRunningThinking) {
-      liveStep = <span class="worklog-live-step">Thinking...</span>;
-    } else if (fallbackLiveTool) {
-      liveStep = <span class="worklog-live-step"><span class="worklog-live-tool">{fallbackLiveTool}</span></span>;
-    }
-  }
-
   return (
-    <div class={`worklog-group ${open ? "card-open" : ""}${effectiveLive ? " worklog-live" : ""}`}>
-      <button type="button" class="card-toggle worklog-summary" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <span class={`tool-dot ${dotClass}`} aria-hidden={effectiveLive || hasLiveAsync || undefined} />
-        <span class="worklog-label">
-          {effectiveLive
-            ? <><strong>Working</strong>{summary.headline && summary.headline !== "Thinking" ? ` · ${summary.headline}` : ""}</>
-            : <strong>{summary.headline}</strong>}
-        </span>
-        {effectiveLive ? liveStep : summary.detail && <span class="worklog-detail">{summary.detail}</span>}
-        <span class="card-right">
-          {summary.activeSubagentCount > 0 && (
-            <span class="worklog-badge worklog-badge-sub">
-              {summary.activeSubagentCount} {summary.activeSubagentCount === 1 ? "agent" : "agents"} live
-            </span>
-          )}
-          {summary.activeBgTasks.length > 0 && (
-            <span class="worklog-badge worklog-badge-live">
-              {singleBg ? `bg · ${formatElapsed(bgElapsedMs)}` : `${summary.activeBgTasks.length} bg live`}
-            </span>
-          )}
-          {summary.errorCount > 0 && (
-            <span class="worklog-badge worklog-badge-err">{summary.errorCount} err</span>
-          )}
-          {metaText && <span class="tool-meta">{metaText}</span>}
-          <ChevronIcon open={open} />
-        </span>
-      </button>
-      {open && (
-        <div class="worklog-items">
-          {items.map((item) => {
-            if (item.kind === "thinking") {
-              return (
-                <ThinkingCard
-                  key={item.key} thinking={item.block.thinking} redacted={item.block.redacted}
-                  startedAt={item.block.startedAt} durationMs={item.block.durationMs} streaming={item.block.streaming}
-                />
-              );
-            }
-            if (item.kind === "toolCall") {
-              const run = toolRuns.get(item.block.id);
-              const bg = run?.status === "done" && run.backgroundTaskId ? activeBackgroundTasks.get(run.backgroundTaskId) : undefined;
-              const sub = run?.status === "done" && run.spawnedSubagentRef ? subagentsByRef.get(run.spawnedSubagentRef) : undefined;
-              return (
-                <ToolCallCard
-                  key={item.key} block={item.block} run={run} activeBackgroundTask={bg}
-                  subagent={sub} onOpenSubagent={onOpenSubagent} onPreviewImage={onPreviewImage} aborted={item.aborted}
-                />
-              );
-            }
-            return <CustomMessageCard key={item.key} msg={item.msg} subagentsByRef={subagentsByRef} onOpenSubagent={onOpenSubagent} />;
-          })}
-        </div>
-      )}
+    <div class="worklog-group">
+      {items.map((item) => {
+        if (item.kind === "thinking") {
+          return (
+            <ThinkingCard
+              key={item.key} thinking={item.block.thinking} redacted={item.block.redacted}
+              startedAt={item.block.startedAt} durationMs={item.block.durationMs} streaming={item.block.streaming}
+            />
+          );
+        }
+        if (item.kind === "toolCall") {
+          const run = toolRuns.get(item.block.id);
+          const bg = run?.status === "done" && run.backgroundTaskId ? activeBackgroundTasks.get(run.backgroundTaskId) : undefined;
+          const sub = run?.status === "done" && run.spawnedSubagentRef ? subagentsByRef.get(run.spawnedSubagentRef) : undefined;
+          return (
+            <ToolCallCard
+              key={item.key} block={item.block} run={run} activeBackgroundTask={bg}
+              subagent={sub} onOpenSubagent={onOpenSubagent} onPreviewImage={onPreviewImage} aborted={item.aborted}
+            />
+          );
+        }
+        return <CustomMessageCard key={item.key} msg={item.msg} subagentsByRef={subagentsByRef} onOpenSubagent={onOpenSubagent} />;
+      })}
     </div>
   );
 }, (prev, next) => {
-  if (
-    prev.isLive !== next.isLive
-    || prev.onPreviewImage !== next.onPreviewImage
-    || prev.onOpenSubagent !== next.onOpenSubagent
-    || (next.isLive && (prev.runStartedAt !== next.runStartedAt || prev.fallbackLiveTool !== next.fallbackLiveTool))
-  ) return false;
+  if (prev.onPreviewImage !== next.onPreviewImage || prev.onOpenSubagent !== next.onOpenSubagent) return false;
   if (prev.items.length !== next.items.length) return false;
   for (let i = 0; i < prev.items.length; i++) {
     const a = prev.items[i]!;
@@ -1332,12 +1119,6 @@ const AssistantStatusItem = memo(function AssistantStatusItem({ aborted, errorMe
   );
 });
 
-const StandaloneCustomItem = memo(function StandaloneCustomItem({ msg, subagentsByRef, onOpenSubagent }: {
-  msg: CustomAgentMessage; subagentsByRef: SubagentsByRef; onOpenSubagent?: OpenSubagent;
-}) {
-  return <CustomMessageCard msg={msg} subagentsByRef={subagentsByRef} onOpenSubagent={onOpenSubagent} />;
-});
-
 export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgrammaticScroll, onPreviewImage }: {
   state: SessionState; innerRef: RefObject<HTMLDivElement>; scrollContainerRef: RefObject<HTMLDivElement>;
   onBeforeProgrammaticScroll: () => void; onPreviewImage: OpenImagePreview;
@@ -1375,13 +1156,8 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
     });
   }, [innerRef, onBeforeProgrammaticScroll, scrollContainerRef]);
 
-  const isRunActive = state.isStreaming && !state.turnFinished;
-  const lastEntry = entries.at(-1);
-  const trailingLiveWorklog = lastEntry?.kind === "worklog" && (lastEntry.isLive || isRunActive);
   const activityLabel = getActivityLabel(state);
   const idleAsync = !activityLabel ? getIdleAsyncActivity(state) : null;
-  const showActiveRow = Boolean(activityLabel && runStartedAt !== null && (isCompacting || !trailingLiveWorklog));
-  const fallbackLiveTool = state.subagentView?.currentTool;
 
   return (
     <div class="messages-inner" ref={innerRef}>
@@ -1393,8 +1169,7 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
             : "Type a prompt below to start."}
         </div>
       )}
-      {entries.map((entry, idx) => {
-        const isLast = idx === entries.length - 1;
+      {entries.map((entry) => {
         if (entry.kind === "message") {
           const compactionSummaryId = summaryIds.get(entry.index);
           const summaryRevealNonce = compactionSummaryId && revealRequest?.id === compactionSummaryId ? revealRequest.nonce : 0;
@@ -1412,23 +1187,9 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
         if (entry.kind === "assistantStatus") {
           return <AssistantStatusItem key={entry.key} aborted={entry.aborted} errorMessage={entry.errorMessage} />;
         }
-        if (entry.kind === "thinking") {
-          return (
-            <ThinkingCard
-              key={entry.key} thinking={entry.block.thinking} redacted={entry.block.redacted}
-              startedAt={entry.block.startedAt} durationMs={entry.block.durationMs} streaming={entry.block.streaming}
-            />
-          );
-        }
-        if (entry.kind === "custom") {
-          return <StandaloneCustomItem key={entry.key} msg={entry.msg} subagentsByRef={subagentsByRef} onOpenSubagent={client.openSubagent} />;
-        }
-        const groupLive = entry.isLive || (isLast && isRunActive);
         return (
           <WorklogGroup
-            key={entry.key} items={entry.items} isLive={groupLive}
-            runStartedAt={groupLive ? runStartedAt : null}
-            fallbackLiveTool={groupLive ? fallbackLiveTool : undefined}
+            key={entry.key} items={entry.items}
             toolRuns={toolRuns} activeBackgroundTasks={activeBackgroundTasks}
             subagentsByRef={subagentsByRef} onOpenSubagent={client.openSubagent}
             onPreviewImage={onPreviewImage}
@@ -1436,7 +1197,7 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
         );
       })}
       <div class="activity-slot">
-        {showActiveRow && activityLabel && runStartedAt !== null
+        {activityLabel && runStartedAt !== null
           ? <ActivityRow label={activityLabel} startedAt={runStartedAt} />
           : idleAsync && <ActivityRow label={idleAsync.label} startedAt={idleAsync.startedAt} />}
       </div>

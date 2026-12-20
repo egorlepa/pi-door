@@ -2,7 +2,7 @@ import { expect, mock, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentMessage, AssistantAgentMessage, AssistantBlock, BackgroundTaskItem, SubagentItem, ToolExecutionState } from "../../shared/protocol";
+import type { AgentMessage, AssistantAgentMessage, AssistantBlock } from "../../shared/protocol";
 import { startFirefox } from "./firefox";
 import {
   buildTranscriptEntries,
@@ -12,7 +12,6 @@ import {
   groupAssistantBlocks,
   renderMarkdown,
   safeSetHTML,
-  summarizeWorklog,
 } from "../transcript";
 
 test("groupAssistantBlocks merges adjacent thinking blocks, sums durations, keeps earliest startedAt, and tracks streaming", () => {
@@ -287,7 +286,6 @@ test("buildTranscriptEntries groups multi-message worklogs across toolResult and
   expect(wl?.kind).toBe("worklog");
   if (wl?.kind === "worklog") {
     expect(wl.items.map((i) => i.kind)).toEqual(["thinking", "toolCall", "toolCall"]);
-    expect(wl.isLive).toBe(false);
   }
   const txt = entries[2];
   expect(txt?.kind).toBe("assistantText");
@@ -297,11 +295,15 @@ test("buildTranscriptEntries groups multi-message worklogs across toolResult and
   }
 });
 
-test("buildTranscriptEntries keeps standalone thinking/custom flat, folds single toolCall, splits on text/status, and keeps stable keys across streaming commit", () => {
+test("buildTranscriptEntries groups single and multi worklog items, splits on text/status, and keeps stable keys across streaming commit", () => {
   const standaloneThinking: AgentMessage[] = [
     { role: "assistant", content: [{ type: "thinking", thinking: "Quick thought" }, { type: "text", text: "Answer" }], timestamp: 10 },
   ];
-  expect(buildTranscriptEntries(standaloneThinking).map((e) => e.kind)).toEqual(["thinking", "assistantText"]);
+  const thinkingEntries = buildTranscriptEntries(standaloneThinking);
+  expect(thinkingEntries.map((e) => e.kind)).toEqual(["worklog", "assistantText"]);
+  if (thinkingEntries[0]?.kind === "worklog") {
+    expect(thinkingEntries[0].items.map((i) => i.kind)).toEqual(["thinking"]);
+  }
 
   const singleTool: AgentMessage[] = [
     { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "pwd" } }], stopReason: "toolUse", timestamp: 20 },
@@ -317,7 +319,11 @@ test("buildTranscriptEntries keeps standalone thinking/custom flat, folds single
       timestamp: 30,
     },
   ];
-  expect(buildTranscriptEntries(singleCustom).map((e) => e.kind)).toEqual(["custom"]);
+  const customEntries = buildTranscriptEntries(singleCustom);
+  expect(customEntries.map((e) => e.kind)).toEqual(["worklog"]);
+  if (customEntries[0]?.kind === "worklog") {
+    expect(customEntries[0].items.map((i) => i.kind)).toEqual(["custom"]);
+  }
 
   const asyncFanIn: AgentMessage[] = [
     {
@@ -346,105 +352,30 @@ test("buildTranscriptEntries keeps standalone thinking/custom flat, folds single
   const fanInEntries = buildTranscriptEntries(asyncFanIn);
   expect(fanInEntries.map((e) => e.kind)).toEqual(["worklog", "assistantStatus"]);
 
-  // Key stability when streamingMsg commits into messages[]
+  // Key stability when thinking streams and a tool call arrives, and when streamingMsg commits into messages[]
   const base: AgentMessage[] = [{ role: "user", content: "Go", timestamp: 1 }];
-  const liveMsg: AssistantAgentMessage = {
+  const thinkingOnly: AssistantAgentMessage = {
     role: "assistant",
-    content: [{ type: "toolCall", id: "t3", name: "bash", arguments: { command: "ls" } }],
+    content: [{ type: "thinking", thinking: "Plan", streaming: true }],
+    timestamp: 500,
+  };
+  const thinkingWithTool: AssistantAgentMessage = {
+    role: "assistant",
+    content: [
+      { type: "thinking", thinking: "Plan", streaming: false },
+      { type: "toolCall", id: "t3", name: "bash", arguments: { command: "ls" } },
+    ],
     stopReason: "toolUse",
     timestamp: 500,
   };
-  const duringStream = buildTranscriptEntries(base, liveMsg);
-  const afterCommit = buildTranscriptEntries([...base, liveMsg], null);
-  expect(duringStream[1]?.kind).toBe("worklog");
+  const duringThinking = buildTranscriptEntries(base, thinkingOnly);
+  const duringTool = buildTranscriptEntries(base, thinkingWithTool);
+  const afterCommit = buildTranscriptEntries([...base, thinkingWithTool], null);
+  expect(duringThinking[1]?.kind).toBe("worklog");
+  expect(duringTool[1]?.kind).toBe("worklog");
   expect(afterCommit[1]?.kind).toBe("worklog");
-  expect(duringStream[1]?.key).toBe(afterCommit[1]?.key);
-});
-
-test("summarizeWorklog formats single-tool vs multi-tool runs, async events, errors, and live async badges", () => {
-  const entries = buildTranscriptEntries([
-    {
-      role: "custom",
-      customType: "agent-message",
-      content: "ping",
-      details: { from: "p1", fromName: "infra-deploy", text: "Check port" },
-      timestamp: 100,
-    },
-    {
-      role: "custom",
-      customType: "subagent-result",
-      content: "sub1",
-      details: { name: "fs-audit", ref: "s1", status: "done", text: "ok" },
-      timestamp: 101,
-    },
-    {
-      role: "custom",
-      customType: "subagent-result",
-      content: "sub2",
-      details: { name: "sse-audit", ref: "s2", status: "error", text: "timeout" },
-      timestamp: 102,
-    },
-    {
-      role: "custom",
-      customType: "background-task-event",
-      content: "bg",
-      details: { id: "bg-done", kind: "bash", event: "exit", status: "failed", exitCode: 1 },
-      timestamp: 103,
-    },
-    {
-      role: "assistant",
-      content: [
-        { type: "thinking", thinking: "Check", durationMs: 1500 },
-        { type: "toolCall", id: "tc-bg", name: "bash", arguments: { command: "bun test" } },
-        { type: "toolCall", id: "tc-spawn", name: "agent_spawn", arguments: { name: "css-audit" } },
-        { type: "toolCall", id: "tc-run", name: "edit", arguments: { path: "ui/transcript.tsx" } },
-      ],
-      stopReason: "toolUse",
-      timestamp: 104,
-    },
-  ]);
-
-  const wl = entries[0];
-  expect(wl?.kind).toBe("worklog");
-  if (wl?.kind !== "worklog") return;
-
-  const toolRuns = new Map<string, ToolExecutionState>([
-    ["tc-bg", { toolCallId: "tc-bg", toolName: "bash", args: { command: "bun test" }, status: "done", output: "", durationMs: 500, backgroundTaskId: "bg-1" }],
-    ["tc-spawn", { toolCallId: "tc-spawn", toolName: "agent_spawn", args: { name: "css-audit" }, status: "done", output: "", durationMs: 100, spawnedSubagentRef: "sub-live" }],
-    ["tc-run", { toolCallId: "tc-run", toolName: "edit", args: { path: "ui/transcript.tsx" }, status: "running", output: "" }],
-  ]);
-  const activeBg = new Map<string, BackgroundTaskItem>([["bg-1", { id: "bg-1", startedAt: 5000 }]]);
-  const subagents = new Map<string, SubagentItem>([
-    ["sub-live", { id: "id-live", ref: "sub-live", name: "css-audit", type: "research", status: "running", turns: 1, tokens: 100, startedAt: 6000, activeMs: 1000 }],
-  ]);
-
-  const summary = summarizeWorklog(wl.items, toolRuns, activeBg, subagents);
-  expect(summary.headline).toBe("from infra-deploy · 2 subagents · 1 bg event · 3 calls");
-  expect(summary.detail).toBe("1 bash, 1 agent_spawn, 1 edit");
-  expect(summary.errorCount).toBe(2);
-  expect(summary.totalDurationMs).toBe(2100);
-  expect(summary.runningTools).toEqual([{ name: "edit", text: "ui/transcript.tsx", mono: true }]);
-  expect(summary.activeBgTasks).toEqual([{ id: "bg-1", startedAt: 5000 }]);
-  expect(summary.activeSubagentCount).toBe(1);
-
-  // Single tool type omits redundant detail
-  const singleTypeEntries = buildTranscriptEntries([
-    {
-      role: "assistant",
-      content: [
-        { type: "toolCall", id: "b1", name: "bash", arguments: { command: "ls" } },
-        { type: "toolCall", id: "b2", name: "bash", arguments: { command: "pwd" } },
-      ],
-      stopReason: "toolUse",
-      timestamp: 200,
-    },
-  ]);
-  const singleWl = singleTypeEntries[0];
-  if (singleWl?.kind === "worklog") {
-    const singleSummary = summarizeWorklog(singleWl.items, new Map(), new Map(), new Map());
-    expect(singleSummary.headline).toBe("2 bash");
-    expect(singleSummary.detail).toBe("");
-  }
+  expect(duringThinking[1]?.key).toBe(duringTool[1]?.key);
+  expect(duringTool[1]?.key).toBe(afterCommit[1]?.key);
 });
 
 test("getIdleAsyncActivity reports running subagents and background tasks with earliest startedAt", () => {
