@@ -493,14 +493,10 @@ export class WebSession {
       this.rpcState = { ...this.rpcState, thinkingLevel: event.level };
     }
     this.emit({ type: "rpc_event", event });
-    if (type === "agent_settled" && event.aborted !== true) {
-      if (this.pendingArchive) {
-        if (!this.lastAssistantFailed) this.notify("done", this.pendingArchive.reason ? `Archived: ${this.pendingArchive.reason}` : "Session archived");
-      } else {
-        const state = this.lastAssistantFailed ? "error" : "done";
-        this.attention = { state, at: Date.now() };
-        this.notify(state, this.lastAssistantFailed ? "Response failed" : "Response ready");
-      }
+    if (type === "agent_settled" && event.aborted !== true && this.currentLifecycle !== "archived") {
+      const state = this.lastAssistantFailed ? "error" : "done";
+      this.attention = { state, at: Date.now() };
+      this.notify(state, this.lastAssistantFailed ? "Response failed" : "Response ready");
     }
     if (refreshStats) void this.refreshStats();
     if ((wasEmpty && !this.isEmpty) || type === "agent_start" || type === "agent_settled" || type === "compaction_start" || type === "compaction_end") this.catalogChanged();

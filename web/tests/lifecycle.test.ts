@@ -142,7 +142,7 @@ test("legacy JSONL defaults to archived, opens read-only without spawning pi, an
   }
 }, 30_000);
 
-test("model self-archives via session_archive tool with enriched notification, clean exit, and busy-archive 409 guard", async () => {
+test("model self-archives via session_archive tool without push notification, clean exit, and busy-archive 409 guard", async () => {
   const temp = await mkdtemp(join(tmpdir(), "pi-door-life-self-"));
   const config = join(temp, "agent");
   const project = join(temp, "project");
@@ -192,18 +192,14 @@ test("model self-archives via session_archive tool with enriched notification, c
     });
     expect(sendRes.status).toBe(200);
 
-    // Expect clean session_lifecycle transition and enriched archive notification via push (not generic "Response ready").
+    // Expect clean session_lifecycle transition and no push notification when archiving.
     let sawProcessExit = false;
     const lifeEv = await stream.until((m) => {
       if (m.type === "process_exit") sawProcessExit = true;
       return m.type === "session_lifecycle";
     }, 15_000);
-    const archivePush = await waitFor(async () => receivedPush[0], "archive push notification");
-    expect(archivePush).toMatchObject({
-      kind: "done",
-      body: "Archived: All tests green and landed",
-      url: `/sessions/${created.id}`,
-    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(receivedPush).toHaveLength(0);
     expect(lifeEv).toEqual({
       type: "session_lifecycle",
       lifecycle: "archived",
