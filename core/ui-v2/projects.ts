@@ -1,13 +1,13 @@
-import { mountDraftComposer } from "../ui/index";
-import { mountSessionList } from "../ui/session-list";
-import type { ImageContent, SessionUiMessage } from "../shared/protocol";
+import { mountDraftComposer } from "../../ui/index";
+import { mountSessionList } from "../../ui/session-list";
+import type { ImageContent, SessionUiMessage } from "../../shared/protocol";
 import {
   clampThinkingLevel, isAbsoluteFolderInput, normalizeComparePath, scoreScopeMatch,
   sessionScopeDisplay, shortenPath, WebApiError, webApi,
   type DraftModelOption, type DraftModelsResponse, type FolderEntry, type FolderListing,
   type FolderSearchResponse, type ScopePreset, type ScopesResponse, type SessionSummary,
   type WebBootstrapData,
-} from "../shared/client";
+} from "../../shared/client";
 import { createFolderPicker, folderName } from "./folder-picker";
 import { openResilientEventSource } from "./sse";
 

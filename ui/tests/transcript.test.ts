@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage, AssistantAgentMessage, AssistantBlock, BackgroundTaskItem, SubagentItem, ToolExecutionState } from "../../shared/protocol";
-import { startFirefox } from "../../web/tests/firefox";
+import { startFirefox } from "./firefox";
 import {
   buildTranscriptEntries,
   classifyMarkdownLink,

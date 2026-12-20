@@ -1,8 +1,0 @@
-{
-  "defaultTools": ["+tool_search", "+skill"],
-  "extensions": ["-builtin:tool-search", "-builtin:codemode"],
-  "cacheWarming": "off",
-  "enableAnalytics": false,
-  "steeringMode": "all",
-  "followUpMode": "all"
-}

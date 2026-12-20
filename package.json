@@ -1,19 +1,17 @@
 {
   "name": "pi-door",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "private": true,
-  "description": "Extensions and a web frontend for Pi",
+  "description": "Standalone Rust agent harness (door) and web frontend",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/egorlepa/pi-door.git"
   },
-  "keywords": [
-    "pi-package"
-  ],
   "scripts": {
-    "typecheck": "tsc -p ui/tsconfig.json --noEmit && bun extensions/tests/run.ts --typecheck",
-    "test": "bun --tsconfig-override=ui/tsconfig.json test shared/tests ui/tests web/tests && bun extensions/tests/run.ts --test"
+    "typecheck": "tsc -p ui/tsconfig.json --noEmit && tsc -p core/ui-v2/tsconfig.json --noEmit",
+    "test": "bun --tsconfig-override=ui/tsconfig.json test shared/tests ui/tests && bun test core/ui-v2/v2-adapter.test.ts",
+    "build:ui": "bun core/ui-v2/build.ts"
   },
   "dependencies": {
     "dompurify": "^3.5.1",
@@ -25,29 +23,5 @@
     "@types/bun": "1.4.5",
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-agent-core": "*",
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
-  },
-  "pi": {
-    "extensions": [
-      "extensions/agent-bus.ts",
-      "extensions/auto-title.ts",
-      "extensions/background.ts",
-      "extensions/dir-scope.ts",
-      "extensions/environment.ts",
-      "extensions/output-guard.ts",
-      "extensions/session-lifecycle.ts",
-      "extensions/skill.ts",
-      "extensions/subagent.ts",
-      "extensions/tool-search.ts"
-    ],
-    "skills": [],
-    "prompts": [],
-    "themes": []
   }
 }

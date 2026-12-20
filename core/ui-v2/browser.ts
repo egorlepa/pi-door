@@ -22,14 +22,14 @@ import {
   type NavigateFn,
   type NavigateOptions,
   type ProjectsController,
-} from "../../web/projects";
-import { browserDialogs } from "../../web/dialogs";
-import { initPushNotifications } from "../../web/push-client";
+} from "./projects";
+import { browserDialogs } from "./dialogs";
+import { initPushNotifications } from "./push-client";
 import {
   openResilientEventSource,
   type EventSourceLike,
   type ResilientEventSource,
-} from "../../web/sse";
+} from "./sse";
 import {
   adaptActionToV2,
   adaptSnapshotToEvents,

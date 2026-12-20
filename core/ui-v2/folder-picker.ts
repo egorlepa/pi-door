@@ -1,8 +1,8 @@
 import {
   isAbsoluteFolderInput, normalizeComparePath, pathBasename, shortenPath, webApi,
   type FolderEntry, type FolderListing, type ScopePreset,
-} from "../shared/client";
-import { attachLightDismissFallback } from "../ui/dialog";
+} from "../../shared/client";
+import { attachLightDismissFallback } from "../../ui/dialog";
 
 export const folderName = (path: string): string => pathBasename(path);
 

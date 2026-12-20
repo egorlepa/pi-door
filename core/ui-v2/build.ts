@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const uiV2Dir = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const repoRoot = resolve(uiV2Dir, "../..");
-const webDir = join(repoRoot, "web");
+const webDir = uiV2Dir;
 const distDir = join(repoRoot, "core", "dist-ui");
 const assetsDir = join(distDir, "assets");
 const iconsDestDir = join(distDir, "icons");
@@ -64,14 +64,14 @@ async function build(): Promise<void> {
     throw new Error("v2 browser build did not emit browser.js entry point.");
   }
 
-  // Rewrite web/workspace.html asset references to door-server's /assets/* paths.
+  // Rewrite core/ui-v2/workspace.html asset references to door-server's /assets/* paths.
   const cssMarker = `href="/app.css"`;
   const jsMarker = `src="/browser.js"`;
   if (!rawHtml.includes(cssMarker)) {
-    throw new Error(`Missing expected stylesheet marker in web/workspace.html: ${cssMarker}`);
+    throw new Error(`Missing expected stylesheet marker in core/ui-v2/workspace.html: ${cssMarker}`);
   }
   if (!rawHtml.includes(jsMarker)) {
-    throw new Error(`Missing expected script marker in web/workspace.html: ${jsMarker}`);
+    throw new Error(`Missing expected script marker in core/ui-v2/workspace.html: ${jsMarker}`);
   }
 
   const indexHtml = rawHtml

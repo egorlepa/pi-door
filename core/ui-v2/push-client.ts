@@ -1,4 +1,4 @@
-import { webApi } from "../shared/client";
+import { webApi } from "../../shared/client";
 
 const PUSH_STATE_KEY = "pi-door.push-subscribed";
 const PUSH_FINGERPRINT_KEY = "pi-door.push-fingerprint";

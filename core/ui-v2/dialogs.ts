@@ -1,4 +1,4 @@
-import type { DialogResponse, SessionDialog } from "../shared/protocol";
+import type { DialogResponse, SessionDialog } from "../../shared/protocol";
 
 export function browserDialogs(send: (id: string, response: DialogResponse) => void | Promise<unknown>) {
   const pending = new Map<string, SessionDialog>();
