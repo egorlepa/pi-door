@@ -527,8 +527,8 @@ export default function agentBusExtension(pi: ExtensionAPI) {
       name: "agent_send",
       label: "agent_send",
       description:
-        "Send an async message to a pi session from agent_list. Revives stopped subagents; if busy, uses mode.",
-      exposure: "deferred",
+        "Continue an idle/stopped subagent (by ref or name from agent_spawn) or message another pi session (from agent_list). If busy, uses mode.",
+      exposure: "direct",
       executionMode: "parallel",
       parameters: Type.Object({
         to: Type.String({

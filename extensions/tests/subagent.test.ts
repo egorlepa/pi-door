@@ -565,4 +565,76 @@ describe("subagent dormant sessions", () => {
       });
     });
   });
+
+  test("exposes agent_spawn directly and applies defaultModel and modelPolicy from subagent.json", async () => {
+    await withTempAgentDir("pi-subagent-cfg-agent-", async (agentDir) => {
+      fs.writeFileSync(
+        path.join(agentDir, "subagent.json"),
+        JSON.stringify({
+          defaultModel: "helium",
+          modelAliases: {
+            helium: "prov/helium",
+            neon: "prov/neon",
+          },
+          modelPolicy: "Use neon for hard tasks.",
+        }),
+        "utf8",
+      );
+      const agentsDir = path.join(agentDir, "agents");
+      fs.mkdirSync(agentsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(agentsDir, "heavy.md"),
+        "---\nname: heavy\ndescription: Heavy worker\nmodel: neon\n---\nWork carefully.\n",
+        "utf8",
+      );
+
+      await withTempDir("pi-subagent-cfg-", async (dir) => {
+        const fakePi = installFakePi(dir);
+        const prevPath = process.env.PATH ?? "";
+        const workDir = fs.realpathSync(fs.mkdtempSync(path.join(dir, "work-")));
+        const parentFile = path.join(dir, "parent.jsonl");
+
+        await withEnv(cleanSubagentEnv({ PATH: `${fakePi.binDir}:${prevPath}` }), async () => {
+          const mock = createMockPi();
+          mock.activeTools = ["agent_spawn"];
+          subagentExtension(mock.pi);
+          const ctx = {
+            ...makeCtx({ parentFile, workDir }),
+            model: { provider: "prov", id: "parent-model" },
+            thinkingLevel: "high",
+            modelRegistry: { getAvailable: () => [], getAll: () => [], hasConfiguredAuth: () => false },
+          };
+          try {
+            await mock.emit("session_start", {}, ctx);
+            const spawnTool = mock.tools.get("agent_spawn");
+            const stopTool = mock.tools.get("agent_stop");
+            expect(spawnTool.exposure).toBe("direct");
+            expect(stopTool.exposure).toBe("deferred");
+
+            const event = { systemPromptOptions: { contextFiles: [], sections: {} as Record<string, string> } };
+            await mock.emit("before_agent_start", event, ctx);
+            expect(event.systemPromptOptions.sections.agents).toContain("Default model: prov/helium");
+            expect(event.systemPromptOptions.sections.agents).toContain("Use neon for hard tasks.");
+            expect(event.systemPromptOptions.sections.agents).toContain("agent_send");
+
+            // Omitting model uses config.defaultModel (resolved via alias), not parent ctx.model.
+            await spawnTool.execute("s1", { name: "default worker", prompt: "do default" }, undefined, undefined, ctx);
+            // Template model overrides defaultModel.
+            await spawnTool.execute("s2", { name: "tpl worker", prompt: "do heavy", type: "heavy" }, undefined, undefined, ctx);
+            // Explicit params.model overrides both template and defaultModel.
+            await spawnTool.execute("s3", { name: "explicit worker", prompt: "do explicit", type: "heavy", model: "prov/custom:low" }, undefined, undefined, ctx);
+
+            const spawns = fakePi.readSpawns();
+            expect(spawns).toHaveLength(3);
+            const modelArg = (argv: string[]) => argv[argv.indexOf("--model") + 1];
+            expect(modelArg(spawns[0].argv)).toBe("prov/helium");
+            expect(modelArg(spawns[1].argv)).toBe("prov/neon");
+            expect(modelArg(spawns[2].argv)).toBe("prov/custom:low");
+          } finally {
+            await mock.emit("session_shutdown", {}, ctx);
+          }
+        });
+      });
+    });
+  });
 });

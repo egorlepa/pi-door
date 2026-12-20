@@ -258,6 +258,8 @@ describe("agent-bus", () => {
           expect(refs).not.toContain(peerD.ref);
 
           const send = peerA.mock.tools.get("agent_send");
+        expect(send.exposure).toBe("direct");
+        expect(peerA.mock.tools.get("agent_list").exposure).toBe("deferred");
 
           // Idle peer receives steer as triggered.
           const steerRes = await send.execute("s1", { to: peerB.ref, message: "hello steer", mode: "steer" }, undefined, undefined, peerA.ctx);

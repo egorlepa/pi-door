@@ -61,6 +61,8 @@ const DEFAULT_CONFIG = {
   startupTimeoutMs: 20_000,
   // Subagent reports reach parent verbatim unless maxResultBytes is explicitly configured.
   maxResultBytes: 0,
+  defaultModel: undefined as string | undefined,
+  modelPolicy: undefined as string | undefined,
   modelAliases: {} as Record<string, string>,
   mcp: true,
   skills: true,
@@ -197,6 +199,8 @@ function loadConfig(): SubagentConfig {
     for (const [key, min] of INT_CONFIG_BOUNDS) {
       next[key] = readBoundedInt(raw[key], DEFAULT_CONFIG[key], min, Number.MAX_SAFE_INTEGER);
     }
+    next.defaultModel = typeof raw.defaultModel === "string" && raw.defaultModel.trim() ? raw.defaultModel.trim() : undefined;
+    next.modelPolicy = typeof raw.modelPolicy === "string" && raw.modelPolicy.trim() ? raw.modelPolicy.trim() : undefined;
     next.mcp = typeof raw.mcp === "boolean" ? raw.mcp : DEFAULT_CONFIG.mcp;
     next.skills = typeof raw.skills === "boolean" ? raw.skills : DEFAULT_CONFIG.skills;
     return next;
@@ -398,11 +402,16 @@ function resolveDisplayModels(ctx: ExtensionContext, pi: ExtensionAPI): string[]
 }
 
 function buildAgentsSection(ctx: ExtensionContext, pi: ExtensionAPI, config: SubagentConfig, templates: AgentTemplate[]): string {
-  const lines = ["For parallel independent work, broad noisy exploration, or an unanchored review, use `agent_spawn`."];
+  const lines = [
+    "Delegate via `agent_spawn` for parallel independent tracks, broad/noisy exploration, or unanchored review.",
+    "Reuse an existing subagent via `agent_send` for follow-up work on the same area; spawn fresh for unrelated work or independent review.",
+  ];
+  if (config.defaultModel) lines.push(`Default model: ${config.modelAliases[config.defaultModel] ?? config.defaultModel}`);
   const modelIds = resolveDisplayModels(ctx, pi);
   if (modelIds.length) lines.push(`Models: ${modelIds.join(", ")}`);
   const aliases = Object.entries(config.modelAliases);
   if (aliases.length) lines.push(`Aliases: ${aliases.map(([k, v]) => `${k}=${v}`).join(", ")}`);
+  if (config.modelPolicy) lines.push(config.modelPolicy);
   if (templates.length) lines.push("Templates for `type`:", ...templates.map((t) => `- ${t.name}: ${t.description}`));
   return lines.join("\n");
 }
@@ -1103,13 +1112,13 @@ export default function subagentExtension(pi: ExtensionAPI) {
     label: "agent_spawn",
     description:
       'Spawn a background subagent in an isolated context and return its `ref` immediately. It starts with no parent history - include all required context, paths, and criteria in `prompt`. Each turn\'s final output is pushed as `<subagent_result ref="...">` and the subagent stays `idle` on the agent bus. Continue or steer it via `agent_send` with its `ref`; abort early via `agent_stop`.',
-    exposure: "deferred",
+    exposure: "direct",
     executionMode: "parallel",
     parameters: Type.Object({
       name: Type.String({ description: "Short task name (3-5 words) shown in status and agent_list" }),
       prompt: Type.String({ description: "Self-contained task prompt with all needed context, paths, and constraints" }),
       type: Type.Optional(Type.String({ description: "Template name from <agents>. Omit for a default subagent" })),
-      model: Type.Optional(Type.String({ description: "Model or alias from <agents>. Omit to inherit current model" })),
+      model: Type.Optional(Type.String({ description: "Model or alias from <agents>. Omit for default subagent model" })),
       thinking: Type.Optional(StringEnum(THINKING_LEVELS, { description: "Thinking level override. Omit to inherit current level" })),
       cwd: Type.Optional(Type.String({ description: "Working directory (absolute, ~/, or relative to current cwd). Omit to inherit current cwd" })),
     }),
@@ -1133,7 +1142,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
         if (!template) throw new Error(`Unknown subagent template "${req}". Available templates: ${templates.map((t) => t.name).join(", ") || "none"}`);
       }
 
-      const rawModel = params.model?.trim() || template?.model;
+      const rawModel = params.model?.trim() || template?.model || config.defaultModel;
       const model = (rawModel ? (config.modelAliases[rawModel] ?? rawModel) : undefined)
         ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
       const explicitThinking = (typeof params.thinking === "string" ? params.thinking : undefined) ?? template?.thinking;
