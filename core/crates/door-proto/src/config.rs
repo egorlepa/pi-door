@@ -335,6 +335,10 @@ pub enum McpServerConfig {
         oauth: bool,
         oauth_redirect_port: Option<u16>,
         #[serde(default)]
+        oauth_client_id: Option<String>,
+        #[serde(default)]
+        oauth_client_secret: Option<String>,
+        #[serde(default)]
         eager_tools: Vec<String>,
         #[serde(default)]
         disabled: bool,
@@ -446,12 +450,23 @@ impl std::fmt::Debug for McpServerConfig {
                 .field("eager_tools", eager_tools)
                 .field("disabled", disabled)
                 .finish(),
-            McpServerConfig::Http { url, headers, oauth, oauth_redirect_port, eager_tools, disabled } => f
+            McpServerConfig::Http {
+                url,
+                headers,
+                oauth,
+                oauth_redirect_port,
+                oauth_client_id,
+                oauth_client_secret,
+                eager_tools,
+                disabled,
+            } => f
                 .debug_struct("McpServerConfig::Http")
                 .field("url", url)
                 .field("headers_count", &headers.len())
                 .field("oauth", oauth)
                 .field("oauth_redirect_port", oauth_redirect_port)
+                .field("oauth_client_id", oauth_client_id)
+                .field("has_oauth_client_secret", &oauth_client_secret.is_some())
                 .field("eager_tools", eager_tools)
                 .field("disabled", disabled)
                 .finish(),

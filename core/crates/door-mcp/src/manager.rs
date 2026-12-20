@@ -631,10 +631,19 @@ impl McpManager {
             .find_server_slot(server_name, cwd)
             .ok_or_else(|| DoorError::NotFound(format!("MCP server '{server_name}'")))?;
 
-        let (url, challenge, scope, project_cwd) = {
+        let (url, client_id, client_secret, challenge, scope, project_cwd) = {
             let st = slot.read_state();
-            let url = match &st.config {
-                McpServerConfig::Http { url, .. } => url.clone(),
+            let (url, client_id, client_secret) = match &st.config {
+                McpServerConfig::Http {
+                    url,
+                    oauth_client_id,
+                    oauth_client_secret,
+                    ..
+                } => (
+                    url.clone(),
+                    oauth_client_id.clone(),
+                    oauth_client_secret.clone(),
+                ),
                 McpServerConfig::Stdio { .. } => {
                     return Err(DoorError::InvalidArgument(format!(
                         "MCP server '{server_name}' uses stdio transport and does not support OAuth login"
@@ -643,6 +652,8 @@ impl McpManager {
             };
             (
                 url,
+                client_id,
+                client_secret,
                 st.last_auth_challenge.clone(),
                 st.scope.clone(),
                 st.project_cwd.clone(),
@@ -685,6 +696,8 @@ impl McpManager {
             credential_key,
             url,
             redirect_port,
+            client_id,
+            client_secret,
             challenge,
             persistence,
             refresh_lock,

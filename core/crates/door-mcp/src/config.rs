@@ -71,6 +71,10 @@ struct RawOAuthObject {
     enabled: Option<bool>,
     #[serde(default, alias = "redirectPort", alias = "callbackPort", alias = "port")]
     redirect_port: Option<u16>,
+    #[serde(default, alias = "clientId")]
+    client_id: Option<String>,
+    #[serde(default, alias = "clientSecret")]
+    client_secret: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +108,10 @@ struct RawProjectServerEntry {
     bearer_token_env: Option<String>,
     #[serde(default, alias = "oauthRedirectPort")]
     oauth_redirect_port: Option<u16>,
+    #[serde(default, alias = "oauthClientId")]
+    oauth_client_id: Option<String>,
+    #[serde(default, alias = "oauthClientSecret")]
+    oauth_client_secret: Option<String>,
     #[serde(default, alias = "eagerTools")]
     eager_tools: Vec<String>,
     #[serde(default, rename = "directTools")]
@@ -272,13 +280,29 @@ impl RawProjectServerEntry {
                     .auth
                     .as_deref()
                     .map(|a| a.trim().to_ascii_lowercase());
-                let (oauth_enabled, oauth_obj_port) = match self.oauth {
-                    Some(OAuthField::Flag(flag)) => (flag, None),
-                    Some(OAuthField::Object(obj)) => (obj.enabled.unwrap_or(true), obj.redirect_port),
-                    None => (false, None),
-                };
+                let (oauth_enabled, oauth_obj_port, oauth_obj_client_id, oauth_obj_client_secret) =
+                    match self.oauth {
+                        Some(OAuthField::Flag(flag)) => (flag, None, None, None),
+                        Some(OAuthField::Object(obj)) => (
+                            obj.enabled.unwrap_or(true),
+                            obj.redirect_port,
+                            obj.client_id,
+                            obj.client_secret,
+                        ),
+                        None => (false, None, None, None),
+                    };
                 let oauth = oauth_enabled || matches!(auth_mode.as_deref(), Some("oauth"));
                 let oauth_redirect_port = self.oauth_redirect_port.or(oauth_obj_port);
+                let oauth_client_id = self
+                    .oauth_client_id
+                    .or(oauth_obj_client_id)
+                    .map(|v| expand_env_placeholders(&v))
+                    .filter(|v| !v.trim().is_empty());
+                let oauth_client_secret = self
+                    .oauth_client_secret
+                    .or(oauth_obj_client_secret)
+                    .map(|v| resolve_config_value(&v, allow_commands))
+                    .filter(|v| !v.trim().is_empty());
                 let mut headers: HashMap<String, String> = self
                     .headers
                     .into_iter()
@@ -315,6 +339,8 @@ impl RawProjectServerEntry {
                     headers,
                     oauth,
                     oauth_redirect_port,
+                    oauth_client_id,
+                    oauth_client_secret,
                     eager_tools: self.eager_tools,
                     disabled: self.disabled,
                 })

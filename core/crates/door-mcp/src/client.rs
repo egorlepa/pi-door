@@ -248,7 +248,7 @@ async fn connect_http(
             .flatten()
             .is_some();
     let init_result = if oauth || has_saved_oauth {
-        let mut auth_manager = match AuthorizationManager::new(url).await {
+        let mut auth_manager = match AuthorizationManager::new_allowing_private_addresses(url).await {
             Ok(mgr) => mgr,
             Err(err) => {
                 return ConnectOutcome::Error(format!(

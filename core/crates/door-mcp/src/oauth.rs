@@ -35,6 +35,19 @@ impl OAuthLoginFlow {
     }
 }
 
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(src) = current {
+        let s = src.to_string();
+        if !s.is_empty() && parts.last().map(String::as_str) != Some(s.as_str()) {
+            parts.push(s);
+        }
+        current = src.source();
+    }
+    parts.join(": ")
+}
+
 /// Starts an OAuth 2.1 PKCE authorization flow for an HTTP MCP server and binds
 /// a localhost HTTP listener to capture the redirect callback.
 #[allow(clippy::too_many_arguments)]
@@ -43,6 +56,8 @@ pub(crate) async fn start_oauth_flow<F, Fut>(
     credential_key: String,
     server_url: String,
     redirect_port: u16,
+    client_id: Option<String>,
+    client_secret: Option<String>,
     cached_challenge: Option<String>,
     persistence: Arc<dyn McpPersistence>,
     refresh_lock: Arc<Mutex<()>>,
@@ -65,11 +80,14 @@ where
     let redirect_uri = format!("http://127.0.0.1:{actual_port}/callback");
 
     let mut auth_manager =
-        AuthorizationManager::new(server_url.as_str())
+        AuthorizationManager::new_allowing_private_addresses(server_url.as_str())
             .await
             .map_err(|err| DoorError::Mcp {
                 server: server_name.clone(),
-                message: format!("failed to initialize OAuth manager: {err}"),
+                message: format!(
+                    "failed to initialize OAuth manager: {}",
+                    format_error_chain(&err)
+                ),
             })?;
     auth_manager.set_credential_store(PersistenceCredentialStore::new(
         credential_key,
@@ -79,6 +97,12 @@ where
 
     let mut oauth_state = OAuthState::Unauthorized(auth_manager);
     let mut request = AuthorizationRequest::new(redirect_uri.clone()).with_client_name("door");
+    if let Some(cid) = client_id.filter(|s| !s.trim().is_empty()) {
+        request = request.with_preregistered_client(cid);
+        if let Some(secret) = client_secret.filter(|s| !s.trim().is_empty()) {
+            request = request.with_client_secret(secret);
+        }
+    }
     if let Some(challenge) = cached_challenge {
         request = request.with_challenge(challenge);
     }
@@ -88,7 +112,10 @@ where
         .await
         .map_err(|err| DoorError::Mcp {
             server: server_name.clone(),
-            message: format!("failed to start OAuth authorization: {err}"),
+            message: format!(
+                "failed to start OAuth authorization: {}",
+                format_error_chain(&err)
+            ),
         })?;
 
     let authorization_url = oauth_state
@@ -96,7 +123,10 @@ where
         .await
         .map_err(|err| DoorError::Mcp {
             server: server_name.clone(),
-            message: format!("failed to build OAuth authorization URL: {err}"),
+            message: format!(
+                "failed to build OAuth authorization URL: {}",
+                format_error_chain(&err)
+            ),
         })?;
 
     let flow_server_name = server_name.clone();
@@ -110,7 +140,7 @@ where
                 .await
                 .map_err(|err| DoorError::Mcp {
                     server: flow_server_name.clone(),
-                    message: format!("OAuth token exchange failed: {err}"),
+                    message: format!("OAuth token exchange failed: {}", format_error_chain(&err)),
                 })?;
 
             on_authorized().await

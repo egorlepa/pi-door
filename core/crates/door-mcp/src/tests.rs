@@ -278,6 +278,8 @@ fn merge_mcp_configs_overrides_by_server_name() {
             headers: HashMap::new(),
             oauth: false,
             oauth_redirect_port: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
             eager_tools: vec![],
             disabled: false,
         },
@@ -385,6 +387,8 @@ async fn oauth_token_persistence_roundtrip_and_logout() {
             headers: HashMap::new(),
             oauth: true,
             oauth_redirect_port: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
             eager_tools: vec![],
             disabled: false,
         },
@@ -883,6 +887,8 @@ async fn oauth_tokens_isolated_between_global_and_project_servers() {
             headers: HashMap::new(),
             oauth: true,
             oauth_redirect_port: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
             eager_tools: vec![],
             disabled: false,
         },
@@ -897,6 +903,8 @@ async fn oauth_tokens_isolated_between_global_and_project_servers() {
             headers: HashMap::new(),
             oauth: true,
             oauth_redirect_port: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
             eager_tools: vec![],
             disabled: false,
         },
@@ -947,7 +955,7 @@ fn parse_project_mcp_json_handles_auth_bearer_direct_tools_and_http_url() {
         "mcpServers": {
             "oauth_srv": {
                 "httpUrl": "https://mcp.example.com/v1",
-                "oauth": { "redirectPort": 8787 },
+                "oauth": { "clientId": "mcp-client", "redirectPort": 8787 },
                 "directTools": true
             },
             "bearer_srv": {
@@ -965,12 +973,14 @@ fn parse_project_mcp_json_handles_auth_bearer_direct_tools_and_http_url() {
             url,
             oauth,
             oauth_redirect_port,
+            oauth_client_id,
             eager_tools,
             ..
         } => {
             assert_eq!(url, "https://mcp.example.com/v1");
             assert!(*oauth);
             assert_eq!(*oauth_redirect_port, Some(8787));
+            assert_eq!(oauth_client_id.as_deref(), Some("mcp-client"));
             assert_eq!(eager_tools, &vec!["*".to_string()]);
         }
         other => panic!("expected http config, got {other:?}"),
