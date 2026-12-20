@@ -57,7 +57,7 @@ export function parseAttachedFiles(raw: string): ParsedUserMessage {
   };
 }
 
-const SKILL_BLOCK_RE = /^<skill name="([^"]+)" location="([^"]+)">\r?\n([\s\S]*?)\r?\n<\/skill>(?:\r?\n\r?\n([\s\S]*)|\s*)?$/;
+const SKILL_BLOCK_RE = /^<skill name="([^"]+)" (?:location|base_dir)="([^"]+)">\r?\n([\s\S]*?)\r?\n<\/skill>(?:\r?\n\r?\n([\s\S]*)|\s*)?$/;
 
 export function parseSkillBlock(raw: string): { skill: SkillBlock | null; text: string } {
   if (!raw.startsWith("<skill ")) return { skill: null, text: raw };

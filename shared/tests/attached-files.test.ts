@@ -32,6 +32,15 @@ test("parseSkillBlock handles valid, trailing-arg, non-leading, and malformed bl
   expect(parseSkillBlock(skillOnly)).toEqual({ skill: expectedSkill, text: "" });
   expect(parseSkillBlock(`${skillOnly}\n\nskip docs`)).toEqual({ skill: expectedSkill, text: "skip docs" });
 
+  const baseDirSkill = `<skill name="die" base_dir="/home/u/.config/door/skills/die">\n${content}\n</skill>`;
+  const expectedBaseDirSkill = {
+    name: "die",
+    location: "/home/u/.config/door/skills/die",
+    content,
+  };
+  expect(parseSkillBlock(baseDirSkill)).toEqual({ skill: expectedBaseDirSkill, text: "" });
+  expect(parseSkillBlock(`${baseDirSkill}\n\nskip docs`)).toEqual({ skill: expectedBaseDirSkill, text: "skip docs" });
+
   const midText = `Check this:\n<skill name="die" location="/tmp/SKILL.md">\nbody\n</skill>`;
   expect(parseSkillBlock(midText)).toEqual({ skill: null, text: midText });
 
