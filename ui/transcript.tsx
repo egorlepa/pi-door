@@ -6,7 +6,7 @@ import { parseUserMessage, type AttachedFileBlock, type SkillBlock } from "../sh
 import { isAllowedExternalUrl } from "../shared/client";
 import type {
   AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock,
-  BackgroundTaskItem, ImageContent, PiModel, ToolCallBlock, ToolExecutionState,
+  BackgroundTaskItem, CustomAgentMessage, ImageContent, PiModel, SubagentItem, ToolCallBlock, ToolExecutionState,
 } from "../shared/protocol";
 import {
   extractImages, extractTextOnly, formatDuration, formatElapsed, formatModelDisplayName, formatTokens,
@@ -18,7 +18,6 @@ import { attachLightDismissFallback } from "./dialog";
 import { CHECK_ICON_HTML, CheckIcon, CloseIcon, COPY_ICON_HTML, CopyIcon, ERROR_ICON_HTML, FileIcon } from "./icons";
 import { ensureLanguage, escapeHtml, highlightCached, isLanguageLoaded, resolveLanguage, subscribeLanguage } from "./highlight";
 import { SessionClientContext, useSessionClient, useViewActive } from "./session-client";
-import { TranscriptConnectors } from "./transcript-connectors";
 
 const COPY_RESET_MS = 1500;
 let lastCopyAnnouncement = "";
@@ -541,28 +540,29 @@ function ToolOutput({ run, onPreviewImage }: { run: ToolExecutionState; onPrevie
 }
 
 type ActiveBackgroundTasks = ReadonlyMap<string, BackgroundTaskItem>;
+type SubagentsByRef = ReadonlyMap<string, SubagentItem>;
+type OpenSubagent = (subagentId: string) => void;
 
-const ToolCallCard = memo(function ToolCallCard({ block, run, activeBackgroundTask, onPreviewImage, aborted = false }: {
+const ToolCallCard = memo(function ToolCallCard({ block, run, activeBackgroundTask, subagent, onOpenSubagent, onPreviewImage, aborted = false }: {
   block: ToolCallBlock; run?: ToolExecutionState; activeBackgroundTask?: BackgroundTaskItem;
-  onPreviewImage: OpenImagePreview; aborted?: boolean;
+  subagent?: SubagentItem; onOpenSubagent?: OpenSubagent; onPreviewImage: OpenImagePreview; aborted?: boolean;
 }) {
   const args = run?.args && Object.keys(run.args).length > 0 ? run.args : block.arguments;
   const summary = summarizeToolArgs(block.name, args);
   const status = run?.status ?? (aborted ? "stopped" : block.partialJson !== undefined ? "running" : "done");
-  const completed = status === "done" ? run : undefined;
   const isBg = Boolean(activeBackgroundTask);
+  const isLiveSubagent = subagent?.status === "starting" || subagent?.status === "running";
   const bgElapsedMs = useLiveElapsed(isBg, activeBackgroundTask?.startedAt);
-  const connectorStart = completed?.backgroundTaskId ? `task:${completed.backgroundTaskId}`
-    : completed?.spawnedSubagentRef ? `subagent:${completed.spawnedSubagentRef}` : undefined;
-  const connectorEvent = completed?.agentSend ? `subagent:${completed.agentSend.to}` : undefined;
   const metaText = isBg ? `bg · ${formatElapsed(bgElapsedMs)}`
+    : isLiveSubagent ? "running"
     : status === "done" ? formatDuration(run?.durationMs) || undefined : status;
+  const subagentId = subagent?.id;
 
   return (
     <CollapsibleCard
-      className={`tool-card tool-${status}${isBg ? " tool-bg-running" : ""}`} headerClassName="tool-summary"
+      className={`tool-card tool-${status}${isBg || isLiveSubagent ? " tool-bg-running" : ""}`} headerClassName="tool-summary"
       header={<>
-        <span class={`tool-dot ${isBg ? "dot-running" : `dot-${status}`}`} data-connector-start={connectorStart} data-connector-event={connectorEvent} />
+        <span class={`tool-dot ${isBg || isLiveSubagent ? "dot-running" : `dot-${status}`}`} />
         <span class="tool-name">{block.name}</span>
         {summary.text && <span class={`tool-arg ${summary.mono ? "tool-arg-mono" : ""}`}>{summary.text}</span>}
       </>}
@@ -571,6 +571,13 @@ const ToolCallCard = memo(function ToolCallCard({ block, run, activeBackgroundTa
       <div class="tool-panel">
         <ToolArguments args={args} partialJson={block.partialJson} />
         {run && <ToolOutput run={run} onPreviewImage={onPreviewImage} />}
+        {subagentId && onOpenSubagent && (
+          <div class="tool-panel-actions">
+            <button type="button" class="tool-subagent-open" onClick={() => onOpenSubagent(subagentId)}>
+              Open subagent transcript ↗
+            </button>
+          </div>
+        )}
       </div>
     </CollapsibleCard>
   );
@@ -645,49 +652,15 @@ export function groupAssistantBlocks(content: readonly (AssistantBlock | undefin
   return result;
 }
 
-const AssistantMessageView = memo(function AssistantMessageView({
-  msg, toolRuns, activeBackgroundTasks, onPreviewImage, streaming = false,
-}: {
-  msg: AssistantAgentMessage; toolRuns: ToolRuns; activeBackgroundTasks: ActiveBackgroundTasks;
-  onPreviewImage: OpenImagePreview; streaming?: boolean;
-}) {
-  const isAborted = msg.stopReason === "aborted";
-  const rendered = groupAssistantBlocks(msg.content).map(({ index: idx, block }) => {
-    if (block.type === "thinking") {
-      return <ThinkingCard key={`t-${idx}`} thinking={block.thinking} redacted={block.redacted} startedAt={block.startedAt} durationMs={block.durationMs} streaming={block.streaming} />;
-    }
-    if (block.type === "text") {
-      return <div key={`txt-${idx}`} class="assistant-text-row"><span class="tool-dot dot-neutral text-dot" /><MarkdownBlock text={block.text} /></div>;
-    }
-    if (block.type === "toolCall") {
-      const run = toolRuns.get(block.id);
-      const bg = run?.status === "done" && run.backgroundTaskId ? activeBackgroundTasks.get(run.backgroundTaskId) : undefined;
-      return <ToolCallCard key={block.id || `tc-${idx}`} block={block} run={run} activeBackgroundTask={bg} onPreviewImage={onPreviewImage} aborted={isAborted} />;
-    }
-    return null;
-  }).filter(Boolean);
-  if (rendered.length === 0 && !isAborted && !msg.errorMessage) return null;
-
-  const usesTools = msg.stopReason === "toolUse" || msg.content.some((b) => b?.type === "toolCall");
-  const text = streaming || usesTools ? "" : msg.content.flatMap((b) => b?.type === "text" && b.text ? [b.text] : []).join("\n\n");
-  return (
-    <div class="msg msg-assistant">
-      {rendered}
-      {isAborted ? <div class="msg-aborted">Stopped</div> : msg.errorMessage && <div class="msg-error">{msg.errorMessage}</div>}
-      {text.trim() && <AssistantMessageActions text={text} />}
-    </div>
-  );
-});
-
 const formatAgentRef = (ref: string, name: string) => name && name !== ref ? `${name} (${ref})` : ref;
 
-const CustomCard = ({ tone, connectorEvent, title, arg, meta, children }: {
-  tone: string; connectorEvent?: string; title: string; arg?: string; meta?: string; children: ComponentChildren;
+const CustomCard = ({ tone, title, arg, meta, children }: {
+  tone: string; title: string; arg?: string; meta?: string; children: ComponentChildren;
 }) => (
   <CollapsibleCard
     className="tool-card custom-card" headerClassName="tool-summary"
     header={<>
-      <span class={`tool-dot dot-${tone}`} data-connector-event={connectorEvent} />
+      <span class={`tool-dot dot-${tone}`} />
       <span class="tool-name">{title}</span>
       {arg && <span class="tool-arg" title={arg}>{arg}</span>}
     </>}
@@ -697,10 +670,11 @@ const CustomCard = ({ tone, connectorEvent, title, arg, meta, children }: {
   </CollapsibleCard>
 );
 
-const AgentEventBody = ({ entries, children }: { entries: [string, unknown][]; children: ComponentChildren }) => (
+const AgentEventBody = ({ entries, action, children }: { entries: [string, unknown][]; action?: ComponentChildren; children: ComponentChildren }) => (
   <div class="tool-panel">
     {entries.length > 0 && <ToolIoRow label="META"><ToolArgumentFields entries={entries} /></ToolIoRow>}
     <ToolIoRow label="TEXT">{children}</ToolIoRow>
+    {action && <div class="tool-panel-actions">{action}</div>}
   </div>
 );
 
@@ -717,7 +691,7 @@ function BackgroundTaskEventCard({ details }: { details: Record<string, unknown>
 
   return (
     <CustomCard
-      tone={status === "failed" || status === "error" ? "error" : "event"} connectorEvent={id ? `task:${id}` : undefined}
+      tone={status === "failed" || status === "error" ? "error" : "event"}
       title={details.kind === "bash" ? "background bash" : "monitor"} arg={str("description").trim() || str("command") || id}
       meta={[isOutput ? "output" : status, exit, elapsed].filter(Boolean).join(" · ")}
     >
@@ -733,7 +707,9 @@ function BackgroundTaskEventCard({ details }: { details: Record<string, unknown>
   );
 }
 
-function SubagentResultCard({ details, text }: { details: Record<string, unknown>; text: string }) {
+function SubagentResultCard({ details, text, subagentId, onOpenSubagent }: {
+  details: Record<string, unknown>; text: string; subagentId?: string; onOpenSubagent?: OpenSubagent;
+}) {
   const name = typeof details.name === "string" ? details.name.trim() : "";
   const ref = typeof details.ref === "string" ? details.ref : "";
   const status = typeof details.status === "string" ? details.status : "";
@@ -744,11 +720,16 @@ function SubagentResultCard({ details, text }: { details: Record<string, unknown
   if (typeof details.type === "string" && details.type) entries.push(["Type", details.type]);
   if (typeof details.model === "string" && details.model) entries.push(["Model", details.model]);
   if (typeof details.turns === "number" && Number.isSafeInteger(details.turns) && details.turns >= 0) entries.push(["Turns", details.turns]);
+  const openAction = subagentId && onOpenSubagent ? (
+    <button type="button" class="tool-subagent-open" onClick={() => onOpenSubagent(subagentId)}>
+      Open subagent transcript ↗
+    </button>
+  ) : undefined;
 
   return (
-    <CustomCard tone={status === "error" ? "error" : "event"} connectorEvent={ref ? `subagent:${ref}` : undefined}
+    <CustomCard tone={status === "error" ? "error" : "event"}
       title="subagent" arg={name || ref} meta={[status, tokens].filter(Boolean).join(" · ")}>
-      <AgentEventBody entries={entries}><div class="tool-output-markdown"><MarkdownBlock text={text} /></div></AgentEventBody>
+      <AgentEventBody entries={entries} action={openAction}><div class="tool-output-markdown"><MarkdownBlock text={text} /></div></AgentEventBody>
     </CustomCard>
   );
 }
@@ -765,6 +746,438 @@ function AgentMessageCard({ details, from, text }: { details: Record<string, unk
     </CustomCard>
   );
 }
+
+function CustomMessageCard({ msg, subagentsByRef, onOpenSubagent }: {
+  msg: CustomAgentMessage; subagentsByRef: SubagentsByRef; onOpenSubagent?: OpenSubagent;
+}) {
+  if (msg.display === false) return null;
+  const d = msg.details;
+  if (msg.customType === "background-task-event" && ((d?.kind === "bash" && d.event === "exit") || (d?.kind === "monitor" && (d.event === "stdout" || d.event === "ended")))) {
+    return <BackgroundTaskEventCard details={d} />;
+  }
+  if (msg.customType === "subagent-result" && typeof d?.text === "string" && d.text.trim()) {
+    const ref = typeof d.ref === "string" ? d.ref : "";
+    const subagentId = ref ? subagentsByRef.get(ref)?.id : undefined;
+    return <SubagentResultCard details={d} text={d.text} subagentId={subagentId} onOpenSubagent={onOpenSubagent} />;
+  }
+  if (msg.customType === "agent-message" && typeof d?.from === "string" && d.from && typeof d.text === "string") {
+    return <AgentMessageCard details={d} from={d.from} text={d.text} />;
+  }
+  const text = extractTextOnly(msg.content);
+  if (!text) return null;
+  const info = summarizeCustomEvent(msg.customType, text);
+  return (
+    <CustomCard tone={info.tone} title={info.title} arg={info.summary} meta={info.meta}>
+      <div class="tool-panel"><ToolIoRow contentClass="tool-io-full"><pre class="tool-pre">{text}</pre></ToolIoRow></div>
+    </CustomCard>
+  );
+}
+
+function isVisibleCustomMessage(msg: CustomAgentMessage): boolean {
+  if (msg.display === false) return false;
+  const d = msg.details;
+  if (msg.customType === "background-task-event" && ((d?.kind === "bash" && d.event === "exit") || (d?.kind === "monitor" && (d.event === "stdout" || d.event === "ended")))) {
+    return true;
+  }
+  if (msg.customType === "subagent-result" && typeof d?.text === "string" && d.text.trim()) return true;
+  if (msg.customType === "agent-message" && typeof d?.from === "string" && d.from && typeof d.text === "string") return true;
+  return Boolean(extractTextOnly(msg.content));
+}
+
+export type WorklogItem =
+  | { kind: "thinking"; key: string; block: Extract<AssistantBlock, { type: "thinking" }>; timestamp: number }
+  | { kind: "toolCall"; key: string; block: ToolCallBlock; aborted: boolean; timestamp: number }
+  | { kind: "custom"; key: string; msg: CustomAgentMessage; timestamp: number };
+
+export type TranscriptEntry =
+  | { kind: "message"; key: string; msg: AgentMessage; index: number }
+  | { kind: "assistantText"; key: string; text: string; actionsText?: string }
+  | { kind: "assistantStatus"; key: string; aborted: boolean; errorMessage?: string }
+  | { kind: "thinking"; key: string; block: Extract<AssistantBlock, { type: "thinking" }> }
+  | { kind: "custom"; key: string; msg: CustomAgentMessage }
+  | { kind: "worklog"; key: string; items: WorklogItem[]; isLive: boolean };
+
+export function buildTranscriptEntries(
+  messages: readonly AgentMessage[],
+  streamingMsg: AssistantAgentMessage | null = null,
+): TranscriptEntry[] {
+  const entries: TranscriptEntry[] = [];
+  let worklog: WorklogItem[] = [];
+  let worklogKey = "";
+  let worklogHasStreaming = false;
+
+  const flushWorklog = () => {
+    if (worklog.length === 0) return;
+    const hasTool = worklog.some((item) => item.kind === "toolCall");
+    if (!hasTool && worklog.length === 1) {
+      const only = worklog[0]!;
+      if (only.kind === "thinking") entries.push({ kind: "thinking", key: worklogKey, block: only.block });
+      else if (only.kind === "custom") entries.push({ kind: "custom", key: worklogKey, msg: only.msg });
+    } else {
+      entries.push({ kind: "worklog", key: worklogKey, items: worklog, isLive: worklogHasStreaming });
+    }
+    worklog = [];
+    worklogKey = "";
+    worklogHasStreaming = false;
+  };
+
+  const pushWorklogItem = (item: WorklogItem, groupKey: string, fromStreaming: boolean) => {
+    if (worklog.length === 0) worklogKey = groupKey;
+    worklog.push(item);
+    if (fromStreaming) worklogHasStreaming = true;
+  };
+
+  const processAssistant = (msg: AssistantAgentMessage, msgIndex: number, isStreaming: boolean) => {
+    const isAborted = msg.stopReason === "aborted";
+    const grouped = groupAssistantBlocks(msg.content);
+    const usesTools = msg.stopReason === "toolUse" || msg.content.some((b) => b?.type === "toolCall");
+    const fullText = isStreaming || usesTools
+      ? ""
+      : msg.content.flatMap((b) => b?.type === "text" && b.text ? [b.text] : []).join("\n\n");
+    const actionsText = fullText.trim() ? fullText : undefined;
+
+    let lastTextEntryIdx = -1;
+    for (const { index: blockIdx, block } of grouped) {
+      if (block.type === "thinking") {
+        const key = `wl-${msgIndex}-${msg.timestamp}-${blockIdx}`;
+        pushWorklogItem({ kind: "thinking", key, block, timestamp: msg.timestamp }, key, isStreaming);
+      } else if (block.type === "toolCall") {
+        const key = block.id ? `tc-${block.id}` : `wl-${msgIndex}-${msg.timestamp}-${blockIdx}`;
+        const groupKey = `wl-${msgIndex}-${msg.timestamp}-${blockIdx}`;
+        pushWorklogItem({ kind: "toolCall", key, block, aborted: isAborted, timestamp: msg.timestamp }, groupKey, isStreaming);
+      } else if (block.type === "text") {
+        flushWorklog();
+        lastTextEntryIdx = entries.length;
+        entries.push({ kind: "assistantText", key: `txt-${msgIndex}-${msg.timestamp}-${blockIdx}`, text: block.text });
+      }
+    }
+
+    if (actionsText && lastTextEntryIdx >= 0) {
+      const target = entries[lastTextEntryIdx];
+      if (target?.kind === "assistantText") target.actionsText = actionsText;
+    }
+
+    if (isAborted || msg.errorMessage) {
+      flushWorklog();
+      entries.push({ kind: "assistantStatus", key: `st-${msgIndex}-${msg.timestamp}`, aborted: isAborted, errorMessage: msg.errorMessage });
+    }
+  };
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg || msg.role === "system" || msg.role === "toolResult") continue;
+    if (msg.role === "assistant") {
+      processAssistant(msg, i, false);
+      continue;
+    }
+    if (msg.role === "custom") {
+      if (!isVisibleCustomMessage(msg)) continue;
+      const key = `wl-${i}-${msg.timestamp}-c`;
+      pushWorklogItem({ kind: "custom", key, msg, timestamp: msg.timestamp }, key, false);
+      continue;
+    }
+    flushWorklog();
+    entries.push({ kind: "message", key: `${msg.timestamp}-${i}`, msg, index: i });
+  }
+
+  if (streamingMsg) processAssistant(streamingMsg, messages.length, true);
+  flushWorklog();
+  return entries;
+}
+
+export interface WorklogSummary {
+  headline: string;
+  detail: string;
+  toolCount: number;
+  errorCount: number;
+  totalDurationMs: number;
+  earliestThinkingStart?: number;
+  hasRunningThinking: boolean;
+  runningTools: { name: string; text: string; mono: boolean }[];
+  activeBgTasks: BackgroundTaskItem[];
+  activeSubagentCount: number;
+}
+
+export function summarizeWorklog(
+  items: readonly WorklogItem[],
+  toolRuns: ToolRuns,
+  activeBackgroundTasks: ActiveBackgroundTasks,
+  subagentsByRef: SubagentsByRef,
+): WorklogSummary {
+  const toolCounts = new Map<string, number>();
+  const peerSenders: string[] = [];
+  const runningTools: { name: string; text: string; mono: boolean }[] = [];
+  const activeBgTasks: BackgroundTaskItem[] = [];
+  const seenBgIds = new Set<string>();
+  const seenSubRefs = new Set<string>();
+  let toolCount = 0;
+  let subagentResults = 0;
+  let bgEvents = 0;
+  let otherEvents = 0;
+  let errorCount = 0;
+  let totalDurationMs = 0;
+  let earliestThinkingStart: number | undefined;
+  let hasRunningThinking = false;
+  let activeSubagentCount = 0;
+
+  for (const item of items) {
+    if (item.kind === "thinking") {
+      if (item.block.streaming === true) hasRunningThinking = true;
+      if (item.block.durationMs !== undefined) totalDurationMs += item.block.durationMs;
+      if (item.block.startedAt !== undefined) {
+        earliestThinkingStart = earliestThinkingStart === undefined
+          ? item.block.startedAt : Math.min(earliestThinkingStart, item.block.startedAt);
+      }
+      continue;
+    }
+    if (item.kind === "toolCall") {
+      const { block } = item;
+      toolCount++;
+      toolCounts.set(block.name, (toolCounts.get(block.name) ?? 0) + 1);
+      const run = toolRuns.get(block.id);
+      const status = run?.status ?? (item.aborted ? "stopped" : block.partialJson !== undefined ? "running" : "done");
+      if (status === "running") {
+        const args = run?.args && Object.keys(run.args).length > 0 ? run.args : block.arguments;
+        const summary = summarizeToolArgs(block.name, args);
+        runningTools.push({ name: block.name, text: summary.text, mono: summary.mono });
+      } else if (status === "error") {
+        errorCount++;
+      }
+      if (run?.durationMs !== undefined) totalDurationMs += run.durationMs;
+      if (status === "done" && run?.backgroundTaskId && !seenBgIds.has(run.backgroundTaskId)) {
+        const bg = activeBackgroundTasks.get(run.backgroundTaskId);
+        if (bg) {
+          seenBgIds.add(run.backgroundTaskId);
+          activeBgTasks.push(bg);
+        }
+      }
+      if (status === "done" && run?.spawnedSubagentRef && !seenSubRefs.has(run.spawnedSubagentRef)) {
+        const sub = subagentsByRef.get(run.spawnedSubagentRef);
+        if (sub && (sub.status === "starting" || sub.status === "running")) {
+          seenSubRefs.add(run.spawnedSubagentRef);
+          activeSubagentCount++;
+        }
+      }
+      continue;
+    }
+    const { msg } = item;
+    const d = msg.details;
+    if (msg.customType === "subagent-result" && typeof d?.text === "string" && d.text.trim()) {
+      subagentResults++;
+      if (d.status === "error") errorCount++;
+    } else if (msg.customType === "background-task-event" && ((d?.kind === "bash" && d.event === "exit") || (d?.kind === "monitor" && (d.event === "stdout" || d.event === "ended")))) {
+      bgEvents++;
+      if (d.status === "failed" || d.status === "error") errorCount++;
+    } else if (msg.customType === "agent-message" && typeof d?.from === "string" && d.from && typeof d.text === "string") {
+      const fromName = typeof d.fromName === "string" ? d.fromName.trim() : "";
+      const label = fromName || d.from;
+      if (!peerSenders.includes(label)) peerSenders.push(label);
+    } else {
+      otherEvents++;
+    }
+  }
+
+  const headParts: string[] = [];
+  if (peerSenders.length > 0) headParts.push(`from ${peerSenders[0]}${peerSenders.length > 1 ? ` +${peerSenders.length - 1}` : ""}`);
+  if (subagentResults > 0) headParts.push(`${subagentResults} ${subagentResults === 1 ? "subagent" : "subagents"}`);
+  if (bgEvents > 0) headParts.push(`${bgEvents} bg ${bgEvents === 1 ? "event" : "events"}`);
+
+  let detail = "";
+  if (toolCount > 0) {
+    if (toolCounts.size === 1) {
+      const [[onlyTool]] = [...toolCounts.entries()];
+      headParts.push(`${toolCount} ${onlyTool}`);
+    } else {
+      headParts.push(`${toolCount} ${toolCount === 1 ? "call" : "calls"}`);
+      const sorted = [...toolCounts.entries()].sort((a, b) => b[1] - a[1]);
+      detail = sorted.slice(0, 3).map(([name, count]) => `${count} ${name}`).join(", ");
+      if (sorted.length > 3) detail += `, +${sorted.length - 3}`;
+    }
+  } else if (otherEvents > 0 && headParts.length === 0) {
+    headParts.push(`${otherEvents} ${otherEvents === 1 ? "event" : "events"}`);
+  }
+
+  return {
+    headline: headParts.join(" · ") || "Thinking",
+    detail,
+    toolCount,
+    errorCount,
+    totalDurationMs,
+    earliestThinkingStart,
+    hasRunningThinking,
+    runningTools,
+    activeBgTasks,
+    activeSubagentCount,
+  };
+}
+
+export function getIdleAsyncActivity(
+  state: Pick<SessionState, "backgroundTasks" | "subagents" | "exited" | "lifecycle">,
+): { label: string; startedAt: number } | null {
+  if (state.exited || state.lifecycle === "archived") return null;
+  const runningSubagents = state.subagents.filter((a) => a.status === "starting" || a.status === "running");
+  const bgCount = state.backgroundTasks.length;
+  const subCount = runningSubagents.length;
+  if (bgCount === 0 && subCount === 0) return null;
+
+  const parts: string[] = [];
+  if (subCount > 0) parts.push(`${subCount} ${subCount === 1 ? "agent" : "agents"}`);
+  if (bgCount > 0) parts.push(`${bgCount} bg`);
+  let startedAt = Number.POSITIVE_INFINITY;
+  for (const t of state.backgroundTasks) {
+    if (Number.isFinite(t.startedAt) && t.startedAt > 0) startedAt = Math.min(startedAt, t.startedAt);
+  }
+  for (const a of runningSubagents) {
+    const t = a.runStartedAt ?? a.startedAt;
+    if (Number.isFinite(t) && t > 0) startedAt = Math.min(startedAt, t);
+  }
+  return {
+    label: `Waiting · ${parts.join(", ")} running`,
+    startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
+  };
+}
+
+const WorklogGroup = memo(function WorklogGroup({
+  items, isLive, runStartedAt, fallbackLiveTool, toolRuns, activeBackgroundTasks, subagentsByRef, onOpenSubagent, onPreviewImage,
+}: {
+  items: WorklogItem[]; isLive: boolean; runStartedAt: number | null; fallbackLiveTool?: string;
+  toolRuns: ToolRuns; activeBackgroundTasks: ActiveBackgroundTasks; subagentsByRef: SubagentsByRef;
+  onOpenSubagent?: OpenSubagent; onPreviewImage: OpenImagePreview;
+}) {
+  const [open, setOpen] = useState(false);
+  const summary = summarizeWorklog(items, toolRuns, activeBackgroundTasks, subagentsByRef);
+  const effectiveLive = isLive || summary.runningTools.length > 0 || summary.hasRunningThinking;
+  const hasLiveAsync = summary.activeBgTasks.length > 0 || summary.activeSubagentCount > 0;
+  const liveStartedAt = runStartedAt ?? summary.earliestThinkingStart;
+  const liveElapsedMs = useLiveElapsed(effectiveLive && liveStartedAt !== undefined, liveStartedAt);
+  const singleBg = summary.activeBgTasks.length === 1 ? summary.activeBgTasks[0] : undefined;
+  const bgElapsedMs = useLiveElapsed(Boolean(singleBg), singleBg?.startedAt);
+
+  const dotClass = effectiveLive || hasLiveAsync ? "dot-running" : summary.errorCount > 0 ? "dot-warning" : "dot-done";
+  const metaText = effectiveLive
+    ? (liveStartedAt !== undefined ? formatElapsed(liveElapsedMs) : undefined)
+    : formatDuration(summary.totalDurationMs) || undefined;
+
+  let liveStep: ComponentChildren = null;
+  if (effectiveLive) {
+    if (summary.runningTools.length > 1) {
+      const first = summary.runningTools[0]!;
+      liveStep = (
+        <span class="worklog-live-step">
+          <span class="worklog-live-tool">Running {summary.runningTools.length} tools</span>
+          {first.text && <span class={first.mono ? "tool-arg-mono" : undefined}>{first.text}</span>}
+        </span>
+      );
+    } else if (summary.runningTools.length === 1) {
+      const cur = summary.runningTools[0]!;
+      liveStep = (
+        <span class="worklog-live-step">
+          <span class="worklog-live-tool">{cur.name}</span>
+          {cur.text && <span class={cur.mono ? "tool-arg-mono" : undefined}>{cur.text}</span>}
+        </span>
+      );
+    } else if (summary.hasRunningThinking) {
+      liveStep = <span class="worklog-live-step">Thinking...</span>;
+    } else if (fallbackLiveTool) {
+      liveStep = <span class="worklog-live-step"><span class="worklog-live-tool">{fallbackLiveTool}</span></span>;
+    }
+  }
+
+  return (
+    <div class={`worklog-group ${open ? "card-open" : ""}${effectiveLive ? " worklog-live" : ""}`}>
+      <button type="button" class="card-toggle worklog-summary" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span class={`tool-dot ${dotClass}`} aria-hidden={effectiveLive || hasLiveAsync || undefined} />
+        <span class="worklog-label">
+          {effectiveLive
+            ? <><strong>Working</strong>{summary.headline && summary.headline !== "Thinking" ? ` · ${summary.headline}` : ""}</>
+            : <strong>{summary.headline}</strong>}
+        </span>
+        {effectiveLive ? liveStep : summary.detail && <span class="worklog-detail">{summary.detail}</span>}
+        <span class="card-right">
+          {summary.activeSubagentCount > 0 && (
+            <span class="worklog-badge worklog-badge-sub">
+              {summary.activeSubagentCount} {summary.activeSubagentCount === 1 ? "agent" : "agents"} live
+            </span>
+          )}
+          {summary.activeBgTasks.length > 0 && (
+            <span class="worklog-badge worklog-badge-live">
+              {singleBg ? `bg · ${formatElapsed(bgElapsedMs)}` : `${summary.activeBgTasks.length} bg live`}
+            </span>
+          )}
+          {summary.errorCount > 0 && (
+            <span class="worklog-badge worklog-badge-err">{summary.errorCount} err</span>
+          )}
+          {metaText && <span class="tool-meta">{metaText}</span>}
+          <ChevronIcon open={open} />
+        </span>
+      </button>
+      {open && (
+        <div class="worklog-items">
+          {items.map((item) => {
+            if (item.kind === "thinking") {
+              return (
+                <ThinkingCard
+                  key={item.key} thinking={item.block.thinking} redacted={item.block.redacted}
+                  startedAt={item.block.startedAt} durationMs={item.block.durationMs} streaming={item.block.streaming}
+                />
+              );
+            }
+            if (item.kind === "toolCall") {
+              const run = toolRuns.get(item.block.id);
+              const bg = run?.status === "done" && run.backgroundTaskId ? activeBackgroundTasks.get(run.backgroundTaskId) : undefined;
+              const sub = run?.status === "done" && run.spawnedSubagentRef ? subagentsByRef.get(run.spawnedSubagentRef) : undefined;
+              return (
+                <ToolCallCard
+                  key={item.key} block={item.block} run={run} activeBackgroundTask={bg}
+                  subagent={sub} onOpenSubagent={onOpenSubagent} onPreviewImage={onPreviewImage} aborted={item.aborted}
+                />
+              );
+            }
+            return <CustomMessageCard key={item.key} msg={item.msg} subagentsByRef={subagentsByRef} onOpenSubagent={onOpenSubagent} />;
+          })}
+        </div>
+      )}
+    </div>
+  );
+}, (prev, next) => {
+  if (
+    prev.isLive !== next.isLive
+    || prev.onPreviewImage !== next.onPreviewImage
+    || prev.onOpenSubagent !== next.onOpenSubagent
+    || (next.isLive && (prev.runStartedAt !== next.runStartedAt || prev.fallbackLiveTool !== next.fallbackLiveTool))
+  ) return false;
+  if (prev.items.length !== next.items.length) return false;
+  for (let i = 0; i < prev.items.length; i++) {
+    const a = prev.items[i]!;
+    const b = next.items[i]!;
+    if (a.kind !== b.kind || a.key !== b.key) return false;
+    if (a.kind === "thinking" && b.kind === "thinking") {
+      if (a.block.thinking !== b.block.thinking || a.block.streaming !== b.block.streaming || a.block.durationMs !== b.block.durationMs || a.block.startedAt !== b.block.startedAt) return false;
+    } else if (a.kind === "toolCall" && b.kind === "toolCall") {
+      if (a.block !== b.block || a.aborted !== b.aborted) return false;
+    } else if (a.kind === "custom" && b.kind === "custom") {
+      if (a.msg !== b.msg) return false;
+    }
+  }
+  if (prev.toolRuns === next.toolRuns && prev.activeBackgroundTasks === next.activeBackgroundTasks && prev.subagentsByRef === next.subagentsByRef) {
+    return true;
+  }
+  return next.items.every((item) => {
+    if (item.kind === "toolCall") {
+      const prevRun = prev.toolRuns.get(item.block.id);
+      const nextRun = next.toolRuns.get(item.block.id);
+      if (prevRun !== nextRun) return false;
+      const bgId = nextRun?.backgroundTaskId;
+      if (bgId && prev.activeBackgroundTasks.get(bgId) !== next.activeBackgroundTasks.get(bgId)) return false;
+      const subRef = nextRun?.spawnedSubagentRef;
+      if (subRef && prev.subagentsByRef.get(subRef) !== next.subagentsByRef.get(subRef)) return false;
+    } else if (item.kind === "custom" && item.msg.customType === "subagent-result") {
+      const ref = typeof item.msg.details?.ref === "string" ? item.msg.details.ref : "";
+      if (ref && prev.subagentsByRef.get(ref) !== next.subagentsByRef.get(ref)) return false;
+    }
+    return true;
+  });
+});
 
 function UserMessageBody({ skill, text, textClass = "user-text" }: {
   skill: SkillBlock | null; text: string; textClass?: string;
@@ -822,14 +1235,14 @@ export function buildCompactionSummaryLinks(messages: readonly AgentMessage[], b
 }
 
 function MessageItemView({
-  msg, models, toolRuns, activeBackgroundTasks, onPreviewImage,
+  msg, models, onPreviewImage,
   summaryRevealNonce, compactionSummaryId, targetSummaryId, onJumpToSummary,
 }: {
-  msg: AgentMessage; models: readonly PiModel[]; toolRuns: ToolRuns; activeBackgroundTasks: ActiveBackgroundTasks;
+  msg: AgentMessage; models: readonly PiModel[];
   onPreviewImage: OpenImagePreview; summaryRevealNonce: number; compactionSummaryId?: string;
   targetSummaryId?: string; onJumpToSummary: (targetId: string) => void;
 }) {
-  if (msg.role === "system" || msg.role === "toolResult") return null;
+  if (msg.role === "system" || msg.role === "toolResult" || msg.role === "assistant" || msg.role === "custom") return null;
   if (msg.role === "modelChange") {
     const label = formatModelDisplayName(msg, models);
     return (
@@ -849,9 +1262,6 @@ function MessageItemView({
         </div>
       </div>
     );
-  }
-  if (msg.role === "assistant") {
-    return <AssistantMessageView msg={msg} toolRuns={toolRuns} activeBackgroundTasks={activeBackgroundTasks} onPreviewImage={onPreviewImage} />;
   }
   if (msg.role === "compactionSummary") {
     return (
@@ -894,27 +1304,6 @@ function MessageItemView({
       </CollapsibleCard>
     );
   }
-  if (msg.role === "custom") {
-    if (msg.display === false) return null;
-    const d = msg.details;
-    if (msg.customType === "background-task-event" && ((d?.kind === "bash" && d.event === "exit") || (d?.kind === "monitor" && (d.event === "stdout" || d.event === "ended")))) {
-      return <BackgroundTaskEventCard details={d} />;
-    }
-    if (msg.customType === "subagent-result" && typeof d?.text === "string" && d.text.trim()) {
-      return <SubagentResultCard details={d} text={d.text} />;
-    }
-    if (msg.customType === "agent-message" && typeof d?.from === "string" && d.from && typeof d.text === "string") {
-      return <AgentMessageCard details={d} from={d.from} text={d.text} />;
-    }
-    const text = extractTextOnly(msg.content);
-    if (!text) return null;
-    const info = summarizeCustomEvent(msg.customType, text);
-    return (
-      <CustomCard tone={info.tone} title={info.title} arg={info.summary} meta={info.meta}>
-        <div class="tool-panel"><ToolIoRow contentClass="tool-io-full"><pre class="tool-pre">{text}</pre></ToolIoRow></div>
-      </CustomCard>
-    );
-  }
   return null;
 }
 
@@ -923,38 +1312,30 @@ const MessageItem = memo(MessageItemView, (prev, next) => {
   if (prev.msg.role === "modelChange") return prev.models === next.models;
   if (prev.msg.role === "compactionSummary") return prev.summaryRevealNonce === next.summaryRevealNonce && prev.compactionSummaryId === next.compactionSummaryId;
   if (prev.msg.role === "compactionPoint") return prev.targetSummaryId === next.targetSummaryId && prev.onJumpToSummary === next.onJumpToSummary;
-  if (prev.msg.role !== "assistant") return true;
-  if (prev.toolRuns === next.toolRuns && prev.activeBackgroundTasks === next.activeBackgroundTasks) return true;
-  return prev.msg.content.every((b) => {
-    if (b?.type !== "toolCall") return true;
-    const prevRun = prev.toolRuns.get(b.id);
-    const nextRun = next.toolRuns.get(b.id);
-    if (prevRun !== nextRun) return false;
-    const bgId = nextRun?.backgroundTaskId;
-    return !bgId || prev.activeBackgroundTasks.get(bgId) === next.activeBackgroundTasks.get(bgId);
-  });
+  return true;
 });
 
-const MessageHistory = memo(function MessageHistory(props: {
-  messages: AgentMessage[]; models: readonly PiModel[]; toolRuns: ToolRuns; activeBackgroundTasks: ActiveBackgroundTasks;
-  onPreviewImage: OpenImagePreview; revealRequest: { id: string; nonce: number } | null;
-  summaryIds: Map<number, string>; pointTargets: Map<number, string>; onJumpToSummary: (targetId: string) => void;
-}) {
-  const { messages, revealRequest, summaryIds, pointTargets, ...rest } = props;
+const AssistantTextItem = memo(function AssistantTextItem({ text, actionsText }: { text: string; actionsText?: string }) {
   return (
-    <>
-      {messages.map((msg, i) => {
-        const compactionSummaryId = summaryIds.get(i);
-        const summaryRevealNonce = compactionSummaryId && revealRequest?.id === compactionSummaryId ? revealRequest.nonce : 0;
-        return (
-          <MessageItem
-            key={`${msg.timestamp}-${i}`} msg={msg} compactionSummaryId={compactionSummaryId}
-            summaryRevealNonce={summaryRevealNonce} targetSummaryId={pointTargets.get(i)} {...rest}
-          />
-        );
-      })}
-    </>
+    <div class="msg msg-assistant">
+      <div class="assistant-text-row"><span class="tool-dot dot-neutral text-dot" /><MarkdownBlock text={text} /></div>
+      {actionsText && <AssistantMessageActions text={actionsText} />}
+    </div>
   );
+});
+
+const AssistantStatusItem = memo(function AssistantStatusItem({ aborted, errorMessage }: { aborted: boolean; errorMessage?: string }) {
+  return (
+    <div class="msg msg-assistant">
+      {aborted ? <div class="msg-aborted">Stopped</div> : errorMessage && <div class="msg-error">{errorMessage}</div>}
+    </div>
+  );
+});
+
+const StandaloneCustomItem = memo(function StandaloneCustomItem({ msg, subagentsByRef, onOpenSubagent }: {
+  msg: CustomAgentMessage; subagentsByRef: SubagentsByRef; onOpenSubagent?: OpenSubagent;
+}) {
+  return <CustomMessageCard msg={msg} subagentsByRef={subagentsByRef} onOpenSubagent={onOpenSubagent} />;
 });
 
 export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgrammaticScroll, onPreviewImage }: {
@@ -962,8 +1343,10 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
   onBeforeProgrammaticScroll: () => void; onPreviewImage: OpenImagePreview;
 }) {
   const client = useSessionClient();
-  const { loaded, messages, models, streamingMsg, toolRuns, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
+  const { loaded, messages, models, streamingMsg, toolRuns, subagents, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, errorMsg, exited } = state;
   const activeBackgroundTasks = useMemo(() => new Map(backgroundTasks.map((t) => [t.id, t])), [backgroundTasks]);
+  const subagentsByRef = useMemo(() => new Map(subagents.map((a) => [a.ref, a])), [subagents]);
+  const entries = useMemo(() => buildTranscriptEntries(messages, streamingMsg), [messages, streamingMsg]);
   const compactionBaseId = `pi-compaction-summary-${useId()}`;
   const { summaryIds, pointTargets } = useMemo(() => buildCompactionSummaryLinks(messages, compactionBaseId), [messages, compactionBaseId]);
   const [revealRequest, setRevealRequest] = useState<{ id: string; nonce: number } | null>(null);
@@ -992,10 +1375,16 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
     });
   }, [innerRef, onBeforeProgrammaticScroll, scrollContainerRef]);
 
+  const isRunActive = state.isStreaming && !state.turnFinished;
+  const lastEntry = entries.at(-1);
+  const trailingLiveWorklog = lastEntry?.kind === "worklog" && (lastEntry.isLive || isRunActive);
   const activityLabel = getActivityLabel(state);
+  const idleAsync = !activityLabel ? getIdleAsyncActivity(state) : null;
+  const showActiveRow = Boolean(activityLabel && runStartedAt !== null && (isCompacting || !trailingLiveWorklog));
+  const fallbackLiveTool = state.subagentView?.currentTool;
+
   return (
     <div class="messages-inner" ref={innerRef}>
-      <TranscriptConnectors innerRef={innerRef} />
       {!loaded && !errorMsg && !exited && <div class="empty-hint">Loading session...</div>}
       {loaded && messages.length === 0 && !streamingMsg && !pendingSend && (
         <div class="empty-hint">
@@ -1004,15 +1393,53 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
             : "Type a prompt below to start."}
         </div>
       )}
-      <MessageHistory
-        messages={messages} models={models} toolRuns={toolRuns} activeBackgroundTasks={activeBackgroundTasks}
-        onPreviewImage={onPreviewImage} revealRequest={revealRequest} summaryIds={summaryIds}
-        pointTargets={pointTargets} onJumpToSummary={handleJumpToSummary}
-      />
-      {streamingMsg && (
-        <AssistantMessageView msg={streamingMsg} toolRuns={toolRuns} activeBackgroundTasks={activeBackgroundTasks} onPreviewImage={onPreviewImage} streaming />
-      )}
-      <div class="activity-slot">{activityLabel && runStartedAt !== null && <ActivityRow label={activityLabel} startedAt={runStartedAt} />}</div>
+      {entries.map((entry, idx) => {
+        const isLast = idx === entries.length - 1;
+        if (entry.kind === "message") {
+          const compactionSummaryId = summaryIds.get(entry.index);
+          const summaryRevealNonce = compactionSummaryId && revealRequest?.id === compactionSummaryId ? revealRequest.nonce : 0;
+          return (
+            <MessageItem
+              key={entry.key} msg={entry.msg} models={models} onPreviewImage={onPreviewImage}
+              compactionSummaryId={compactionSummaryId} summaryRevealNonce={summaryRevealNonce}
+              targetSummaryId={pointTargets.get(entry.index)} onJumpToSummary={handleJumpToSummary}
+            />
+          );
+        }
+        if (entry.kind === "assistantText") {
+          return <AssistantTextItem key={entry.key} text={entry.text} actionsText={entry.actionsText} />;
+        }
+        if (entry.kind === "assistantStatus") {
+          return <AssistantStatusItem key={entry.key} aborted={entry.aborted} errorMessage={entry.errorMessage} />;
+        }
+        if (entry.kind === "thinking") {
+          return (
+            <ThinkingCard
+              key={entry.key} thinking={entry.block.thinking} redacted={entry.block.redacted}
+              startedAt={entry.block.startedAt} durationMs={entry.block.durationMs} streaming={entry.block.streaming}
+            />
+          );
+        }
+        if (entry.kind === "custom") {
+          return <StandaloneCustomItem key={entry.key} msg={entry.msg} subagentsByRef={subagentsByRef} onOpenSubagent={client.openSubagent} />;
+        }
+        const groupLive = entry.isLive || (isLast && isRunActive);
+        return (
+          <WorklogGroup
+            key={entry.key} items={entry.items} isLive={groupLive}
+            runStartedAt={groupLive ? runStartedAt : null}
+            fallbackLiveTool={groupLive ? fallbackLiveTool : undefined}
+            toolRuns={toolRuns} activeBackgroundTasks={activeBackgroundTasks}
+            subagentsByRef={subagentsByRef} onOpenSubagent={client.openSubagent}
+            onPreviewImage={onPreviewImage}
+          />
+        );
+      })}
+      <div class="activity-slot">
+        {showActiveRow && activityLabel && runStartedAt !== null
+          ? <ActivityRow label={activityLabel} startedAt={runStartedAt} />
+          : idleAsync && <ActivityRow label={idleAsync.label} startedAt={idleAsync.startedAt} />}
+      </div>
       {queuedPrompts.length > 0 && (
         <div class="queued-group">
           {queuedPrompts.map((item) => {

@@ -2,14 +2,17 @@ import { expect, mock, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AssistantBlock } from "../../shared/protocol";
+import type { AgentMessage, AssistantAgentMessage, AssistantBlock, BackgroundTaskItem, SubagentItem, ToolExecutionState } from "../../shared/protocol";
 import { startFirefox } from "../../web/tests/firefox";
 import {
+  buildTranscriptEntries,
   classifyMarkdownLink,
   DOMPURIFY_CONFIG,
+  getIdleAsyncActivity,
   groupAssistantBlocks,
   renderMarkdown,
   safeSetHTML,
+  summarizeWorklog,
 } from "../transcript";
 
 test("groupAssistantBlocks merges adjacent thinking blocks, sums durations, keeps earliest startedAt, and tracks streaming", () => {
@@ -243,4 +246,223 @@ test("safeSetHTML falls back to safe plain text and cools down when dompurify im
   expect(el2.textContent).toBe("Second chunk");
   expect(el2.innerHTML).toBe("");
   expect(importAttempts).toBe(1);
+});
+
+test("buildTranscriptEntries groups multi-message worklogs across toolResult and hidden custom messages", () => {
+  const messages: AgentMessage[] = [
+    { role: "user", content: "Fix bug", timestamp: 100 },
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Inspect files", durationMs: 1200 },
+        { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "ls" } },
+      ],
+      stopReason: "toolUse",
+      timestamp: 200,
+    },
+    { role: "toolResult", toolCallId: "tc-1", toolName: "bash", content: [{ type: "text", text: "a.ts" }], isError: false, timestamp: 210 },
+    { role: "custom", customType: "background-state", content: "<active/>", display: false, timestamp: 215 },
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "tc-2", name: "edit", arguments: { path: "a.ts" } },
+      ],
+      stopReason: "toolUse",
+      timestamp: 220,
+    },
+    { role: "toolResult", toolCallId: "tc-2", toolName: "edit", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 230 },
+    {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Fixed the bug." },
+      ],
+      stopReason: "stop",
+      timestamp: 240,
+    },
+  ];
+
+  const entries = buildTranscriptEntries(messages);
+  expect(entries.map((e) => e.kind)).toEqual(["message", "worklog", "assistantText"]);
+  const wl = entries[1];
+  expect(wl?.kind).toBe("worklog");
+  if (wl?.kind === "worklog") {
+    expect(wl.items.map((i) => i.kind)).toEqual(["thinking", "toolCall", "toolCall"]);
+    expect(wl.isLive).toBe(false);
+  }
+  const txt = entries[2];
+  expect(txt?.kind).toBe("assistantText");
+  if (txt?.kind === "assistantText") {
+    expect(txt.text).toBe("Fixed the bug.");
+    expect(txt.actionsText).toBe("Fixed the bug.");
+  }
+});
+
+test("buildTranscriptEntries keeps standalone thinking/custom flat, folds single toolCall, splits on text/status, and keeps stable keys across streaming commit", () => {
+  const standaloneThinking: AgentMessage[] = [
+    { role: "assistant", content: [{ type: "thinking", thinking: "Quick thought" }, { type: "text", text: "Answer" }], timestamp: 10 },
+  ];
+  expect(buildTranscriptEntries(standaloneThinking).map((e) => e.kind)).toEqual(["thinking", "assistantText"]);
+
+  const singleTool: AgentMessage[] = [
+    { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "pwd" } }], stopReason: "toolUse", timestamp: 20 },
+  ];
+  expect(buildTranscriptEntries(singleTool).map((e) => e.kind)).toEqual(["worklog"]);
+
+  const singleCustom: AgentMessage[] = [
+    {
+      role: "custom",
+      customType: "subagent-result",
+      content: "done",
+      details: { name: "auditor", ref: "a1", status: "done", text: "All good" },
+      timestamp: 30,
+    },
+  ];
+  expect(buildTranscriptEntries(singleCustom).map((e) => e.kind)).toEqual(["custom"]);
+
+  const asyncFanIn: AgentMessage[] = [
+    {
+      role: "custom",
+      customType: "subagent-result",
+      content: "r1",
+      details: { name: "a", ref: "r1", status: "done", text: "ok 1" },
+      timestamp: 40,
+    },
+    {
+      role: "custom",
+      customType: "subagent-result",
+      content: "r2",
+      details: { name: "b", ref: "r2", status: "error", text: "failed" },
+      timestamp: 41,
+    },
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "t2", name: "bash", arguments: { command: "bun test" } },
+      ],
+      stopReason: "aborted",
+      timestamp: 42,
+    },
+  ];
+  const fanInEntries = buildTranscriptEntries(asyncFanIn);
+  expect(fanInEntries.map((e) => e.kind)).toEqual(["worklog", "assistantStatus"]);
+
+  // Key stability when streamingMsg commits into messages[]
+  const base: AgentMessage[] = [{ role: "user", content: "Go", timestamp: 1 }];
+  const liveMsg: AssistantAgentMessage = {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "t3", name: "bash", arguments: { command: "ls" } }],
+    stopReason: "toolUse",
+    timestamp: 500,
+  };
+  const duringStream = buildTranscriptEntries(base, liveMsg);
+  const afterCommit = buildTranscriptEntries([...base, liveMsg], null);
+  expect(duringStream[1]?.kind).toBe("worklog");
+  expect(afterCommit[1]?.kind).toBe("worklog");
+  expect(duringStream[1]?.key).toBe(afterCommit[1]?.key);
+});
+
+test("summarizeWorklog formats single-tool vs multi-tool runs, async events, errors, and live async badges", () => {
+  const entries = buildTranscriptEntries([
+    {
+      role: "custom",
+      customType: "agent-message",
+      content: "ping",
+      details: { from: "p1", fromName: "infra-deploy", text: "Check port" },
+      timestamp: 100,
+    },
+    {
+      role: "custom",
+      customType: "subagent-result",
+      content: "sub1",
+      details: { name: "fs-audit", ref: "s1", status: "done", text: "ok" },
+      timestamp: 101,
+    },
+    {
+      role: "custom",
+      customType: "subagent-result",
+      content: "sub2",
+      details: { name: "sse-audit", ref: "s2", status: "error", text: "timeout" },
+      timestamp: 102,
+    },
+    {
+      role: "custom",
+      customType: "background-task-event",
+      content: "bg",
+      details: { id: "bg-done", kind: "bash", event: "exit", status: "failed", exitCode: 1 },
+      timestamp: 103,
+    },
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Check", durationMs: 1500 },
+        { type: "toolCall", id: "tc-bg", name: "bash", arguments: { command: "bun test" } },
+        { type: "toolCall", id: "tc-spawn", name: "agent_spawn", arguments: { name: "css-audit" } },
+        { type: "toolCall", id: "tc-run", name: "edit", arguments: { path: "ui/transcript.tsx" } },
+      ],
+      stopReason: "toolUse",
+      timestamp: 104,
+    },
+  ]);
+
+  const wl = entries[0];
+  expect(wl?.kind).toBe("worklog");
+  if (wl?.kind !== "worklog") return;
+
+  const toolRuns = new Map<string, ToolExecutionState>([
+    ["tc-bg", { toolCallId: "tc-bg", toolName: "bash", args: { command: "bun test" }, status: "done", output: "", durationMs: 500, backgroundTaskId: "bg-1" }],
+    ["tc-spawn", { toolCallId: "tc-spawn", toolName: "agent_spawn", args: { name: "css-audit" }, status: "done", output: "", durationMs: 100, spawnedSubagentRef: "sub-live" }],
+    ["tc-run", { toolCallId: "tc-run", toolName: "edit", args: { path: "ui/transcript.tsx" }, status: "running", output: "" }],
+  ]);
+  const activeBg = new Map<string, BackgroundTaskItem>([["bg-1", { id: "bg-1", startedAt: 5000 }]]);
+  const subagents = new Map<string, SubagentItem>([
+    ["sub-live", { id: "id-live", ref: "sub-live", name: "css-audit", type: "research", status: "running", turns: 1, tokens: 100, startedAt: 6000, activeMs: 1000 }],
+  ]);
+
+  const summary = summarizeWorklog(wl.items, toolRuns, activeBg, subagents);
+  expect(summary.headline).toBe("from infra-deploy · 2 subagents · 1 bg event · 3 calls");
+  expect(summary.detail).toBe("1 bash, 1 agent_spawn, 1 edit");
+  expect(summary.errorCount).toBe(2);
+  expect(summary.totalDurationMs).toBe(2100);
+  expect(summary.runningTools).toEqual([{ name: "edit", text: "ui/transcript.tsx", mono: true }]);
+  expect(summary.activeBgTasks).toEqual([{ id: "bg-1", startedAt: 5000 }]);
+  expect(summary.activeSubagentCount).toBe(1);
+
+  // Single tool type omits redundant detail
+  const singleTypeEntries = buildTranscriptEntries([
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "b1", name: "bash", arguments: { command: "ls" } },
+        { type: "toolCall", id: "b2", name: "bash", arguments: { command: "pwd" } },
+      ],
+      stopReason: "toolUse",
+      timestamp: 200,
+    },
+  ]);
+  const singleWl = singleTypeEntries[0];
+  if (singleWl?.kind === "worklog") {
+    const singleSummary = summarizeWorklog(singleWl.items, new Map(), new Map(), new Map());
+    expect(singleSummary.headline).toBe("2 bash");
+    expect(singleSummary.detail).toBe("");
+  }
+});
+
+test("getIdleAsyncActivity reports running subagents and background tasks with earliest startedAt", () => {
+  expect(getIdleAsyncActivity({ backgroundTasks: [], subagents: [], exited: null, lifecycle: "active" })).toBeNull();
+  expect(getIdleAsyncActivity({
+    backgroundTasks: [{ id: "bg-1", startedAt: 2000 }],
+    subagents: [
+      { ref: "a", name: "a", type: "research", status: "running", turns: 1, tokens: 0, startedAt: 1500, runStartedAt: 1800, activeMs: 0 },
+      { ref: "b", name: "b", type: "research", status: "stopped", turns: 1, tokens: 0, startedAt: 1000, activeMs: 500 },
+    ],
+    exited: null,
+    lifecycle: "active",
+  })).toEqual({ label: "Waiting · 1 agent, 1 bg running", startedAt: 1800 });
+
+  expect(getIdleAsyncActivity({
+    backgroundTasks: [{ id: "bg-1", startedAt: 2000 }],
+    subagents: [],
+    exited: null,
+    lifecycle: "archived",
+  })).toBeNull();
 });

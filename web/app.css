@@ -415,15 +415,6 @@ html, body {
   &:hover { background: color-mix(in srgb, var(--pi-fg) 10%, var(--pi-bg)); color: var(--pi-fg); }
 }
 
-.transcript-connectors { position: absolute; inset: 0 calc(100% + 8px) 0 calc(3px - var(--messages-inline-padding)); pointer-events: none; }
-.transcript-connector {
-  position: absolute; color: color-mix(in srgb, var(--pi-fg-muted) 30%, transparent);
-  border: 1px solid currentColor; border-left-style: dashed; border-right: 0;
-  border-radius: 3px 0 0 3px; margin-top: -0.5px; transition: color 120ms ease;
-  &.is-highlighted { color: var(--pi-link-fg); }
-}
-.transcript-connector-tick { position: absolute; right: 0; left: 0; border-top: 1px solid currentColor; margin-top: -1px; }
-
 .user-bubble {
   width: 100%; padding: 9px 13px; line-height: 1.55; border-radius: 6px;
   background: var(--pi-input-bg); border: 1px solid var(--pi-input-border);
@@ -627,6 +618,61 @@ html, body {
   margin: 0; padding: 0; font-family: var(--pi-font-family); font-size: 0.92em; line-height: 1.55;
   white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow-y: auto;
   color: var(--pi-fg-muted); background: transparent;
+}
+
+.worklog-summary {
+  &:hover { color: var(--pi-fg-ui); }
+}
+.worklog-label {
+  color: var(--pi-fg-muted); flex-shrink: 0;
+  & strong { color: var(--pi-fg-ui); font-weight: 600; }
+}
+.worklog-detail {
+  color: color-mix(in srgb, var(--pi-fg-muted) 84%, transparent);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; font-size: 0.93em;
+}
+.worklog-live-step {
+  color: var(--pi-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0;
+}
+.worklog-live-tool { color: var(--pi-fg-ui); font-weight: 600; margin-right: 6px; }
+.worklog-badge {
+  font-size: 0.78em; padding: 0 6px; border-radius: 999px; white-space: nowrap; flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.worklog-badge-err {
+  color: var(--pi-error-fg);
+  background: color-mix(in srgb, var(--pi-error-fg) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pi-error-fg) 35%, transparent);
+}
+.worklog-badge-live {
+  color: var(--pi-success-fg);
+  background: color-mix(in srgb, var(--pi-success-fg) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pi-success-fg) 35%, transparent);
+}
+.worklog-badge-sub {
+  color: var(--pi-accent-purple);
+  background: color-mix(in srgb, var(--pi-accent-purple) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pi-accent-purple) 34%, transparent);
+}
+.worklog-items {
+  margin: 6px 0 2px 3px; padding: 2px 0 2px 19px;
+  border-left: 1px solid color-mix(in srgb, var(--pi-border) 90%, transparent);
+  display: flex; flex-direction: column; gap: 4px;
+  & > .tool-card > .card-toggle, & > .thinking-block > .card-toggle {
+    padding: 2px 6px; font-size: 0.94em; line-height: 1.4;
+    & .tool-dot { width: 6px; height: 6px; margin-right: 6px; }
+  }
+  & .tool-panel { margin: 4px 0 4px 20px; }
+  & .thinking-body { margin: 3px 0 4px 20px; }
+}
+.tool-panel-actions {
+  display: flex; justify-content: flex-end; padding: 5px 10px;
+  border-top: 1px solid var(--pi-border); background: color-mix(in srgb, var(--pi-fg) 2.5%, var(--pi-sidebar-bg));
+}
+.tool-subagent-open {
+  border: 0; background: transparent; padding: 2px 6px; border-radius: 4px;
+  color: var(--pi-link-fg); font-size: 0.85em; cursor: pointer;
+  &:hover { background: var(--pi-list-hover-bg); color: var(--pi-link-active-fg); }
 }
 
 .compaction-divider { scroll-margin-top: 16px; &.is-highlighted > .compaction-summary { animation: compaction-summary-highlight 1.2s ease-out; } }
@@ -1219,7 +1265,7 @@ dialog.lightbox {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .transcript-connector, .compaction-point-link, .user-skill-chip { transition: none; }
+  .compaction-point-link, .user-skill-chip { transition: none; }
   .compaction-divider.is-highlighted > .compaction-summary { animation: none; }
 }
 
@@ -1450,6 +1496,7 @@ dialog.lightbox {
     & .assistant-text-row { gap: 10px; }
     & .assistant-message-actions { margin: -10px 0 0 17px; & button { width: 34px; height: 34px; } }
     & .card-toggle { min-height: 36px; gap: 6px; & .tool-dot { margin-right: 4px; } }
+    & .worklog-items { margin: 4px 0 2px 2px; padding-left: 12px; gap: 4px; & .tool-panel { margin: 4px 0; } & .thinking-body { margin: 3px 0 4px 12px; } }
     & .jump-to-bottom { width: 38px; height: 36px; }
     & .tool-panel { margin: 4px 0 0; }
     & .tool-io-row, & .tool-fields, & .tool-fields > div { display: block; }
