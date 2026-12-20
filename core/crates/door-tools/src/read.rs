@@ -41,23 +41,13 @@ impl Tool for ReadTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "read".to_string(),
-            description: "Read a file (text or image). Text reads default to 2000 lines / 50KB with optional 1-indexed offset and limit. Images are resized to fit 1568px.".to_string(),
+            description: "Read images (PNG, JPEG, GIF, WebP; resized to fit 1568px) and other files that cannot be read with bash. Do not use for text files - use bash instead.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
                         "description": "Path to the file to read (relative to cwd, absolute, or ~/...)."
-                    },
-                    "offset": {
-                        "type": "integer",
-                        "description": "1-indexed line number to start reading from (text files only).",
-                        "minimum": 1
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Maximum number of lines to return (text files only).",
-                        "minimum": 1
                     }
                 },
                 "required": ["path"],

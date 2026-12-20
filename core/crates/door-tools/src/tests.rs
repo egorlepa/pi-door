@@ -1,5 +1,4 @@
 use crate::bash::BashTool;
-use crate::edit::EditTool;
 use crate::environment::{collect_environment_section, collect_environment_section_async};
 use crate::output_guard::OutputGuard;
 use crate::read::{ReadTool, DEFAULT_READ_MAX_BYTES};
@@ -11,7 +10,6 @@ use crate::workspace::{
     search_workspace_files, search_workspace_files_with_options, watch_directory,
     MAX_RAW_FILE_BYTES,
 };
-use crate::write::WriteTool;
 use crate::TempFileBlobSink;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -79,9 +77,8 @@ fn extract_text(out: &ToolOutput) -> String {
 }
 
 #[tokio::test]
-async fn test_write_and_read_text() {
+async fn test_read_text() {
     let tmp = TempDir::new("rw");
-    let write_tool = WriteTool::new();
     let read_tool = ReadTool::new();
 
     let content = (1..=50)
@@ -90,15 +87,9 @@ async fn test_write_and_read_text() {
         .join("\n")
         + "\n";
 
-    let w_out = write_tool
-        .execute(
-            json!({ "path": "nested/dir/sample.txt", "content": content }),
-            make_ctx(tmp.path()),
-        )
-        .await
-        .unwrap();
-    assert!(!w_out.is_error, "{}", extract_text(&w_out));
-    assert!(extract_text(&w_out).contains("50 lines"));
+    let sample_path = tmp.path().join("nested/dir/sample.txt");
+    std::fs::create_dir_all(sample_path.parent().unwrap()).unwrap();
+    std::fs::write(&sample_path, &content).unwrap();
 
     let r_out = read_tool
         .execute(
@@ -189,105 +180,6 @@ async fn test_read_image_resizes_large_png() {
     let decoded = image::load_from_memory(&decoded_bytes).unwrap();
     assert_eq!(decoded.width(), MAX_IMAGE_DIMENSION);
     assert_eq!(decoded.height(), 784);
-}
-
-#[tokio::test]
-async fn test_edit_single_multi_validation_and_diff() {
-    let tmp = TempDir::new("edit");
-    let file = tmp.path().join("code.rs");
-    let orig = "fn a() {\n    let x = 1;\n}\n\nfn b() {\n    let y = 2;\n}\n\nlet dup = 0;\nlet dup = 0;\n";
-    std::fs::write(&file, orig).unwrap();
-
-    let edit = EditTool::new();
-
-    // Missing target rejected without touching file.
-    let err1 = edit
-        .execute(
-            json!({
-                "path": "code.rs",
-                "edits": [{ "oldText": "does_not_exist", "newText": "x" }]
-            }),
-            make_ctx(tmp.path()),
-        )
-        .await
-        .unwrap();
-    assert!(err1.is_error);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
-
-    // Duplicate/ambiguous target rejected without touching file.
-    let err2 = edit
-        .execute(
-            json!({
-                "path": "code.rs",
-                "edits": [{ "oldText": "let dup = 0;", "newText": "let dup = 1;" }]
-            }),
-            make_ctx(tmp.path()),
-        )
-        .await
-        .unwrap();
-    assert!(err2.is_error);
-    assert!(extract_text(&err2).contains("matched 2 times"));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
-
-    // Overlapping edits rejected without touching file.
-    let err3 = edit
-        .execute(
-            json!({
-                "path": "code.rs",
-                "edits": [
-                    { "oldText": "fn a() {\n    let x = 1;", "newText": "A" },
-                    { "oldText": "let x = 1;\n}", "newText": "B" }
-                ]
-            }),
-            make_ctx(tmp.path()),
-        )
-        .await
-        .unwrap();
-    assert!(err3.is_error);
-    assert!(extract_text(&err3).contains("overlap"));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
-
-    // Multi-edit succeeds atomically and produces unified diff.
-    let ok_multi = edit
-        .execute(
-            json!({
-                "path": "code.rs",
-                "edits": [
-                    { "oldText": "let x = 1;", "newText": "let x = 10;" },
-                    { "oldText": "let y = 2;", "newText": "let y = 20;" }
-                ]
-            }),
-            make_ctx(tmp.path()),
-        )
-        .await
-        .unwrap();
-    assert!(!ok_multi.is_error, "{}", extract_text(&ok_multi));
-    let updated = std::fs::read_to_string(&file).unwrap();
-    assert!(updated.contains("let x = 10;"));
-    assert!(updated.contains("let y = 20;"));
-
-    let details = ok_multi.details.expect("details expected");
-    assert_eq!(details["editsApplied"], 2);
-    assert_eq!(details["additions"], 2);
-    assert_eq!(details["deletions"], 2);
-    let diff = details["diff"].as_str().unwrap();
-    assert!(diff.contains("-    let x = 1;"));
-    assert!(diff.contains("+    let x = 10;"));
-
-    // Convenience single-edit fallback works.
-    let ok_single = edit
-        .execute(
-            json!({
-                "path": "code.rs",
-                "oldText": "let x = 10;",
-                "newText": "let x = 42;"
-            }),
-            make_ctx(tmp.path()),
-        )
-        .await
-        .unwrap();
-    assert!(!ok_single.is_error);
-    assert!(std::fs::read_to_string(&file).unwrap().contains("let x = 42;"));
 }
 
 #[tokio::test]

@@ -1,5 +1,4 @@
 pub mod bash;
-pub mod edit;
 pub mod environment;
 pub mod output_guard;
 pub mod read;
@@ -7,16 +6,13 @@ pub mod scopes;
 pub(crate) mod sha256;
 pub mod skills;
 pub mod workspace;
-pub mod write;
 
 pub use bash::{kill_process_group, BackgroundHandoff, BashTool, MAX_BASH_CAPTURE_BYTES};
-pub use edit::EditTool;
 pub use environment::{collect_environment_section, collect_environment_section_async};
 pub use output_guard::OutputGuard;
 pub use read::ReadTool;
 pub use scopes::{build_scopes_response, discover_agents_md, resolve_scope};
 pub use skills::{parse_frontmatter, SkillEntry, SkillRegistry, SkillTool};
-pub use write::{atomic_write_file, WriteTool};
 
 use async_trait::async_trait;
 use door_proto::{BlobHash, DoorError, DoorResult, Tool};
@@ -251,12 +247,10 @@ pub(crate) fn trim_incomplete_utf8(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// Returns the 4 core built-in tools (`read`, `write`, `edit`, `bash`).
+/// Returns the 2 core built-in tools (`read`, `bash`).
 pub fn core_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ReadTool::new()),
-        Arc::new(WriteTool::new()),
-        Arc::new(EditTool::new()),
         Arc::new(BashTool::new()),
     ]
 }

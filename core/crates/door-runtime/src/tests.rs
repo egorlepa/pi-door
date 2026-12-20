@@ -246,25 +246,16 @@ async fn test_multi_turn_tool_loop_and_output_guard_blob() {
     let mock = MockLlmTransport::from_queue(vec![
         tool_call_response(vec![(
             "tc1",
-            "write",
-            json!({ "path": "demo.txt", "content": "hello world\nline two\n" }),
+            "bash",
+            json!({ "command": "printf 'hello door\nline two\n' > demo.txt" }),
         )]),
         tool_call_response(vec![("tc2", "read", json!({ "path": "demo.txt" }))]),
         tool_call_response(vec![(
             "tc3",
-            "edit",
-            json!({
-                "path": "demo.txt",
-                "oldText": "hello world",
-                "newText": "hello door"
-            }),
-        )]),
-        tool_call_response(vec![(
-            "tc4",
             "bash",
             json!({ "command": "seq 1 400" }),
         )]),
-        text_response("All four tools succeeded."),
+        text_response("All tools succeeded."),
     ]);
 
     let mut cfg = TestEnv::default_config();
@@ -318,7 +309,7 @@ async fn test_multi_turn_tool_loop_and_output_guard_blob() {
     assert!(wait_res.is_ok(), "turn loop did not finish in time");
     assert_eq!(final_stop, Some(StopReason::EndTurn));
 
-    // Verify file content after write + edit.
+    // Verify file content written via bash.
     let content = std::fs::read_to_string(env.workspace.join("demo.txt")).unwrap();
     assert_eq!(content, "hello door\nline two\n");
 
@@ -329,23 +320,29 @@ async fn test_multi_turn_tool_loop_and_output_guard_blob() {
         .find_map(|e| match &e.payload {
             EntryPayload::ToolResult {
                 tool_name,
-                full_output_blob,
+                full_output_blob: Some(blob),
                 content,
                 ..
-            } if tool_name == "bash" => Some((full_output_blob.clone(), content.clone())),
+            } if tool_name == "bash" => Some((blob.clone(), content.clone())),
             _ => None,
         })
-        .expect("expected bash ToolResult entry");
+        .expect("expected bash ToolResult entry with full_output_blob");
 
-    let blob_hash = bash_result.0.expect("expected full_output_blob to be set");
-    let (blob_bytes, mime) = env.runtime.read_blob(&blob_hash).await.unwrap();
+    let (blob_bytes, mime) = env.runtime.read_blob(&bash_result.0).await.unwrap();
     assert!(mime.starts_with("text/plain"));
     let full_text = String::from_utf8(blob_bytes).unwrap();
     assert!(full_text.contains("400"));
     assert!(full_text.len() > 1000);
 
-    // Ensure 5 LLM calls happened across the 4 tool rounds + final reply.
-    assert_eq!(mock.recorded().len(), 5);
+    // Ensure 4 LLM calls happened across the 3 tool rounds + final reply,
+    // and removed write/edit tools are not exposed.
+    let recorded = mock.recorded();
+    assert_eq!(recorded.len(), 4);
+    let tool_names: Vec<&str> = recorded[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(tool_names.contains(&"bash"));
+    assert!(tool_names.contains(&"read"));
+    assert!(!tool_names.contains(&"write"));
+    assert!(!tool_names.contains(&"edit"));
 }
 
 #[tokio::test]

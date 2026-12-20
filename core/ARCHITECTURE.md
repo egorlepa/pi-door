@@ -36,7 +36,7 @@ core/
     ├── door-proto/    # Доменные типы, SessionCommand/SessionEvent, NodePort DTO (+ ts-rs)
     ├── door-store/    # SQLite WAL (rusqlite), DAG entries, FTS5, blobs/
     ├── door-llm/      # 3 адаптера (Anthropic/Responses/Chat) + LlmTransport + ModelCatalog
-    ├── door-tools/    # read, bash, edit, write + встроенные системные тулы
+    ├── door-tools/    # read, bash + встроенные системные тулы
     ├── door-mcp/      # Менеджер поверх rmcp (stdio, Streamable HTTP, OAuth 2.1, trust, deferred)
     ├── door-ext/      # mlua (Lua 5.4 async): хуки, rtk, слэш-команды, скриптовые тулы
     ├── door-runtime/  # NodeRuntime (impl NodePort), SessionActor, ProcessSupervisor, LocalAgentBus
@@ -55,7 +55,7 @@ core/
 | Хранилище | `rusqlite` (`bundled`), `uuid` (v7), `sha2` | WAL, FTS5, JSONB, без внешнего брокера |
 | MCP + OAuth 2.1 | `rmcp` (`client`, `auth`, `transport-streamable-http-client-reqwest`, stdio) | PKCE, RFC 8414/9728/7591, refresh токенов |
 | Скриптинг | `mlua` (`lua54`, `async`, `send`) | Изолированный VM на сессию, мгновенный `/reload` |
-| Файлы / диффы / картинки | `notify`, `ignore`, `similar`, `image` | Watch, `.gitignore`-поиск, `edit`, ресайз <= 1568px |
+| Файлы / картинки | `notify`, `ignore`, `image` | Watch, `.gitignore`-поиск, ресайз <= 1568px |
 | Git | `tokio::process` поверх системного `git` | Корректная работа с worktree, submodules, конфигами |
 | Web Push | `web-push` | VAPID + RFC 8291 (`aes128gcm`) |
 | Типы для UI | `ts-rs` | Генерация `shared/` TS-типов из `door-proto` |

@@ -33,7 +33,7 @@ use door_proto::{
 };
 use door_store::StoredSession;
 use door_tools::{
-    BashTool, EditTool, OutputGuard, ReadTool, SkillRegistry, SkillTool, WriteTool,
+    BashTool, OutputGuard, ReadTool, SkillRegistry, SkillTool,
     collect_environment_section, expand_home, resolve_scope,
 };
 use futures::StreamExt;
@@ -3298,8 +3298,6 @@ fn build_round_tools(
 ) -> RoundTools {
     let read_tool: Arc<dyn Tool> =
         Arc::new(ReadTool::new().with_blob_sink(Arc::clone(blob_sink) as Arc<dyn door_tools::BlobSink>));
-    let write_tool: Arc<dyn Tool> = Arc::new(WriteTool::new());
-    let edit_tool: Arc<dyn Tool> = Arc::new(EditTool::new());
     let bash_tool: Arc<dyn Tool> = Arc::new(
         BashTool::new()
             .with_default_timeout_secs(cfg.background.default_timeout_secs)
@@ -3360,8 +3358,6 @@ fn build_round_tools(
 
     let mut all_builtins: Vec<Arc<dyn Tool>> = vec![
         read_tool,
-        write_tool,
-        edit_tool,
         bash_tool,
         skill_tool,
         agent_spawn,
