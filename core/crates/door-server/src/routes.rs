@@ -193,7 +193,7 @@ pub async fn catalog_events(
     });
 
     let combined = stream::once(async move { initial_event }).chain(updates);
-    let sse = Sse::new(combined).keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL));
+    let sse = Sse::new(combined).keep_alive(sse_keep_alive());
     Ok(with_sse_headers(sse.into_response()))
 }
 
@@ -237,7 +237,7 @@ pub async fn session_events(
     });
 
     let combined = stream::once(async move { initial_event }).chain(updates);
-    let sse = Sse::new(combined).keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL));
+    let sse = Sse::new(combined).keep_alive(sse_keep_alive());
     Ok(with_sse_headers(sse.into_response()))
 }
 
@@ -478,7 +478,7 @@ pub async fn files_watch(
         }
     });
 
-    let sse = Sse::new(updates).keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL));
+    let sse = Sse::new(updates).keep_alive(sse_keep_alive());
     Ok(with_sse_headers(sse.into_response()))
 }
 
@@ -728,6 +728,12 @@ fn parse_bool_flag(raw: Option<&str>) -> bool {
         raw.map(str::trim),
         Some("1" | "true" | "TRUE" | "True" | "yes")
     )
+}
+
+fn sse_keep_alive() -> KeepAlive {
+    KeepAlive::new()
+        .interval(SSE_KEEPALIVE_INTERVAL)
+        .event(Event::default().event("ping").data(""))
 }
 
 fn with_sse_headers(mut resp: Response) -> Response {

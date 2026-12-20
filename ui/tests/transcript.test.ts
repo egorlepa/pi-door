@@ -397,3 +397,122 @@ test("getIdleAsyncActivity reports running subagents and background tasks with e
     lifecycle: "archived",
   })).toBeNull();
 });
+
+test("ThinkingCard and ToolCallCard keep stable hook order when live timers toggle during streaming", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-door-live-elapsed-"));
+  const harnessPath = join(temp, "harness.ts");
+  await Bun.write(harnessPath, `
+import { mountChat } from "${join(import.meta.dir, "../index.tsx")}";
+const listeners = new Set<(msg: unknown) => void>();
+(window as any).__emit = (msg: unknown) => { for (const l of listeners) l(msg); };
+(window as any).__errors = [];
+window.addEventListener("error", (e) => (window as any).__errors.push("ERR:" + e.message));
+window.addEventListener("unhandledrejection", (e) => (window as any).__errors.push("REJ:" + String(e.reason)));
+mountChat(document.getElementById("root")!, {
+  sendAction() {},
+  archive() {},
+  reopen() {},
+  openFile() {},
+  onMessage(l) { listeners.add(l); return () => listeners.delete(l); },
+});
+`);
+  const bundled = await Bun.build({
+    entrypoints: [harnessPath],
+    target: "browser",
+    minify: false,
+    tsconfig: join(import.meta.dir, "../tsconfig.json"),
+  });
+  expect(bundled.success).toBe(true);
+  const js = await bundled.outputs[0]!.text();
+  const srv = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      if (new URL(req.url).pathname === "/app.js") {
+        return new Response(js, { headers: { "Content-Type": "application/javascript" } });
+      }
+      return new Response("<!doctype html><html><body><div id=\"root\"></div><script type=\"module\" src=\"/app.js\"></script></body></html>", {
+        headers: { "Content-Type": "text/html" },
+      });
+    },
+  });
+  const browser = await startFirefox(temp);
+  try {
+    const tab = await browser.tab({ width: 960, height: 640 });
+    await tab.navigate(`http://127.0.0.1:${srv.port}/`);
+    await tab.waitBool(`typeof window.__emit === "function"`, "chat harness");
+
+    await tab.evaluate(`window.__emit({
+      type: "init",
+      state: { isStreaming: false, isCompacting: false, sessionId: "s1", messageCount: 1, pendingMessageCount: 0, model: { provider: "p", id: "m" }, thinkingLevel: "high" },
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+      models: [], thinkingLevels: ["high"], statuses: [], widgets: [], subagents: [], backgroundTasks: [], skills: [], lifecycle: "active",
+    })`);
+
+    // Start streaming thinking (ThinkingCard active=true) then transition to text (active=false)
+    await tab.evaluate(`(() => {
+      window.__emit({ type: "rpc_event", event: { type: "agent_start" } });
+      window.__emit({ type: "rpc_event", event: { type: "message_start", message: { role: "assistant", content: [], timestamp: 100 } } });
+      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } } });
+      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "thought 1" } } });
+    })()`);
+    await Bun.sleep(60);
+
+    await tab.evaluate(`(() => {
+      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "thought 1" } } });
+      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 1 } } });
+      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "Part 1 " } } });
+    })()`);
+    await Bun.sleep(60);
+
+    // Re-render ThinkingCard with updated props and commit final text via message_end
+    await tab.evaluate(`(() => {
+      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "Part 2" } } });
+      window.__emit({ type: "rpc_event", event: { type: "message_end", message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "thought 1", durationMs: 120, streaming: false },
+          { type: "text", text: "Part 1 Part 2 Final" },
+        ],
+        stopReason: "stop",
+        timestamp: 100,
+      } } });
+      window.__emit({ type: "rpc_event", event: { type: "agent_settled", aborted: false } });
+    })()`);
+
+    // Toggle ToolCallCard live background task timer false -> true -> false on the same mounted card
+    await tab.evaluate(`(() => {
+      window.__emit({ type: "rpc_event", event: { type: "message_end", message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-bg", name: "bash", arguments: { command: "sleep 1" } }],
+        stopReason: "toolUse",
+        timestamp: 200,
+      } } });
+      window.__emit({ type: "rpc_event", event: {
+        type: "tool_execution_end", toolCallId: "tc-bg", toolName: "bash", isError: false, durationMs: 10,
+        result: { content: [{ type: "text", text: "started" }], details: { kind: "bash", backgrounded: true, id: "bg-1" } },
+      } });
+      window.__emit({ type: "background_tasks", tasks: [{ id: "bg-1", kind: "bash", command: "sleep 1", startedAt: Date.now(), running: true }] });
+    })()`);
+    await Bun.sleep(60);
+    await tab.evaluate(`window.__emit({ type: "background_tasks", tasks: [] })`);
+    await Bun.sleep(60);
+    await tab.evaluate(`window.__emit({ type: "background_tasks", tasks: [{ id: "bg-1", kind: "bash", command: "sleep 1", startedAt: Date.now(), running: true }] })`);
+    await Bun.sleep(60);
+    await tab.evaluate(`window.__emit({ type: "background_tasks", tasks: [] })`);
+
+    // Wait past one 1000ms interval tick to verify no leaked timer crashes on unmounted/toggled hook state.
+    await Bun.sleep(1150);
+
+    const result = JSON.parse(await tab.evaluate<string>(`JSON.stringify({
+      texts: [...document.querySelectorAll(".msg-assistant .markdown-body")].map((el) => el.textContent?.trim() ?? ""),
+      errors: window.__errors,
+    })`));
+    expect(result.errors).toEqual([]);
+    expect(result.texts).toEqual(["Part 1 Part 2 Final"]);
+  } finally {
+    await browser.close();
+    srv.stop(true);
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 20_000);

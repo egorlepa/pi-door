@@ -329,7 +329,9 @@ export const MarkdownBlock = memo(function MarkdownBlock({ text, onOpenFile }: {
 });
 
 function useLiveElapsed(active: boolean, startedAt: number | undefined): number {
-  const running = active && useViewActive();
+  // Hooks must run unconditionally: active flips while ThinkingCard/ToolCallCard stays mounted.
+  const viewActive = useViewActive();
+  const running = active && viewActive;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!running || startedAt === undefined) return;
