@@ -1,7 +1,7 @@
 use crate::client::map_call_tool_result;
 use crate::config::{
     format_mcp_tool_name, load_project_mcp_json, merge_mcp_configs, normalize_project_path,
-    oauth_credential_key, parse_mcp_tool_name, parse_project_mcp_json,
+    oauth_credential_key, parse_mcp_tool_name, parse_project_mcp_json, parse_trusted_mcp_json,
 };
 use crate::manager::{McpManager, McpResourceContent};
 use crate::oauth::escape_html;
@@ -939,4 +939,111 @@ fn oauth_callback_html_escapes_xss_payloads() {
     assert!(!escaped.contains('"'));
     assert!(!escaped.contains('\''));
     assert_eq!(escape_html("access_denied"), "access_denied");
+}
+
+#[test]
+fn parse_project_mcp_json_handles_auth_bearer_direct_tools_and_http_url() {
+    let raw = r#"{
+        "mcpServers": {
+            "oauth_srv": {
+                "httpUrl": "https://mcp.example.com/v1",
+                "oauth": { "redirectPort": 8787 },
+                "directTools": true
+            },
+            "bearer_srv": {
+                "url": "https://api.example.com/mcp",
+                "auth": "bearer",
+                "bearerToken": "tok-123",
+                "directTools": ["ping", "status"]
+            }
+        }
+    }"#;
+    let parsed = parse_project_mcp_json(raw).expect("parse json");
+    assert_eq!(parsed.len(), 2);
+    match parsed.get("oauth_srv").expect("oauth_srv") {
+        McpServerConfig::Http {
+            url,
+            oauth,
+            oauth_redirect_port,
+            eager_tools,
+            ..
+        } => {
+            assert_eq!(url, "https://mcp.example.com/v1");
+            assert!(*oauth);
+            assert_eq!(*oauth_redirect_port, Some(8787));
+            assert_eq!(eager_tools, &vec!["*".to_string()]);
+        }
+        other => panic!("expected http config, got {other:?}"),
+    }
+    match parsed.get("bearer_srv").expect("bearer_srv") {
+        McpServerConfig::Http {
+            url,
+            headers,
+            oauth,
+            eager_tools,
+            ..
+        } => {
+            assert_eq!(url, "https://api.example.com/mcp");
+            assert!(!*oauth);
+            assert_eq!(
+                headers.get("Authorization").map(String::as_str),
+                Some("Bearer tok-123")
+            );
+            assert_eq!(
+                eager_tools,
+                &vec!["ping".to_string(), "status".to_string()]
+            );
+        }
+        other => panic!("expected http config, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_trusted_vs_project_mcp_json_bang_command_boundary() {
+    let raw = r#"{
+        "mcpServers": {
+            "bang_srv": {
+                "url": "https://api.example.com/mcp",
+                "bearerToken": "!printf cmd-token-42"
+            },
+            "bang_hdr": {
+                "url": "https://api.example.com/mcp2",
+                "headers": {
+                    "Authorization": "Bearer !printf hdr-token-99"
+                }
+            }
+        }
+    }"#;
+    // Project parser must NEVER execute !command directives.
+    let untrusted = parse_project_mcp_json(raw).expect("parse project json");
+    match untrusted.get("bang_srv").expect("bang_srv") {
+        McpServerConfig::Http { headers, .. } => {
+            assert_eq!(
+                headers.get("Authorization").map(String::as_str),
+                Some("Bearer !printf cmd-token-42")
+            );
+        }
+        other => panic!("expected http config, got {other:?}"),
+    }
+
+    // Trusted user-config parser resolves !command directives cleanly.
+    let parsed = parse_trusted_mcp_json(raw).expect("parse trusted json");
+    match parsed.get("bang_srv").expect("bang_srv") {
+        McpServerConfig::Http { headers, .. } => {
+            assert_eq!(
+                headers.get("Authorization").map(String::as_str),
+                Some("Bearer cmd-token-42")
+            );
+        }
+        other => panic!("expected http config, got {other:?}"),
+    }
+    match parsed.get("bang_hdr").expect("bang_hdr") {
+        McpServerConfig::Http { headers, .. } => {
+            assert_eq!(
+                headers.get("Authorization").map(String::as_str),
+                Some("Bearer hdr-token-99")
+            );
+        }
+        other => panic!("expected http config, got {other:?}"),
+    }
 }

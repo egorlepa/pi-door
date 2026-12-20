@@ -50,7 +50,7 @@ pub fn merge_mcp_configs(
 
 /// Raw JSON representation accepted in project `.mcp.json` files.
 /// Supports standard `mcpServers` as well as Door's `servers` key.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct RawProjectMcpFile {
     #[serde(default, rename = "mcpServers")]
     mcp_servers: HashMap<String, RawProjectServerEntry>,
@@ -59,6 +59,28 @@ struct RawProjectMcpFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DirectToolsField {
+    Flag(bool),
+    List(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct RawOAuthObject {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default, alias = "redirectPort", alias = "callbackPort", alias = "port")]
+    redirect_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OAuthField {
+    Flag(bool),
+    Object(RawOAuthObject),
+}
+
+#[derive(Deserialize)]
 struct RawProjectServerEntry {
     #[serde(default, alias = "type")]
     transport: Option<String>,
@@ -68,24 +90,134 @@ struct RawProjectServerEntry {
     #[serde(default)]
     env: HashMap<String, String>,
     cwd: Option<String>,
+    #[serde(default, alias = "httpUrl")]
     url: Option<String>,
     #[serde(default)]
     headers: HashMap<String, String>,
     #[serde(default)]
-    oauth: bool,
+    oauth: Option<OAuthField>,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default, alias = "bearerToken", alias = "bearer_token")]
+    bearer_token: Option<String>,
+    #[serde(default, alias = "bearerTokenEnv", alias = "bearer_token_env")]
+    bearer_token_env: Option<String>,
     #[serde(default, alias = "oauthRedirectPort")]
     oauth_redirect_port: Option<u16>,
     #[serde(default, alias = "eagerTools")]
     eager_tools: Vec<String>,
+    #[serde(default, rename = "directTools")]
+    direct_tools: Option<DirectToolsField>,
     #[serde(default)]
     disabled: bool,
 }
 
+fn run_secret_command(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(trimmed)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let val = text.trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+fn resolve_config_value(input: &str, allow_commands: bool) -> String {
+    if allow_commands {
+        let trimmed = input.trim();
+        if let Some(cmd) = trimmed.strip_prefix('!') {
+            if let Some(val) = run_secret_command(cmd) {
+                return val;
+            }
+            return String::new();
+        }
+        if trimmed.len() > 8 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let rest = trimmed[7..].trim();
+            if let Some(cmd) = rest.strip_prefix('!') {
+                if let Some(val) = run_secret_command(cmd) {
+                    return format!("Bearer {val}");
+                }
+                return String::new();
+            }
+        }
+    }
+    expand_env_placeholders(input)
+}
+
+fn expand_env_placeholders(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let var_name = &after[..end];
+            if !var_name.is_empty()
+                && var_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && let Ok(val) = std::env::var(var_name)
+            {
+                out.push_str(&val);
+            } else {
+                out.push_str(&rest[start..start + 2 + end + 1]);
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn expand_tilde_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return home;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return format!("{}/{rest}", home.trim_end_matches('/'));
+    }
+    trimmed.to_string()
+}
+
 impl RawProjectServerEntry {
-    fn into_config(self, server_name: &str) -> DoorResult<McpServerConfig> {
+    fn into_config(mut self, server_name: &str, allow_commands: bool) -> DoorResult<McpServerConfig> {
+        if let Some(direct) = self.direct_tools.take() {
+            match direct {
+                DirectToolsField::Flag(true) => {
+                    if !self.eager_tools.iter().any(|t| t == "*") {
+                        self.eager_tools.push("*".to_string());
+                    }
+                }
+                DirectToolsField::Flag(false) => {}
+                DirectToolsField::List(items) => {
+                    self.eager_tools.extend(items);
+                }
+            }
+        }
+
         let inferred_kind = match self.transport.as_deref() {
             Some("stdio") => "stdio",
-            Some("http" | "streamable-http" | "streamableHttp" | "streamable_http") => "http",
+            Some("http" | "streamable-http" | "streamableHttp" | "streamable_http" | "sse") => {
+                "http"
+            }
             Some(other) => {
                 return Err(DoorError::InvalidArgument(format!(
                     "unsupported MCP transport '{other}' for server '{server_name}'"
@@ -111,11 +243,21 @@ impl RawProjectServerEntry {
                         "stdio MCP server '{server_name}' is missing required field 'command'"
                     ))
                 })?;
+                let env = self
+                    .env
+                    .into_iter()
+                    .map(|(k, v)| (k, resolve_config_value(&v, allow_commands)))
+                    .collect();
+                let args = self
+                    .args
+                    .into_iter()
+                    .map(|a| expand_tilde_str(&expand_env_placeholders(&a)))
+                    .collect();
                 Ok(McpServerConfig::Stdio {
-                    command,
-                    args: self.args,
-                    env: self.env,
-                    cwd: self.cwd,
+                    command: expand_tilde_str(&expand_env_placeholders(&command)),
+                    args,
+                    env,
+                    cwd: self.cwd.map(|c| expand_tilde_str(&expand_env_placeholders(&c))),
                     eager_tools: self.eager_tools,
                     disabled: self.disabled,
                 })
@@ -126,11 +268,53 @@ impl RawProjectServerEntry {
                         "http MCP server '{server_name}' is missing required field 'url'"
                     ))
                 })?;
+                let auth_mode = self
+                    .auth
+                    .as_deref()
+                    .map(|a| a.trim().to_ascii_lowercase());
+                let (oauth_enabled, oauth_obj_port) = match self.oauth {
+                    Some(OAuthField::Flag(flag)) => (flag, None),
+                    Some(OAuthField::Object(obj)) => (obj.enabled.unwrap_or(true), obj.redirect_port),
+                    None => (false, None),
+                };
+                let oauth = oauth_enabled || matches!(auth_mode.as_deref(), Some("oauth"));
+                let oauth_redirect_port = self.oauth_redirect_port.or(oauth_obj_port);
+                let mut headers: HashMap<String, String> = self
+                    .headers
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        let resolved = resolve_config_value(&v, allow_commands);
+                        (!resolved.is_empty()).then_some((k, resolved))
+                    })
+                    .collect();
+                let has_auth_header = headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"));
+                if !has_auth_header {
+                    let token = self
+                        .bearer_token
+                        .map(|t| resolve_config_value(&t, allow_commands))
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| {
+                            self.bearer_token_env
+                                .as_deref()
+                                .and_then(|env_name| std::env::var(env_name).ok())
+                                .filter(|t| !t.trim().is_empty())
+                        });
+                    if let Some(tok) = token {
+                        let header_val = if tok.len() > 7 && tok[..7].eq_ignore_ascii_case("bearer ") {
+                            tok
+                        } else {
+                            format!("Bearer {tok}")
+                        };
+                        headers.insert("Authorization".to_string(), header_val);
+                    }
+                }
                 Ok(McpServerConfig::Http {
-                    url,
-                    headers: self.headers,
-                    oauth: self.oauth,
-                    oauth_redirect_port: self.oauth_redirect_port,
+                    url: expand_env_placeholders(&url),
+                    headers,
+                    oauth,
+                    oauth_redirect_port,
                     eager_tools: self.eager_tools,
                     disabled: self.disabled,
                 })
@@ -140,8 +324,10 @@ impl RawProjectServerEntry {
     }
 }
 
-/// Parses a project `.mcp.json` file body into normalized [`McpServerConfig`] entries.
-pub fn parse_project_mcp_json(raw: &str) -> DoorResult<HashMap<String, McpServerConfig>> {
+fn parse_mcp_json_inner(
+    raw: &str,
+    allow_commands: bool,
+) -> DoorResult<HashMap<String, McpServerConfig>> {
     let parsed: RawProjectMcpFile = serde_json::from_str(raw)?;
     let mut combined = parsed.mcp_servers;
     combined.extend(parsed.servers);
@@ -153,10 +339,22 @@ pub fn parse_project_mcp_json(raw: &str) -> DoorResult<HashMap<String, McpServer
                 "MCP server name in .mcp.json cannot be empty".to_string(),
             ));
         }
-        let cfg = entry.into_config(&name)?;
+        let cfg = entry.into_config(&name, allow_commands)?;
         out.insert(name, cfg);
     }
     Ok(out)
+}
+
+/// Parses a project `.mcp.json` file body into normalized [`McpServerConfig`] entries.
+/// Never executes `!command` directives since project files may be untrusted.
+pub fn parse_project_mcp_json(raw: &str) -> DoorResult<HashMap<String, McpServerConfig>> {
+    parse_mcp_json_inner(raw, false)
+}
+
+/// Parses a user-owned JSON MCP config (`~/.config/door/mcp.d/*.json` or scope `mcp_files`),
+/// resolving `!command` secret lookups in addition to `${ENV_VAR}` placeholders.
+pub fn parse_trusted_mcp_json(raw: &str) -> DoorResult<HashMap<String, McpServerConfig>> {
+    parse_mcp_json_inner(raw, true)
 }
 
 /// Loads `<cwd>/.mcp.json` if present. Returns `Ok(None)` when the file does not exist.

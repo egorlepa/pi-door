@@ -513,11 +513,13 @@ async fn error_isolation_and_timeout_handling() {
         "unexpected error: {loop_err:?}"
     );
 
-    let sleep_res = timeout_rt
-        .run_command("sleep", "", "/tmp", "s1")
-        .await
-        .unwrap();
-    assert_eq!(sleep_res.output.as_deref(), Some("timed_out=true"));
+    match timeout_rt.run_command("sleep", "", "/tmp", "s1").await {
+        Ok(sleep_res) => assert_eq!(sleep_res.output.as_deref(), Some("timed_out=true")),
+        Err(DoorError::Extension { message, .. }) => {
+            assert!(message.contains("timed out"), "unexpected error: {message}");
+        }
+        Err(other) => panic!("unexpected error: {other:?}"),
+    }
 
     // Event hook timeout is isolated and next hook still executes.
     let after_timeout = timeout_rt

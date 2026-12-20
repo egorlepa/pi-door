@@ -1,4 +1,4 @@
-use crate::config::{format_mcp_tool_name, oauth_credential_key};
+use crate::config::{expand_tilde_str, format_mcp_tool_name, oauth_credential_key};
 use crate::persistence::{McpPersistence, PersistenceCredentialStore};
 use door_proto::{ContentBlock, McpServerConfig, ToolDefinition, ToolExposure, ToolOutput};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -138,13 +138,14 @@ async fn connect_stdio(
     cwd: Option<&str>,
     eager_tools: &[String],
 ) -> ConnectOutcome {
-    let mut cmd = Command::new(command);
+    let expanded_cmd = expand_tilde_str(command);
+    let mut cmd = Command::new(&expanded_cmd);
     cmd.args(args);
     cmd.envs(env);
     if let Some(dir) = cwd
         && !dir.trim().is_empty()
     {
-        cmd.current_dir(dir);
+        cmd.current_dir(expand_tilde_str(dir));
     }
 
     let (transport, stderr) = match TokioChildProcess::builder(cmd).stderr(Stdio::piped()).spawn() {
@@ -239,7 +240,14 @@ async fn connect_http(
 
     let reqwest_client = reqwest::Client::new();
 
-    let init_result = if oauth {
+    let has_saved_oauth = !oauth
+        && persistence
+            .get_oauth_token(credential_key)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    let init_result = if oauth || has_saved_oauth {
         let mut auth_manager = match AuthorizationManager::new(url).await {
             Ok(mgr) => mgr,
             Err(err) => {
@@ -319,8 +327,9 @@ async fn finalize_connection(
         .iter()
         .map(|tool| {
             let full_name = format_mcp_tool_name(server_name, tool.name.as_ref());
-            let is_eager =
-                eager_set.contains(tool.name.as_ref()) || eager_set.contains(full_name.as_str());
+            let is_eager = eager_set.contains("*")
+                || eager_set.contains(tool.name.as_ref())
+                || eager_set.contains(full_name.as_str());
             map_mcp_tool_to_definition(server_name, tool, is_eager)
         })
         .collect();

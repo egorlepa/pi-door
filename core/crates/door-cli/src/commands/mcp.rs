@@ -3,7 +3,7 @@ use crate::commands::{format_table, truncate_cell, wait_for_shutdown_signal};
 use crate::config;
 use anyhow::{Context, Result, bail};
 use door_mcp::McpManager;
-use door_proto::{DoorPaths, McpServerConfig};
+use door_proto::{DoorPaths, McpAction, McpServerConfig};
 use door_runtime::StoreMcpPersistence;
 use door_store::DoorStore;
 use std::collections::HashMap;
@@ -14,12 +14,22 @@ pub async fn run(paths: &DoorPaths, cmd: McpCommand) -> Result<()> {
     match cmd {
         McpCommand::List => run_list(paths).await,
         McpCommand::Login { server, port } => run_login(paths, &server, port).await,
-        McpCommand::Logout { server } => run_logout(paths, &server),
+        McpCommand::Logout { server } => run_logout(paths, &server).await,
     }
 }
 
+fn load_all_configured_mcps(paths: &DoorPaths) -> Result<HashMap<String, McpServerConfig>> {
+    let mut configs = config::load_mcp_configs(&paths.mcp_file(), &paths.mcp_dir())?;
+    let scopes = config::load_scopes_config(&paths.scopes_file())?;
+    let scope_mcps = config::load_scope_mcp_configs(&paths.config_dir, &scopes)?;
+    for (name, cfg) in scope_mcps {
+        configs.entry(name).or_insert(cfg);
+    }
+    Ok(configs)
+}
+
 async fn run_list(paths: &DoorPaths) -> Result<()> {
-    let configs = config::load_mcp_configs(&paths.mcp_file(), &paths.mcp_dir())?;
+    let configs = load_all_configured_mcps(paths)?;
     let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
         .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
     let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store)));
@@ -75,7 +85,7 @@ async fn run_list(paths: &DoorPaths) -> Result<()> {
 }
 
 async fn run_login(paths: &DoorPaths, server: &str, port_override: Option<u16>) -> Result<()> {
-    let configs = config::load_mcp_configs(&paths.mcp_file(), &paths.mcp_dir())?;
+    let configs = load_all_configured_mcps(paths)?;
     let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
         .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
     let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store)));
@@ -140,11 +150,23 @@ async fn run_login(paths: &DoorPaths, server: &str, port_override: Option<u16>) 
     }
 }
 
-fn run_logout(paths: &DoorPaths, server: &str) -> Result<()> {
+async fn run_logout(paths: &DoorPaths, server: &str) -> Result<()> {
+    let configs = load_all_configured_mcps(paths)?;
     let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
         .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
-    let removed = store.delete_oauth_token(server)?;
-    if removed {
+    let legacy_removed = store.delete_oauth_token(server)?;
+    let mut scoped_removed = false;
+    if let Some(cfg) = configs.get(server).cloned() {
+        let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store)));
+        let mut single = HashMap::new();
+        single.insert(server.to_string(), cfg);
+        mcp.connect_global(single).await;
+        if mcp.perform_action(server, McpAction::Logout, None).await.is_ok() {
+            scoped_removed = true;
+        }
+        mcp.shutdown_all().await;
+    }
+    if legacy_removed || scoped_removed {
         println!("Removed stored OAuth credentials for MCP server '{server}'.");
     } else {
         println!("No stored OAuth credentials found for MCP server '{server}'.");

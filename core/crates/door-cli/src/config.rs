@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use door_ext::LuaExtCatalog;
 use door_llm::ModelCatalog;
-use door_mcp::merge_mcp_configs;
+use door_mcp::{merge_mcp_configs, parse_trusted_mcp_json};
 use door_proto::{DoorConfig, DoorPaths, McpFileConfig, McpServerConfig, ScopesConfig};
 use std::collections::HashMap;
 use std::fs;
@@ -91,22 +91,66 @@ pub fn load_mcp_configs(
         {
             let entry = entry?;
             let path = entry.path();
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if path.is_file() && matches!(ext.as_deref(), Some("toml" | "json")) {
                 files.push(path);
             }
         }
         files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
         for path in files {
-            let raw = fs::read_to_string(&path)
-                .with_context(|| format!("failed to read {}", path.display()))?;
-            let parsed: McpFileConfig = toml::from_str(&raw)
-                .with_context(|| format!("failed to parse {}", path.display()))?;
+            let parsed = load_single_mcp_file(&path)?;
             extras.push(parsed);
         }
     }
 
     Ok(merge_mcp_configs(base, extras))
+}
+
+pub fn load_single_mcp_file(path: &Path) -> Result<McpFileConfig> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if ext.as_deref() == Some("json") {
+        let servers = parse_trusted_mcp_json(&raw)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        Ok(McpFileConfig { servers })
+    } else {
+        toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+    }
+}
+
+pub fn load_scope_mcp_configs(
+    config_dir: &Path,
+    scopes: &ScopesConfig,
+) -> Result<HashMap<String, McpServerConfig>> {
+    let mut merged = HashMap::new();
+    for scope in &scopes.scopes {
+        for raw_file in &scope.mcp_files {
+            let trimmed = raw_file.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = door_tools::expand_home(trimmed);
+            let path = if expanded.is_relative() {
+                config_dir.join(expanded)
+            } else {
+                expanded
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let parsed = load_single_mcp_file(&path)?;
+            merged.extend(parsed.servers);
+        }
+    }
+    Ok(merged)
 }
 
 pub fn load_ext_catalog(hooks_dir: &Path, enabled: bool) -> Arc<LuaExtCatalog> {

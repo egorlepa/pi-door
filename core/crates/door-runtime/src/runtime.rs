@@ -9,7 +9,7 @@ use chrono::Utc;
 use dashmap::DashMap;
 use door_ext::LuaExtCatalog;
 use door_llm::{HttpTransport, ModelCatalog, clamp_thinking_level};
-use door_mcp::{McpManager, normalize_project_path, parse_project_mcp_json};
+use door_mcp::{McpManager, normalize_project_path, parse_trusted_mcp_json};
 use door_proto::{
     ActionAck, AgentBus, BlobHash, ContentBlock, CreateSessionRequest, DoorConfig, DoorError,
     DoorPaths, DoorResult, DraftModelsResponse, Entry, EntryPayload, FileContentResponse,
@@ -404,20 +404,33 @@ impl NodeRuntime {
 
     pub(crate) async fn ensure_scope_mcp_files(&self, cwd: &str) {
         let scopes = self.scopes_snapshot();
-        let Some(scope) = resolve_scope(&scopes, cwd) else {
-            return;
-        };
-        if scope.mcp_files.is_empty() {
+        let cwd_path = expand_home(cwd);
+        let mut raw_files: Vec<String> = Vec::new();
+        for scope in &scopes.scopes {
+            let matches = scope.roots.iter().any(|root| {
+                let root_path = expand_home(root);
+                cwd_path.starts_with(&root_path)
+            });
+            if matches {
+                raw_files.extend(scope.mcp_files.iter().cloned());
+            }
+        }
+        if raw_files.is_empty() {
             return;
         }
 
         let mut merged: HashMap<String, McpServerConfig> = HashMap::new();
-        for raw_file in &scope.mcp_files {
+        for raw_file in &raw_files {
             let trimmed = raw_file.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let path = expand_home(trimmed);
+            let expanded = expand_home(trimmed);
+            let path = if expanded.is_relative() {
+                self.paths.config_dir.join(expanded)
+            } else {
+                expanded
+            };
             if !path.is_file() {
                 continue;
             }
@@ -438,7 +451,7 @@ impl NodeRuntime {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if ext == "json" {
-                match parse_project_mcp_json(&raw) {
+                match parse_trusted_mcp_json(&raw) {
                     Ok(cfgs) => merged.extend(cfgs),
                     Err(err) => {
                         warn!(path = %path.display(), error = %err, "failed to parse scope JSON mcp_file");
