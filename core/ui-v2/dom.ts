@@ -2,7 +2,11 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 export const errMsg = (err: unknown): string => err instanceof Error ? err.message : String(err);
 
-export const byId = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
+export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing element: ${id}`);
+  return node as T;
+}
 
 export function readStoredList(key: string): string[] {
   try {

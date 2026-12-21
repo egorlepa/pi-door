@@ -79,7 +79,10 @@ html, body {
 .model-change-label, .user-skill-path, .user-file-name,
 .attachment-file-name, .archived-banner-reason, .pill-main, .popover-label,
 .autocomplete-description, .agent-name, .agent-meta, .scope-menu-label, .scope-menu-detail,
-.shortcut-label, .tree-name, .folder-selected-preview, .tool-value-preview,
+.shortcut-label, .tree-name, .folder-selected-preview, .tool-value-preview {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
 .tool-value-preview { min-width: 0; }
 
 .code-copy-icon-check, .code-copy-icon-error, .copy-live:empty, .draft-error:empty,
@@ -1313,7 +1316,8 @@ dialog.lightbox {
   flex: none; padding: 0 5px; border-radius: 999px; border: 1px solid var(--pi-border);
   font-family: var(--pi-font-mono); font-size: 0.8em; font-weight: 500; color: var(--pi-fg-muted);
 }
-.fe-changes-list, .fe-change-item {
+.fe-changes-list { list-style: none; margin: 0; padding: 2px 4px; }
+.fe-change-item {
   display: flex; align-items: center; gap: 7px; inline-size: 100%; padding: 5px 8px;
   border: 0; border-radius: 5px; background: transparent; color: var(--pi-fg-ui);
   font-size: 1em; line-height: 1.35; text-align: start; cursor: pointer;
