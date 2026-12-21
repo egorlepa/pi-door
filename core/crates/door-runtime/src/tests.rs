@@ -2110,7 +2110,7 @@ async fn test_shutdown_awaits_bg_process_group_cleanup() {
 }
 
 #[tokio::test]
-async fn test_auto_title_skips_unconfigured_and_agy_cli() {
+async fn test_auto_title_skips_unconfigured() {
     let mock = MockLlmTransport::from_queue(vec![text_response("Main reply")]);
     let mut cfg = TestEnv::default_config();
     cfg.auto_title.enabled = true;

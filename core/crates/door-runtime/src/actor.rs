@@ -1940,7 +1940,7 @@ impl SessionActor {
         let cfg = rt.config_snapshot();
         let catalog = rt.catalog_snapshot();
 
-        // Never fall back to the session model (especially agy-cli) for detached auto-title.
+        // Never fall back to the session model for detached auto-title.
         let Some((provider, model_id)) = resolve_provider_model(
             &catalog,
             &cfg,
@@ -1957,22 +1957,6 @@ impl SessionActor {
             );
             return;
         };
-
-        if model_id.to_ascii_lowercase().contains("agy-cli") {
-            warn!(
-                session_id = %self.session_id,
-                provider = %provider,
-                model = %model_id,
-                "auto-title skipped: agy-cli models are not allowed"
-            );
-            self.emitter.emit_notice(
-                "warning",
-                format!(
-                    "Auto-title skipped: {provider}/{model_id} is not allowed for auto-title."
-                ),
-            );
-            return;
-        }
 
         let resolved = match catalog.resolve(&provider, &model_id) {
             Ok(resolved) => resolved,
