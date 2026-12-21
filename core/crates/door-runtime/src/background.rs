@@ -3,8 +3,9 @@ use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
 use door_proto::{
-    BackgroundConfig, BackgroundTaskSummary, ContentBlock, DoorError, DoorResult, SessionCommand,
-    SessionId, Tool, ToolContext, ToolDefinition, ToolExposure, ToolOutput,
+    BackgroundConfig, BackgroundTaskEventKind, BackgroundTaskKind, BackgroundTaskSummary,
+    ContentBlock, DoorError, DoorResult, SessionCommand, SessionId, Tool, ToolContext,
+    ToolDefinition, ToolDisplay, ToolExposure, ToolOutput,
 };
 use door_store::DoorStore;
 use door_tools::{BackgroundHandoff, BlobSink, kill_process_group};
@@ -222,6 +223,9 @@ impl ProcessSupervisor {
 
         let sup = self.clone();
         let tid = task_id.clone();
+        let cmd_raw = command.clone();
+        let desc_raw = description.clone();
+        let started_at = Instant::now();
         let batch_ms = self.config.monitor_batch_ms.max(10);
         let max_per_min = self.config.monitor_max_events_per_min;
         let deadline_dur = if persistent {
@@ -324,19 +328,33 @@ impl ProcessSupervisor {
                                 terminate_pg(pgid, &mut child).await;
                                 let _ = sup.cmd_tx.send(SessionCommand::DeliverBgEvent {
                                     task_id: tid.clone(),
-                                    kind: "monitor".to_string(),
-                                    text: format!(
+                                    task_kind: BackgroundTaskKind::Monitor,
+                                    event: BackgroundTaskEventKind::Ended,
+                                    command: Some(cmd_raw.clone()),
+                                    description: desc_raw.clone(),
+                                    status: "error".to_string(),
+                                    exit_code: None,
+                                    elapsed_seconds: Some(started_at.elapsed().as_secs_f64()),
+                                    output: format!(
                                         "{batch}\n[Monitor {tid} auto-stopped: exceeded rate limit of {max_per_min} events/min]"
                                     ),
-                                    exit_code: None,
+                                    log_capped: false,
+                                    log_error: None,
                                 });
                                 break;
                             }
                             let _ = sup.cmd_tx.send(SessionCommand::DeliverBgEvent {
                                 task_id: tid.clone(),
-                                kind: "monitor".to_string(),
-                                text: batch,
+                                task_kind: BackgroundTaskKind::Monitor,
+                                event: BackgroundTaskEventKind::Stdout,
+                                command: Some(cmd_raw.clone()),
+                                description: desc_raw.clone(),
+                                status: "running".to_string(),
                                 exit_code: None,
+                                elapsed_seconds: Some(started_at.elapsed().as_secs_f64()),
+                                output: batch,
+                                log_capped: false,
+                                log_error: None,
                             });
                         }
                     }
@@ -370,11 +388,25 @@ impl ProcessSupervisor {
                     format!("[Monitor {tid} exited with code {code_str}]")
                 };
 
+                let status_str = if timed_out {
+                    "timed_out"
+                } else if exit_code == Some(0) {
+                    "done"
+                } else {
+                    "failed"
+                };
                 let _ = sup.cmd_tx.send(SessionCommand::DeliverBgEvent {
                     task_id: tid.clone(),
-                    kind: "monitor".to_string(),
-                    text: final_text,
+                    task_kind: BackgroundTaskKind::Monitor,
+                    event: BackgroundTaskEventKind::Ended,
+                    command: Some(cmd_raw),
+                    description: desc_raw,
+                    status: status_str.to_string(),
                     exit_code,
+                    elapsed_seconds: Some(started_at.elapsed().as_secs_f64()),
+                    output: final_text,
+                    log_capped: false,
+                    log_error: None,
                 });
             }
 
@@ -388,10 +420,16 @@ impl ProcessSupervisor {
                 ),
             }],
             is_error: false,
+            display: Some(ToolDisplay::BackgroundTask {
+                id: task_id.clone(),
+                task_kind: BackgroundTaskKind::Monitor,
+            }),
             details: Some(json!({
+                "id": task_id,
                 "taskId": task_id,
                 "pgid": pgid,
                 "kind": "monitor",
+                "backgrounded": true,
             })),
         })
     }
@@ -488,6 +526,9 @@ impl BackgroundHandoff for ProcessSupervisor {
 
         let sup = self.clone();
         let tid = task_id.clone();
+        let cmd_raw = command;
+        let desc_raw = description;
+        let started_at = Instant::now();
 
         tokio::spawn(async move {
             let mut stdout = child.stdout.take();
@@ -607,11 +648,19 @@ impl BackgroundHandoff for ProcessSupervisor {
                     full_text.into_owned()
                 };
 
+                let status_str = if exit_code == Some(0) { "done" } else { "failed" };
                 let _ = sup.cmd_tx.send(SessionCommand::DeliverBgEvent {
                     task_id: tid,
-                    kind: "bash".to_string(),
-                    text: excerpt,
+                    task_kind: BackgroundTaskKind::Bash,
+                    event: BackgroundTaskEventKind::Exit,
+                    command: Some(cmd_raw),
+                    description: desc_raw,
+                    status: status_str.to_string(),
                     exit_code,
+                    elapsed_seconds: Some(started_at.elapsed().as_secs_f64()),
+                    output: excerpt,
+                    log_capped: dropped_bytes > 0,
+                    log_error: None,
                 });
             }
         });
@@ -623,11 +672,16 @@ impl BackgroundHandoff for ProcessSupervisor {
                 ),
             }],
             is_error: false,
+            display: Some(ToolDisplay::BackgroundTask {
+                id: task_id.clone(),
+                task_kind: BackgroundTaskKind::Bash,
+            }),
             details: Some(json!({
+                "id": task_id,
                 "taskId": task_id,
                 "pgid": pgid,
                 "kind": "bash",
-                "background": true,
+                "backgrounded": true,
             })),
         })
     }

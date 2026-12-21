@@ -23,10 +23,11 @@ use door_mcp::{
     parse_mcp_tool_name,
 };
 use door_proto::{
-    ActionAck, BackgroundTaskSummary, ContentBlock, ContextUsage, DialogResponse, DoorConfig,
-    DoorError, DoorResult, Entry, EntryId, EntryPayload, ExtensionUiStatus, ExtensionUiWidget,
-    LlmMessage, LlmRole, LlmStreamEvent, McpAction, McpServerStatus, ModelRef, MsgId,
-    QueuedPromptItem, SessionAction, SessionAttention, SessionCommand, SessionDialog,
+    ActionAck, AgentSendMode, AttachedFile, BackgroundTaskSummary, ContentBlock, ContextUsage,
+    DialogResponse, DoorConfig, DoorError, DoorResult, Entry, EntryId, EntryPayload,
+    ExtensionUiStatus, ExtensionUiWidget, HarnessEvent, LlmMessage, LlmRole, LlmStreamEvent,
+    McpAction, McpServerStatus, ModelRef, MsgId, QueuedPromptItem, SessionAction,
+    SessionAttention, SessionCommand, SessionDialog, UserSkill,
     SessionEvent, SessionEventPayload, SessionId, SessionLifecycle, SessionMeta, SessionSnapshot,
     SessionStats, SessionStatus, SkillSummary, StopReason, StreamDelta, SubagentStatus,
     SubagentSummary, TokenUsage, Tool, ToolContext, ToolDefinition, ToolExposure, ToolOutput,
@@ -55,34 +56,51 @@ use uuid::Uuid;
 const EVENT_BROADCAST_CAPACITY: usize = 512;
 
 #[derive(Debug, Clone)]
+enum QueuedPayload {
+    User {
+        text: String,
+        images: Vec<ContentBlock>,
+        skill: Option<UserSkill>,
+        files: Vec<AttachedFile>,
+    },
+    HarnessEvent {
+        event: HarnessEvent,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct QueuedEntry {
     id: String,
     mode: String,
-    text: String,
-    images: Vec<ContentBlock>,
+    payload: QueuedPayload,
     msg_id: Option<MsgId>,
-    source: Option<String>,
     created_at: i64,
 }
 
 impl QueuedEntry {
-    fn to_item(&self) -> QueuedPromptItem {
-        QueuedPromptItem {
-            id: self.id.clone(),
-            mode: self.mode.clone(),
-            text: self.text.clone(),
-            image_count: self.images.len(),
-            created_at: self.created_at,
+    fn is_user(&self) -> bool {
+        matches!(self.payload, QueuedPayload::User { .. })
+    }
+
+    fn to_item(&self) -> Option<QueuedPromptItem> {
+        match &self.payload {
+            QueuedPayload::User {
+                text,
+                images,
+                skill,
+                files,
+            } => Some(QueuedPromptItem {
+                id: self.id.clone(),
+                mode: self.mode.clone(),
+                text: text.clone(),
+                skill: skill.clone(),
+                files: files.clone(),
+                image_count: images.len(),
+                created_at: self.created_at,
+            }),
+            QueuedPayload::HarnessEvent { .. } => None,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct BufferedBgEvent {
-    task_id: String,
-    kind: String,
-    text: String,
-    exit_code: Option<i32>,
 }
 
 /// Shared read-friendly live view of an active `SessionActor`.
@@ -549,7 +567,7 @@ impl SessionEmitter {
     fn sync_queue(&self, pending_queue: &Mutex<VecDeque<QueuedEntry>>) {
         let items: Vec<QueuedPromptItem> = pending_queue
             .lock()
-            .map(|q| q.iter().map(QueuedEntry::to_item).collect())
+            .map(|q| q.iter().filter_map(QueuedEntry::to_item).collect())
             .unwrap_or_default();
         if let Ok(mut v) = self.live.write() {
             v.queue = items.clone();
@@ -631,7 +649,7 @@ pub struct SessionActor {
     internal_rx: mpsc::UnboundedReceiver<InternalEvent>,
     emitter: SessionEmitter,
     pending_queue: Arc<Mutex<VecDeque<QueuedEntry>>>,
-    buffered_bg_events: Vec<BufferedBgEvent>,
+    buffered_bg_events: Vec<HarnessEvent>,
     loaded_deferred: Arc<RwLock<HashSet<String>>>,
     fixed_system_prefix: String,
     lua: Arc<SessionLuaRuntime>,
@@ -969,16 +987,31 @@ impl SessionActor {
     async fn drain_next_queued(&mut self) {
         if let Some(item) = self.pop_next_queued() {
             self.emitter.sync_queue(&self.pending_queue);
-            let is_user = item.source.as_deref() == Some("user");
-            let _ = self
-                .append_user_and_start_turn(
-                    item.text,
-                    item.images,
-                    item.msg_id,
-                    item.source,
-                    is_user,
-                )
-                .await;
+            match item.payload {
+                QueuedPayload::User {
+                    text,
+                    images,
+                    skill,
+                    files,
+                } => {
+                    let _ = self
+                        .append_user_and_start_turn(
+                            text,
+                            images,
+                            skill,
+                            files,
+                            item.msg_id,
+                            Some("user".to_string()),
+                            true,
+                        )
+                        .await;
+                }
+                QueuedPayload::HarnessEvent { event } => {
+                    let _ = self
+                        .append_harness_event_and_start_turn(event, item.msg_id)
+                        .await;
+                }
+            }
         }
     }
 
@@ -993,64 +1026,89 @@ impl SessionActor {
             SessionCommand::DeliverAgentMessage {
                 msg_id,
                 from_session_id,
-                from_label,
+                from_ref,
+                from_name,
+                from_role,
+                from_cwd,
                 content,
                 mode,
             } => {
-                let formatted = format!(
-                    "[Message from agent '{from_label}' ({from_session_id})]\n{content}"
-                );
-                self.deliver_bus_message(
-                    msg_id,
-                    formatted,
+                let mode_str = match mode {
+                    AgentSendMode::Steer => "steer",
+                    AgentSendMode::FollowUp => "followUp",
+                };
+                let event = HarnessEvent::AgentMessage {
+                    from_session_id,
+                    from_ref,
+                    from_name,
+                    from_role,
+                    from_cwd,
                     mode,
-                    Some("agent_message".to_string()),
-                )
-                .await;
+                    text: content,
+                };
+                self.deliver_harness_event(Some(msg_id), event, mode_str.to_string())
+                    .await;
                 false
             }
             SessionCommand::DeliverSubagentResult {
                 msg_id,
                 subagent_id,
                 subagent_ref,
+                subagent_name,
+                status,
                 output,
-                is_error,
+                template,
+                model,
+                turns,
+                tokens,
             } => {
-                let status_tag = if is_error { "error" } else { "completed" };
-                let formatted = format!(
-                    "[Subagent {subagent_ref} ({subagent_id}) {status_tag}]\n{output}"
-                );
                 self.refresh_subagents_now().await;
-                self.deliver_bus_message(
-                    msg_id,
-                    formatted,
-                    "followUp".to_string(),
-                    Some(format!("subagent:{subagent_ref}")),
-                )
-                .await;
+                let event = HarnessEvent::SubagentResult {
+                    subagent_id,
+                    r#ref: subagent_ref,
+                    name: subagent_name,
+                    status,
+                    text: output,
+                    template,
+                    model,
+                    turns,
+                    tokens,
+                };
+                self.deliver_harness_event(Some(msg_id), event, "followUp".to_string())
+                    .await;
                 false
             }
             SessionCommand::DeliverBgEvent {
                 task_id,
-                kind,
-                text,
+                task_kind,
+                event: ev_kind,
+                command,
+                description,
+                status,
                 exit_code,
+                elapsed_seconds,
+                output,
+                log_capped,
+                log_error,
             } => {
+                let event = HarnessEvent::BackgroundTask {
+                    id: task_id,
+                    task_kind,
+                    event: ev_kind,
+                    command,
+                    description,
+                    status,
+                    exit_code,
+                    elapsed_seconds,
+                    output,
+                    log_capped,
+                    log_error,
+                };
                 if self.active_compaction.is_some() {
-                    self.buffered_bg_events.push(BufferedBgEvent {
-                        task_id,
-                        kind,
-                        text,
-                        exit_code,
-                    });
+                    self.buffered_bg_events.push(event);
                 } else {
-                    self.inject_bg_event(BufferedBgEvent {
-                        task_id,
-                        kind,
-                        text,
-                        exit_code,
-                    })
-                    .await;
+                    self.deliver_harness_event(None, event, "followUp".to_string())
+                        .await;
                 }
                 false
             }
@@ -1090,6 +1148,7 @@ impl SessionActor {
             SessionAction::Send {
                 message,
                 images,
+                files,
                 client_id,
                 mode,
             } => {
@@ -1098,7 +1157,8 @@ impl SessionActor {
                 } else {
                     Some(client_id.clone())
                 };
-                self.handle_send(message, images, client_id, mode).await?;
+                self.handle_send(message, images, files, client_id, mode)
+                    .await?;
                 Ok(ActionAck::ok(cid))
             }
             SessionAction::Abort => {
@@ -1194,7 +1254,7 @@ impl SessionActor {
             }
             SessionAction::CancelQueued { id } => {
                 if let Ok(mut q) = self.pending_queue.lock() {
-                    q.retain(|item| item.id != id);
+                    q.retain(|item| !item.is_user() || item.id != id);
                 }
                 self.emitter.sync_queue(&self.pending_queue);
                 Ok(ActionAck::ok(None))
@@ -1202,7 +1262,9 @@ impl SessionActor {
             SessionAction::SendSteerNow => {
                 if let Ok(mut q) = self.pending_queue.lock() {
                     for item in q.iter_mut() {
-                        item.mode = "steer".to_string();
+                        if item.is_user() {
+                            item.mode = "steer".to_string();
+                        }
                     }
                 }
                 self.emitter.sync_queue(&self.pending_queue);
@@ -1341,18 +1403,20 @@ impl SessionActor {
         &mut self,
         message: String,
         images: Vec<ContentBlock>,
+        files: Vec<AttachedFile>,
         client_id: String,
         mode: Option<String>,
     ) -> DoorResult<()> {
         let trimmed = message.trim().to_string();
-        if trimmed.is_empty() && images.is_empty() {
+        if trimmed.is_empty() && images.is_empty() && files.is_empty() {
             return Err(DoorError::InvalidArgument(
-                "message and images cannot both be empty".to_string(),
+                "message, images, and files cannot all be empty".to_string(),
             ));
         }
 
         // Intercept slash commands when no images are attached.
         let mut effective_message = message;
+        let mut invoked_skill: Option<UserSkill> = None;
         if images.is_empty() && trimmed.starts_with('/') {
             let (cmd_name, rest) = split_slash_command(&trimmed);
             match cmd_name {
@@ -1445,23 +1509,12 @@ impl SessionActor {
                             .await
                             .unwrap_or_default();
                         let (_, body) = door_tools::parse_frontmatter(&content);
-                        let body = body.trim();
-                        effective_message = if rest.is_empty() {
-                            format!(
-                                "<skill name=\"{}\" base_dir=\"{}\">\n{}\n</skill>",
-                                skill.name,
-                                skill.base_dir.display(),
-                                body
-                            )
-                        } else {
-                            format!(
-                                "<skill name=\"{}\" base_dir=\"{}\">\n{}\n</skill>\n\n{}",
-                                skill.name,
-                                skill.base_dir.display(),
-                                body,
-                                rest
-                            )
-                        };
+                        invoked_skill = Some(UserSkill {
+                            name: skill.name.clone(),
+                            location: skill.base_dir.display().to_string(),
+                            content: body.trim().to_string(),
+                        });
+                        effective_message = rest.to_string();
                     }
                 }
             }
@@ -1475,10 +1528,13 @@ impl SessionActor {
                     client_id
                 },
                 mode: mode.unwrap_or_else(|| "followUp".to_string()),
-                text: effective_message,
-                images,
+                payload: QueuedPayload::User {
+                    text: effective_message,
+                    images,
+                    skill: invoked_skill,
+                    files,
+                },
                 msg_id: None,
-                source: Some("user".to_string()),
                 created_at: Utc::now().timestamp_millis(),
             });
             return Ok(());
@@ -1487,6 +1543,8 @@ impl SessionActor {
         self.append_user_and_start_turn(
             effective_message,
             images,
+            invoked_skill,
+            files,
             None,
             Some("user".to_string()),
             true,
@@ -1494,95 +1552,91 @@ impl SessionActor {
         .await
     }
 
-    async fn deliver_bus_message(
+    async fn deliver_harness_event(
         &mut self,
-        msg_id: MsgId,
-        content: String,
+        msg_id: Option<MsgId>,
+        event: HarnessEvent,
         mode: String,
-        source: Option<String>,
     ) {
         if self.active_turn.is_some() || self.active_compaction.is_some() {
-            // Avoid queuing duplicate msg_id while busy.
-            let already_queued = self
-                .pending_queue
-                .lock()
-                .map(|q| q.iter().any(|item| item.msg_id.as_ref() == Some(&msg_id)))
-                .unwrap_or(false);
-            if already_queued {
-                return;
+            if let Some(ref mid) = msg_id {
+                let already_queued = self
+                    .pending_queue
+                    .lock()
+                    .map(|q| q.iter().any(|item| item.msg_id.as_ref() == Some(mid)))
+                    .unwrap_or(false);
+                if already_queued {
+                    return;
+                }
             }
             self.enqueue_prompt(QueuedEntry {
-                id: msg_id.0.clone(),
+                id: msg_id
+                    .as_ref()
+                    .map(|m| m.0.clone())
+                    .unwrap_or_else(|| format!("ev-{}", Uuid::new_v4())),
                 mode,
-                text: content,
-                images: Vec::new(),
-                msg_id: Some(msg_id),
-                source,
+                payload: QueuedPayload::HarnessEvent { event },
+                msg_id,
                 created_at: Utc::now().timestamp_millis(),
             });
             return;
         }
 
         if let Err(err) = self
-            .append_user_and_start_turn(content, Vec::new(), Some(msg_id), source, false)
+            .append_harness_event_and_start_turn(event, msg_id)
             .await
         {
-            warn!(session_id = %self.session_id, error = %err, "failed to deliver bus message");
+            warn!(session_id = %self.session_id, error = %err, "failed to deliver harness event");
         }
     }
 
-    async fn inject_bg_event(&mut self, ev: BufferedBgEvent) {
-        let header = match ev.exit_code {
-            Some(code) => format!(
-                "[Background {} task {} finished (exit code {})]",
-                ev.kind, ev.task_id, code
-            ),
-            None => format!("[Background {} task {} output]", ev.kind, ev.task_id),
+    async fn append_harness_event_and_start_turn(
+        &mut self,
+        event: HarnessEvent,
+        msg_id: Option<MsgId>,
+    ) -> DoorResult<()> {
+        let rt = self.upgrade_runtime()?;
+        let prompt_text = crate::prompt::render_harness_event_for_llm(&event);
+        let Some(_entry) = self
+            .emitter
+            .append_and_emit(&rt, msg_id, EntryPayload::HarnessEvent { event })
+            .await?
+        else {
+            debug!(session_id = %self.session_id, "skipped duplicate harness event msg_id");
+            return Ok(());
         };
-        let text = if ev.text.trim().is_empty() {
-            header
-        } else {
-            format!("{header}\n{}", ev.text)
-        };
-
-        if self.active_turn.is_some() {
-            self.enqueue_prompt(QueuedEntry {
-                id: format!("bg-{}", Uuid::new_v4()),
-                mode: "followUp".to_string(),
-                text,
-                images: Vec::new(),
-                msg_id: None,
-                source: Some("bg_event".to_string()),
-                created_at: Utc::now().timestamp_millis(),
-            });
-            return;
-        }
-
-        if let Err(err) = self
-            .append_user_and_start_turn(
-                text,
-                Vec::new(),
-                None,
-                Some("bg_event".to_string()),
-                false,
-            )
-            .await
-        {
-            warn!(session_id = %self.session_id, error = %err, "failed to inject bg event");
-        }
+        self.start_agent_turn(&rt, Some(prompt_text)).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn append_user_and_start_turn(
         &mut self,
         text: String,
         images: Vec<ContentBlock>,
+        skill: Option<UserSkill>,
+        files: Vec<AttachedFile>,
         msg_id: Option<MsgId>,
         source: Option<String>,
         trigger_auto_title: bool,
     ) -> DoorResult<()> {
         let rt = self.upgrade_runtime()?;
-        let Some(_entry) =
-            persist_user_entry(&rt, &self.emitter, text.clone(), images, msg_id, source).await?
+        let provisional_source = fallback_title_from_user(&text, skill.as_ref(), &files);
+        let title_prompt = if text.trim().is_empty() {
+            provisional_source.clone()
+        } else {
+            text.clone()
+        };
+        let Some(_entry) = persist_user_entry(
+            &rt,
+            &self.emitter,
+            text.clone(),
+            images,
+            skill,
+            files,
+            msg_id,
+            source,
+        )
+        .await?
         else {
             // Idempotent duplicate msg_id: skip without triggering a turn.
             debug!(session_id = %self.session_id, "skipped duplicate msg_id");
@@ -1590,7 +1644,7 @@ impl SessionActor {
         };
 
         if trigger_auto_title && !self.auto_title_triggered {
-            let provisional = fallback_title_from_text(&text);
+            let provisional = provisional_source;
             if !provisional.is_empty() {
                 self.auto_title_triggered = true;
                 if let Err(err) = rt
@@ -1612,7 +1666,7 @@ impl SessionActor {
 
                 let cfg = rt.config_snapshot();
                 if cfg.auto_title.enabled {
-                    self.spawn_auto_title(&rt, text.clone(), provisional);
+                    self.spawn_auto_title(&rt, title_prompt, provisional);
                 }
             }
         }
@@ -1893,13 +1947,42 @@ impl SessionActor {
                     if let Some(parent_id) = self.parent_session_id() {
                         rt.refresh_parent_subagents(&parent_id).await;
                         if !(aborted && self.suppress_parent_notify_on_abort) {
-                            let sub_ref = self
-                                .emitter
-                                .live
-                                .read()
-                                .ok()
-                                .and_then(|v| v.subagent_ref.clone())
-                                .unwrap_or_else(|| self.session_id.0.clone());
+                            let (sub_ref, sub_name, sub_template, sub_model, sub_turns, sub_tokens) =
+                                self.emitter
+                                    .live
+                                    .read()
+                                    .ok()
+                                    .map(|v| {
+                                        (
+                                            v.subagent_ref
+                                                .clone()
+                                                .unwrap_or_else(|| self.session_id.0.clone()),
+                                            v.subagent_name
+                                                .clone()
+                                                .unwrap_or_else(|| v.meta.title.clone()),
+                                            v.subagent_type.clone(),
+                                            Some(format!("{}/{}", v.model.provider, v.model.id)),
+                                            Some(v.turns),
+                                            Some(v.stats.tokens.total()),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        (
+                                            self.session_id.0.clone(),
+                                            String::new(),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                        )
+                                    });
+                            let status = if is_error || matches!(stop_reason, StopReason::Error) {
+                                "error"
+                            } else if aborted {
+                                "stopped"
+                            } else {
+                                "done"
+                            };
                             let cfg = rt.config_snapshot();
                             let output = cap_subagent_output(
                                 final_text,
@@ -1912,9 +1995,13 @@ impl SessionActor {
                                         msg_id: MsgId::new(),
                                         subagent_id: self.session_id.clone(),
                                         subagent_ref: sub_ref,
+                                        subagent_name: sub_name,
+                                        status: status.to_string(),
                                         output,
-                                        is_error: is_error
-                                            || matches!(stop_reason, StopReason::Error),
+                                        template: sub_template,
+                                        model: sub_model,
+                                        turns: sub_turns,
+                                        tokens: sub_tokens,
                                     },
                                     true,
                                 )
@@ -1976,7 +2063,8 @@ impl SessionActor {
                 // Flush background events buffered while compacting.
                 let buffered = std::mem::take(&mut self.buffered_bg_events);
                 for bg in buffered {
-                    self.inject_bg_event(bg).await;
+                    self.deliver_harness_event(None, bg, "followUp".to_string())
+                        .await;
                 }
 
                 // If idle and prompts are queued, prioritize steer over followUp.
@@ -2328,11 +2416,14 @@ struct TurnRunContext {
     prompt_text: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn persist_user_entry(
     rt: &NodeRuntime,
     emitter: &SessionEmitter,
     text: String,
     images: Vec<ContentBlock>,
+    skill: Option<UserSkill>,
+    files: Vec<AttachedFile>,
     msg_id: Option<MsgId>,
     source: Option<String>,
 ) -> DoorResult<Option<Entry>> {
@@ -2343,7 +2434,16 @@ async fn persist_user_entry(
     }
     content.extend(stored_images);
     emitter
-        .append_and_emit(rt, msg_id, EntryPayload::User { content, source })
+        .append_and_emit(
+            rt,
+            msg_id,
+            EntryPayload::User {
+                content,
+                source,
+                skill,
+                files,
+            },
+        )
         .await
 }
 
@@ -2953,6 +3053,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
                     tool_name: tool_name.clone(),
                     is_error: guarded.is_error,
                     duration_ms,
+                    display: guarded.display.clone(),
                     details: guarded.details.clone(),
                 });
 
@@ -2980,6 +3081,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
                                 content: guarded.content,
                                 is_error: guarded.is_error,
                                 duration_ms: Some(duration_ms),
+                                display: guarded.display,
                                 details: guarded.details,
                                 full_output_blob,
                             },
@@ -3024,15 +3126,36 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
         if !steered.is_empty() {
             ctx.emitter.sync_queue(&ctx.pending_queue);
             for item in steered {
-                let _ = persist_user_entry(
-                    &ctx.runtime,
-                    &ctx.emitter,
-                    item.text,
-                    item.images,
-                    item.msg_id,
-                    item.source,
-                )
-                .await;
+                match item.payload {
+                    QueuedPayload::User {
+                        text,
+                        images,
+                        skill,
+                        files,
+                    } => {
+                        let _ = persist_user_entry(
+                            &ctx.runtime,
+                            &ctx.emitter,
+                            text,
+                            images,
+                            skill,
+                            files,
+                            item.msg_id,
+                            Some("user".to_string()),
+                        )
+                        .await;
+                    }
+                    QueuedPayload::HarnessEvent { event } => {
+                        let _ = ctx
+                            .emitter
+                            .append_and_emit(
+                                &ctx.runtime,
+                                item.msg_id,
+                                EntryPayload::HarnessEvent { event },
+                            )
+                            .await;
+                    }
+                }
             }
         }
 
@@ -3187,6 +3310,7 @@ async fn persist_aborted_tool_result(
                 }],
                 is_error: true,
                 duration_ms: Some(0),
+                display: None,
                 details: None,
                 full_output_blob: None,
             },
@@ -3413,6 +3537,34 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     let keep = max_chars.saturating_sub(3);
     let prefix: String = text.chars().take(keep).collect();
     format!("{}...", prefix.trim_end())
+}
+
+/// Derives an immediate fallback session title from structured user input.
+pub(crate) fn fallback_title_from_user(
+    raw: &str,
+    skill: Option<&UserSkill>,
+    files: &[AttachedFile],
+) -> String {
+    if skill.is_none() && files.is_empty() {
+        return fallback_title_from_text(raw);
+    }
+    let body: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = match (skill.map(|s| format!("/{}", s.name)), body.is_empty()) {
+        (Some(sk), true) => sk,
+        (Some(sk), false) => format!("{sk} {body}"),
+        (None, false) => body,
+        (None, true) => files
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let normalized: String = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return String::new();
+    }
+    truncate_chars(&normalized, PROVISIONAL_TITLE_MAX_CHARS)
 }
 
 /// Derives an immediate fallback session title from the first user message.

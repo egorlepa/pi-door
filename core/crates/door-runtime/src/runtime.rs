@@ -208,6 +208,7 @@ impl NodeRuntime {
                 images: Vec::new(),
                 client_id: format!("oneshot-{}", Uuid::new_v4()),
                 mode: None,
+                files: Vec::new(),
             },
         )
         .await?;
@@ -906,6 +907,7 @@ impl NodePort for NodeRuntime {
                     images: req.initial_images,
                     client_id: format!("init-{}", Uuid::new_v4()),
                     mode: None,
+                    files: Vec::new(),
                 })
                 .await?;
         }

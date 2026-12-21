@@ -57,6 +57,67 @@ export interface TokenUsage {
   cacheWrite: number;
 }
 
+export interface AttachedFile {
+  name: string;
+  content: string;
+}
+
+export interface UserSkill {
+  name: string;
+  location: string;
+  content: string;
+}
+
+export type AgentSendMode = "steer" | "followUp";
+export type DeliveryStatus = "triggered" | "queued";
+export type BackgroundTaskKind = "bash" | "monitor";
+export type BackgroundTaskEventKind = "exit" | "stdout" | "ended";
+
+export type HarnessEvent =
+  | {
+      eventKind: "background_task";
+      id: string;
+      taskKind: BackgroundTaskKind;
+      event: BackgroundTaskEventKind;
+      command?: string;
+      description?: string;
+      status: string;
+      exitCode?: number;
+      elapsedSeconds?: number;
+      output?: string;
+      logCapped?: boolean;
+      logError?: string;
+    }
+  | {
+      eventKind: "subagent_result";
+      subagentId: string;
+      ref: string;
+      name?: string;
+      status: string;
+      text: string;
+      template?: string;
+      model?: string;
+      turns?: number;
+      tokens?: number;
+    }
+  | {
+      eventKind: "agent_message";
+      fromSessionId: string;
+      fromRef: string;
+      fromName?: string;
+      fromRole?: string;
+      fromCwd?: string;
+      mode: AgentSendMode;
+      text: string;
+    };
+
+export type ToolDisplay =
+  | { kind: "markdown" }
+  | { kind: "background_task"; id: string; taskKind: BackgroundTaskKind }
+  | { kind: "subagent_spawn"; ref: string; sessionId: string }
+  | { kind: "agent_list"; peers: AgentListPeer[]; olderDormant?: number }
+  | { kind: "agent_send"; to: string; delivered: DeliveryStatus; mode: AgentSendMode; revived?: boolean };
+
 export type StopReason =
   | "end_turn"
   | "tool_use"
@@ -66,7 +127,7 @@ export type StopReason =
   | "error";
 
 export type EntryPayload =
-  | { kind: "user"; content: WireContentBlock[]; source?: string }
+  | { kind: "user"; content: WireContentBlock[]; source?: string; skill?: UserSkill; files?: AttachedFile[] }
   | {
       kind: "assistant";
       content: WireContentBlock[];
@@ -83,6 +144,7 @@ export type EntryPayload =
       content: WireContentBlock[];
       isError: boolean;
       durationMs?: number;
+      display?: ToolDisplay;
       details?: Record<string, unknown>;
       fullOutputBlob?: string;
     }
@@ -103,6 +165,10 @@ export type EntryPayload =
       content: WireContentBlock[];
       display?: boolean;
       details?: Record<string, unknown>;
+    }
+  | {
+      kind: "harness_event";
+      event: HarnessEvent;
     };
 
 export interface WireEntry {
@@ -147,9 +213,16 @@ export interface ToolResultAgentMessage {
   toolCallId: string;
   toolName: string;
   content: (TextContent | ImageContent)[];
+  display?: ToolDisplay;
   details?: Record<string, unknown> & { outputMimeType?: string };
   isError: boolean;
   durationMs?: number;
+  timestamp: number;
+}
+
+export interface HarnessEventAgentMessage {
+  role: "harnessEvent";
+  event: HarnessEvent;
   timestamp: number;
 }
 
@@ -174,12 +247,13 @@ export interface ModelChangeAgentMessage {
 
 export type AgentMessage =
   | { role: "system"; content: string | TextContent[]; timestamp: number }
-  | { role: "user"; content: string | (TextContent | ImageContent)[]; timestamp: number }
+  | { role: "user"; content: string | (TextContent | ImageContent)[]; skill?: UserSkill; files?: AttachedFile[]; timestamp: number }
   | AssistantAgentMessage
   | ToolResultAgentMessage
   | { role: "compactionSummary"; summary: string; tokensBefore: number; timestamp: number }
   | { role: "branchSummary"; summary: string; timestamp: number }
   | CustomAgentMessage
+  | HarnessEventAgentMessage
   | ModelChangeAgentMessage;
 
 export interface AgentListPeer {
@@ -324,11 +398,13 @@ export interface WireQueuedPromptItem {
   id: string;
   mode: string;
   text: string;
+  skill?: UserSkill;
+  files?: AttachedFile[];
   imageCount: number;
   createdAt: number;
 }
 
-export type QueuedPromptItem = { id: string; text: string; images?: ImageContent[] };
+export type QueuedPromptItem = { id: string; text: string; skill?: UserSkill; files?: AttachedFile[]; images?: ImageContent[] };
 
 export type SessionDialog =
   | { kind: "confirm"; id: string; title: string; message: string }
@@ -415,6 +491,7 @@ export type SessionEventPayload =
       toolName: string;
       isError: boolean;
       durationMs: number;
+      display?: ToolDisplay;
       details?: Record<string, unknown>;
     }
   | { type: "queue_updated"; items: WireQueuedPromptItem[] }
@@ -487,7 +564,7 @@ export type SessionUiMessage =
   | { type: "session_lifecycle"; lifecycle: SessionLifecycle; reason?: string };
 
 export type SessionAction =
-  | { type: "send"; message: string; images?: ImageContent[]; clientId: string; mode?: string }
+  | { type: "send"; message: string; images?: ImageContent[]; files?: AttachedFile[]; clientId: string; mode?: string }
   | { type: "abort" }
   | { type: "set_model"; provider: string; modelId: string }
   | { type: "set_thinking_level"; level: string }

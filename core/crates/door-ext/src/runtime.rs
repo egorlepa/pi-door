@@ -1008,7 +1008,7 @@ fn parse_tool_output(lua: &Lua, value: LuaValue) -> Result<ToolOutput, String> {
                     text: lua_to_json_str(lua, LuaValue::Table(tbl), "failed to serialize tool table output")?,
                 }]
             };
-            Ok(ToolOutput { content, is_error, details })
+            Ok(ToolOutput { content, is_error, display: None, details })
         }
         other => Ok(ToolOutput::text(lua_to_json_str(
             lua,

@@ -4,7 +4,7 @@ import type {
   McpServerItem, McpServerStatus, ModelChangeAgentMessage, PiModel, QueuedPromptItem,
   SessionAction, SessionEvent, SessionLifecycle, SessionSnapshot, SessionStats, SkillItem,
   SkillSummary, SnapshotViewOptions, StopReason, SubagentItem, SubagentViewMeta, TextContent,
-  ToolExecutionState, ToolResultAgentMessage, UiSessionState, WireContentBlock, WireEntry,
+  ToolDisplay, ToolExecutionState, ToolResultAgentMessage, UiSessionState, WireContentBlock, WireEntry,
   WireExtensionUiWidget, WireSessionStats,
 } from "./protocol";
 import { parseAttachedFiles } from "./attached-files";
@@ -78,7 +78,13 @@ export function entryToMessages(entry: WireEntry): AgentMessage[] {
   const p = entry.payload;
   switch (p.kind) {
     case "user":
-      return [{ role: "user", content: adaptTextOrImageBlocks(p.content), timestamp: ts }];
+      return [{
+        role: "user",
+        content: adaptTextOrImageBlocks(p.content),
+        ...(p.skill ? { skill: p.skill } : {}),
+        ...(p.files && p.files.length > 0 ? { files: p.files } : {}),
+        timestamp: ts,
+      }];
     case "assistant": {
       const stopReason = adaptStopReason(p.stopReason);
       return [{
@@ -97,6 +103,7 @@ export function entryToMessages(entry: WireEntry): AgentMessage[] {
         toolCallId: p.toolCallId,
         toolName: p.toolName,
         content: adaptTextOrImageBlocks(p.content),
+        ...(p.display ? { display: p.display } : {}),
         ...(isRecord(p.details) ? { details: p.details } : {}),
         isError: p.isError,
         ...(p.durationMs !== undefined ? { durationMs: p.durationMs } : {}),
@@ -125,6 +132,8 @@ export function entryToMessages(entry: WireEntry): AgentMessage[] {
         ...(isRecord(p.details) ? { details: p.details } : {}),
         timestamp: ts,
       }];
+    case "harness_event":
+      return [{ role: "harnessEvent", event: p.event, timestamp: ts }];
     case "system_update":
       return [{ role: "system", content: p.content, timestamp: ts }];
   }
@@ -200,7 +209,7 @@ export function synthesizeSubagentViewMeta(
 }
 
 export function normalizeSendAction(action: SessionAction): SessionAction {
-  if (action.type === "send" && (!action.images || action.images.length === 0) && action.message.trim() === "/reload") {
+  if (action.type === "send" && (!action.images || action.images.length === 0) && (!action.files || action.files.length === 0) && action.message.trim() === "/reload") {
     return { type: "reload" };
   }
   return action;
@@ -376,8 +385,11 @@ export function summarizeToolArgs(name: string, args: Record<string, unknown> | 
   } else if (name === "agent_send") {
     raw = pick("to");
     mono = true;
-  } else if (name === "agent_stop" || name === "bg_stop") {
-    raw = pick("ref") || pick("id");
+  } else if (name === "agent_stop") {
+    raw = pick("target") || pick("ref") || pick("id");
+    mono = true;
+  } else if (name === "bg_stop") {
+    raw = pick("id") || (args.all === true ? "all" : "") || pick("ref");
     mono = true;
   } else if (name === "agent_list") {
     raw = "";
@@ -500,7 +512,34 @@ function getAgentSend(toolName: string, details: ToolResultAgentMessage["details
   return { to, delivered, mode, revived: revived === true };
 }
 
-function extractToolDetails(toolName: string, details: ToolResultAgentMessage["details"]) {
+function extractToolDetails(
+  toolName: string,
+  display: ToolDisplay | undefined,
+  details: ToolResultAgentMessage["details"],
+) {
+  if (display) {
+    switch (display.kind) {
+      case "markdown":
+        return { outputMimeType: "text/markdown" };
+      case "background_task":
+        return { backgroundTaskId: display.id || undefined };
+      case "subagent_spawn":
+        return { spawnedSubagentRef: display.ref || undefined };
+      case "agent_list":
+        return display.peers.length > 0
+          ? { agentList: { peers: display.peers, olderDormant: display.olderDormant } }
+          : {};
+      case "agent_send":
+        return {
+          agentSend: {
+            to: display.to,
+            delivered: display.delivered,
+            mode: display.mode,
+            revived: display.revived === true,
+          },
+        };
+    }
+  }
   return {
     outputMimeType: details?.outputMimeType,
     agentList: getAgentList(toolName, details),
@@ -518,7 +557,7 @@ const toolRunFromResult = (msg: ToolResultAgentMessage, previous?: ToolExecution
   args: previous?.args ?? {},
   status: msg.isError ? "error" : "done",
   output: extractTextOnly(msg.content),
-  ...extractToolDetails(msg.toolName, msg.details),
+  ...extractToolDetails(msg.toolName, msg.display, msg.details),
   images: extractImages(msg.content),
   durationMs: msg.durationMs ?? previous?.durationMs,
 });
@@ -758,7 +797,7 @@ export function reduceWireSnapshot(state: SessionState, snapshot: SessionSnapsho
     backgroundTasks: adaptBackgroundTasks(snapshot.backgroundTasks),
     skills: snapshot.skills.map(adaptSkill),
     mcpServers: snapshot.mcpServers.map(adaptMcpServer),
-    queuedPrompts: snapshot.queue.map((q) => ({ id: q.id, text: q.text })),
+    queuedPrompts: snapshot.queue.map((q) => ({ id: q.id, text: q.text, ...(q.skill ? { skill: q.skill } : {}), ...(q.files?.length ? { files: q.files } : {}) })),
     stats,
     postCompactTokens: stats.contextUsage?.tokens != null ? null : state.postCompactTokens,
     editorFocusRequest: state.loaded || subagentView ? state.editorFocusRequest : state.editorFocusRequest + 1,
@@ -913,7 +952,7 @@ export function reduceWireEvent(state: SessionState, ev: SessionEvent): SessionS
           args: prev?.args ?? {},
           status: p.isError ? "error" : "done",
           output: prev?.output ?? "",
-          ...extractToolDetails(prev?.toolName ?? p.toolName, details),
+          ...extractToolDetails(prev?.toolName ?? p.toolName, p.display, details),
           images: prev?.images,
           durationMs: p.durationMs,
         }),
@@ -921,7 +960,7 @@ export function reduceWireEvent(state: SessionState, ev: SessionEvent): SessionS
     }
 
     case "queue_updated":
-      return { ...state, queuedPrompts: p.items.map((q) => ({ id: q.id, text: q.text })) };
+      return { ...state, queuedPrompts: p.items.map((q) => ({ id: q.id, text: q.text, ...(q.skill ? { skill: q.skill } : {}), ...(q.files?.length ? { files: q.files } : {}) })) };
 
     case "compaction_state": {
       if (p.active) return { ...state, isCompacting: true, errorMsg: null };

@@ -54,7 +54,12 @@ pub fn render_markdown(session: &StoredSession, entries: &[Entry]) -> String {
 
     for entry in entries {
         match &entry.payload {
-            EntryPayload::User { content, source } => {
+            EntryPayload::User {
+                content,
+                source,
+                skill,
+                files,
+            } => {
                 match source.as_deref().filter(|s| !s.is_empty()) {
                     Some(src) => {
                         let _ = writeln!(out, "## User ({src})\n");
@@ -63,7 +68,14 @@ pub fn render_markdown(session: &StoredSession, entries: &[Entry]) -> String {
                         let _ = writeln!(out, "## User\n");
                     }
                 }
+                if let Some(s) = skill {
+                    let _ = writeln!(out, "_Skill: `/{}` (`{}`)_\n", s.name, s.location);
+                }
                 write_content_blocks(&mut out, content, false);
+                for f in files {
+                    let fence = code_fence_for(&f.content);
+                    let _ = writeln!(out, "#### File: `{}`\n\n{fence}\n{}\n{fence}\n", f.name, f.content);
+                }
                 out.push('\n');
             }
             EntryPayload::Assistant {
@@ -147,6 +159,44 @@ pub fn render_markdown(session: &StoredSession, entries: &[Entry]) -> String {
                 write_content_blocks(&mut out, content, false);
                 out.push('\n');
             }
+            EntryPayload::HarnessEvent { event } => match event {
+                door_proto::HarnessEvent::BackgroundTask {
+                    id,
+                    task_kind,
+                    status,
+                    output,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "## Background {} (`{id}`, {status})\n",
+                        task_kind.as_str()
+                    );
+                    if !output.is_empty() {
+                        let fence = code_fence_for(output);
+                        let _ = writeln!(out, "{fence}text\n{output}\n{fence}\n");
+                    }
+                }
+                door_proto::HarnessEvent::SubagentResult {
+                    r#ref,
+                    name,
+                    status,
+                    text,
+                    ..
+                } => {
+                    let label = if name.is_empty() { r#ref.as_str() } else { name.as_str() };
+                    let _ = writeln!(out, "## Subagent `{label}` (`{ref}`, {status})\n\n{text}\n");
+                }
+                door_proto::HarnessEvent::AgentMessage {
+                    from_ref,
+                    from_name,
+                    text,
+                    ..
+                } => {
+                    let sender = from_name.as_deref().unwrap_or(from_ref.as_str());
+                    let _ = writeln!(out, "## Agent message from `{sender}`\n\n{text}\n");
+                }
+            },
         }
     }
 

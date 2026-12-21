@@ -286,6 +286,7 @@ async fn test_multi_turn_tool_loop_and_output_guard_blob() {
             SessionAction::Send {
                 message: "Create, read, edit demo.txt and run seq".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "c1".to_string(),
                 mode: None,
             },
@@ -390,6 +391,7 @@ async fn test_prompt_cache_invariant_and_tail_system_updates() {
             SessionAction::Send {
                 message: "Turn 1".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "t1".to_string(),
                 mode: None,
             },
@@ -405,6 +407,7 @@ async fn test_prompt_cache_invariant_and_tail_system_updates() {
             SessionAction::Send {
                 message: "Turn 2".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "t2".to_string(),
                 mode: None,
             },
@@ -489,6 +492,7 @@ async fn test_abort_mid_stream() {
             SessionAction::Send {
                 message: "Stream forever".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "ab1".to_string(),
                 mode: None,
             },
@@ -587,6 +591,7 @@ async fn test_steer_and_followup_queues() {
             SessionAction::Send {
                 message: "Start slow tool".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "q0".to_string(),
                 mode: None,
             },
@@ -611,6 +616,7 @@ async fn test_steer_and_followup_queues() {
             SessionAction::Send {
                 message: "FOLLOW_UP_LATER".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "q_follow".to_string(),
                 mode: Some("followUp".to_string()),
             },
@@ -623,6 +629,7 @@ async fn test_steer_and_followup_queues() {
             SessionAction::Send {
                 message: "STEER_NOW".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "q_steer".to_string(),
                 mode: Some("steer".to_string()),
             },
@@ -685,6 +692,7 @@ async fn test_fork_branch() {
             SessionAction::Send {
                 message: "Msg 1".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "f1".to_string(),
                 mode: None,
             },
@@ -703,6 +711,7 @@ async fn test_fork_branch() {
             SessionAction::Send {
                 message: "Msg 2 doomed".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "f2".to_string(),
                 mode: None,
             },
@@ -741,6 +750,7 @@ async fn test_fork_branch() {
             SessionAction::Send {
                 message: "Msg 3 forked".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "f3".to_string(),
                 mode: None,
             },
@@ -805,6 +815,7 @@ async fn test_in_session_compaction() {
                 images: Vec::new(),
                 client_id: "c1".to_string(),
                 mode: None,
+                files: Vec::new(),
             },
         )
         .await
@@ -818,6 +829,7 @@ async fn test_in_session_compaction() {
             SessionAction::Send {
                 message: "RECENT_KEPT_TURN_MARKER".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "c1b".to_string(),
                 mode: None,
             },
@@ -857,6 +869,7 @@ async fn test_in_session_compaction() {
             SessionAction::Send {
                 message: "After compaction message".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "c2".to_string(),
                 mode: None,
             },
@@ -932,6 +945,7 @@ async fn test_auto_title_generation() {
             SessionAction::Send {
                 message: "Please fix the login redirect bug in auth.rs".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "at1".to_string(),
                 mode: None,
             },
@@ -1046,6 +1060,7 @@ async fn test_background_bash_monitor_and_bg_stop() {
             SessionAction::Send {
                 message: "Run bg task then monitor".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "b1".to_string(),
                 mode: None,
             },
@@ -1170,6 +1185,7 @@ async fn test_subagent_full_lifecycle() {
             SessionAction::Send {
                 message: "Delegate math task".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "p1".to_string(),
                 mode: None,
             },
@@ -1241,6 +1257,7 @@ end)
             SessionAction::Send {
                 message: "Test hooks".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "h1".to_string(),
                 mode: None,
             },
@@ -1445,6 +1462,7 @@ async fn test_session_archive_and_web_search_tools() {
             SessionAction::Send {
                 message: "Search then archive".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "st1".to_string(),
                 mode: None,
             },
@@ -1498,6 +1516,7 @@ async fn test_subscribe_from_seq_replays_missed_entries() {
             SessionAction::Send {
                 message: "Q1".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "r1".to_string(),
                 mode: None,
             },
@@ -1517,6 +1536,7 @@ async fn test_subscribe_from_seq_replays_missed_entries() {
             SessionAction::Send {
                 message: "Q2".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "r2".to_string(),
                 mode: None,
             },
@@ -1650,6 +1670,7 @@ async fn test_abort_tool_and_orphan_tool_call_guard() {
             SessionAction::Send {
                 message: "Run slow command".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "og1".to_string(),
                 mode: None,
             },
@@ -1691,6 +1712,7 @@ async fn test_abort_tool_and_orphan_tool_call_guard() {
             SessionAction::Send {
                 message: "Continue after abort".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "og2".to_string(),
                 mode: None,
             },
@@ -1741,6 +1763,8 @@ async fn test_abort_tool_and_orphan_tool_call_guard() {
                     text: "next".to_string(),
                 }],
                 source: None,
+                skill: None,
+                files: Vec::new(),
             },
             created_at: 1,
         },
@@ -1832,6 +1856,7 @@ async fn test_consistent_entry_id_across_turn_events() {
             SessionAction::Send {
                 message: "Ping".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "id1".to_string(),
                 mode: None,
             },
@@ -1913,6 +1938,7 @@ async fn test_subscribe_lag_emits_entries_replaced() {
             SessionAction::Send {
                 message: "Burst".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "lag1".to_string(),
                 mode: None,
             },
@@ -1969,6 +1995,7 @@ async fn test_archive_active_work_error_and_slash_archive_exits() {
             SessionAction::Send {
                 message: "Start stream".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "ag1".to_string(),
                 mode: None,
             },
@@ -2011,6 +2038,7 @@ async fn test_archive_active_work_error_and_slash_archive_exits() {
             SessionAction::Send {
                 message: "/archive done via slash".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "ag2".to_string(),
                 mode: None,
             },
@@ -2166,6 +2194,7 @@ async fn test_archived_parent_not_woken_and_subagent_template_revived_and_skill_
             SessionAction::Send {
                 message: "/skill:audit check main.rs".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "sk1".to_string(),
                 mode: None,
             },
@@ -2453,6 +2482,7 @@ async fn test_auto_title_empty_output_and_timeout_emit_warning() {
             SessionAction::Send {
                 message: "Check empty title output".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: "empty-title-1".to_string(),
                 mode: None,
             },
@@ -2699,4 +2729,303 @@ async fn test_session_startup_and_refresh_mcp_preserve_global_and_scope_servers(
 
     runtime.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_fixed_prefix_uses_instructions_from_headers() {
+    let dir = std::env::temp_dir().join(format!("door-fixed-prefix-{}", Uuid::new_v4()));
+    let cfg_dir = dir.join("config");
+    let proj_dir = dir.join("work/repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    std::fs::write(cfg_dir.join("SYSTEM.md"), "Base prompt body.\n").unwrap();
+    let global_agents = cfg_dir.join("AGENTS.md");
+    std::fs::write(&global_agents, "Global rules.\n").unwrap();
+    let proj_agents = proj_dir.join("AGENTS.md");
+    std::fs::write(&proj_agents, "Repo rules.\n").unwrap();
+
+    let paths = DoorPaths {
+        config_dir: cfg_dir.clone(),
+        data_dir: dir.join("data"),
+        runtime_dir: dir.join("runtime"),
+    };
+    let inputs = crate::PrefixInputs {
+        cwd: proj_dir.display().to_string(),
+        ..Default::default()
+    };
+
+    let prefix = crate::build_fixed_prefix(&paths, &inputs);
+    assert!(prefix.starts_with("Base prompt body.\n\nInstructions from: "));
+    assert!(prefix.contains(&format!(
+        "Instructions from: {}\nGlobal rules.",
+        global_agents.display()
+    )));
+    assert!(prefix.contains(&format!(
+        "Instructions from: {}\nRepo rules.",
+        proj_agents.display()
+    )));
+    assert!(!prefix.contains("<project_context>"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compile_messages_renders_structured_user_and_harness_events() {
+    use door_proto::{
+        AgentSendMode, AttachedFile, BackgroundTaskEventKind, BackgroundTaskKind, Entry, EntryId,
+        HarnessEvent, UserSkill,
+    };
+
+    let sid = SessionId("s-1".to_string());
+    let entries = vec![
+        Entry {
+            id: EntryId::new(),
+            session_id: sid.clone(),
+            seq: 1,
+            parent_entry_id: None,
+            msg_id: None,
+            payload: EntryPayload::User {
+                content: vec![ContentBlock::Text {
+                    text: "Review this".to_string(),
+                }],
+                source: Some("user".to_string()),
+                skill: Some(UserSkill {
+                    name: "audit".to_string(),
+                    location: "/tmp/skills/audit".to_string(),
+                    content: "Check bugs.".to_string(),
+                }),
+                files: vec![AttachedFile {
+                    name: "main.rs".to_string(),
+                    content: "fn main() {}".to_string(),
+                }],
+            },
+            created_at: 10,
+        },
+        Entry {
+            id: EntryId::new(),
+            session_id: sid.clone(),
+            seq: 2,
+            parent_entry_id: None,
+            msg_id: None,
+            payload: EntryPayload::HarnessEvent {
+                event: HarnessEvent::BackgroundTask {
+                    id: "bg-1234".to_string(),
+                    task_kind: BackgroundTaskKind::Bash,
+                    event: BackgroundTaskEventKind::Exit,
+                    command: Some("sleep 1 && echo hi".to_string()),
+                    description: Some("Echo greeting".to_string()),
+                    status: "done".to_string(),
+                    exit_code: Some(0),
+                    elapsed_seconds: Some(1.2),
+                    output: "hi".to_string(),
+                    log_capped: false,
+                    log_error: None,
+                },
+            },
+            created_at: 20,
+        },
+        Entry {
+            id: EntryId::new(),
+            session_id: sid.clone(),
+            seq: 3,
+            parent_entry_id: None,
+            msg_id: None,
+            payload: EntryPayload::HarnessEvent {
+                event: HarnessEvent::SubagentResult {
+                    subagent_id: SessionId("sub-1".to_string()),
+                    r#ref: "a1".to_string(),
+                    name: "researcher".to_string(),
+                    status: "done".to_string(),
+                    text: "Found 2 issues.".to_string(),
+                    template: Some("research".to_string()),
+                    model: Some("openai/gpt-5".to_string()),
+                    turns: Some(3),
+                    tokens: Some(4200),
+                },
+            },
+            created_at: 30,
+        },
+        Entry {
+            id: EntryId::new(),
+            session_id: sid,
+            seq: 4,
+            parent_entry_id: None,
+            msg_id: None,
+            payload: EntryPayload::HarnessEvent {
+                event: HarnessEvent::AgentMessage {
+                    from_session_id: SessionId("peer-1".to_string()),
+                    from_ref: "p1".to_string(),
+                    from_name: Some("worker".to_string()),
+                    from_role: Some("main".to_string()),
+                    from_cwd: Some("/tmp".to_string()),
+                    mode: AgentSendMode::FollowUp,
+                    text: "Ready to merge.".to_string(),
+                },
+            },
+            created_at: 40,
+        },
+    ];
+
+    let msgs = crate::compile_messages(&entries, None);
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[0].role, LlmRole::User);
+    let user_txt = match &msgs[0].content[0] {
+        ContentBlock::Text { text } => text,
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert!(user_txt.contains("<skill name=\"audit\" base_dir=\"/tmp/skills/audit\">\nCheck bugs.\n</skill>"));
+    assert!(user_txt.contains("Review this"));
+    assert!(user_txt.contains("<attached_file name=\"main.rs\">\nfn main() {}\n</attached_file>"));
+
+    let bg_txt = match &msgs[1].content[0] {
+        ContentBlock::Text { text } => text,
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert!(bg_txt.starts_with("<background_task_event id=\"bg-1234\" kind=\"bash\" event=\"exit\" status=\"done\" exit_code=\"0\" description=\"Echo greeting\">"));
+    assert!(bg_txt.contains("\nhi\n</background_task_event>"));
+
+    let sub_txt = match &msgs[2].content[0] {
+        ContentBlock::Text { text } => text,
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert!(sub_txt.starts_with("<subagent_result ref=\"a1\" session_id=\"sub-1\" status=\"done\" name=\"researcher\">"));
+    assert!(sub_txt.contains("Found 2 issues."));
+
+    let msg_txt = match &msgs[3].content[0] {
+        ContentBlock::Text { text } => text,
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert!(msg_txt.starts_with("<agent_message from=\"p1\" session_id=\"peer-1\" mode=\"followUp\" name=\"worker\">"));
+    assert!(msg_txt.contains("Ready to merge."));
+}
+
+#[tokio::test]
+async fn typed_harness_events_and_tool_display_end_to_end() {
+    use door_proto::{AttachedFile, BackgroundTaskKind, HarnessEvent, ToolDisplay};
+
+    let transport = MockLlmTransport::from_queue(vec![
+        tool_call_response(vec![(
+            "tc-bg",
+            "bash",
+            json!({
+                "command": "echo bg-hello",
+                "description": "Quick bg echo",
+                "run_in_background": true
+            }),
+        )]),
+        text_response("Started bg task."),
+        text_response("Noted bg completion."),
+    ]);
+
+    let env = TestEnv::new(
+        transport,
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let session = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.display().to_string(),
+            title: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    env.runtime
+        .send_action(
+            &session.id,
+            SessionAction::Send {
+                message: "Run bg".to_string(),
+                images: Vec::new(),
+                files: vec![AttachedFile {
+                    name: "notes.txt".to_string(),
+                    content: "hello".to_string(),
+                }],
+                client_id: "c-bg".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wait for both initial turn and background completion turn.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let snap = loop {
+        let s = env.runtime.get_snapshot(&session.id).await.unwrap();
+        let has_bg_event = s.entries.iter().any(|e| {
+            matches!(
+                &e.payload,
+                EntryPayload::HarnessEvent {
+                    event: HarnessEvent::BackgroundTask { .. }
+                }
+            )
+        });
+        if has_bg_event && !s.is_streaming {
+            break s;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for bg harness event");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    // 1. User entry has structured files, not XML in text.
+    let user_entry = snap
+        .entries
+        .iter()
+        .find(|e| matches!(e.payload, EntryPayload::User { .. }))
+        .unwrap();
+    match &user_entry.payload {
+        EntryPayload::User { content, files, .. } => {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].name, "notes.txt");
+            assert_eq!(content, &[ContentBlock::Text { text: "Run bg".to_string() }]);
+        }
+        _ => unreachable!(),
+    }
+
+    // 2. Bash handoff ToolResult carries typed ToolDisplay::BackgroundTask.
+    let tool_res = snap
+        .entries
+        .iter()
+        .find(|e| matches!(e.payload, EntryPayload::ToolResult { .. }))
+        .unwrap();
+    match &tool_res.payload {
+        EntryPayload::ToolResult { display, .. } => match display {
+            Some(ToolDisplay::BackgroundTask { id, task_kind }) => {
+                assert!(id.starts_with("bg-"));
+                assert_eq!(*task_kind, BackgroundTaskKind::Bash);
+            }
+            other => panic!("expected ToolDisplay::BackgroundTask, got {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+
+    // 3. Background exit was persisted as HarnessEvent, NOT EntryPayload::User.
+    let user_count = snap
+        .entries
+        .iter()
+        .filter(|e| matches!(e.payload, EntryPayload::User { .. }))
+        .count();
+    assert_eq!(user_count, 1);
+
+    let bg_ev = snap
+        .entries
+        .iter()
+        .find_map(|e| match &e.payload {
+            EntryPayload::HarnessEvent {
+                event: HarnessEvent::BackgroundTask { description, output, exit_code, .. },
+            } => Some((description.clone(), output.clone(), *exit_code)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(bg_ev.0.as_deref(), Some("Quick bg echo"));
+    assert!(bg_ev.1.contains("bg-hello"));
+    assert_eq!(bg_ev.2, Some(0));
+
+    env.runtime.shutdown().await;
 }

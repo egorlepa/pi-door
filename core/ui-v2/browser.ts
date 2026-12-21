@@ -162,7 +162,7 @@ const cacheRoot = byId("chat-cache");
 const conversation = byId("conversation");
 const titleEl = byId("session-title");
 const scopeEl = document.getElementById("session-scope");
-const connection = byId("connection-status");
+const connection = byId("connection");
 const mobileQuery = window.matchMedia("(max-width: 900px)");
 
 function createSessionView(id: string, options: OpenChatOptions): SessionView {
@@ -379,8 +379,11 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     }
     if (p.type === "notice") {
       const raw = p.level.toLowerCase();
-      if (raw === "info") connection.textContent = p.message;
-      else respond({ type: "ui_notice", level: raw === "error" ? "error" : "warning", message: p.message });
+      if (raw === "info" && !p.message.includes("\n") && p.message.length <= 120) {
+        connection.textContent = p.message;
+      } else {
+        respond({ type: "ui_notice", level: raw === "error" ? "error" : "warning", message: p.message });
+      }
       return;
     }
     if (p.type === "session_meta_updated") {

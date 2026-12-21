@@ -6,7 +6,7 @@ import { parseUserMessage, type AttachedFileBlock, type SkillBlock } from "../sh
 import { isAllowedExternalUrl } from "../shared/client";
 import type {
   AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock,
-  BackgroundTaskItem, CustomAgentMessage, ImageContent, PiModel, SubagentItem, ToolCallBlock, ToolExecutionState,
+  BackgroundTaskItem, CustomAgentMessage, HarnessEvent, ImageContent, PiModel, SubagentItem, ToolCallBlock, ToolExecutionState,
 } from "../shared/protocol";
 import {
   extractImages, extractTextOnly, formatDuration, formatElapsed, formatModelDisplayName, formatTokens,
@@ -749,6 +749,79 @@ function AgentMessageCard({ details, from, text }: { details: Record<string, unk
   );
 }
 
+function HarnessEventCard({ event, subagentsByRef, onOpenSubagent }: {
+  event: HarnessEvent; subagentsByRef: SubagentsByRef; onOpenSubagent?: OpenSubagent;
+}) {
+  switch (event.eventKind) {
+    case "background_task": {
+      const isOutput = event.event === "stdout";
+      const status = event.status ? event.status.replaceAll("_", " ") : "ended";
+      const elapsed = typeof event.elapsedSeconds === "number" && Number.isFinite(event.elapsedSeconds)
+        ? formatElapsed(event.elapsedSeconds * 1000) : undefined;
+      const exit = !isOutput && typeof event.exitCode === "number" && event.exitCode !== 0 ? `exit ${event.exitCode}` : undefined;
+      const preview = event.output ?? "";
+      const logNote = event.logError ? `Partial log: ${event.logError}` : event.logCapped === true ? "Log size limit reached." : "";
+      return (
+        <CustomCard
+          tone={status === "failed" || status === "error" ? "error" : "event"}
+          title={event.taskKind === "bash" ? "background bash" : "monitor"}
+          arg={event.description?.trim() || event.command || event.id}
+          meta={[isOutput ? "output" : status, exit, elapsed].filter(Boolean).join(" · ")}
+        >
+          {(preview || logNote) && (
+            <div class="tool-panel">
+              <div class="background-task-output tool-io-content tool-io-full">
+                {preview && <pre class="tool-pre">{preview}</pre>}
+                {logNote && <div class="background-task-log-note">{logNote}</div>}
+              </div>
+            </div>
+          )}
+        </CustomCard>
+      );
+    }
+    case "subagent_result": {
+      const name = event.name?.trim() || "";
+      const tokens = typeof event.tokens === "number" && Number.isFinite(event.tokens) && event.tokens >= 0
+        ? `${formatTokens(event.tokens)} tokens` : "";
+      const entries: [string, unknown][] = [];
+      if (event.ref) entries.push(["Ref", formatAgentRef(event.ref, name)]);
+      if (event.template) entries.push(["Type", event.template]);
+      if (event.model) entries.push(["Model", event.model]);
+      if (typeof event.turns === "number" && Number.isSafeInteger(event.turns) && event.turns >= 0) entries.push(["Turns", event.turns]);
+      const subagentId = (event.ref ? subagentsByRef.get(event.ref)?.id : undefined) ?? event.subagentId;
+      const openAction = subagentId && onOpenSubagent ? (
+        <button type="button" class="tool-subagent-open" onClick={() => onOpenSubagent(subagentId)}>
+          Open subagent transcript ↗
+        </button>
+      ) : undefined;
+      return (
+        <CustomCard
+          tone={event.status === "error" ? "error" : "event"}
+          title="subagent"
+          arg={name || event.ref}
+          meta={[event.status, tokens].filter(Boolean).join(" · ")}
+        >
+          <AgentEventBody entries={entries} action={openAction}>
+            <div class="tool-output-markdown"><MarkdownBlock text={event.text} /></div>
+          </AgentEventBody>
+        </CustomCard>
+      );
+    }
+    case "agent_message": {
+      const sender = formatAgentRef(event.fromRef, event.fromName?.trim() || "");
+      const entries: [string, string][] = [["From", sender]];
+      entries.push(["Mode", event.mode === "followUp" ? "Follow-up" : "Steer"]);
+      if (event.fromRole) entries.push(["Role", event.fromRole]);
+      if (event.fromCwd) entries.push(["Working directory", event.fromCwd]);
+      return (
+        <CustomCard tone="event" title="agent message" arg={sender}>
+          <AgentEventBody entries={entries}><pre class="tool-pre">{event.text}</pre></AgentEventBody>
+        </CustomCard>
+      );
+    }
+  }
+}
+
 function CustomMessageCard({ msg, subagentsByRef, onOpenSubagent }: {
   msg: CustomAgentMessage; subagentsByRef: SubagentsByRef; onOpenSubagent?: OpenSubagent;
 }) {
@@ -789,7 +862,8 @@ function isVisibleCustomMessage(msg: CustomAgentMessage): boolean {
 export type WorklogItem =
   | { kind: "thinking"; key: string; block: Extract<AssistantBlock, { type: "thinking" }>; timestamp: number }
   | { kind: "toolCall"; key: string; block: ToolCallBlock; aborted: boolean; timestamp: number }
-  | { kind: "custom"; key: string; msg: CustomAgentMessage; timestamp: number };
+  | { kind: "custom"; key: string; msg: CustomAgentMessage; timestamp: number }
+  | { kind: "harnessEvent"; key: string; event: HarnessEvent; timestamp: number };
 
 export type TranscriptEntry =
   | { kind: "message"; key: string; msg: AgentMessage; index: number }
@@ -858,6 +932,11 @@ export function buildTranscriptEntries(
     if (!msg || msg.role === "system" || msg.role === "toolResult") continue;
     if (msg.role === "assistant") {
       processAssistant(msg, i, false);
+      continue;
+    }
+    if (msg.role === "harnessEvent") {
+      const key = `wl-${i}-${msg.timestamp}-h`;
+      pushWorklogItem({ kind: "harnessEvent", key, event: msg.event, timestamp: msg.timestamp }, key);
       continue;
     }
     if (msg.role === "custom") {
@@ -929,6 +1008,9 @@ const WorklogGroup = memo(function WorklogGroup({
             />
           );
         }
+        if (item.kind === "harnessEvent") {
+          return <HarnessEventCard key={item.key} event={item.event} subagentsByRef={subagentsByRef} onOpenSubagent={onOpenSubagent} />;
+        }
         return <CustomMessageCard key={item.key} msg={item.msg} subagentsByRef={subagentsByRef} onOpenSubagent={onOpenSubagent} />;
       })}
     </div>
@@ -946,6 +1028,8 @@ const WorklogGroup = memo(function WorklogGroup({
       if (a.block !== b.block || a.aborted !== b.aborted) return false;
     } else if (a.kind === "custom" && b.kind === "custom") {
       if (a.msg !== b.msg) return false;
+    } else if (a.kind === "harnessEvent" && b.kind === "harnessEvent") {
+      if (a.event !== b.event) return false;
     }
   }
   if (prev.toolRuns === next.toolRuns && prev.activeBackgroundTasks === next.activeBackgroundTasks && prev.subagentsByRef === next.subagentsByRef) {
@@ -962,6 +1046,9 @@ const WorklogGroup = memo(function WorklogGroup({
       if (subRef && prev.subagentsByRef.get(subRef) !== next.subagentsByRef.get(subRef)) return false;
     } else if (item.kind === "custom" && item.msg.customType === "subagent-result") {
       const ref = typeof item.msg.details?.ref === "string" ? item.msg.details.ref : "";
+      if (ref && prev.subagentsByRef.get(ref) !== next.subagentsByRef.get(ref)) return false;
+    } else if (item.kind === "harnessEvent" && item.event.eventKind === "subagent_result") {
+      const ref = item.event.ref;
       if (ref && prev.subagentsByRef.get(ref) !== next.subagentsByRef.get(ref)) return false;
     }
     return true;
@@ -1008,7 +1095,7 @@ function MessageItemView({
 }: {
   msg: AgentMessage; models: readonly PiModel[]; onPreviewImage: OpenImagePreview;
 }) {
-  if (msg.role === "system" || msg.role === "toolResult" || msg.role === "assistant" || msg.role === "custom") return null;
+  if (msg.role === "system" || msg.role === "toolResult" || msg.role === "assistant" || msg.role === "custom" || msg.role === "harnessEvent") return null;
   if (msg.role === "modelChange") {
     const label = formatModelDisplayName(msg, models);
     return (
@@ -1018,7 +1105,11 @@ function MessageItemView({
     );
   }
   if (msg.role === "user") {
-    const parsed = parseUserMessage(extractTextOnly(msg.content));
+    const rawText = extractTextOnly(msg.content);
+    const hasStructured = Boolean(msg.skill) || Boolean(msg.files?.length);
+    const parsed = hasStructured
+      ? { skill: msg.skill ?? null, files: msg.files ?? [], text: rawText }
+      : parseUserMessage(rawText);
     return (
       <div class="msg msg-user">
         <div class="user-bubble">
@@ -1122,7 +1213,7 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
       {queuedPrompts.length > 0 && (
         <div class="queued-group">
           {queuedPrompts.map((item) => {
-            const parsed = parseUserMessage(item.text);
+            const parsed = (item.skill || item.files?.length) ? { skill: item.skill ?? null, files: item.files ?? [], text: item.text } : parseUserMessage(item.text);
             return (
               <div class="msg msg-user" key={item.id}>
                 <div class="user-bubble user-bubble-queued">

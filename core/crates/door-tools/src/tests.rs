@@ -350,6 +350,7 @@ async fn test_output_guard_limits_blobs_and_exempt() {
             },
         ],
         is_error: false,
+        display: None,
         details: None,
     };
     let (guarded, saved_hash) = guard.apply("bash", with_img, false, Some(&blob_sink)).await;
@@ -416,10 +417,11 @@ async fn test_skills_frontmatter_registry_and_tool() {
     assert_eq!(reg.get("alpha").unwrap().description, "Project alpha override");
 
     let section = reg.render_system_section().unwrap();
-    assert!(section.starts_with("<skills>"));
+    assert!(section.starts_with("The following skills provide specialized instructions"));
+    assert!(section.contains("<available_skills>\n"));
     assert!(section.contains("- alpha: Project alpha override"));
     assert!(section.contains("- beta: Beta skill"));
-    assert!(section.ends_with("</skills>"));
+    assert!(section.ends_with("</available_skills>"));
 
     let tool = SkillTool::new(reg);
     let out = tool

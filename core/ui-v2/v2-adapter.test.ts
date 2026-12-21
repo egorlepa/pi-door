@@ -11,7 +11,9 @@ import {
   adaptMcpServer,
   entryToMessages,
   initialSessionState,
+  buildToolRunsFromMessages,
   normalizeSendAction,
+  summarizeToolArgs,
   reduceWireEvent,
   reduceWireSnapshot,
   synthesizeSubagentViewMeta,
@@ -392,5 +394,149 @@ describe("normalizeSendAction", () => {
     expect(normalizeSendAction({ type: "respond_dialog", id: "d1", response: { kind: "select", value: "opt-a" } })).toEqual({
       type: "respond_dialog", id: "d1", response: { kind: "select", value: "opt-a" },
     });
+  });
+});
+
+describe("workspace DOM ids", () => {
+  test("every byId() lookup in core/ui-v2/*.ts exists in workspace.html", async () => {
+    const html = await Bun.file(new URL("./workspace.html", import.meta.url)).text();
+    const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+    const dir = new URL("./", import.meta.url);
+    const missing: string[] = [];
+    for (const file of ["browser.ts", "projects.ts", "dialogs.ts", "folder-picker.ts"]) {
+      const src = await Bun.file(new URL(file, dir)).text();
+      for (const m of src.matchAll(/\bbyId(?:<[^>]+>)?\("([^"]+)"\)/g)) {
+        if (!htmlIds.has(m[1])) missing.push(`${file}: #${m[1]}`);
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+});
+
+describe("typed HarnessEvent, ToolDisplay, and structured User fields", () => {
+  test("entryToMessages maps harness_event, structured user skill/files, and typed tool display", () => {
+    const entries: WireEntry[] = [
+      {
+        id: "u1", sessionId: "s1", seq: 1, createdAt: 100,
+        payload: {
+          kind: "user",
+          content: [{ type: "text", text: "Check file" }],
+          skill: { name: "die", location: "/cfg/skills/die", content: "Close out." },
+          files: [{ name: "a.ts", content: "export const x = 1;" }],
+        },
+      },
+      {
+        id: "h1", sessionId: "s1", seq: 2, createdAt: 200,
+        payload: {
+          kind: "harness_event",
+          event: {
+            eventKind: "background_task",
+            id: "bg-1",
+            taskKind: "bash",
+            event: "exit",
+            description: "Run grep",
+            status: "done",
+            exitCode: 0,
+            elapsedSeconds: 1.5,
+            output: "match",
+          },
+        },
+      },
+      {
+        id: "t1", sessionId: "s1", seq: 3, createdAt: 300,
+        payload: {
+          kind: "tool_result",
+          toolCallId: "c1",
+          toolName: "agent_list",
+          content: [{ type: "text", text: "[]" }],
+          isError: false,
+          display: {
+            kind: "agent_list",
+            peers: [{ ref: "a1", status: "idle", title: "Helper", cwd: "/repo" }],
+          },
+        },
+      },
+      {
+        id: "t2", sessionId: "s1", seq: 4, createdAt: 310,
+        payload: {
+          kind: "tool_result",
+          toolCallId: "c2",
+          toolName: "agent_send",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+          display: {
+            kind: "agent_send",
+            to: "a1",
+            delivered: "triggered",
+            mode: "followUp",
+            revived: true,
+          },
+        },
+      },
+      {
+        id: "t3", sessionId: "s1", seq: 5, createdAt: 320,
+        payload: {
+          kind: "tool_result",
+          toolCallId: "c3",
+          toolName: "web_search",
+          content: [{ type: "text", text: "# Result" }],
+          isError: false,
+          display: { kind: "markdown" },
+        },
+      },
+      {
+        id: "t4", sessionId: "s1", seq: 6, createdAt: 330,
+        payload: {
+          kind: "tool_result",
+          toolCallId: "c4",
+          toolName: "bash",
+          content: [{ type: "text", text: "bg" }],
+          isError: false,
+          display: { kind: "background_task", id: "bg-9", taskKind: "bash" },
+        },
+      },
+    ];
+
+    const msgs = entries.flatMap(entryToMessages);
+    expect(msgs[0]).toMatchObject({
+      role: "user",
+      skill: { name: "die", location: "/cfg/skills/die", content: "Close out." },
+      files: [{ name: "a.ts", content: "export const x = 1;" }],
+    });
+    expect(msgs[1]).toEqual({
+      role: "harnessEvent",
+      event: {
+        eventKind: "background_task",
+        id: "bg-1",
+        taskKind: "bash",
+        event: "exit",
+        description: "Run grep",
+        status: "done",
+        exitCode: 0,
+        elapsedSeconds: 1.5,
+        output: "match",
+      },
+      timestamp: 200,
+    });
+
+    const runs = buildToolRunsFromMessages(msgs);
+    expect(runs.get("c1")?.agentList).toEqual({
+      peers: [{ ref: "a1", status: "idle", title: "Helper", cwd: "/repo" }],
+      olderDormant: undefined,
+    });
+    expect(runs.get("c2")?.agentSend).toEqual({
+      to: "a1",
+      delivered: "triggered",
+      mode: "followUp",
+      revived: true,
+    });
+    expect(runs.get("c3")?.outputMimeType).toBe("text/markdown");
+    expect(runs.get("c4")?.backgroundTaskId).toBe("bg-9");
+  });
+
+  test("summarizeToolArgs handles agent_stop target and bg_stop all/id", () => {
+    expect(summarizeToolArgs("agent_stop", { target: "worker-1" })).toEqual({ text: "worker-1", mono: true });
+    expect(summarizeToolArgs("bg_stop", { all: true })).toEqual({ text: "all", mono: true });
+    expect(summarizeToolArgs("bg_stop", { id: "bg-1234" })).toEqual({ text: "bg-1234", mono: true });
   });
 });

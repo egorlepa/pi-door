@@ -647,7 +647,7 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
                             }
                         }
                         persisted_payload =
-                            Some((EntryPayload::User { content, source: None }, msg_ts));
+                            Some((EntryPayload::User { content, source: None, skill: None, files: Vec::new() }, msg_ts));
                     }
                     Some("assistant") => {
                         let content = convert_blocks(
@@ -711,6 +711,7 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
                                 content,
                                 is_error: get_bool(msg, &["isError", "is_error"]).unwrap_or(false),
                                 duration_ms: get_u64(msg, &["durationMs", "duration_ms"]),
+                                display: None,
                                 details: msg.get("details").filter(|v| !v.is_null()).cloned(),
                                 full_output_blob: None,
                             },

@@ -374,6 +374,8 @@ fn export_jsonl_and_markdown_render_active_branch() {
                     text: "Check Cargo.toml".to_string(),
                 }],
                 source: None,
+                skill: None,
+                files: Vec::new(),
             },
         )
         .expect("append user");
@@ -421,6 +423,7 @@ fn export_jsonl_and_markdown_render_active_branch() {
                 duration_ms: Some(15),
                 details: None,
                 full_output_blob: None,
+                display: None,
             },
         )
         .expect("append tool result");
@@ -502,6 +505,8 @@ fn sessions_list_and_fts5_search_filter_archived() {
                     text: "Investigate quantum entanglement in scheduler".to_string(),
                 }],
                 source: None,
+                skill: None,
+                files: Vec::new(),
             },
         )
         .expect("append active entry");
@@ -516,6 +521,8 @@ fn sessions_list_and_fts5_search_filter_archived() {
                     text: "Legacy quantum circuit notes".to_string(),
                 }],
                 source: None,
+                skill: None,
+                files: Vec::new(),
             },
         )
         .expect("append archived entry");

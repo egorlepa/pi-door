@@ -3,8 +3,9 @@ use crate::system_tools::req_str;
 use async_trait::async_trait;
 use door_proto::{
     AgentBus, AgentPeer, AgentSendMode, AgentSendRequest, AgentSendResult, AgentSpawnRequest,
-    AgentSpawnResult, DoorError, DoorResult, MsgId, SessionAction, SessionCommand, SessionId,
-    SessionLifecycle, SessionStatus, Tool, ToolContext, ToolDefinition, ToolExposure, ToolOutput,
+    AgentSpawnResult, DeliveryStatus, DoorError, DoorResult, MsgId, SessionAction, SessionCommand,
+    SessionId, SessionLifecycle, SessionStatus, Tool, ToolContext, ToolDefinition, ToolDisplay,
+    ToolDisplayAgentPeer, ToolExposure, ToolOutput,
 };
 use door_store::{NewSessionRecord, StoredSession};
 use door_tools::{expand_home, resolve_scope};
@@ -331,6 +332,7 @@ impl AgentBus for LocalAgentBus {
         handle.send_command(SessionCommand::Action(SessionAction::Send {
             message: req.prompt,
             images: Vec::new(),
+            files: Vec::new(),
             client_id: format!("spawn-{}", Uuid::new_v4()),
             mode: None,
         }))?;
@@ -386,13 +388,29 @@ impl AgentBus for LocalAgentBus {
         let sender = store
             .get_session_async(req.from_session_id.clone())
             .await?;
-        let from_label = sender
-            .and_then(|s| s.subagent_name.or(s.subagent_ref).or_else(|| (!s.title.is_empty()).then_some(s.title)))
-            .unwrap_or_else(|| req.from_session_id.0.clone());
+        let from_ref = sender
+            .as_ref()
+            .and_then(|s| s.subagent_ref.clone())
+            .unwrap_or_else(|| format!("id:{}", req.from_session_id.0));
+        let from_name = sender.as_ref().and_then(|s| {
+            s.subagent_name
+                .clone()
+                .or_else(|| (!s.title.is_empty()).then_some(s.title.clone()))
+        });
+        let from_role = sender.as_ref().and_then(|s| {
+            s.subagent_type
+                .clone()
+                .or_else(|| s.parent_session_id.is_none().then(|| "main".to_string()))
+        });
+        let from_cwd = sender.as_ref().map(|s| s.cwd.clone());
 
-        let mode_str = match req.mode {
-            AgentSendMode::Steer => "steer",
-            AgentSendMode::FollowUp => "followUp",
+        let target_busy = rt.get_live_actor(&target.id).is_some_and(|h| {
+            matches!(h.status(), SessionStatus::Running) || h.has_active_work()
+        });
+        let delivered = if target_busy {
+            DeliveryStatus::Queued
+        } else {
+            DeliveryStatus::Triggered
         };
 
         let revived = rt
@@ -401,9 +419,12 @@ impl AgentBus for LocalAgentBus {
                 SessionCommand::DeliverAgentMessage {
                     msg_id: req.msg_id,
                     from_session_id: req.from_session_id.clone(),
-                    from_label,
+                    from_ref,
+                    from_name,
+                    from_role,
+                    from_cwd,
                     content: req.message,
-                    mode: mode_str.to_string(),
+                    mode: req.mode,
                 },
                 true,
             )
@@ -416,7 +437,8 @@ impl AgentBus for LocalAgentBus {
 
         Ok(AgentSendResult {
             to: req.to,
-            delivered: target.id.0,
+            target_session_id: target.id,
+            delivered,
             mode: req.mode,
             revived,
         })
@@ -590,6 +612,10 @@ impl Tool for AgentSpawnTool {
                 ),
             }],
             is_error: false,
+            display: Some(ToolDisplay::SubagentSpawn {
+                r#ref: res.r#ref.clone(),
+                session_id: res.session_id.clone(),
+            }),
             details: Some(json!({
                 "ref": res.r#ref,
                 "sessionId": res.session_id,
@@ -669,11 +695,17 @@ impl Tool for AgentSendTool {
         Ok(ToolOutput {
             content: vec![door_proto::ContentBlock::Text {
                 text: format!(
-                    "Delivered message to '{}' (session {}, mode: {:?}, revived: {}).",
-                    res.to, res.delivered, res.mode, res.revived
+                    "Delivered message to '{}' (session {}, delivery: {:?}, mode: {:?}, revived: {}).",
+                    res.to, res.target_session_id, res.delivered, res.mode, res.revived
                 ),
             }],
             is_error: false,
+            display: Some(ToolDisplay::AgentSend {
+                to: res.to.clone(),
+                delivered: res.delivered,
+                mode: res.mode,
+                revived: res.revived,
+            }),
             details: Some(serde_json::to_value(&res)?),
         })
     }
@@ -713,7 +745,19 @@ impl Tool for AgentListTool {
             return Ok(ToolOutput::text("No active sessions or subagents found."));
         }
         let text = serde_json::to_string_pretty(&peers)?;
-        Ok(ToolOutput::text(text))
+        let display_peers = peers
+            .iter()
+            .map(|p| ToolDisplayAgentPeer {
+                r#ref: p.r#ref.clone(),
+                status: p.status.clone(),
+                title: p.title.clone(),
+                cwd: p.cwd.clone(),
+            })
+            .collect();
+        Ok(ToolOutput::text(text).with_display(ToolDisplay::AgentList {
+            peers: display_peers,
+            older_dormant: None,
+        }))
     }
 }
 
@@ -761,6 +805,7 @@ impl Tool for AgentStopTool {
                 },
             }],
             is_error: false,
+            display: None,
             details: Some(json!({ "stopped": stopped })),
         })
     }

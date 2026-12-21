@@ -171,6 +171,7 @@ impl Tool for ToolSearchTool {
         Ok(ToolOutput {
             content: vec![door_proto::ContentBlock::Text { text }],
             is_error,
+            display: None,
             details: Some(payload),
         })
     }

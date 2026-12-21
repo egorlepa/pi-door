@@ -1,7 +1,8 @@
 use crate::adapters::hydrate_image_blocks;
 use door_ext::SystemSectionPatch;
 use door_proto::{
-    ContentBlock, DoorPaths, Entry, EntryId, EntryPayload, LlmMessage, LlmRole, ScopeConfig,
+    AgentSendMode, AttachedFile, ContentBlock, DoorPaths, Entry, EntryId, EntryPayload,
+    HarnessEvent, LlmMessage, LlmRole, ScopeConfig, UserSkill,
 };
 use door_store::DoorStore;
 use door_tools::discover_agents_md;
@@ -55,18 +56,12 @@ pub fn build_fixed_prefix(paths: &DoorPaths, inputs: &PrefixInputs) -> String {
         .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
     parts.push(base);
 
-    let agents_files = discover_agents_md(&inputs.cwd, &paths.config_dir);
-    if !agents_files.is_empty() {
-        let mut ctx = String::from("<project_context>\n");
-        for (path, content) in agents_files {
-            ctx.push_str(&format!(
-                "<project_instructions path=\"{}\">\n{}\n</project_instructions>\n",
-                path.display(),
-                content.trim()
-            ));
-        }
-        ctx.push_str("</project_context>");
-        parts.push(ctx);
+    for (path, content) in discover_agents_md(&inputs.cwd, &paths.config_dir) {
+        parts.push(format!(
+            "Instructions from: {}\n{}",
+            path.display(),
+            content.trim()
+        ));
     }
 
     if let Some(ref hint) = inputs.scope_system_hint {
@@ -268,7 +263,7 @@ pub fn find_compaction_keep_from(entries: &[Entry], keep_recent_tokens: usize) -
     // without splitting a tool_call/tool_result pair; fall back to searching backwards
     // strictly after window_start.
     if let Some(pos) = (raw_idx..entries.len())
-        .find(|&i| matches!(entries[i].payload, EntryPayload::User { .. }))
+        .find(|&i| matches!(entries[i].payload, EntryPayload::User { .. } | EntryPayload::HarnessEvent { .. }))
         && pos > window_start
     {
         return Some(entries[pos].id.clone());
@@ -276,7 +271,7 @@ pub fn find_compaction_keep_from(entries: &[Entry], keep_recent_tokens: usize) -
 
     ((window_start + 1)..=raw_idx)
         .rev()
-        .find(|&i| matches!(entries[i].payload, EntryPayload::User { .. }))
+        .find(|&i| matches!(entries[i].payload, EntryPayload::User { .. } | EntryPayload::HarnessEvent { .. }))
         .map(|i| entries[i].id.clone())
 }
 
@@ -388,11 +383,27 @@ pub fn compile_messages(entries: &[Entry], store: Option<&DoorStore>) -> Vec<Llm
                     is_error: false,
                 });
             }
-            EntryPayload::User { content, .. } => {
-                let hydrated = hydrate_image_blocks(content, store);
+            EntryPayload::User {
+                content,
+                skill,
+                files,
+                ..
+            } => {
+                let hydrated = build_user_llm_blocks(content, skill.as_ref(), files, store);
                 raw_messages.push(LlmMessage {
                     role: LlmRole::User,
                     content: hydrated,
+                    tool_call_id: None,
+                    tool_name: None,
+                    is_error: false,
+                });
+            }
+            EntryPayload::HarnessEvent { event } => {
+                raw_messages.push(LlmMessage {
+                    role: LlmRole::User,
+                    content: vec![ContentBlock::Text {
+                        text: render_harness_event_for_llm(event),
+                    }],
                     tool_call_id: None,
                     tool_name: None,
                     is_error: false,
@@ -523,4 +534,149 @@ fn read_prompt_or_default(path: &Path, fallback: &str) -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback.to_string())
+}
+
+fn sanitize_xml_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace(['<', '>', '\r', '\n'], "_")
+}
+
+fn build_user_llm_blocks(
+    content: &[ContentBlock],
+    skill: Option<&UserSkill>,
+    files: &[AttachedFile],
+    store: Option<&DoorStore>,
+) -> Vec<ContentBlock> {
+    let hydrated = hydrate_image_blocks(content, store);
+    if skill.is_none() && files.is_empty() {
+        return hydrated;
+    }
+
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut non_text: Vec<ContentBlock> = Vec::new();
+
+    if let Some(s) = skill {
+        text_parts.push(format!(
+            "<skill name=\"{}\" base_dir=\"{}\">\n{}\n</skill>",
+            sanitize_xml_attr(&s.name),
+            sanitize_xml_attr(&s.location),
+            s.content.trim()
+        ));
+    }
+
+    let mut raw_texts: Vec<String> = Vec::new();
+    for block in hydrated {
+        match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => raw_texts.push(text),
+            ContentBlock::Text { .. } => {}
+            other => non_text.push(other),
+        }
+    }
+    if !raw_texts.is_empty() {
+        text_parts.push(raw_texts.join("\n"));
+    }
+
+    for file in files {
+        let safe_content = file.content.replace("</attached_file>", "<\\/attached_file>");
+        let body = if safe_content.ends_with('\n') {
+            safe_content
+        } else {
+            format!("{safe_content}\n")
+        };
+        let name = sanitize_xml_attr(&file.name);
+        let name = if name.trim().is_empty() {
+            "file".to_string()
+        } else {
+            name
+        };
+        text_parts.push(format!(
+            "<attached_file name=\"{name}\">\n{body}</attached_file>"
+        ));
+    }
+
+    let mut out = Vec::with_capacity(non_text.len() + 1);
+    if !text_parts.is_empty() {
+        out.push(ContentBlock::Text {
+            text: text_parts.join("\n\n"),
+        });
+    }
+    out.extend(non_text);
+    out
+}
+
+pub(crate) fn render_harness_event_for_llm(event: &HarnessEvent) -> String {
+    match event {
+        HarnessEvent::BackgroundTask {
+            id,
+            task_kind,
+            event: ev_kind,
+            description,
+            status,
+            exit_code,
+            output,
+            ..
+        } => {
+            let mut attrs = format!(
+                "id=\"{}\" kind=\"{}\" event=\"{}\" status=\"{}\"",
+                sanitize_xml_attr(id),
+                task_kind.as_str(),
+                ev_kind.as_str(),
+                sanitize_xml_attr(status)
+            );
+            if let Some(code) = exit_code {
+                attrs.push_str(&format!(" exit_code=\"{code}\""));
+            }
+            if let Some(desc) = description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                attrs.push_str(&format!(" description=\"{}\"", sanitize_xml_attr(desc)));
+            }
+            if output.trim().is_empty() {
+                format!("<background_task_event {attrs} />")
+            } else {
+                format!("<background_task_event {attrs}>\n{output}\n</background_task_event>")
+            }
+        }
+        HarnessEvent::SubagentResult {
+            subagent_id,
+            r#ref,
+            name,
+            status,
+            text,
+            ..
+        } => {
+            let mut attrs = format!(
+                "ref=\"{}\" session_id=\"{}\" status=\"{}\"",
+                sanitize_xml_attr(r#ref),
+                sanitize_xml_attr(&subagent_id.0),
+                sanitize_xml_attr(status)
+            );
+            if !name.trim().is_empty() {
+                attrs.push_str(&format!(" name=\"{}\"", sanitize_xml_attr(name)));
+            }
+            format!("<subagent_result {attrs}>\n{text}\n</subagent_result>")
+        }
+        HarnessEvent::AgentMessage {
+            from_session_id,
+            from_ref,
+            from_name,
+            mode,
+            text,
+            ..
+        } => {
+            let mode_str = match mode {
+                AgentSendMode::Steer => "steer",
+                AgentSendMode::FollowUp => "followUp",
+            };
+            let mut attrs = format!(
+                "from=\"{}\" session_id=\"{}\" mode=\"{mode_str}\"",
+                sanitize_xml_attr(from_ref),
+                sanitize_xml_attr(&from_session_id.0)
+            );
+            if let Some(n) = from_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                attrs.push_str(&format!(" name=\"{}\"", sanitize_xml_attr(n)));
+            }
+            format!("<agent_message {attrs}>\n{text}\n</agent_message>")
+        }
+    }
 }

@@ -4,7 +4,7 @@ use crate::runtime::{NodeRuntime, resolve_provider_model};
 use async_trait::async_trait;
 use door_proto::{
     ContentBlock, DoorError, DoorResult, LlmMessage, LlmRole, LlmStreamEvent, Tool, ToolContext,
-    ToolDefinition, ToolExposure, ToolOutput,
+    ToolDefinition, ToolDisplay, ToolExposure, ToolOutput,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -214,7 +214,7 @@ impl Tool for WebSearchTool {
         if trimmed.is_empty() {
             Ok(ToolOutput::error("web_search returned an empty response."))
         } else {
-            Ok(ToolOutput::text(trimmed))
+            Ok(ToolOutput::text(trimmed).with_display(ToolDisplay::Markdown))
         }
     }
 }

@@ -1,5 +1,4 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { formatMessageWithAttachedFiles } from "../shared/attached-files";
 import { randomClientId } from "../shared/client-id";
 import {
   IMAGE_LOSSY_QUALITY, MAX_ATTACHMENTS, MAX_IMAGE_ENCODED_BYTES, MAX_IMAGE_INPUT_BYTES,
@@ -212,7 +211,8 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
     const { draft } = state;
     const clientId = randomClientId();
     const images = draft.images.map(({ type, data, mimeType }) => ({ type, data, mimeType }));
-    const message = formatMessageWithAttachedFiles(draft.text, draft.files);
+    const files = draft.files.map(({ name, content }) => ({ name, content }));
+    const message = draft.text;
     updateState((prev) => ({
       ...prev,
       draft: { text: "", images: [], files: [], generation: draft.generation + 1, decodingCount: 0 },
@@ -220,7 +220,13 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
       errorMsg: null,
     }));
     try {
-      client.sendAction({ type: "send", clientId, message, images: images.length > 0 ? images : undefined });
+      client.sendAction({
+        type: "send",
+        clientId,
+        message,
+        images: images.length > 0 ? images : undefined,
+        files: files.length > 0 ? files : undefined,
+      });
     } catch (error) {
       updateState((prev) => reduceSessionMessage(prev, {
         type: "send_result", clientId, ok: false, error: error instanceof Error ? error.message : String(error),

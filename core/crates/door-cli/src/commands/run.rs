@@ -176,6 +176,7 @@ async fn run_turn(
             SessionAction::Send {
                 message: prompt,
                 images: Vec::new(),
+                files: Vec::new(),
                 client_id: format!("cli-{}", Uuid::new_v4()),
                 mode: None,
             },

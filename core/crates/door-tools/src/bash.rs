@@ -288,6 +288,7 @@ fn build_bash_output(
     ToolOutput {
         content: vec![ContentBlock::Text { text }],
         is_error,
+        display: None,
         details: Some(details),
     }
 }

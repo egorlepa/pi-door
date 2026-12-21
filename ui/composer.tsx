@@ -935,7 +935,7 @@ export const Composer = memo(function Composer({
           <form method="dialog" class="confirm-dialog-form">
             <h1 id={archiveTitleId} class="confirm-dialog-title">Archive active session?</h1>
             <p class="confirm-dialog-body">
-              This session still has active work running. Archiving will stop the Pi process and any active subagents or background tasks.
+              This session still has active work running. Archiving will stop the running session and any active subagents or background tasks.
             </p>
             <div class="confirm-dialog-actions">
               <button ref={cancelArchiveRef} type="submit" value="cancel" class="confirm-dialog-btn" autoFocus>Cancel</button>

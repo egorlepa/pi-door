@@ -1,5 +1,5 @@
 use crate::ids::{EntryId, MsgId, NodeId, SessionId};
-use crate::message::{ContentBlock, Entry, ModelRef, StopReason, TokenUsage};
+use crate::message::{AgentSendMode, AttachedFile, BackgroundTaskEventKind, BackgroundTaskKind, ContentBlock, Entry, ModelRef, StopReason, TokenUsage, ToolDisplay, UserSkill};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -173,6 +173,10 @@ pub struct QueuedPromptItem {
     pub id: String,
     pub mode: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<UserSkill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<AttachedFile>,
     pub image_count: usize,
     pub created_at: i64,
 }
@@ -371,6 +375,8 @@ pub enum SessionEventPayload {
         #[serde(rename = "durationMs")]
         duration_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
+        display: Option<ToolDisplay>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(type = "Record<string, unknown> | undefined")]
         details: Option<Value>,
     },
@@ -437,6 +443,8 @@ pub enum SessionAction {
         message: String,
         #[serde(default)]
         images: Vec<ContentBlock>,
+        #[serde(default)]
+        files: Vec<AttachedFile>,
         #[serde(rename = "clientId")]
         client_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -480,22 +488,37 @@ pub enum SessionCommand {
     DeliverAgentMessage {
         msg_id: MsgId,
         from_session_id: SessionId,
-        from_label: String,
+        from_ref: String,
+        from_name: Option<String>,
+        from_role: Option<String>,
+        from_cwd: Option<String>,
         content: String,
-        mode: String,
+        mode: AgentSendMode,
     },
     DeliverSubagentResult {
         msg_id: MsgId,
         subagent_id: SessionId,
         subagent_ref: String,
+        subagent_name: String,
+        status: String,
         output: String,
-        is_error: bool,
+        template: Option<String>,
+        model: Option<String>,
+        turns: Option<u32>,
+        tokens: Option<u64>,
     },
     DeliverBgEvent {
         task_id: String,
-        kind: String,
-        text: String,
+        task_kind: BackgroundTaskKind,
+        event: BackgroundTaskEventKind,
+        command: Option<String>,
+        description: Option<String>,
+        status: String,
         exit_code: Option<i32>,
+        elapsed_seconds: Option<f64>,
+        output: String,
+        log_capped: bool,
+        log_error: Option<String>,
     },
     Archive {
         reason: Option<String>,

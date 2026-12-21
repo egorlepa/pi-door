@@ -4,7 +4,7 @@ use crate::events::{
     ActionAck, CreateSessionRequest, SessionAction, SessionEvent, SessionSnapshot, SessionSummary,
 };
 use crate::ids::{BlobHash, MsgId, NodeId, SessionId};
-use crate::message::{ContentBlock, StopReason, TokenUsage};
+use crate::message::{AgentSendMode, ContentBlock, DeliveryStatus, StopReason, TokenUsage, ToolDisplay};
 use crate::workspace::{
     DraftModelsResponse, FileContentResponse, FileSearchResponse, FileTreeResponse, FileWatchEvent,
     FolderListing, FolderSearchResponse, GitDiffResponse, GitStatusResponse, ScopesResponse,
@@ -137,6 +137,8 @@ pub struct ToolContext {
 pub struct ToolOutput {
     pub content: Vec<ContentBlock>,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<ToolDisplay>,
     pub details: Option<Value>,
 }
 
@@ -145,6 +147,7 @@ impl ToolOutput {
         Self {
             content: vec![ContentBlock::Text { text: s.into() }],
             is_error: false,
+            display: None,
             details: None,
         }
     }
@@ -153,8 +156,19 @@ impl ToolOutput {
         Self {
             content: vec![ContentBlock::Text { text: s.into() }],
             is_error: true,
+            display: None,
             details: None,
         }
+    }
+
+    pub fn with_display(mut self, display: ToolDisplay) -> Self {
+        self.display = Some(display);
+        self
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 }
 
@@ -184,13 +198,6 @@ pub struct AgentSpawnResult {
     pub r#ref: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentSendMode {
-    Steer,
-    FollowUp,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSendRequest {
     pub msg_id: MsgId,
@@ -203,7 +210,8 @@ pub struct AgentSendRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSendResult {
     pub to: String,
-    pub delivered: String,
+    pub target_session_id: SessionId,
+    pub delivered: DeliveryStatus,
     pub mode: AgentSendMode,
     pub revived: bool,
 }

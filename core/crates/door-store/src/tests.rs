@@ -36,6 +36,8 @@ fn user_payload(text: &str) -> EntryPayload {
             text: text.to_string(),
         }],
         source: None,
+        skill: None,
+        files: Vec::new(),
     }
 }
 

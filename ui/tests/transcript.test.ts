@@ -516,3 +516,40 @@ mountChat(document.getElementById("root")!, {
     await rm(temp, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("buildTranscriptEntries groups typed harnessEvent messages inside worklog, not as user bubbles", () => {
+  const msgs: AgentMessage[] = [
+    { role: "user", content: "Start", timestamp: 1 },
+    {
+      role: "harnessEvent",
+      event: {
+        eventKind: "background_task",
+        id: "bg-1",
+        taskKind: "bash",
+        event: "exit",
+        status: "done",
+        exitCode: 0,
+        output: "ok",
+      },
+      timestamp: 2,
+    },
+    {
+      role: "harnessEvent",
+      event: {
+        eventKind: "subagent_result",
+        subagentId: "sub-1",
+        ref: "a1",
+        name: "auditor",
+        status: "done",
+        text: "Looks good",
+      },
+      timestamp: 3,
+    },
+    { role: "assistant", content: [{ type: "text", text: "All done." }], stopReason: "stop", timestamp: 4 },
+  ];
+  const entries = buildTranscriptEntries(msgs);
+  expect(entries.map((e) => e.kind)).toEqual(["message", "worklog", "assistantText"]);
+  if (entries[1]?.kind === "worklog") {
+    expect(entries[1].items.map((i) => i.kind)).toEqual(["harnessEvent", "harnessEvent"]);
+  }
+});

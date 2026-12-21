@@ -490,6 +490,8 @@ impl NodePort for MockNode {
                     text: format!("matched {query}"),
                 }],
                 source: None,
+                skill: None,
+                files: Vec::new(),
             },
             created_at: 1_700_000_000_000,
         }])

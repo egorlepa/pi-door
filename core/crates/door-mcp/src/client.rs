@@ -469,6 +469,7 @@ pub fn map_call_tool_result(result: CallToolResult) -> ToolOutput {
     ToolOutput {
         content: blocks,
         is_error: result.is_error.unwrap_or(false),
+        display: None,
         details: result.structured_content,
     }
 }

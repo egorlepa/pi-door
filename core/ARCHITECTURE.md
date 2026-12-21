@@ -86,7 +86,7 @@ SQLite в режиме `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; 
   - `session_id TEXT NOT NULL REFERENCES sessions(id)`
   - `seq INTEGER NOT NULL` (`UNIQUE(session_id, seq)`)
   - `parent_entry_id TEXT REFERENCES entries(id)`
-  - `kind TEXT NOT NULL` (`user | assistant | tool_result | system_update | compaction | branch_summary | model_change | custom`)
+  - `kind TEXT NOT NULL` (`user | assistant | tool_result | system_update | compaction | branch_summary | model_change | custom | harness_event`)
   - `msg_id TEXT` (уникальный per-session при наличии - дедупликация входящих сообщений шины)
   - `payload BLOB NOT NULL` (JSON/JSONB)
   - `created_at INTEGER NOT NULL`
@@ -101,7 +101,7 @@ SQLite в режиме `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; 
 - Вход - `mpsc::Sender<SessionCommand>` (`SendPrompt`, `Steer`, `FollowUp`, `Abort`, `Compact`, `SetModel`, `SetThinking`, `Reload`, `DeliverAgentMessage`, `DeliverBgEvent`, `RespondDialog`, `Archive`).
 - Выход - `broadcast::Sender<SessionEvent>` с монотонным `seq`. При подключении UI запрашивает `snapshot(from_seq)` и продолжает читать поток с `last_seq + 1` без пропусков и гонок.
 - Неактивные сессии выгружаются из памяти по таймауту (eviction) и прозрачно поднимаются из `door.db` при новом `SessionCommand` или `agent_send`.
-- **Компиляция контекста:** обход DAG от `head_entry_id` к корню до последней точки `compaction`. Стартовый префикс (`SYSTEM.md` + `AGENTS.override.md > AGENTS.md > CLAUDE.md`) фиксируется при создании сессии; изменения секций (`<deferred_tools>`, `<mcp_servers>`, `<skills>`, `<agents>`, `<environment>`) пишутся в `entries` как `kind = 'system_update'` и попадают строго в хвост `messages[]`.
+- **Компиляция контекста:** обход DAG от `head_entry_id` к корню до последней точки `compaction`. Стартовый префикс (`SYSTEM.md` + `AGENTS.override.md > AGENTS.md > CLAUDE.md`) фиксируется при создании сессии; изменения секций (`<deferred_tools>`, `<mcp_servers>`, `<available_skills>`, `<agents>`, `<environment>`) пишутся в `entries` как `kind = 'system_update'` и попадают строго в хвост `messages[]`.
 - **Сабагенты и шина (`LocalAgentBus`):** сабагент - такой же `SessionActor` в том же `NodeRuntime` с заполненным `parent_session_id`. Доставка `<subagent_result>` и `agent_send` идет через `AgentBus` в mailbox актора.
 - **Фоновые процессы (`ProcessSupervisor`):** единый менеджер `bash` (при переходе в фон) и `monitor` на `tokio::process` + `setsid`/`killpg`. Буферизует доставку уведомлений на время компакции.
 - **Встроенные модули ядра** (не плагины): `output-guard` (сброс полного текста в `blobs/`), `in-session-compaction`, `dir-scope`, `environment`, `skill`, `tool-search`, `auto-title` (stateless-вызов вне истории), `web-search`, `session-lifecycle`.

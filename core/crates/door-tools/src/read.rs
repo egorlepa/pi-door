@@ -246,6 +246,7 @@ impl ReadTool {
                 },
             ],
             is_error: false,
+            display: None,
             details: Some(json!({
                 "path": path.display().to_string(),
                 "width": img_data.width,
@@ -380,6 +381,7 @@ async fn stream_text_output(
                     text: String::new(),
                 }],
                 is_error: false,
+                display: None,
                 details: Some(json!({
                     "path": path.display().to_string(),
                     "totalLines": 0,
@@ -510,6 +512,7 @@ async fn stream_text_output(
     Ok(ToolOutput {
         content: vec![ContentBlock::Text { text: out }],
         is_error: false,
+        display: None,
         details: Some(json!({
             "path": path.display().to_string(),
             "totalLines": total_lines_val,

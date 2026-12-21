@@ -89,6 +89,164 @@ fn is_false(v: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedFile {
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct UserSkill {
+    pub name: String,
+    pub location: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentSendMode {
+    Steer,
+    FollowUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Triggered,
+    Queued,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskKind {
+    Bash,
+    Monitor,
+}
+
+impl BackgroundTaskKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BackgroundTaskKind::Bash => "bash",
+            BackgroundTaskKind::Monitor => "monitor",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskEventKind {
+    Exit,
+    Stdout,
+    Ended,
+}
+
+impl BackgroundTaskEventKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BackgroundTaskEventKind::Exit => "exit",
+            BackgroundTaskEventKind::Stdout => "stdout",
+            BackgroundTaskEventKind::Ended => "ended",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "eventKind", rename_all = "snake_case")]
+pub enum HarnessEvent {
+    BackgroundTask {
+        id: String,
+        #[serde(rename = "taskKind")]
+        task_kind: BackgroundTaskKind,
+        event: BackgroundTaskEventKind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        status: String,
+        #[serde(rename = "exitCode", skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(rename = "elapsedSeconds", skip_serializing_if = "Option::is_none")]
+        elapsed_seconds: Option<f64>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        output: String,
+        #[serde(rename = "logCapped", default, skip_serializing_if = "is_false")]
+        log_capped: bool,
+        #[serde(rename = "logError", skip_serializing_if = "Option::is_none")]
+        log_error: Option<String>,
+    },
+    SubagentResult {
+        #[serde(rename = "subagentId")]
+        subagent_id: SessionId,
+        r#ref: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+        status: String,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turns: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens: Option<u64>,
+    },
+    AgentMessage {
+        #[serde(rename = "fromSessionId")]
+        from_session_id: SessionId,
+        #[serde(rename = "fromRef")]
+        from_ref: String,
+        #[serde(rename = "fromName", skip_serializing_if = "Option::is_none")]
+        from_name: Option<String>,
+        #[serde(rename = "fromRole", skip_serializing_if = "Option::is_none")]
+        from_role: Option<String>,
+        #[serde(rename = "fromCwd", skip_serializing_if = "Option::is_none")]
+        from_cwd: Option<String>,
+        mode: AgentSendMode,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDisplayAgentPeer {
+    pub r#ref: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolDisplay {
+    Markdown,
+    BackgroundTask {
+        id: String,
+        #[serde(rename = "taskKind")]
+        task_kind: BackgroundTaskKind,
+    },
+    SubagentSpawn {
+        r#ref: String,
+        #[serde(rename = "sessionId")]
+        session_id: SessionId,
+    },
+    AgentList {
+        peers: Vec<ToolDisplayAgentPeer>,
+        #[serde(rename = "olderDormant", skip_serializing_if = "Option::is_none")]
+        older_dormant: Option<usize>,
+    },
+    AgentSend {
+        to: String,
+        delivered: DeliveryStatus,
+        mode: AgentSendMode,
+        #[serde(default, skip_serializing_if = "is_false")]
+        revived: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     User,
@@ -99,6 +257,7 @@ pub enum EntryKind {
     BranchSummary,
     ModelChange,
     Custom,
+    HarnessEvent,
 }
 
 impl EntryKind {
@@ -112,6 +271,7 @@ impl EntryKind {
             EntryKind::BranchSummary => "branch_summary",
             EntryKind::ModelChange => "model_change",
             EntryKind::Custom => "custom",
+            EntryKind::HarnessEvent => "harness_event",
         }
     }
 }
@@ -123,6 +283,10 @@ pub enum EntryPayload {
         content: Vec<ContentBlock>,
         #[serde(skip_serializing_if = "Option::is_none")]
         source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<UserSkill>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<AttachedFile>,
     },
     Assistant {
         content: Vec<ContentBlock>,
@@ -147,6 +311,8 @@ pub enum EntryPayload {
         is_error: bool,
         #[serde(rename = "durationMs", skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        display: Option<ToolDisplay>,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(type = "Record<string, unknown> | undefined")]
         details: Option<Value>,
@@ -188,6 +354,9 @@ pub enum EntryPayload {
         #[ts(type = "Record<string, unknown> | undefined")]
         details: Option<Value>,
     },
+    HarnessEvent {
+        event: HarnessEvent,
+    },
 }
 
 impl EntryPayload {
@@ -201,13 +370,40 @@ impl EntryPayload {
             EntryPayload::BranchSummary { .. } => EntryKind::BranchSummary,
             EntryPayload::ModelChange { .. } => EntryKind::ModelChange,
             EntryPayload::Custom { .. } => EntryKind::Custom,
+            EntryPayload::HarnessEvent { .. } => EntryKind::HarnessEvent,
         }
     }
 
     pub fn searchable_text(&self) -> String {
         match self {
-            EntryPayload::User { content, .. }
-            | EntryPayload::Assistant { content, .. }
+            EntryPayload::User {
+                content,
+                skill,
+                files,
+                ..
+            } => {
+                let mut parts: Vec<&str> = Vec::new();
+                if let Some(s) = skill {
+                    parts.push(s.name.as_str());
+                }
+                for b in content {
+                    if let ContentBlock::Text { text } = b
+                        && !text.is_empty()
+                    {
+                        parts.push(text.as_str());
+                    }
+                }
+                for f in files {
+                    if !f.name.is_empty() {
+                        parts.push(f.name.as_str());
+                    }
+                    if !f.content.is_empty() {
+                        parts.push(f.content.as_str());
+                    }
+                }
+                parts.join("\n")
+            }
+            EntryPayload::Assistant { content, .. }
             | EntryPayload::ToolResult { content, .. }
             | EntryPayload::Custom { content, .. } => content
                 .iter()
@@ -224,6 +420,49 @@ impl EntryPayload {
             EntryPayload::ModelChange {
                 provider, model_id, ..
             } => format!("{provider}/{model_id}"),
+            EntryPayload::HarnessEvent { event } => match event {
+                HarnessEvent::BackgroundTask {
+                    id,
+                    command,
+                    description,
+                    output,
+                    ..
+                } => [
+                    Some(id.as_str()),
+                    description.as_deref(),
+                    command.as_deref(),
+                    (!output.is_empty()).then_some(output.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n"),
+                HarnessEvent::SubagentResult {
+                    r#ref, name, text, ..
+                } => [
+                    (!name.is_empty()).then_some(name.as_str()),
+                    Some(r#ref.as_str()),
+                    (!text.is_empty()).then_some(text.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n"),
+                HarnessEvent::AgentMessage {
+                    from_ref,
+                    from_name,
+                    text,
+                    ..
+                } => [
+                    from_name.as_deref(),
+                    Some(from_ref.as_str()),
+                    (!text.is_empty()).then_some(text.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n"),
+            },
         }
     }
 }

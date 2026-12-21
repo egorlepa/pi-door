@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use door_proto::{
     ContentBlock, DoorResult, SkillSummary, Tool, ToolContext, ToolDefinition, ToolExposure,
-    ToolOutput,
+    ToolDisplay, ToolOutput,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -130,13 +130,13 @@ impl SkillRegistry {
         self.by_name.get(name).map(|&idx| &self.entries[idx])
     }
 
-    /// Renders a compact `<skills>` system prompt section, or `None` if no skills exist.
+    /// Renders a compact `<available_skills>` system prompt section, or `None` if no skills exist.
     pub fn render_system_section(&self) -> Option<String> {
         if self.entries.is_empty() {
             return None;
         }
         let mut out = String::from(
-            "<skills>\nThe following skills provide specialized instructions for specific tasks.\nCall the `skill` tool before acting when a matching skill's instructions are missing from the current context.\n\n",
+            "The following skills provide specialized instructions for specific tasks.\nCall the `skill` tool before acting when a matching skill's instructions are missing from the current context.\n\n<available_skills>\n",
         );
         for entry in &self.entries {
             out.push_str("- ");
@@ -145,7 +145,7 @@ impl SkillRegistry {
             out.push_str(&entry.description);
             out.push('\n');
         }
-        out.push_str("</skills>");
+        out.push_str("</available_skills>");
         Some(out)
     }
 }
@@ -327,13 +327,13 @@ impl Tool for SkillTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "skill".to_string(),
-            description: "Load a skill's instructions by exact name from <skills>.".to_string(),
+            description: "Load a skill's instructions by exact name from <available_skills>.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Exact skill name listed in <skills>."
+                        "description": "Exact skill name listed in <available_skills>."
                     }
                 },
                 "required": ["name"],
@@ -392,6 +392,7 @@ impl Tool for SkillTool {
         Ok(ToolOutput {
             content: vec![ContentBlock::Text { text }],
             is_error: false,
+            display: Some(ToolDisplay::Markdown),
             details: Some(json!({
                 "name": entry.name,
                 "path": entry.file_path.display().to_string(),
