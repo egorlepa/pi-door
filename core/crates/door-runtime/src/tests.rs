@@ -2280,7 +2280,7 @@ async fn test_image_tool_result_strips_inline_base64_and_reload_toml() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 
-    // 2. Verify toml_lite reloads config.toml and scopes.toml cleanly.
+    // 2. Verify toml reloads config.toml and scopes.toml cleanly.
     let scopes_toml = r#"
 [[scopes]]
 id = "work"
@@ -2288,7 +2288,7 @@ label = "Work"
 roots = ["/tmp/work"]
 skills_dirs = ["/tmp/work/skills"]
 "#;
-    let parsed_scopes: ScopesConfig = crate::toml_lite::parse_toml_str(scopes_toml).unwrap();
+    let parsed_scopes: ScopesConfig = toml::from_str(scopes_toml).unwrap();
     assert_eq!(parsed_scopes.scopes.len(), 1);
     assert_eq!(parsed_scopes.scopes[0].id, "work");
     assert_eq!(parsed_scopes.scopes[0].roots, vec!["/tmp/work".to_string()]);

@@ -6,28 +6,89 @@ pub mod run;
 pub mod serve;
 pub mod sessions;
 
-use anyhow::{Result, bail};
-use door_proto::SessionId;
+use crate::config::LoadedConfig;
+use anyhow::{Context, Result, bail};
+use door_llm::HttpTransport;
+use door_mcp::McpManager;
+use door_proto::{DoorPaths, SessionId};
+use door_runtime::{NodeRuntime, StoreMcpPersistence};
 use door_store::{DoorStore, StoredSession};
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::info;
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub struct RuntimeBundle {
+    pub store: DoorStore,
+    pub mcp: McpManager,
+    pub runtime: Arc<NodeRuntime>,
+}
+
+/// Opens the SQLite session store and blob directory at `paths`.
+pub fn open_store(paths: &DoorPaths) -> Result<DoorStore> {
+    DoorStore::open(paths.db_path(), paths.blobs_dir())
+        .with_context(|| format!("failed to open store at {}", paths.db_path().display()))
+}
+
+/// Creates the shared HTTP transport and runs model discovery unless disabled.
+pub async fn init_transport_and_discover(
+    loaded: &mut LoadedConfig,
+    no_discover: bool,
+) -> Arc<HttpTransport> {
+    let transport = Arc::new(HttpTransport::new());
+    if !no_discover {
+        loaded
+            .catalog
+            .discover_with_timeout(transport.client(), DISCOVERY_TIMEOUT)
+            .await;
+    }
+    transport
+}
+
+/// Opens the store, connects global MCP servers (unless disabled), and constructs `NodeRuntime`.
+pub async fn bootstrap_runtime(
+    paths: &DoorPaths,
+    loaded: LoadedConfig,
+    transport: Arc<HttpTransport>,
+    no_mcp: bool,
+) -> Result<RuntimeBundle> {
+    let store = open_store(paths)?;
+    let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store.clone())));
+    if !no_mcp && !loaded.mcp_servers.is_empty() {
+        info!(count = loaded.mcp_servers.len(), "connecting global MCP servers");
+        mcp.connect_global(loaded.mcp_servers).await;
+    }
+    let runtime = NodeRuntime::new(
+        loaded.config,
+        paths.clone(),
+        store.clone(),
+        loaded.catalog,
+        transport,
+        mcp.clone(),
+        loaded.ext_catalog,
+        loaded.scopes,
+    );
+    Ok(RuntimeBundle {
+        store,
+        mcp,
+        runtime,
+    })
+}
 
 /// Waits for SIGINT or SIGTERM (Ctrl-C fallback on non-Unix platforms).
 pub async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigint = match signal(SignalKind::interrupt()) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
+        let Ok(mut sigint) = signal(SignalKind::interrupt()) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
         };
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = sigint.recv().await;
-                return;
-            }
+        let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+            let _ = sigint.recv().await;
+            return;
         };
         tokio::select! {
             _ = sigint.recv() => {}
@@ -48,13 +109,12 @@ pub fn resolve_session(store: &DoorStore, query: &str) -> Result<StoredSession> 
         bail!("session ID cannot be empty");
     }
 
-    let exact_id = SessionId::from(trimmed);
-    if let Some(session) = store.get_session(&exact_id)? {
+    if let Some(session) = store.get_session(&SessionId::from(trimmed))? {
         return Ok(session);
     }
 
-    let all = store.list_sessions()?;
-    let matches: Vec<StoredSession> = all
+    let matches: Vec<StoredSession> = store
+        .list_sessions()?
         .into_iter()
         .filter(|s| s.id.as_str().starts_with(trimmed))
         .collect();
@@ -74,38 +134,19 @@ pub fn resolve_session(store: &DoorStore, query: &str) -> Result<StoredSession> 
 
 /// Formats a Unix epoch timestamp in milliseconds as `YYYY-MM-DD HH:MM UTC`.
 pub fn format_utc_millis(ts_ms: i64) -> String {
-    let total_secs = ts_ms.div_euclid(1000);
-    let days = total_secs.div_euclid(86_400);
-    let sec_of_day = total_secs.rem_euclid(86_400);
-    let hour = sec_of_day / 3_600;
-    let minute = (sec_of_day % 3_600) / 60;
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
-}
-
-/// Howard Hinnant's civil-from-days algorithm converting days since 1970-01-01 to (Y, M, D).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
+    chrono::DateTime::from_timestamp_millis(ts_ms)
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
+        .format("%Y-%m-%d %H:%M UTC")
+        .to_string()
 }
 
 /// Collapses internal whitespace to single spaces and truncates to `max_chars` characters.
 pub fn truncate_cell(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if max_chars == 0 {
         return String::new();
     }
-    let count = collapsed.chars().count();
-    if count <= max_chars {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
         return collapsed;
     }
     if max_chars <= 3 {
@@ -144,15 +185,11 @@ fn write_table_row<'a>(
         if idx > 0 {
             out.push_str("  ");
         }
-        out.push_str(cell);
         if idx + 1 < collected.len() {
-            let len = cell.chars().count();
             let width = widths.get(idx).copied().unwrap_or(0);
-            if width > len {
-                for _ in 0..(width - len) {
-                    out.push(' ');
-                }
-            }
+            let _ = write!(out, "{cell:<width$}");
+        } else {
+            out.push_str(cell);
         }
     }
     out.push('\n');

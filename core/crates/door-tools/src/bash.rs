@@ -219,14 +219,76 @@ impl BashTool {
     }
 }
 
-fn forward_stream_chunk(capture: &mut BoundedCapture, chunk: &[u8], ctx: &ToolContext) {
+async fn read_pipe(
+    stream: &mut Option<impl tokio::io::AsyncRead + Unpin>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match stream.as_mut() {
+        Some(s) => s.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn ingest_chunk<T>(
+    stream: &mut Option<T>,
+    res: std::io::Result<usize>,
+    buf: &[u8],
+    captured: &mut BoundedCapture,
+    ctx: &ToolContext,
+) {
+    let n = match res {
+        Ok(n) if n > 0 => n,
+        _ => {
+            *stream = None;
+            return;
+        }
+    };
+    let chunk = &buf[..n];
+    captured.push(chunk);
     if let Some(tx) = &ctx.output_tx {
-        if !capture.spilled {
+        if !captured.spilled {
             let _ = tx.send(String::from_utf8_lossy(chunk).into_owned());
-        } else if !capture.stream_capped_notified {
-            capture.stream_capped_notified = true;
+        } else if !captured.stream_capped_notified {
+            captured.stream_capped_notified = true;
             let _ = tx.send("\n[Live output streaming paused after 2 MiB]\n".to_string());
         }
+    }
+}
+
+fn build_bash_output(
+    command: &str,
+    captured: BoundedCapture,
+    duration_ms: u64,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    error_note: Option<String>,
+) -> ToolOutput {
+    let truncated = captured.is_truncated();
+    let total_bytes = captured.total_bytes;
+    let spill_path = captured.spill_path().map(|p| p.display().to_string());
+    let mut text = String::from_utf8_lossy(&captured.into_bytes()).into_owned();
+    let is_error = error_note.is_some();
+    if let Some(note) = error_note {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&note);
+    }
+    let mut details = json!({
+        "command": command,
+        "exitCode": exit_code,
+        "timedOut": timed_out,
+        "durationMs": duration_ms,
+        "truncated": truncated,
+        "spillPath": spill_path,
+    });
+    if !timed_out {
+        details["totalBytes"] = json!(total_bytes);
+    }
+    ToolOutput {
+        content: vec![ContentBlock::Text { text }],
+        is_error,
+        details: Some(details),
     }
 }
 
@@ -352,35 +414,11 @@ impl Tool for BashTool {
             }
 
             tokio::select! {
-                res = async {
-                    match stdout.as_mut() {
-                        Some(s) => s.read(&mut out_buf).await,
-                        None => std::future::pending().await,
-                    }
-                }, if stdout_open => {
-                    match res {
-                        Ok(0) | Err(_) => stdout = None,
-                        Ok(n) => {
-                            let chunk = &out_buf[..n];
-                            captured.push(chunk);
-                            forward_stream_chunk(&mut captured, chunk, &ctx);
-                        }
-                    }
+                res = read_pipe(&mut stdout, &mut out_buf), if stdout_open => {
+                    ingest_chunk(&mut stdout, res, &out_buf, &mut captured, &ctx);
                 }
-                res = async {
-                    match stderr.as_mut() {
-                        Some(s) => s.read(&mut err_buf).await,
-                        None => std::future::pending().await,
-                    }
-                }, if stderr_open => {
-                    match res {
-                        Ok(0) | Err(_) => stderr = None,
-                        Ok(n) => {
-                            let chunk = &err_buf[..n];
-                            captured.push(chunk);
-                            forward_stream_chunk(&mut captured, chunk, &ctx);
-                        }
-                    }
+                res = read_pipe(&mut stderr, &mut err_buf), if stderr_open => {
+                    ingest_chunk(&mut stderr, res, &err_buf, &mut captured, &ctx);
                 }
                 status = child.wait(), if exit_status.is_none() => {
                     exit_status = Some(status.ok());
@@ -408,65 +446,35 @@ impl Tool for BashTool {
                 }
                 _ = &mut deadline => {
                     terminate_process_group(pgid, &mut child).await;
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    let truncated = captured.is_truncated();
-                    let spill_path = captured.spill_path().map(|p| p.display().to_string());
-                    let bytes = captured.into_bytes();
-                    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    text.push_str(&format!(
+                    let note = format!(
                         "[Command timed out after {:.1}s and process group was killed]",
                         timeout_dur.as_secs_f64()
+                    );
+                    return Ok(build_bash_output(
+                        &command,
+                        captured,
+                        started.elapsed().as_millis() as u64,
+                        None,
+                        true,
+                        Some(note),
                     ));
-                    return Ok(ToolOutput {
-                        content: vec![ContentBlock::Text { text }],
-                        is_error: true,
-                        details: Some(json!({
-                            "command": command,
-                            "timedOut": true,
-                            "exitCode": Value::Null,
-                            "durationMs": duration_ms,
-                            "truncated": truncated,
-                            "spillPath": spill_path,
-                        })),
-                    });
                 }
             }
         }
 
-        let duration_ms = started.elapsed().as_millis() as u64;
         let exit_code = exit_status.flatten().and_then(|s| s.code());
-        let is_error = exit_code.map(|c| c != 0).unwrap_or(true);
-        let truncated = captured.is_truncated();
-        let total_bytes = captured.total_bytes;
-        let spill_path = captured.spill_path().map(|p| p.display().to_string());
-
-        let bytes = captured.into_bytes();
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if is_error {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            match exit_code {
-                Some(code) => text.push_str(&format!("[Exit code: {code}]")),
-                None => text.push_str("[Process terminated by signal]"),
-            }
-        }
-
-        Ok(ToolOutput {
-            content: vec![ContentBlock::Text { text }],
-            is_error,
-            details: Some(json!({
-                "command": command,
-                "exitCode": exit_code,
-                "timedOut": false,
-                "durationMs": duration_ms,
-                "totalBytes": total_bytes,
-                "truncated": truncated,
-                "spillPath": spill_path,
-            })),
-        })
+        let error_note = match exit_code {
+            Some(0) => None,
+            Some(code) => Some(format!("[Exit code: {code}]")),
+            None => Some("[Process terminated by signal]".to_string()),
+        };
+        Ok(build_bash_output(
+            &command,
+            captured,
+            started.elapsed().as_millis() as u64,
+            exit_code,
+            false,
+            error_note,
+        ))
     }
 }

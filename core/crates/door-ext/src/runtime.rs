@@ -10,7 +10,7 @@ use door_proto::{
 use mlua::chunk::ChunkMode;
 use mlua::serde::ser::Options as SerializeOptions;
 use mlua::{
-    Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, RegistryKey, StdLib, Table,
+    FromLua, Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, RegistryKey, StdLib, Table,
     Value as LuaValue, VmState,
 };
 use serde_json::Value;
@@ -49,6 +49,36 @@ struct ToolEntry {
     callback: RegistryKey,
 }
 
+struct OrderedMap<T> {
+    map: HashMap<String, T>,
+    order: Vec<String>,
+}
+
+impl<T> Default for OrderedMap<T> {
+    fn default() -> Self {
+        Self { map: HashMap::new(), order: Vec::new() }
+    }
+}
+
+impl<T> OrderedMap<T> {
+    fn insert(&mut self, key: String, val: T) -> bool {
+        let replaced = self.map.contains_key(&key);
+        if !replaced {
+            self.order.push(key.clone());
+        }
+        self.map.insert(key, val);
+        replaced
+    }
+
+    fn get(&self, key: &str) -> Option<&T> {
+        self.map.get(key)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.order.iter().filter_map(|k| self.map.get(k))
+    }
+}
+
 #[derive(Default)]
 struct RegistryState {
     current_script: String,
@@ -56,10 +86,8 @@ struct RegistryState {
     before_turn: Vec<HandlerEntry>,
     tool_call: Vec<HandlerEntry>,
     tool_result: Vec<HandlerEntry>,
-    commands: HashMap<String, CommandEntry>,
-    command_order: Vec<String>,
-    tools: HashMap<String, ToolEntry>,
-    tool_order: Vec<String>,
+    commands: OrderedMap<CommandEntry>,
+    tools: OrderedMap<ToolEntry>,
 }
 
 struct VmInstance {
@@ -68,6 +96,18 @@ struct VmInstance {
     deadline_ms: Arc<AtomicU64>,
     loaded_scripts: Vec<String>,
     load_errors: Vec<HookError>,
+}
+
+fn ext_err(hook: impl Into<String>, message: impl Into<String>) -> DoorError {
+    DoorError::Extension { hook: hook.into(), message: message.into() }
+}
+
+fn lock_reg_mlua(
+    registry: &StdMutex<RegistryState>,
+) -> mlua::Result<std::sync::MutexGuard<'_, RegistryState>> {
+    registry
+        .lock()
+        .map_err(|_| mlua::Error::runtime("lua registry lock poisoned"))
 }
 
 /// Per-session isolated sandboxed Lua 5.4 runtime.
@@ -89,23 +129,20 @@ impl SessionLuaRuntime {
     /// Creates a new isolated session runtime and executes all scripts from `catalog`.
     pub async fn new(catalog: &LuaExtCatalog, config: HooksConfig) -> DoorResult<Self> {
         let base_instant = Instant::now();
-        let bundles = catalog.snapshot();
-        let instance = build_vm(&bundles, &config, base_instant).await?;
-
-        let commands_cache = snapshot_commands(&instance.registry);
-        let tools_cache = snapshot_tools(&instance.registry);
-        let loaded_scripts_cache = instance.loaded_scripts.clone();
-        let load_errors_cache = instance.load_errors.clone();
-
-        Ok(Self {
+        let instance = build_vm(&catalog.snapshot(), &config, base_instant).await?;
+        let rt = Self {
             config,
             base_instant,
             vm: AsyncMutex::new(instance),
-            commands_cache: StdMutex::new(commands_cache),
-            tools_cache: StdMutex::new(tools_cache),
-            loaded_scripts_cache: StdMutex::new(loaded_scripts_cache),
-            load_errors_cache: StdMutex::new(load_errors_cache),
-        })
+            commands_cache: StdMutex::default(),
+            tools_cache: StdMutex::default(),
+            loaded_scripts_cache: StdMutex::default(),
+            load_errors_cache: StdMutex::default(),
+        };
+        let guard = rt.vm.lock().await;
+        rt.sync_caches(&guard);
+        drop(guard);
+        Ok(rt)
     }
 
     /// Creates a runtime with no scripts loaded (useful when hooks are disabled or in tests).
@@ -123,23 +160,29 @@ impl SessionLuaRuntime {
         timeout_from_config(&self.config)
     }
 
+    fn sync_caches(&self, instance: &VmInstance) {
+        let (cmds, tools) = instance.registry.lock().map_or_else(
+            |_| (Vec::new(), Vec::new()),
+            |reg| {
+                (
+                    reg.commands.iter().map(|c| c.info.clone()).collect(),
+                    reg.tools.iter().map(|t| t.definition.clone()).collect(),
+                )
+            },
+        );
+        set_mutex(&self.commands_cache, cmds);
+        set_mutex(&self.tools_cache, tools);
+        set_mutex(&self.loaded_scripts_cache, instance.loaded_scripts.clone());
+        set_mutex(&self.load_errors_cache, instance.load_errors.clone());
+    }
+
     /// Rebuilds the session VM cleanly from an updated `LuaExtCatalog`.
     pub async fn reload(&self, catalog: &LuaExtCatalog) -> DoorResult<usize> {
-        let bundles = catalog.snapshot();
-        let new_instance = build_vm(&bundles, &self.config, self.base_instant).await?;
-
-        let commands_cache = snapshot_commands(&new_instance.registry);
-        let tools_cache = snapshot_tools(&new_instance.registry);
-        let loaded_scripts_cache = new_instance.loaded_scripts.clone();
-        let load_errors_cache = new_instance.load_errors.clone();
-        let count = loaded_scripts_cache.len();
-
+        let new_instance = build_vm(&catalog.snapshot(), &self.config, self.base_instant).await?;
+        let count = new_instance.loaded_scripts.len();
         let mut guard = self.vm.lock().await;
         *guard = new_instance;
-        set_mutex(&self.commands_cache, commands_cache);
-        set_mutex(&self.tools_cache, tools_cache);
-        set_mutex(&self.loaded_scripts_cache, loaded_scripts_cache);
-        set_mutex(&self.load_errors_cache, load_errors_cache);
+        self.sync_caches(&guard);
         Ok(count)
     }
 
@@ -163,23 +206,20 @@ impl SessionLuaRuntime {
         get_mutex(&self.tools_cache)
     }
 
-    /// Fires all `session_start` hooks in load order, isolating errors and timeouts.
-    pub async fn fire_session_start(
+    async fn run_event_handlers<S, C: serde::Serialize>(
         &self,
-        ctx: &SessionStartContext,
-    ) -> DoorResult<Vec<SessionStartNotice>> {
+        event: &str,
+        state: &mut S,
+        mut build_ctx: impl FnMut(&S) -> C,
+        mut on_value: impl FnMut(&mut S, &Lua, &str, LuaValue) -> Result<bool, String>,
+    ) -> DoorResult<()> {
         if !self.config.enabled {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let vm = self.vm.lock().await;
-        let handlers = collect_handlers(&vm.lua, &vm.registry, EVENT_SESSION_START);
-        let mut notices = Vec::new();
-
-        for (source, func) in handlers {
-            let arg = to_lua_value(&vm.lua, ctx).map_err(|e| DoorError::Extension {
-                hook: source.clone(),
-                message: format!("failed to serialize session_start context: {e}"),
-            })?;
+        for (source, func) in collect_handlers(&vm.lua, &vm.registry, event) {
+            let arg = to_lua_value(&vm.lua, &build_ctx(state))
+                .map_err(|e| ext_err(&source, format!("failed to serialize {event} context: {e}")))?;
             match invoke_with_timeout(
                 &vm.deadline_ms,
                 self.base_instant,
@@ -188,40 +228,89 @@ impl SessionLuaRuntime {
             )
             .await
             {
-                Ok(LuaValue::Nil) => {}
-                Ok(LuaValue::String(s)) => {
-                    if let Ok(text) = s.to_str()
-                        && !text.is_empty()
-                    {
-                        notices.push(SessionStartNotice {
-                            source,
-                            notice: Some(text.to_string()),
-                            metadata: None,
-                        });
-                    }
-                }
-                Ok(value) => match from_lua_value::<Value>(&vm.lua, value) {
-                    Ok(meta) => {
-                        let notice = meta
-                            .get("notice")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned);
-                        notices.push(SessionStartNotice {
-                            source,
-                            notice,
-                            metadata: Some(meta),
-                        });
-                    }
-                    Err(e) => {
-                        warn!(hook = %source, event = EVENT_SESSION_START, error = %e, "invalid session_start return value; isolating error");
+                Ok(val) => match on_value(state, &vm.lua, &source, val) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(msg) => {
+                        warn!(hook = %source, event, error = %msg, "invalid {event} return value; isolating error");
                     }
                 },
                 Err(err) => {
-                    warn!(hook = %source, event = EVENT_SESSION_START, error = %err.message, timed_out = err.timed_out, "session_start hook failed; isolating error");
+                    warn!(hook = %source, event, error = %err.message, timed_out = err.timed_out, "{event} hook failed; isolating error");
                 }
             }
         }
+        Ok(())
+    }
 
+    async fn invoke_registered<R>(
+        &self,
+        kind: &str,
+        name: &str,
+        lookup: impl FnOnce(&RegistryState) -> Option<(&str, &RegistryKey)>,
+        build_args: impl FnOnce(&Lua, &str) -> DoorResult<(LuaValue, Table)>,
+        parse: impl FnOnce(&Lua, LuaValue) -> Result<R, String>,
+    ) -> DoorResult<Option<R>> {
+        if !self.config.enabled {
+            return Ok(None);
+        }
+        let vm = self.vm.lock().await;
+        let (source, func) = {
+            let reg = vm
+                .registry
+                .lock()
+                .map_err(|_| DoorError::Internal("lua registry lock poisoned".into()))?;
+            let Some((src, key)) = lookup(&reg) else {
+                return Ok(None);
+            };
+            let func = vm
+                .lua
+                .registry_value::<Function>(key)
+                .map_err(|e| ext_err(src, format!("failed to resolve {kind} '{name}': {e}")))?;
+            (src.to_string(), func)
+        };
+
+        let (arg, ctx_table) = build_args(&vm.lua, &source)?;
+        let value = invoke_with_timeout(
+            &vm.deadline_ms,
+            self.base_instant,
+            self.timeout(),
+            func.call_async::<LuaValue>((arg, ctx_table)),
+        )
+        .await
+        .map_err(|err| {
+            warn!(hook = %source, name = %name, kind, error = %err.message, timed_out = err.timed_out, "{kind} failed");
+            ext_err(&source, err.message)
+        })?;
+
+        parse(&vm.lua, value)
+            .map(Some)
+            .map_err(|msg| ext_err(source, msg))
+    }
+
+    /// Fires all `session_start` hooks in load order, isolating errors and timeouts.
+    pub async fn fire_session_start(
+        &self,
+        ctx: &SessionStartContext,
+    ) -> DoorResult<Vec<SessionStartNotice>> {
+        let mut notices = Vec::new();
+        self.run_event_handlers(EVENT_SESSION_START, &mut notices, |_| ctx, |out, lua, source, value| {
+            match value {
+                LuaValue::Nil => {}
+                LuaValue::String(s) => {
+                    if let Ok(text) = s.to_str() && !text.is_empty() {
+                        out.push(SessionStartNotice { source: source.to_string(), notice: Some(text.to_string()), metadata: None });
+                    }
+                }
+                other => {
+                    let meta = from_lua_value::<Value>(lua, other).map_err(|e| e.to_string())?;
+                    let notice = meta.get("notice").and_then(Value::as_str).map(ToOwned::to_owned);
+                    out.push(SessionStartNotice { source: source.to_string(), notice, metadata: Some(meta) });
+                }
+            }
+            Ok(true)
+        })
+        .await?;
         Ok(notices)
     }
 
@@ -230,38 +319,12 @@ impl SessionLuaRuntime {
         &self,
         ctx: &BeforeTurnContext,
     ) -> DoorResult<Vec<SystemSectionPatch>> {
-        if !self.config.enabled {
-            return Ok(Vec::new());
-        }
-        let vm = self.vm.lock().await;
-        let handlers = collect_handlers(&vm.lua, &vm.registry, EVENT_BEFORE_TURN);
         let mut patches = Vec::new();
-
-        for (source, func) in handlers {
-            let arg = to_lua_value(&vm.lua, ctx).map_err(|e| DoorError::Extension {
-                hook: source.clone(),
-                message: format!("failed to serialize before_turn context: {e}"),
-            })?;
-            match invoke_with_timeout(
-                &vm.deadline_ms,
-                self.base_instant,
-                self.timeout(),
-                func.call_async::<LuaValue>(arg),
-            )
-            .await
-            {
-                Ok(value) => match parse_before_turn_value(&vm.lua, &source, value) {
-                    Ok(mut items) => patches.append(&mut items),
-                    Err(msg) => {
-                        warn!(hook = %source, event = EVENT_BEFORE_TURN, error = %msg, "invalid before_turn return value; isolating error");
-                    }
-                },
-                Err(err) => {
-                    warn!(hook = %source, event = EVENT_BEFORE_TURN, error = %err.message, timed_out = err.timed_out, "before_turn hook failed; isolating error");
-                }
-            }
-        }
-
+        self.run_event_handlers(EVENT_BEFORE_TURN, &mut patches, |_| ctx, |out, _lua, source, value| {
+            out.extend(parse_before_turn_value(source, value)?);
+            Ok(true)
+        })
+        .await?;
         Ok(patches)
     }
 
@@ -271,57 +334,29 @@ impl SessionLuaRuntime {
     /// subsequent hooks. Returning `{ action = "block", reason = ... }` stops chaining
     /// immediately and returns `ToolCallDecision::Block`.
     pub async fn fire_tool_call(&self, ctx: &ToolCallContext) -> DoorResult<ToolCallDecision> {
-        if !self.config.enabled {
-            return Ok(ToolCallDecision::Allow);
-        }
-        let vm = self.vm.lock().await;
-        let handlers = collect_handlers(&vm.lua, &vm.registry, EVENT_TOOL_CALL);
-        let mut current_args = ctx.args.clone();
-        let mut rewritten = false;
-
-        for (source, func) in handlers {
-            let call_payload = ToolCallContext {
+        let mut state = (ctx.args.clone(), false, None::<String>);
+        self.run_event_handlers(
+            EVENT_TOOL_CALL,
+            &mut state,
+            |(args, _, _)| ToolCallContext {
                 tool_name: ctx.tool_name.clone(),
-                args: current_args.clone(),
+                args: args.clone(),
                 cwd: ctx.cwd.clone(),
                 session_id: ctx.session_id.clone(),
-            };
-            let arg = to_lua_value(&vm.lua, &call_payload).map_err(|e| DoorError::Extension {
-                hook: source.clone(),
-                message: format!("failed to serialize tool_call context: {e}"),
-            })?;
-            match invoke_with_timeout(
-                &vm.deadline_ms,
-                self.base_instant,
-                self.timeout(),
-                func.call_async::<LuaValue>(arg),
-            )
-            .await
-            {
-                Ok(value) => match parse_tool_call_decision(&vm.lua, value) {
-                    Ok(ToolCallDecision::Allow) => {}
-                    Ok(ToolCallDecision::Rewrite(next_args)) => {
-                        current_args = next_args;
-                        rewritten = true;
-                    }
-                    Ok(ToolCallDecision::Block(reason)) => {
-                        return Ok(ToolCallDecision::Block(reason));
-                    }
-                    Err(msg) => {
-                        warn!(hook = %source, event = EVENT_TOOL_CALL, error = %msg, "invalid tool_call return value; isolating error");
-                    }
-                },
-                Err(err) => {
-                    warn!(hook = %source, event = EVENT_TOOL_CALL, error = %err.message, timed_out = err.timed_out, "tool_call hook failed; isolating error");
-                }
-            }
-        }
-
-        if rewritten {
-            Ok(ToolCallDecision::Rewrite(current_args))
-        } else {
-            Ok(ToolCallDecision::Allow)
-        }
+            },
+            |(args, rewritten, blocked), lua, _source, value| match parse_tool_call_decision(lua, value)? {
+                ToolCallDecision::Allow => Ok(true),
+                ToolCallDecision::Rewrite(next) => { *args = next; *rewritten = true; Ok(true) }
+                ToolCallDecision::Block(reason) => { *blocked = Some(reason); Ok(false) }
+            },
+        )
+        .await?;
+        let (args, rewritten, blocked) = state;
+        Ok(match blocked {
+            Some(reason) => ToolCallDecision::Block(reason),
+            None if rewritten => ToolCallDecision::Rewrite(args),
+            None => ToolCallDecision::Allow,
+        })
     }
 
     /// Chains all `tool_result` hooks in load order and returns any combined patch.
@@ -329,62 +364,29 @@ impl SessionLuaRuntime {
         &self,
         ctx: &ToolResultContext,
     ) -> DoorResult<Option<ToolResultPatch>> {
-        if !self.config.enabled {
-            return Ok(None);
-        }
-        let vm = self.vm.lock().await;
-        let handlers = collect_handlers(&vm.lua, &vm.registry, EVENT_TOOL_RESULT);
-        let mut current_text = ctx.text.clone();
-        let mut current_is_error = ctx.is_error;
-        let mut changed = false;
-
-        for (source, func) in handlers {
-            let payload = ToolResultContext {
+        let mut state = (ctx.text.clone(), ctx.is_error, false);
+        self.run_event_handlers(
+            EVENT_TOOL_RESULT,
+            &mut state,
+            |(text, is_error, _)| ToolResultContext {
                 tool_name: ctx.tool_name.clone(),
-                text: current_text.clone(),
-                is_error: current_is_error,
+                text: text.clone(),
+                is_error: *is_error,
                 cwd: ctx.cwd.clone(),
-            };
-            let arg = to_lua_value(&vm.lua, &payload).map_err(|e| DoorError::Extension {
-                hook: source.clone(),
-                message: format!("failed to serialize tool_result context: {e}"),
-            })?;
-            match invoke_with_timeout(
-                &vm.deadline_ms,
-                self.base_instant,
-                self.timeout(),
-                func.call_async::<LuaValue>(arg),
-            )
-            .await
-            {
-                Ok(LuaValue::Nil) => {}
-                Ok(LuaValue::Table(tbl)) => {
-                    if let Ok(Some(text)) = tbl.get::<Option<String>>("text") {
-                        current_text = text;
-                        changed = true;
-                    }
-                    if let Ok(Some(is_error)) = tbl.get::<Option<bool>>("is_error") {
-                        current_is_error = is_error;
-                        changed = true;
-                    }
+            },
+            |(text, is_error, changed), _lua, _source, value| match value {
+                LuaValue::Nil => Ok(true),
+                LuaValue::Table(tbl) => {
+                    if let Ok(Some(t)) = tbl.get::<Option<String>>("text") { *text = t; *changed = true; }
+                    if let Ok(Some(e)) = tbl.get::<Option<bool>>("is_error") { *is_error = e; *changed = true; }
+                    Ok(true)
                 }
-                Ok(_) => {
-                    warn!(hook = %source, event = EVENT_TOOL_RESULT, "invalid tool_result return value (expected table or nil); isolating error");
-                }
-                Err(err) => {
-                    warn!(hook = %source, event = EVENT_TOOL_RESULT, error = %err.message, timed_out = err.timed_out, "tool_result hook failed; isolating error");
-                }
-            }
-        }
-
-        if changed {
-            Ok(Some(ToolResultPatch {
-                text: current_text,
-                is_error: current_is_error,
-            }))
-        } else {
-            Ok(None)
-        }
+                _ => Err("expected table or nil".to_string()),
+            },
+        )
+        .await?;
+        let (text, is_error, changed) = state;
+        Ok(changed.then_some(ToolResultPatch { text, is_error }))
     }
 
     /// Invokes a registered slash command by name.
@@ -397,62 +399,28 @@ impl SessionLuaRuntime {
         cwd: &str,
         session_id: &str,
     ) -> DoorResult<SlashCommandResult> {
-        if !self.config.enabled {
-            return Ok(SlashCommandResult::default());
-        }
-        let vm = self.vm.lock().await;
-        let lookup = {
-            let reg = vm
-                .registry
-                .lock()
-                .map_err(|_| DoorError::Internal("lua registry lock poisoned".into()))?;
-            let Some(entry) = reg.commands.get(name) else {
-                return Ok(SlashCommandResult::default());
-            };
-            let func = vm
-                .lua
-                .registry_value::<Function>(&entry.callback)
-                .map_err(|e| DoorError::Extension {
-                    hook: entry.info.source.clone(),
-                    message: format!("failed to resolve command '{name}': {e}"),
-                })?;
-            (entry.info.source.clone(), func)
-        };
-        let (source, func) = lookup;
-
-        let ctx_table = vm.lua.create_table().map_err(|e| DoorError::Extension {
-            hook: source.clone(),
-            message: format!("failed to build command context: {e}"),
-        })?;
-        ctx_table
-            .set("name", name)
-            .and_then(|_| ctx_table.set("args", args))
-            .and_then(|_| ctx_table.set("cwd", cwd))
-            .and_then(|_| ctx_table.set("session_id", session_id))
-            .map_err(|e| DoorError::Extension {
-                hook: source.clone(),
-                message: format!("failed to populate command context: {e}"),
-            })?;
-
-        let value = invoke_with_timeout(
-            &vm.deadline_ms,
-            self.base_instant,
-            self.timeout(),
-            func.call_async::<LuaValue>((args.to_string(), ctx_table)),
-        )
-        .await
-        .map_err(|err| {
-            warn!(hook = %source, command = %name, error = %err.message, timed_out = err.timed_out, "slash command failed");
-            DoorError::Extension {
-                hook: source.clone(),
-                message: err.message,
-            }
-        })?;
-
-        parse_slash_command_result(value).map_err(|msg| DoorError::Extension {
-            hook: source,
-            message: msg,
-        })
+        Ok(self
+            .invoke_registered(
+                "command",
+                name,
+                |reg| reg.commands.get(name).map(|e| (e.info.source.as_str(), &e.callback)),
+                |lua, source| {
+                    let arg = LuaValue::String(
+                        lua.create_string(args)
+                            .map_err(|e| ext_err(source, format!("failed to build command args: {e}")))?,
+                    );
+                    let ctx = build_ctx_table(
+                        lua,
+                        source,
+                        "command",
+                        &[("name", name), ("args", args), ("cwd", cwd), ("session_id", session_id)],
+                    )?;
+                    Ok((arg, ctx))
+                },
+                |_lua, value| parse_slash_command_result(value),
+            )
+            .await?
+            .unwrap_or_default())
     }
 
     /// Invokes a tool registered via `door.register_tool`.
@@ -463,65 +431,42 @@ impl SessionLuaRuntime {
         cwd: &str,
         session_id: &str,
     ) -> DoorResult<ToolOutput> {
-        if !self.config.enabled {
-            return Err(DoorError::NotFound(format!("lua tool '{name}' not found")));
-        }
-        let vm = self.vm.lock().await;
-        let (source, func) = {
-            let reg = vm
-                .registry
-                .lock()
-                .map_err(|_| DoorError::Internal("lua registry lock poisoned".into()))?;
-            let Some(entry) = reg.tools.get(name) else {
-                return Err(DoorError::NotFound(format!("lua tool '{name}' not found")));
-            };
-            let func = vm
-                .lua
-                .registry_value::<Function>(&entry.callback)
-                .map_err(|e| DoorError::Extension {
-                    hook: entry.definition.source.clone(),
-                    message: format!("failed to resolve tool '{name}': {e}"),
-                })?;
-            (entry.definition.source.clone(), func)
-        };
-
-        let lua_args = to_lua_value(&vm.lua, &args).map_err(|e| DoorError::Extension {
-            hook: source.clone(),
-            message: format!("failed to serialize tool args: {e}"),
-        })?;
-        let ctx_table = vm.lua.create_table().map_err(|e| DoorError::Extension {
-            hook: source.clone(),
-            message: format!("failed to build tool context: {e}"),
-        })?;
-        ctx_table
-            .set("tool_name", name)
-            .and_then(|_| ctx_table.set("cwd", cwd))
-            .and_then(|_| ctx_table.set("session_id", session_id))
-            .map_err(|e| DoorError::Extension {
-                hook: source.clone(),
-                message: format!("failed to populate tool context: {e}"),
-            })?;
-
-        let value = invoke_with_timeout(
-            &vm.deadline_ms,
-            self.base_instant,
-            self.timeout(),
-            func.call_async::<LuaValue>((lua_args, ctx_table)),
+        self.invoke_registered(
+            "tool",
+            name,
+            |reg| reg.tools.get(name).map(|e| (e.definition.source.as_str(), &e.callback)),
+            |lua, source| {
+                let lua_args = to_lua_value(lua, &args)
+                    .map_err(|e| ext_err(source, format!("failed to serialize tool args: {e}")))?;
+                let ctx = build_ctx_table(
+                    lua,
+                    source,
+                    "tool",
+                    &[("tool_name", name), ("cwd", cwd), ("session_id", session_id)],
+                )?;
+                Ok((lua_args, ctx))
+            },
+            parse_tool_output,
         )
-        .await
-        .map_err(|err| {
-            warn!(hook = %source, tool = %name, error = %err.message, timed_out = err.timed_out, "lua tool failed");
-            DoorError::Extension {
-                hook: source.clone(),
-                message: err.message,
-            }
-        })?;
-
-        parse_tool_output(&vm.lua, value).map_err(|msg| DoorError::Extension {
-            hook: source,
-            message: msg,
-        })
+        .await?
+        .ok_or_else(|| DoorError::NotFound(format!("lua tool '{name}' not found")))
     }
+}
+
+fn build_ctx_table(
+    lua: &Lua,
+    source: &str,
+    kind: &str,
+    fields: &[(&str, &str)],
+) -> DoorResult<Table> {
+    let tbl = lua
+        .create_table()
+        .map_err(|e| ext_err(source, format!("failed to build {kind} context: {e}")))?;
+    for &(k, v) in fields {
+        tbl.set(k, v)
+            .map_err(|e| ext_err(source, format!("failed to populate {kind} context: {e}")))?;
+    }
+    Ok(tbl)
 }
 
 async fn build_vm(
@@ -529,29 +474,20 @@ async fn build_vm(
     config: &HooksConfig,
     base_instant: Instant,
 ) -> DoorResult<VmInstance> {
+    let rt_err = |msg: &'static str| move |e: mlua::Error| ext_err("runtime", format!("{msg}: {e}"));
     let safe_libs =
         StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH | StdLib::COROUTINE;
-    let lua = Lua::new_with(safe_libs, LuaOptions::new()).map_err(|e| DoorError::Extension {
-        hook: "runtime".to_string(),
-        message: format!("failed to create Lua VM: {e}"),
-    })?;
+    let lua = Lua::new_with(safe_libs, LuaOptions::new())
+        .map_err(rt_err("failed to create Lua VM"))?;
 
     if let Err(e) = lua.set_memory_limit(VM_MEMORY_LIMIT_BYTES) {
         warn!(error = %e, "failed to set Lua VM memory limit");
     }
-
-    strip_unsafe_globals(&lua).map_err(|e| DoorError::Extension {
-        hook: "runtime".to_string(),
-        message: format!("failed to sandbox Lua globals: {e}"),
-    })?;
+    strip_unsafe_globals(&lua).map_err(rt_err("failed to sandbox Lua globals"))?;
 
     let deadline_ms = Arc::new(AtomicU64::new(NO_DEADLINE));
-    install_instruction_hook(&lua, Arc::clone(&deadline_ms), base_instant).map_err(|e| {
-        DoorError::Extension {
-            hook: "runtime".to_string(),
-            message: format!("failed to install Lua timeout hook: {e}"),
-        }
-    })?;
+    install_instruction_hook(&lua, Arc::clone(&deadline_ms), base_instant)
+        .map_err(rt_err("failed to install Lua timeout hook"))?;
 
     let registry = Arc::new(StdMutex::new(RegistryState::default()));
     let max_timeout = timeout_from_config(config);
@@ -562,10 +498,7 @@ async fn build_vm(
         base_instant,
         max_timeout,
     )
-    .map_err(|e| DoorError::Extension {
-        hook: "runtime".to_string(),
-        message: format!("failed to install door Lua API: {e}"),
-    })?;
+    .map_err(rt_err("failed to install door Lua API"))?;
 
     let mut loaded_scripts = Vec::new();
     let mut load_errors = Vec::new();
@@ -575,33 +508,28 @@ async fn build_vm(
             if let Ok(mut reg) = registry.lock() {
                 reg.current_script = bundle.name.clone();
             }
-            let chunk = lua
+            let func = match lua
                 .load(&bundle.bytecode)
                 .set_name(format!("@{}", bundle.name))
                 .set_mode(ChunkMode::Binary)
-                .into_function();
-
-            let func = match chunk {
+                .into_function()
+            {
                 Ok(f) => f,
                 Err(e) => {
-                    let msg = format!("failed to load bytecode: {e}");
-                    warn!(hook = %bundle.name, error = %msg, "isolating Lua hook load error");
+                    let message = format!("failed to load bytecode: {e}");
+                    warn!(hook = %bundle.name, error = %message, "isolating Lua hook load error");
                     load_errors.push(HookError {
                         hook: bundle.name.clone(),
                         event: "load".to_string(),
-                        message: msg,
+                        message,
                         timed_out: false,
                     });
                     continue;
                 }
             };
 
-            match invoke_with_timeout(&deadline_ms, base_instant, max_timeout, func.call_async::<()>(()))
-                .await
-            {
-                Ok(()) => {
-                    loaded_scripts.push(bundle.name.clone());
-                }
+            match invoke_with_timeout(&deadline_ms, base_instant, max_timeout, func.call_async::<()>(())).await {
+                Ok(()) => loaded_scripts.push(bundle.name.clone()),
                 Err(err) => {
                     warn!(hook = %bundle.name, error = %err.message, timed_out = err.timed_out, "isolating Lua hook init error");
                     load_errors.push(HookError {
@@ -615,27 +543,13 @@ async fn build_vm(
         }
     }
 
-    Ok(VmInstance {
-        lua,
-        registry,
-        deadline_ms,
-        loaded_scripts,
-        load_errors,
-    })
+    Ok(VmInstance { lua, registry, deadline_ms, loaded_scripts, load_errors })
 }
 
 fn strip_unsafe_globals(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
     for name in [
-        "io",
-        "os",
-        "package",
-        "debug",
-        "dofile",
-        "loadfile",
-        "require",
-        "load",
-        "collectgarbage",
+        "io", "os", "package", "debug", "dofile", "loadfile", "require", "load", "collectgarbage",
     ] {
         globals.set(name, LuaValue::Nil)?;
     }
@@ -650,11 +564,8 @@ fn install_instruction_hook(
     let triggers = HookTriggers::new().every_nth_instruction(INSTRUCTION_HOOK_INTERVAL);
     lua.set_global_hook(triggers, move |_lua, _debug| {
         let deadline = deadline_ms.load(Ordering::Relaxed);
-        if deadline != NO_DEADLINE {
-            let now = base_instant.elapsed().as_millis() as u64;
-            if now >= deadline {
-                return Err(mlua::Error::runtime("hook execution timed out"));
-            }
+        if deadline != NO_DEADLINE && base_instant.elapsed().as_millis() as u64 >= deadline {
+            return Err(mlua::Error::runtime("hook execution timed out"));
         }
         Ok(VmState::Continue)
     })
@@ -672,161 +583,147 @@ fn install_door_api(
     // door.on(event_name, fn)
     {
         let registry = Arc::clone(&registry);
-        let on_fn = lua.create_function(move |lua, (event, callback): (String, Function)| {
-            let key = lua.create_registry_value(callback)?;
-            let mut reg = registry
-                .lock()
-                .map_err(|_| mlua::Error::runtime("lua registry lock poisoned"))?;
-            let source = reg.current_script.clone();
-            let entry = HandlerEntry {
-                source,
-                callback: key,
-            };
-            match event.as_str() {
-                EVENT_SESSION_START => reg.session_start.push(entry),
-                EVENT_BEFORE_TURN => reg.before_turn.push(entry),
-                EVENT_TOOL_CALL => reg.tool_call.push(entry),
-                EVENT_TOOL_RESULT => reg.tool_result.push(entry),
-                other => {
-                    return Err(mlua::Error::runtime(format!(
-                        "unknown door event '{other}' (expected session_start, before_turn, tool_call, or tool_result)"
-                    )));
+        door.set(
+            "on",
+            lua.create_function(move |lua, (event, callback): (String, Function)| {
+                let key = lua.create_registry_value(callback)?;
+                let mut reg = lock_reg_mlua(&registry)?;
+                let entry = HandlerEntry { source: reg.current_script.clone(), callback: key };
+                match event.as_str() {
+                    EVENT_SESSION_START => reg.session_start.push(entry),
+                    EVENT_BEFORE_TURN => reg.before_turn.push(entry),
+                    EVENT_TOOL_CALL => reg.tool_call.push(entry),
+                    EVENT_TOOL_RESULT => reg.tool_result.push(entry),
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "unknown door event '{other}' (expected session_start, before_turn, tool_call, or tool_result)"
+                        )));
+                    }
                 }
-            }
-            Ok(())
-        })?;
-        door.set("on", on_fn)?;
+                Ok(())
+            })?,
+        )?;
     }
 
     // door.register_command(name, description, fn)
     {
         let registry = Arc::clone(&registry);
-        let reg_cmd_fn = lua.create_function(
-            move |lua, (name, description, callback): (String, String, Function)| {
-                let name = name.trim().trim_start_matches('/').to_string();
-                if name.is_empty() {
-                    return Err(mlua::Error::runtime("command name must not be empty"));
-                }
-                let key = lua.create_registry_value(callback)?;
-                let mut reg = registry
-                    .lock()
-                    .map_err(|_| mlua::Error::runtime("lua registry lock poisoned"))?;
-                let source = reg.current_script.clone();
-                if !reg.commands.contains_key(&name) {
-                    reg.command_order.push(name.clone());
-                } else {
-                    warn!(command = %name, hook = %source, "overriding previously registered Lua slash command");
-                }
-                reg.commands.insert(
-                    name.clone(),
-                    CommandEntry {
-                        info: SlashCommandInfo {
-                            name,
-                            description,
-                            source,
+        door.set(
+            "register_command",
+            lua.create_function(
+                move |lua, (name, description, callback): (String, String, Function)| {
+                    let name = name.trim().trim_start_matches('/').to_string();
+                    if name.is_empty() {
+                        return Err(mlua::Error::runtime("command name must not be empty"));
+                    }
+                    let key = lua.create_registry_value(callback)?;
+                    let mut reg = lock_reg_mlua(&registry)?;
+                    let source = reg.current_script.clone();
+                    if reg.commands.insert(
+                        name.clone(),
+                        CommandEntry {
+                            info: SlashCommandInfo { name: name.clone(), description, source: source.clone() },
+                            callback: key,
                         },
-                        callback: key,
-                    },
-                );
-                Ok(())
-            },
+                    ) {
+                        warn!(command = %name, hook = %source, "overriding previously registered Lua slash command");
+                    }
+                    Ok(())
+                },
+            )?,
         )?;
-        door.set("register_command", reg_cmd_fn)?;
     }
 
     // door.register_tool({ name, description, parameters, exposure }, fn)
     {
         let registry = Arc::clone(&registry);
-        let reg_tool_fn = lua.create_function(move |lua, (spec, callback): (Table, Function)| {
-            let name: String = spec
-                .get::<String>("name")
-                .map_err(|_| mlua::Error::runtime("tool definition requires string field 'name'"))?;
-            let name = name.trim().to_string();
-            if name.is_empty() {
-                return Err(mlua::Error::runtime("tool name must not be empty"));
-            }
-            let description: String = spec.get::<String>("description").map_err(|_| {
-                mlua::Error::runtime("tool definition requires string field 'description'")
-            })?;
-            let parameters = match spec.get::<LuaValue>("parameters")? {
-                LuaValue::Nil => serde_json::json!({
-                    "type": "object",
-                    "properties": {},
-                }),
-                val => from_lua_value::<Value>(lua, val)
-                    .map_err(|e| mlua::Error::runtime(format!("invalid tool parameters schema: {e}")))?,
-            };
-            let exposure = match spec.get::<Option<String>>("exposure")? {
-                None => ToolExposure::Deferred,
-                Some(ref s) if s.eq_ignore_ascii_case("eager") => ToolExposure::Eager,
-                Some(ref s) if s.eq_ignore_ascii_case("deferred") => ToolExposure::Deferred,
-                Some(other) => {
-                    return Err(mlua::Error::runtime(format!(
-                        "invalid tool exposure '{other}' (expected 'eager' or 'deferred')"
-                    )));
+        door.set(
+            "register_tool",
+            lua.create_function(move |lua, (spec, callback): (Table, Function)| {
+                let name = spec
+                    .get::<String>("name")
+                    .map_err(|_| mlua::Error::runtime("tool definition requires string field 'name'"))?
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    return Err(mlua::Error::runtime("tool name must not be empty"));
                 }
-            };
-
-            let key = lua.create_registry_value(callback)?;
-            let mut reg = registry
-                .lock()
-                .map_err(|_| mlua::Error::runtime("lua registry lock poisoned"))?;
-            let source = format!("lua:{}", reg.current_script);
-            if !reg.tools.contains_key(&name) {
-                reg.tool_order.push(name.clone());
-            } else {
-                warn!(tool = %name, hook = %source, "overriding previously registered Lua tool");
-            }
-            reg.tools.insert(
-                name.clone(),
-                ToolEntry {
-                    definition: ToolDefinition {
-                        name,
-                        description,
-                        parameters,
-                        exposure,
-                        source,
+                let description = spec.get::<String>("description").map_err(|_| {
+                    mlua::Error::runtime("tool definition requires string field 'description'")
+                })?;
+                let parameters = match spec.get::<LuaValue>("parameters")? {
+                    LuaValue::Nil => serde_json::json!({ "type": "object", "properties": {} }),
+                    val => from_lua_value::<Value>(lua, val)
+                        .map_err(|e| mlua::Error::runtime(format!("invalid tool parameters schema: {e}")))?,
+                };
+                let exposure = match spec.get::<Option<String>>("exposure")? {
+                    None => ToolExposure::Deferred,
+                    Some(ref s) if s.eq_ignore_ascii_case("eager") => ToolExposure::Eager,
+                    Some(ref s) if s.eq_ignore_ascii_case("deferred") => ToolExposure::Deferred,
+                    Some(other) => {
+                        return Err(mlua::Error::runtime(format!(
+                            "invalid tool exposure '{other}' (expected 'eager' or 'deferred')"
+                        )));
+                    }
+                };
+                let key = lua.create_registry_value(callback)?;
+                let mut reg = lock_reg_mlua(&registry)?;
+                let source = format!("lua:{}", reg.current_script);
+                if reg.tools.insert(
+                    name.clone(),
+                    ToolEntry {
+                        definition: ToolDefinition {
+                            name: name.clone(),
+                            description,
+                            parameters,
+                            exposure,
+                            source: source.clone(),
+                        },
+                        callback: key,
                     },
-                    callback: key,
-                },
-            );
-            Ok(())
-        })?;
-        door.set("register_tool", reg_tool_fn)?;
+                ) {
+                    warn!(tool = %name, hook = %source, "overriding previously registered Lua tool");
+                }
+                Ok(())
+            })?,
+        )?;
     }
 
     // door.log(level, msg)
     {
         let registry = Arc::clone(&registry);
-        let log_fn = lua.create_function(move |_, (level, msg): (String, String)| {
-            let hook = registry
-                .lock()
-                .map(|r| r.current_script.clone())
-                .unwrap_or_else(|_| "unknown".to_string());
-            match level.to_ascii_lowercase().as_str() {
-                "trace" => trace!(hook = %hook, "{msg}"),
-                "debug" => debug!(hook = %hook, "{msg}"),
-                "warn" | "warning" => warn!(hook = %hook, "{msg}"),
-                "error" => error!(hook = %hook, "{msg}"),
-                _ => info!(hook = %hook, "{msg}"),
-            }
-            Ok(())
-        })?;
-        door.set("log", log_fn)?;
+        door.set(
+            "log",
+            lua.create_function(move |_, (level, msg): (String, String)| {
+                let hook = registry
+                    .lock()
+                    .map(|r| r.current_script.clone())
+                    .unwrap_or_else(|_| "unknown".to_string());
+                match level.to_ascii_lowercase().as_str() {
+                    "trace" => trace!(hook = %hook, "{msg}"),
+                    "debug" => debug!(hook = %hook, "{msg}"),
+                    "warn" | "warning" => warn!(hook = %hook, "{msg}"),
+                    "error" => error!(hook = %hook, "{msg}"),
+                    _ => info!(hook = %hook, "{msg}"),
+                }
+                Ok(())
+            })?,
+        )?;
     }
 
     // door.exec(cmd, args?, cwd?) -> { ok, exit_code, stdout, stderr, timed_out }
-    {
-        let exec_fn = lua.create_async_function(
+    door.set(
+        "exec",
+        lua.create_async_function(
             move |lua, (cmd, args, cwd): (String, Option<Vec<String>>, Option<String>)| {
                 let deadline_ms = Arc::clone(&deadline_ms);
                 async move {
-                    let exec_timeout = compute_remaining_timeout(
+                    let timeout = compute_remaining_timeout(
                         deadline_ms.load(Ordering::Relaxed),
                         base_instant,
                         max_timeout,
                     );
-                    let res = run_exec_helper(cmd, args.unwrap_or_default(), cwd, exec_timeout).await;
+                    let res = run_exec_helper(cmd, args.unwrap_or_default(), cwd, timeout).await;
                     let tbl = lua.create_table()?;
                     tbl.set("ok", res.exit_code == 0 && !res.timed_out)?;
                     tbl.set("exit_code", res.exit_code)?;
@@ -836,9 +733,8 @@ fn install_door_api(
                     Ok(tbl)
                 }
             },
-        )?;
-        door.set("exec", exec_fn)?;
-    }
+        )?,
+    )?;
 
     lua.globals().set("door", door)?;
     Ok(())
@@ -851,6 +747,12 @@ struct ExecOutcome {
     timed_out: bool,
 }
 
+impl ExecOutcome {
+    fn err(stderr: impl Into<String>, timed_out: bool) -> Self {
+        Self { exit_code: -1, stdout: String::new(), stderr: stderr.into(), timed_out }
+    }
+}
+
 async fn run_exec_helper(
     cmd: String,
     args: Vec<String>,
@@ -858,20 +760,10 @@ async fn run_exec_helper(
     timeout: Duration,
 ) -> ExecOutcome {
     if cmd.trim().is_empty() {
-        return ExecOutcome {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "empty command".to_string(),
-            timed_out: false,
-        };
+        return ExecOutcome::err("empty command", false);
     }
     if timeout.is_zero() {
-        return ExecOutcome {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "command timed out".to_string(),
-            timed_out: true,
-        };
+        return ExecOutcome::err("command timed out", true);
     }
 
     let mut command = Command::new(&cmd);
@@ -881,9 +773,7 @@ async fn run_exec_helper(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(dir) = cwd
-        && !dir.is_empty()
-    {
+    if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
         command.current_dir(dir);
     }
 
@@ -894,18 +784,8 @@ async fn run_exec_helper(
             stderr: truncate_utf8_lossy(&output.stderr, MAX_EXEC_OUTPUT_BYTES),
             timed_out: false,
         },
-        Ok(Err(e)) => ExecOutcome {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: e.to_string(),
-            timed_out: false,
-        },
-        Err(_) => ExecOutcome {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: format!("command timed out after {}ms", timeout.as_millis()),
-            timed_out: true,
-        },
+        Ok(Err(e)) => ExecOutcome::err(e.to_string(), false),
+        Err(_) => ExecOutcome::err(format!("command timed out after {}ms", timeout.as_millis()), true),
     }
 }
 
@@ -924,11 +804,7 @@ fn compute_remaining_timeout(deadline: u64, base_instant: Instant, max_timeout: 
         return max_timeout;
     }
     let now = base_instant.elapsed().as_millis() as u64;
-    if now >= deadline {
-        Duration::ZERO
-    } else {
-        Duration::from_millis(deadline - now).min(max_timeout)
-    }
+    if now >= deadline { Duration::ZERO } else { Duration::from_millis(deadline - now).min(max_timeout) }
 }
 
 struct InvokeFailure {
@@ -945,10 +821,7 @@ async fn invoke_with_timeout<T, F>(
 where
     F: Future<Output = mlua::Result<T>>,
 {
-    let deadline = base_instant
-        .elapsed()
-        .as_millis()
-        .saturating_add(timeout.as_millis()) as u64;
+    let deadline = base_instant.elapsed().as_millis().saturating_add(timeout.as_millis()) as u64;
     deadline_ms.store(deadline.min(NO_DEADLINE - 1), Ordering::Relaxed);
     let result = tokio::time::timeout(timeout, fut).await;
     deadline_ms.store(NO_DEADLINE, Ordering::Relaxed);
@@ -968,12 +841,7 @@ where
 }
 
 fn timeout_from_config(config: &HooksConfig) -> Duration {
-    let ms = if config.timeout_ms == 0 {
-        5000
-    } else {
-        config.timeout_ms
-    };
-    Duration::from_millis(ms)
+    Duration::from_millis(if config.timeout_ms == 0 { 5000 } else { config.timeout_ms })
 }
 
 fn to_lua_value<T: serde::Serialize>(lua: &Lua, value: &T) -> mlua::Result<LuaValue> {
@@ -1010,86 +878,63 @@ fn collect_handlers(lua: &Lua, registry: &StdMutex<RegistryState>, event: &str) 
         .collect()
 }
 
-fn snapshot_commands(registry: &StdMutex<RegistryState>) -> Vec<SlashCommandInfo> {
-    let Ok(reg) = registry.lock() else {
-        return Vec::new();
-    };
-    reg.command_order
-        .iter()
-        .filter_map(|name| reg.commands.get(name).map(|c| c.info.clone()))
-        .collect()
+fn tbl_get<T: FromLua>(tbl: &Table, key: &str) -> Result<T, String> {
+    tbl.get(key).map_err(|e| e.to_string())
 }
 
-fn snapshot_tools(registry: &StdMutex<RegistryState>) -> Vec<ToolDefinition> {
-    let Ok(reg) = registry.lock() else {
-        return Vec::new();
-    };
-    reg.tool_order
-        .iter()
-        .filter_map(|name| reg.tools.get(name).map(|t| t.definition.clone()))
-        .collect()
+fn lua_str(s: mlua::LuaString) -> Result<String, String> {
+    s.to_str().map(|v| v.to_string()).map_err(|e| e.to_string())
+}
+
+fn lua_to_json_str(lua: &Lua, val: LuaValue, ctx: &str) -> Result<String, String> {
+    let json = from_lua_value::<Value>(lua, val).map_err(|e| format!("{ctx}: {e}"))?;
+    serde_json::to_string(&json).map_err(|e| e.to_string())
 }
 
 fn parse_before_turn_value(
-    lua: &Lua,
     default_section: &str,
     value: LuaValue,
 ) -> Result<Vec<SystemSectionPatch>, String> {
+    let push_if_nonempty = |out: &mut Vec<SystemSectionPatch>, section: String, content: String| {
+        if !content.is_empty() {
+            out.push(SystemSectionPatch { section, content });
+        }
+    };
     match value {
         LuaValue::Nil => Ok(Vec::new()),
         LuaValue::String(s) => {
-            let content = s.to_str().map_err(|e| e.to_string())?.to_string();
-            if content.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![SystemSectionPatch {
-                    section: default_section.to_string(),
-                    content,
-                }])
-            }
+            let mut out = Vec::new();
+            push_if_nonempty(&mut out, default_section.to_string(), lua_str(s)?);
+            Ok(out)
         }
         LuaValue::Table(tbl) => {
-            // Single { section, content } table.
-            if let (Ok(Some(section)), Ok(Some(content))) = (
-                tbl.get::<Option<String>>("section"),
-                tbl.get::<Option<String>>("content"),
-            ) {
-                if content.is_empty() {
-                    return Ok(Vec::new());
-                }
-                return Ok(vec![SystemSectionPatch { section, content }]);
+            if let (Ok(Some(section)), Ok(Some(content))) =
+                (tbl.get::<Option<String>>("section"), tbl.get::<Option<String>>("content"))
+            {
+                let mut out = Vec::new();
+                push_if_nonempty(&mut out, section, content);
+                return Ok(out);
             }
-            // Sequence of { section, content } tables or strings.
             let mut patches = Vec::new();
             for item in tbl.sequence_values::<LuaValue>() {
-                let item = item.map_err(|e| e.to_string())?;
-                match item {
+                match item.map_err(|e| e.to_string())? {
                     LuaValue::String(s) => {
-                        let content = s.to_str().map_err(|e| e.to_string())?.to_string();
-                        if !content.is_empty() {
-                            patches.push(SystemSectionPatch {
-                                section: default_section.to_string(),
-                                content,
-                            });
-                        }
+                        push_if_nonempty(&mut patches, default_section.to_string(), lua_str(s)?);
                     }
                     LuaValue::Table(entry) => {
-                        let section = entry
-                            .get::<Option<String>>("section")
-                            .map_err(|e| e.to_string())?
+                        let section = tbl_get::<Option<String>>(&entry, "section")?
                             .unwrap_or_else(|| default_section.to_string());
                         let content = entry
                             .get::<String>("content")
                             .map_err(|_| "before_turn entry missing string field 'content'".to_string())?;
-                        if !content.is_empty() {
-                            patches.push(SystemSectionPatch { section, content });
-                        }
+                        push_if_nonempty(&mut patches, section, content);
                     }
                     LuaValue::Nil => {}
-                    _ => return Err("before_turn list entries must be strings or { section, content } tables".to_string()),
+                    _ => {
+                        return Err("before_turn list entries must be strings or { section, content } tables".to_string());
+                    }
                 }
             }
-            let _ = lua;
             Ok(patches)
         }
         _ => Err("before_turn must return nil, string, { section, content }, or a list of those".to_string()),
@@ -1100,14 +945,12 @@ fn parse_tool_call_decision(lua: &Lua, value: LuaValue) -> Result<ToolCallDecisi
     match value {
         LuaValue::Nil => Ok(ToolCallDecision::Allow),
         LuaValue::Table(tbl) => {
-            let action = tbl
-                .get::<Option<String>>("action")
-                .map_err(|e| e.to_string())?
+            let action = tbl_get::<Option<String>>(&tbl, "action")?
                 .unwrap_or_else(|| "allow".to_string());
             match action.as_str() {
                 "allow" => Ok(ToolCallDecision::Allow),
                 "rewrite" => {
-                    let args_val = tbl.get::<LuaValue>("args").map_err(|e| e.to_string())?;
+                    let args_val = tbl_get::<LuaValue>(&tbl, "args")?;
                     if matches!(args_val, LuaValue::Nil) {
                         return Err("tool_call rewrite requires 'args'".to_string());
                     }
@@ -1115,13 +958,10 @@ fn parse_tool_call_decision(lua: &Lua, value: LuaValue) -> Result<ToolCallDecisi
                         .map_err(|e| format!("failed to deserialize rewritten args: {e}"))?;
                     Ok(ToolCallDecision::Rewrite(json_args))
                 }
-                "block" => {
-                    let reason = tbl
-                        .get::<Option<String>>("reason")
-                        .map_err(|e| e.to_string())?
-                        .unwrap_or_else(|| "blocked by hook".to_string());
-                    Ok(ToolCallDecision::Block(reason))
-                }
+                "block" => Ok(ToolCallDecision::Block(
+                    tbl_get::<Option<String>>(&tbl, "reason")?
+                        .unwrap_or_else(|| "blocked by hook".to_string()),
+                )),
                 other => Err(format!(
                     "unknown tool_call action '{other}' (expected allow, rewrite, or block)"
                 )),
@@ -1133,33 +973,13 @@ fn parse_tool_call_decision(lua: &Lua, value: LuaValue) -> Result<ToolCallDecisi
 
 fn parse_slash_command_result(value: LuaValue) -> Result<SlashCommandResult, String> {
     match value {
-        LuaValue::Nil => Ok(SlashCommandResult {
-            handled: true,
-            output: None,
-            inject_prompt: None,
+        LuaValue::Nil => Ok(SlashCommandResult { handled: true, output: None, inject_prompt: None }),
+        LuaValue::String(s) => Ok(SlashCommandResult { handled: true, output: Some(lua_str(s)?), inject_prompt: None }),
+        LuaValue::Table(tbl) => Ok(SlashCommandResult {
+            handled: tbl_get::<Option<bool>>(&tbl, "handled")?.unwrap_or(true),
+            output: tbl_get(&tbl, "output")?,
+            inject_prompt: tbl_get(&tbl, "inject_prompt")?,
         }),
-        LuaValue::String(s) => Ok(SlashCommandResult {
-            handled: true,
-            output: Some(s.to_str().map_err(|e| e.to_string())?.to_string()),
-            inject_prompt: None,
-        }),
-        LuaValue::Table(tbl) => {
-            let handled = tbl
-                .get::<Option<bool>>("handled")
-                .map_err(|e| e.to_string())?
-                .unwrap_or(true);
-            let output = tbl
-                .get::<Option<String>>("output")
-                .map_err(|e| e.to_string())?;
-            let inject_prompt = tbl
-                .get::<Option<String>>("inject_prompt")
-                .map_err(|e| e.to_string())?;
-            Ok(SlashCommandResult {
-                handled,
-                output,
-                inject_prompt,
-            })
-        }
         _ => Err("slash command must return nil, string, or result table".to_string()),
     }
 }
@@ -1167,61 +987,41 @@ fn parse_slash_command_result(value: LuaValue) -> Result<SlashCommandResult, Str
 fn parse_tool_output(lua: &Lua, value: LuaValue) -> Result<ToolOutput, String> {
     match value {
         LuaValue::Nil => Ok(ToolOutput::text("")),
-        LuaValue::String(s) => Ok(ToolOutput::text(s.to_str().map_err(|e| e.to_string())?.to_string())),
+        LuaValue::String(s) => Ok(ToolOutput::text(lua_str(s)?)),
         LuaValue::Table(tbl) => {
-            let is_error = tbl
-                .get::<Option<bool>>("is_error")
-                .map_err(|e| e.to_string())?
-                .unwrap_or(false);
-            let details = match tbl.get::<LuaValue>("details").map_err(|e| e.to_string())? {
+            let is_error = tbl_get::<Option<bool>>(&tbl, "is_error")?.unwrap_or(false);
+            let details = match tbl_get::<LuaValue>(&tbl, "details")? {
                 LuaValue::Nil => None,
                 val => Some(
                     from_lua_value::<Value>(lua, val)
                         .map_err(|e| format!("failed to deserialize tool details: {e}"))?,
                 ),
             };
-            let content_val = tbl.get::<LuaValue>("content").map_err(|e| e.to_string())?;
+            let content_val = tbl_get::<LuaValue>(&tbl, "content")?;
             let content = if !matches!(content_val, LuaValue::Nil) {
                 from_lua_value::<Vec<ContentBlock>>(lua, content_val)
                     .map_err(|e| format!("failed to deserialize tool content blocks: {e}"))?
-            } else if let Some(text) = tbl
-                .get::<Option<String>>("text")
-                .map_err(|e| e.to_string())?
-            {
+            } else if let Some(text) = tbl_get::<Option<String>>(&tbl, "text")? {
                 vec![ContentBlock::Text { text }]
             } else {
-                let json = from_lua_value::<Value>(lua, LuaValue::Table(tbl))
-                    .map_err(|e| format!("failed to serialize tool table output: {e}"))?;
                 vec![ContentBlock::Text {
-                    text: serde_json::to_string(&json).map_err(|e| e.to_string())?,
+                    text: lua_to_json_str(lua, LuaValue::Table(tbl), "failed to serialize tool table output")?,
                 }]
             };
-            Ok(ToolOutput {
-                content,
-                is_error,
-                details,
-            })
+            Ok(ToolOutput { content, is_error, details })
         }
-        other => {
-            let json = from_lua_value::<Value>(lua, other)
-                .map_err(|e| format!("failed to serialize tool output: {e}"))?;
-            Ok(ToolOutput::text(
-                serde_json::to_string(&json).map_err(|e| e.to_string())?,
-            ))
-        }
+        other => Ok(ToolOutput::text(lua_to_json_str(
+            lua,
+            other,
+            "failed to serialize tool output",
+        )?)),
     }
 }
 
 fn get_mutex<T: Clone>(m: &StdMutex<T>) -> T {
-    match m.lock() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
+    m.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
 fn set_mutex<T>(m: &StdMutex<T>, value: T) {
-    match m.lock() {
-        Ok(mut guard) => *guard = value,
-        Err(mut poisoned) => **poisoned.get_mut() = value,
-    }
+    *m.lock().unwrap_or_else(|p| p.into_inner()) = value;
 }

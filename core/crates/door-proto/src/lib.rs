@@ -23,3 +23,23 @@ pub const MAX_FILE_PREVIEW_BYTES: usize = 512 * 1024;
 pub const MAX_TREE_ENTRIES: usize = 1000;
 pub const MAX_GIT_STATUS_FILES: usize = 500;
 pub const MAX_GIT_DIFF_BYTES: usize = 512 * 1024;
+
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Expands leading `~` or `~/` using `$HOME`.
+pub fn expand_home(raw: &str) -> std::path::PathBuf {
+    if raw == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    std::path::PathBuf::from(raw)
+}

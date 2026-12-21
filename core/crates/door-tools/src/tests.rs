@@ -10,7 +10,50 @@ use crate::workspace::{
     search_workspace_files, search_workspace_files_with_options, watch_directory,
     MAX_RAW_FILE_BYTES,
 };
-use crate::TempFileBlobSink;
+use crate::BlobSink;
+use async_trait::async_trait;
+use door_proto::DoorResult;
+use door_store::DoorStore;
+
+struct TempFileBlobSink {
+    dir: PathBuf,
+}
+
+impl TempFileBlobSink {
+    fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn path_for(&self, hash: &BlobHash, mime_type: &str) -> PathBuf {
+        self.dir.join(format!("{}.{}", hash.as_str(), ext_for_mime(mime_type)))
+    }
+}
+
+#[async_trait]
+impl BlobSink for TempFileBlobSink {
+    async fn put_blob(&self, bytes: &[u8], mime_type: &str) -> DoorResult<BlobHash> {
+        let hash = DoorStore::hash_blob(bytes);
+        let path = self.path_for(&hash, mime_type);
+        tokio::fs::create_dir_all(&self.dir).await?;
+        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            tokio::fs::write(&path, bytes).await?;
+        }
+        Ok(hash)
+    }
+}
+
+fn ext_for_mime(mime_type: &str) -> &'static str {
+    match mime_type.split(';').next().unwrap_or("").trim() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "text/plain" => "txt",
+        "application/json" => "json",
+        _ => "bin",
+    }
+}
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use door_proto::{

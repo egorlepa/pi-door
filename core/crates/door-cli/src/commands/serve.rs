@@ -1,19 +1,13 @@
 use crate::cli::ServeArgs;
-use crate::commands::wait_for_shutdown_signal;
+use crate::commands::{
+    bootstrap_runtime, init_transport_and_discover, wait_for_shutdown_signal,
+};
 use crate::config;
 use anyhow::{Context, Result};
-use door_llm::HttpTransport;
-use door_mcp::McpManager;
 use door_proto::DoorPaths;
-use door_runtime::{NodeRuntime, StoreMcpPersistence};
 use door_server::DoorServerState;
-use door_store::DoorStore;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<()> {
     let mut loaded = config::load_all(paths)?;
@@ -44,34 +38,9 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<()> {
         exe_path.as_deref(),
     );
 
-    let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
-        .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
-
-    let transport = Arc::new(HttpTransport::new());
-    if !args.no_discover {
-        loaded
-            .catalog
-            .discover_with_timeout(transport.client(), DISCOVERY_TIMEOUT)
-            .await;
-    }
-
-    let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store.clone())));
-    if !args.no_mcp && !loaded.mcp_servers.is_empty() {
-        info!(count = loaded.mcp_servers.len(), "connecting global MCP servers");
-        mcp.connect_global(loaded.mcp_servers).await;
-    }
-
     let server_cfg = loaded.config.server.clone();
-    let runtime = NodeRuntime::new(
-        loaded.config,
-        paths.clone(),
-        store.clone(),
-        loaded.catalog,
-        transport,
-        mcp.clone(),
-        loaded.ext_catalog,
-        loaded.scopes,
-    );
+    let transport = init_transport_and_discover(&mut loaded, args.no_discover).await;
+    let bundle = bootstrap_runtime(paths, loaded, transport, args.no_mcp).await?;
 
     if let Some(ref ui_dir) = server_cfg.ui_dist_dir {
         info!(ui_dir = %ui_dir.display(), "serving static UI bundle");
@@ -79,7 +48,7 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<()> {
         info!("no static UI bundle detected; serving fallback page");
     }
 
-    let state = DoorServerState::new(runtime.clone(), store, server_cfg)
+    let state = DoorServerState::new(bundle.runtime.clone(), bundle.store, server_cfg)
         .context("failed to initialize door-server state")?;
 
     let cancel = CancellationToken::new();
@@ -95,8 +64,8 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<()> {
     cancel.cancel();
     signal_task.abort();
 
-    runtime.shutdown().await;
-    mcp.shutdown_all().await;
+    bundle.runtime.shutdown().await;
+    bundle.mcp.shutdown_all().await;
 
     if let Err(err) = serve_result {
         warn!(error = %err, "door-server exited with error");

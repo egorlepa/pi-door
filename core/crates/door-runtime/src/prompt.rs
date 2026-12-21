@@ -293,7 +293,7 @@ pub fn extract_compaction_summary(raw: &str) -> String {
     without_analysis.trim().to_string()
 }
 
-fn strip_xml_blocks_ci(input: &str, tag: &str) -> String {
+pub(crate) fn strip_xml_blocks_ci(input: &str, tag: &str) -> String {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let mut current = input.to_string();

@@ -1,11 +1,13 @@
 use crate::util::{
-    SseProtocolParser, apply_extra_headers, ensure_object_schema, join_v1_endpoint,
+    SseProtocolParser, build_json_sse_headers, emit_done, emit_sse_error, ensure_object_schema,
+    join_text_blocks, join_v1_endpoint, non_empty_str, parse_sse_json,
+    wrap_system_update,
 };
 use door_proto::{
-    ContentBlock, DoorError, DoorResult, LlmMessage, LlmRequest, LlmRole, LlmStreamEvent,
-    StopReason, TokenUsage,
+    ContentBlock, DoorResult, LlmMessage, LlmRequest, LlmRole, LlmStreamEvent, StopReason,
+    TokenUsage,
 };
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -32,27 +34,7 @@ pub fn thinking_budget(level: &str) -> Option<u32> {
 
 /// Builds HTTP headers for an Anthropic Messages request.
 pub fn build_headers(request: &LlmRequest) -> DoorResult<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-    headers.insert(
-        HeaderName::from_static("anthropic-version"),
-        HeaderValue::from_static(ANTHROPIC_VERSION),
-    );
-
-    if let Some(key) = request.api_key.as_deref().map(str::trim)
-        && !key.is_empty()
-    {
-        let val = HeaderValue::from_str(key).map_err(|e| DoorError::Llm {
-            provider: request.provider.clone(),
-            status: None,
-            message: format!("invalid api key header: {e}"),
-        })?;
-        headers.insert(HeaderName::from_static("x-api-key"), val);
-    }
-
-    apply_extra_headers(&mut headers, &request.extra_headers, &request.provider)?;
-    Ok(headers)
+    build_json_sse_headers(request, false, &[("anthropic-version", ANTHROPIC_VERSION)])
 }
 
 /// Serializes an `LlmRequest` to an Anthropic Messages API JSON payload.
@@ -74,50 +56,36 @@ pub fn build_request_body(request: &LlmRequest) -> Value {
     body.insert("model".to_string(), json!(request.model_id));
     body.insert("stream".to_string(), json!(true));
 
-    if let Some(requested_budget) = thinking_budget(&request.thinking_level) {
-        if request.max_tokens <= 1024 {
+    let (max_tokens, budget) = match thinking_budget(&request.thinking_level) {
+        Some(requested) if request.max_tokens > 4096 => (
+            request.max_tokens.max(requested.saturating_add(1024)),
+            Some(requested),
+        ),
+        Some(requested) if request.max_tokens > 1024 => {
             // Anthropic requires budget_tokens >= 1024 and max_tokens > budget_tokens.
-            body.insert("max_tokens".to_string(), json!(request.max_tokens.max(1)));
-        } else if request.max_tokens <= 4096 {
-            let capped_budget = requested_budget
+            let capped = requested
                 .min(request.max_tokens.saturating_sub(512).max(1024))
                 .min(request.max_tokens - 1);
-            body.insert("max_tokens".to_string(), json!(request.max_tokens));
-            body.insert(
-                "thinking".to_string(),
-                json!({
-                    "type": "enabled",
-                    "budget_tokens": capped_budget,
-                }),
-            );
-        } else {
-            let max_tokens = request
-                .max_tokens
-                .max(requested_budget.saturating_add(1024));
-            body.insert("max_tokens".to_string(), json!(max_tokens));
-            body.insert(
-                "thinking".to_string(),
-                json!({
-                    "type": "enabled",
-                    "budget_tokens": requested_budget,
-                }),
-            );
+            (request.max_tokens, Some(capped))
         }
-    } else {
-        let max_tokens = request.max_tokens.max(1);
-        body.insert("max_tokens".to_string(), json!(max_tokens));
+        _ => (request.max_tokens.max(1), None),
+    };
+    body.insert("max_tokens".to_string(), json!(max_tokens));
+    if let Some(budget_tokens) = budget {
+        body.insert(
+            "thinking".to_string(),
+            json!({ "type": "enabled", "budget_tokens": budget_tokens }),
+        );
     }
 
     if !request.system_prompt.is_empty() {
         body.insert(
             "system".to_string(),
-            json!([
-                {
-                    "type": "text",
-                    "text": request.system_prompt,
-                    "cache_control": { "type": "ephemeral" }
-                }
-            ]),
+            json!([{
+                "type": "text",
+                "text": request.system_prompt,
+                "cache_control": { "type": "ephemeral" }
+            }]),
         );
     }
 
@@ -125,10 +93,7 @@ pub fn build_request_body(request: &LlmRequest) -> Value {
         &request.messages,
         request.supports_mid_convo_system_messages,
     );
-
-    // Attach incremental prompt-cache breakpoint to the last user/tool_result content block.
     attach_last_user_cache_control(&mut messages);
-
     body.insert("messages".to_string(), Value::Array(messages));
 
     if !request.tools.is_empty() {
@@ -157,15 +122,9 @@ fn build_messages(messages: &[LlmMessage], supports_mid_convo_system: bool) -> V
             LlmRole::System => {
                 let text = join_text_blocks(&msg.content);
                 if supports_mid_convo_system {
-                    out.push(json!({
-                        "role": "system",
-                        "content": text,
-                    }));
+                    out.push(json!({ "role": "system", "content": text }));
                 } else {
-                    let wrapped = json!({
-                        "type": "text",
-                        "text": format!("<system-update>\n{text}\n</system-update>"),
-                    });
+                    let wrapped = json!({ "type": "text", "text": wrap_system_update(&text) });
                     push_or_merge_blocks(&mut out, "user", vec![wrapped]);
                 }
             }
@@ -176,8 +135,7 @@ fn build_messages(messages: &[LlmMessage], supports_mid_convo_system: bool) -> V
                 }
             }
             LlmRole::ToolResult => {
-                let block = convert_tool_result_block(msg);
-                push_or_merge_blocks(&mut out, "user", vec![block]);
+                push_or_merge_blocks(&mut out, "user", vec![convert_tool_result_block(msg)]);
             }
             LlmRole::Assistant => {
                 let blocks = convert_assistant_blocks(&msg.content);
@@ -199,68 +157,36 @@ fn push_or_merge_blocks(out: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>
         arr.append(&mut blocks);
         return;
     }
-    out.push(json!({
-        "role": role,
-        "content": blocks,
-    }));
+    out.push(json!({ "role": role, "content": blocks }));
 }
 
 fn attach_last_user_cache_control(messages: &mut [Value]) {
-    for msg in messages.iter_mut().rev() {
-        if msg.get("role").and_then(Value::as_str) == Some("user")
-            && let Some(arr) = msg.get_mut("content").and_then(Value::as_array_mut)
-            && let Some(last_block) = arr.last_mut()
-            && let Some(obj) = last_block.as_object_mut()
-        {
-            obj.insert(
-                "cache_control".to_string(),
-                json!({ "type": "ephemeral" }),
-            );
-            return;
-        }
+    if let Some(obj) = messages
+        .iter_mut()
+        .rev()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .find_map(|m| m.get_mut("content").and_then(Value::as_array_mut)?.last_mut())
+        .and_then(Value::as_object_mut)
+    {
+        obj.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
     }
-}
-
-fn join_text_blocks(blocks: &[ContentBlock]) -> String {
-    blocks
-        .iter()
-        .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn convert_user_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
     let mut out = Vec::with_capacity(blocks.len());
     for block in blocks {
         match block {
-            ContentBlock::Text { text } => {
-                out.push(json!({ "type": "text", "text": text }));
-            }
-            ContentBlock::Image {
-                data,
-                mime_type,
-                url,
-                ..
-            } => {
+            ContentBlock::Text { text } => out.push(json!({ "type": "text", "text": text })),
+            ContentBlock::Image { data, mime_type, url, .. } => {
                 if let Some(b64) = data {
                     out.push(json!({
                         "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": mime_type,
-                            "data": b64,
-                        }
+                        "source": { "type": "base64", "media_type": mime_type, "data": b64 }
                     }));
                 } else if let Some(u) = url {
                     out.push(json!({
                         "type": "image",
-                        "source": {
-                            "type": "url",
-                            "url": u,
-                        }
+                        "source": { "type": "url", "url": u }
                     }));
                 }
             }
@@ -271,27 +197,18 @@ fn convert_user_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
 }
 
 fn convert_tool_result_block(msg: &LlmMessage) -> Value {
-    let tool_use_id = msg.tool_call_id.as_deref().unwrap_or_default();
-    let has_images = msg
-        .content
-        .iter()
-        .any(|b| matches!(b, ContentBlock::Image { .. }));
-
-    let content_val = if msg.content.is_empty() {
-        Value::String(String::new())
-    } else if !has_images && msg.content.len() == 1 {
-        if let ContentBlock::Text { text } = &msg.content[0] {
-            Value::String(text.clone())
-        } else {
-            Value::Array(convert_user_blocks(&msg.content))
-        }
-    } else {
-        Value::Array(convert_user_blocks(&msg.content))
+    let content_val = match msg.content.as_slice() {
+        [] => Value::String(String::new()),
+        [ContentBlock::Text { text }] => Value::String(text.clone()),
+        _ => Value::Array(convert_user_blocks(&msg.content)),
     };
 
     let mut obj = Map::new();
     obj.insert("type".to_string(), json!("tool_result"));
-    obj.insert("tool_use_id".to_string(), json!(tool_use_id));
+    obj.insert(
+        "tool_use_id".to_string(),
+        json!(msg.tool_call_id.as_deref().unwrap_or_default()),
+    );
     obj.insert("content".to_string(), content_val);
     if msg.is_error {
         obj.insert("is_error".to_string(), json!(true));
@@ -303,39 +220,21 @@ fn convert_assistant_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
     let mut out = Vec::with_capacity(blocks.len());
     for block in blocks {
         match block {
-            ContentBlock::Text { text } => {
-                if !text.is_empty() {
-                    out.push(json!({ "type": "text", "text": text }));
-                }
+            ContentBlock::Text { text } if !text.is_empty() => {
+                out.push(json!({ "type": "text", "text": text }));
             }
-            ContentBlock::Thinking {
-                thinking,
-                signature,
-                redacted,
-                ..
-            } => {
+            ContentBlock::Thinking { thinking, signature, redacted, .. } => {
+                let sig = signature.as_deref().filter(|s| !s.is_empty());
                 if *redacted {
-                    let data = signature
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(thinking.as_str());
                     out.push(json!({
                         "type": "redacted_thinking",
-                        "data": data,
+                        "data": sig.unwrap_or(thinking.as_str()),
                     }));
-                } else if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
-                    out.push(json!({
-                        "type": "thinking",
-                        "thinking": thinking,
-                        "signature": sig,
-                    }));
+                } else if let Some(sig) = sig {
+                    out.push(json!({ "type": "thinking", "thinking": thinking, "signature": sig }));
                 }
             }
-            ContentBlock::ToolCall {
-                id,
-                name,
-                arguments,
-            } => {
+            ContentBlock::ToolCall { id, name, arguments } => {
                 let input = match arguments {
                     Value::Object(_) => arguments.clone(),
                     Value::String(s) => serde_json::from_str::<Value>(s)
@@ -344,14 +243,9 @@ fn convert_assistant_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
                         .unwrap_or_else(|| json!({})),
                     _ => json!({}),
                 };
-                out.push(json!({
-                    "type": "tool_use",
-                    "id": id,
-                    "name": name,
-                    "input": input,
-                }));
+                out.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
             }
-            ContentBlock::Image { .. } => {}
+            _ => {}
         }
     }
     out
@@ -380,23 +274,15 @@ impl AnthropicSseParser {
     }
 
     fn update_usage(&mut self, usage_val: &Value) {
-        if let Some(v) = usage_val.get("input_tokens").and_then(Value::as_u64) {
-            self.usage.input = v;
-        }
-        if let Some(v) = usage_val.get("output_tokens").and_then(Value::as_u64) {
-            self.usage.output = v;
-        }
-        if let Some(v) = usage_val
-            .get("cache_read_input_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.usage.cache_read = v;
-        }
-        if let Some(v) = usage_val
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.usage.cache_write = v;
+        for (key, dst) in [
+            ("input_tokens", &mut self.usage.input),
+            ("output_tokens", &mut self.usage.output),
+            ("cache_read_input_tokens", &mut self.usage.cache_read),
+            ("cache_creation_input_tokens", &mut self.usage.cache_write),
+        ] {
+            if let Some(v) = usage_val.get(key).and_then(Value::as_u64) {
+                *dst = v;
+            }
         }
     }
 }
@@ -407,23 +293,12 @@ impl SseProtocolParser for AnthropicSseParser {
         if trimmed.is_empty() {
             return Vec::new();
         }
-
-        let payload: Value = match serde_json::from_str(trimmed) {
+        let payload = match parse_sse_json(&self.provider, "anthropic", trimmed) {
             Ok(v) => v,
-            Err(e) => {
-                return vec![Err(DoorError::Llm {
-                    provider: self.provider.clone(),
-                    status: None,
-                    message: format!("invalid anthropic SSE JSON: {e}"),
-                })];
-            }
+            Err(err) => return err,
         };
 
-        let event_type = payload
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or(event);
-
+        let event_type = payload.get("type").and_then(Value::as_str).unwrap_or(event);
         let mut events = Vec::new();
 
         match event_type {
@@ -434,70 +309,41 @@ impl SseProtocolParser for AnthropicSseParser {
                 }
             }
             "content_block_start" => {
-                let block_idx = payload
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
+                let block_idx = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(cb) = payload.get("content_block") {
-                    let cb_type = cb.get("type").and_then(Value::as_str).unwrap_or("");
-                    match cb_type {
+                    match cb.get("type").and_then(Value::as_str).unwrap_or("") {
                         "text" => {
-                            if let Some(text) = cb.get("text").and_then(Value::as_str)
-                                && !text.is_empty()
-                            {
-                                events.push(Ok(LlmStreamEvent::TextDelta(text.to_string())));
+                            if let Some(t) = non_empty_str(cb, "text") {
+                                events.push(Ok(LlmStreamEvent::TextDelta(t.to_string())));
                             }
                         }
                         "thinking" => {
-                            if let Some(thinking) = cb.get("thinking").and_then(Value::as_str)
-                                && !thinking.is_empty()
-                            {
-                                events.push(Ok(LlmStreamEvent::ThinkingDelta(
-                                    thinking.to_string(),
-                                )));
+                            if let Some(t) = non_empty_str(cb, "thinking") {
+                                events.push(Ok(LlmStreamEvent::ThinkingDelta(t.to_string())));
                             }
-                            if let Some(sig) = cb.get("signature").and_then(Value::as_str)
-                                && !sig.is_empty()
-                            {
-                                events.push(Ok(LlmStreamEvent::ThinkingSignature(
-                                    sig.to_string(),
-                                )));
+                            if let Some(s) = non_empty_str(cb, "signature") {
+                                events.push(Ok(LlmStreamEvent::ThinkingSignature(s.to_string())));
                             }
                         }
                         "redacted_thinking" => {
-                            if let Some(data_str) = cb.get("data").and_then(Value::as_str) {
-                                events.push(Ok(LlmStreamEvent::RedactedThinking(
-                                    data_str.to_string(),
-                                )));
+                            if let Some(d) = cb.get("data").and_then(Value::as_str) {
+                                events.push(Ok(LlmStreamEvent::RedactedThinking(d.to_string())));
                             }
                         }
                         "tool_use" => {
-                            let id = cb
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let name = cb
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
+                            let id = cb.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                            let name = cb.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                             let tool_idx = self.next_tool_index;
                             self.next_tool_index += 1;
                             self.block_to_tool_index.insert(block_idx, tool_idx);
-                            events.push(Ok(LlmStreamEvent::ToolCallStart {
-                                index: tool_idx,
-                                id,
-                                name,
-                            }));
+                            events.push(Ok(LlmStreamEvent::ToolCallStart { index: tool_idx, id, name }));
                             if let Some(input) = cb.get("input")
-                                && let Some(obj) = input.as_object()
-                                && !obj.is_empty()
-                                && let Ok(serialized) = serde_json::to_string(input)
+                                && input.as_object().is_some_and(|o| !o.is_empty())
+                                && let Ok(partial_json) = serde_json::to_string(input)
                             {
                                 events.push(Ok(LlmStreamEvent::ToolCallArgsDelta {
                                     index: tool_idx,
-                                    partial_json: serialized,
+                                    partial_json,
                                 }));
                             }
                         }
@@ -506,51 +352,30 @@ impl SseProtocolParser for AnthropicSseParser {
                 }
             }
             "content_block_delta" => {
-                let block_idx = payload
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
+                let block_idx = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta") {
-                    let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
-                    match delta_type {
+                    match delta.get("type").and_then(Value::as_str).unwrap_or("") {
                         "text_delta" => {
-                            if let Some(text) = delta.get("text").and_then(Value::as_str)
-                                && !text.is_empty()
-                            {
-                                events.push(Ok(LlmStreamEvent::TextDelta(text.to_string())));
+                            if let Some(t) = non_empty_str(delta, "text") {
+                                events.push(Ok(LlmStreamEvent::TextDelta(t.to_string())));
                             }
                         }
                         "thinking_delta" => {
-                            if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
-                                && !thinking.is_empty()
-                            {
-                                events.push(Ok(LlmStreamEvent::ThinkingDelta(
-                                    thinking.to_string(),
-                                )));
+                            if let Some(t) = non_empty_str(delta, "thinking") {
+                                events.push(Ok(LlmStreamEvent::ThinkingDelta(t.to_string())));
                             }
                         }
                         "signature_delta" => {
-                            if let Some(sig) = delta.get("signature").and_then(Value::as_str)
-                                && !sig.is_empty()
-                            {
-                                events.push(Ok(LlmStreamEvent::ThinkingSignature(
-                                    sig.to_string(),
-                                )));
+                            if let Some(s) = non_empty_str(delta, "signature") {
+                                events.push(Ok(LlmStreamEvent::ThinkingSignature(s.to_string())));
                             }
                         }
                         "input_json_delta" => {
-                            if let Some(partial) =
-                                delta.get("partial_json").and_then(Value::as_str)
-                                && !partial.is_empty()
-                            {
-                                let tool_idx = self
-                                    .block_to_tool_index
-                                    .get(&block_idx)
-                                    .copied()
-                                    .unwrap_or(block_idx);
+                            if let Some(p) = non_empty_str(delta, "partial_json") {
+                                let index = self.block_to_tool_index.get(&block_idx).copied().unwrap_or(block_idx);
                                 events.push(Ok(LlmStreamEvent::ToolCallArgsDelta {
-                                    index: tool_idx,
-                                    partial_json: partial.to_string(),
+                                    index,
+                                    partial_json: p.to_string(),
                                 }));
                             }
                         }
@@ -559,10 +384,8 @@ impl SseProtocolParser for AnthropicSseParser {
                 }
             }
             "message_delta" => {
-                if let Some(reason) = payload.pointer("/delta/stop_reason").and_then(Value::as_str)
-                {
+                if let Some(reason) = payload.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     self.stop_reason = match reason {
-                        "end_turn" => StopReason::EndTurn,
                         "tool_use" => StopReason::ToolUse,
                         "max_tokens" => StopReason::MaxTokens,
                         "stop_sequence" => StopReason::StopSequence,
@@ -575,31 +398,13 @@ impl SseProtocolParser for AnthropicSseParser {
                 }
             }
             "message_stop" => {
-                if !self.done_emitted {
-                    self.done_emitted = true;
-                    events.push(Ok(LlmStreamEvent::Done {
-                        stop_reason: self.stop_reason.clone(),
-                        usage: self.usage.clone(),
-                    }));
-                }
+                events.extend(emit_done(&mut self.done_emitted, self.stop_reason.clone(), &self.usage));
             }
             "error" => {
-                let err_type = payload
-                    .pointer("/error/type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("api_error");
-                let err_msg = payload
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown anthropic stream error");
-                self.done_emitted = true;
-                events.push(Err(DoorError::Llm {
-                    provider: self.provider.clone(),
-                    status: None,
-                    message: format!("{err_type}: {err_msg}"),
-                }));
+                let err_type = payload.pointer("/error/type").and_then(Value::as_str).unwrap_or("api_error");
+                let err_msg = payload.pointer("/error/message").and_then(Value::as_str).unwrap_or("unknown anthropic stream error");
+                return emit_sse_error(&self.provider, &mut self.done_emitted, format!("{err_type}: {err_msg}"));
             }
-            "content_block_stop" | "ping" => {}
             _ => {}
         }
 
@@ -607,14 +412,6 @@ impl SseProtocolParser for AnthropicSseParser {
     }
 
     fn finish(&mut self) -> Vec<DoorResult<LlmStreamEvent>> {
-        if !self.done_emitted {
-            self.done_emitted = true;
-            vec![Ok(LlmStreamEvent::Done {
-                stop_reason: self.stop_reason.clone(),
-                usage: self.usage.clone(),
-            })]
-        } else {
-            Vec::new()
-        }
+        emit_done(&mut self.done_emitted, self.stop_reason.clone(), &self.usage)
     }
 }

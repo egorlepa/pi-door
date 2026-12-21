@@ -147,14 +147,12 @@ fn resolve_config_value(input: &str, allow_commands: bool) -> String {
             }
             return String::new();
         }
-        if trimmed.len() > 8 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            let rest = trimmed[7..].trim();
-            if let Some(cmd) = rest.strip_prefix('!') {
-                if let Some(val) = run_secret_command(cmd) {
-                    return format!("Bearer {val}");
-                }
-                return String::new();
-            }
+        if let Some(rest) = strip_bearer_prefix(trimmed)
+            && let Some(cmd) = rest.strip_prefix('!')
+        {
+            return run_secret_command(cmd)
+                .map(|val| format!("Bearer {val}"))
+                .unwrap_or_default();
         }
     }
     expand_env_placeholders(input)
@@ -188,21 +186,19 @@ fn expand_env_placeholders(input: &str) -> String {
     out
 }
 
+pub(crate) fn strip_bearer_prefix(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        Some(trimmed[7..].trim())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn expand_tilde_str(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed == "~"
-        && let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return home;
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return format!("{}/{rest}", home.trim_end_matches('/'));
-    }
-    trimmed.to_string()
+    door_proto::expand_home(raw.trim())
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl RawProjectServerEntry {
@@ -326,7 +322,7 @@ impl RawProjectServerEntry {
                                 .filter(|t| !t.trim().is_empty())
                         });
                     if let Some(tok) = token {
-                        let header_val = if tok.len() > 7 && tok[..7].eq_ignore_ascii_case("bearer ") {
+                        let header_val = if strip_bearer_prefix(&tok).is_some() {
                             tok
                         } else {
                             format!("Bearer {tok}")

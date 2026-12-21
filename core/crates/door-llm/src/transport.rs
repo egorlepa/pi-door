@@ -3,35 +3,38 @@ use crate::openai_completions::{self, CompletionsSseParser};
 use crate::openai_responses::{self, ResponsesSseParser};
 use crate::util::{extract_error_message, parse_sse_byte_stream};
 use async_trait::async_trait;
-use door_proto::{DoorError, DoorResult, LlmEventStream, LlmRequest, LlmTransport, WireProtocol};
+use door_proto::{
+    DoorError, DoorResult, LlmEventStream, LlmRequest, LlmTransport, WireProtocol,
+};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::Value;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Configuration for `HttpTransport` retries and connection timeouts.
+/// Configuration for `HttpTransport` timeouts and retry behavior.
 #[derive(Debug, Clone)]
 pub struct HttpTransportConfig {
+    pub connect_timeout: Duration,
     pub max_retries: usize,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
-    pub connect_timeout: Duration,
 }
 
 impl Default for HttpTransportConfig {
     fn default() -> Self {
         Self {
-            max_retries: 3,
-            initial_backoff: Duration::from_millis(500),
-            max_backoff: Duration::from_secs(8),
-            connect_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(15),
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(4),
         }
     }
 }
 
-/// Shared HTTP transport implementing `door_proto::LlmTransport` across all wire protocols.
-#[derive(Clone)]
+/// Shared reqwest-based transport implementing Anthropic Messages, OpenAI Responses,
+/// and OpenAI Chat Completions streaming over SSE.
+#[derive(Debug, Clone)]
 pub struct HttpTransport {
     client: Client,
     config: HttpTransportConfig,
@@ -61,10 +64,7 @@ impl HttpTransport {
 
     /// Creates an `HttpTransport` wrapping an existing `reqwest::Client`.
     pub fn with_client(client: Client) -> Self {
-        Self {
-            client,
-            config: HttpTransportConfig::default(),
-        }
+        Self::with_client_and_config(client, HttpTransportConfig::default())
     }
 
     /// Creates an `HttpTransport` wrapping an existing `reqwest::Client` and config.
@@ -93,72 +93,67 @@ impl HttpTransport {
             }
 
             let req = self.client.post(url).headers(headers.clone()).json(body);
-
             let send_res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(DoorError::Aborted),
                 res = req.send() => res,
             };
 
-            match send_res {
+            let (delay, status_code, transport_err) = match send_res {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
                         return Ok(resp);
                     }
-
                     if is_retryable_status(status) && attempt < self.config.max_retries {
-                        let delay = retry_delay(&self.config, attempt, resp.headers());
-                        tracing::warn!(
-                            provider = provider,
-                            status = status.as_u16(),
-                            attempt = attempt + 1,
-                            delay_ms = delay.as_millis() as u64,
-                            "transient LLM HTTP status, retrying before stream start"
-                        );
-                        attempt += 1;
-                        if sleep_or_cancel(delay, cancel).await {
-                            return Err(DoorError::Aborted);
-                        }
-                        continue;
+                        (retry_delay(&self.config, attempt, resp.headers()), Some(status.as_u16()), None)
+                    } else {
+                        let body_text = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(DoorError::Aborted),
+                            text = resp.text() => text.unwrap_or_default(),
+                        };
+                        return Err(DoorError::Llm {
+                            provider: provider.to_string(),
+                            status: Some(status.as_u16()),
+                            message: extract_error_message(&body_text),
+                        });
                     }
-
-                    let body_text = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(DoorError::Aborted),
-                        text = resp.text() => text.unwrap_or_default(),
-                    };
-                    let message = extract_error_message(&body_text);
-                    return Err(DoorError::Llm {
-                        provider: provider.to_string(),
-                        status: Some(status.as_u16()),
-                        message,
-                    });
                 }
                 Err(err) => {
                     let retryable = err.is_connect() || err.is_timeout() || err.is_request();
                     if retryable && attempt < self.config.max_retries {
-                        let delay = retry_delay(&self.config, attempt, &HeaderMap::new());
-                        tracing::warn!(
-                            provider = provider,
-                            attempt = attempt + 1,
-                            delay_ms = delay.as_millis() as u64,
-                            error = %err,
-                            "transient LLM HTTP transport error, retrying before stream start"
-                        );
-                        attempt += 1;
-                        if sleep_or_cancel(delay, cancel).await {
-                            return Err(DoorError::Aborted);
-                        }
-                        continue;
+                        (retry_delay(&self.config, attempt, &HeaderMap::new()), None, Some(err))
+                    } else {
+                        return Err(DoorError::Llm {
+                            provider: provider.to_string(),
+                            status: err.status().map(|s| s.as_u16()),
+                            message: err.to_string(),
+                        });
                     }
-
-                    return Err(DoorError::Llm {
-                        provider: provider.to_string(),
-                        status: err.status().map(|s| s.as_u16()),
-                        message: err.to_string(),
-                    });
                 }
+            };
+
+            attempt += 1;
+            if let Some(status) = status_code {
+                tracing::warn!(
+                    provider = provider,
+                    status = status,
+                    attempt = attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    "transient LLM HTTP status, retrying before stream start"
+                );
+            } else if let Some(err) = transport_err {
+                tracing::warn!(
+                    provider = provider,
+                    attempt = attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %err,
+                    "transient LLM HTTP transport error, retrying before stream start"
+                );
+            }
+            if sleep_or_cancel(delay, cancel).await {
+                return Err(DoorError::Aborted);
             }
         }
     }
@@ -184,8 +179,7 @@ fn retry_delay(config: &HttpTransportConfig, attempt: usize, headers: &HeaderMap
         return Duration::from_secs(secs.min(30));
     }
 
-    let shift = attempt.min(10) as u32;
-    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    let factor = 1u32.checked_shl(attempt.min(10) as u32).unwrap_or(u32::MAX);
     config
         .initial_backoff
         .saturating_mul(factor)
@@ -235,8 +229,7 @@ impl LlmTransport for HttpTransport {
 
         let provider = request.provider.clone();
         let bytes_stream = response.bytes_stream();
-
-        let event_stream = match request.protocol {
+        Ok(match request.protocol {
             WireProtocol::AnthropicMessages => parse_sse_byte_stream(
                 bytes_stream,
                 AnthropicSseParser::new(provider.clone()),
@@ -255,8 +248,6 @@ impl LlmTransport for HttpTransport {
                 provider,
                 cancel,
             ),
-        };
-
-        Ok(event_stream)
+        })
     }
 }

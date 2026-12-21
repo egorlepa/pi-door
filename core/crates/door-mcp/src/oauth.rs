@@ -214,15 +214,24 @@ async fn wait_for_callback_request(
             continue;
         }
 
-        let path_only = target.split('?').next().unwrap_or("");
-        if path_only != "/callback" {
+        let callback_url = format!("http://127.0.0.1:{port}{target}");
+        let Ok(parsed) = reqwest::Url::parse(&callback_url) else {
+            let _ = write_http_response(&mut stream, "400 Bad Request", "Bad request.").await;
+            continue;
+        };
+        if !target.starts_with('/') || parsed.path() != "/callback" {
             let _ = write_http_response(&mut stream, "404 Not Found", "Not found.").await;
             continue;
         }
 
-        let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
-        if let Some(oauth_err) = extract_query_param(query, "error") {
-            let desc = extract_query_param(query, "error_description")
+        let query_param = |key: &str| {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        };
+        if let Some(oauth_err) = query_param("error") {
+            let desc = query_param("error_description")
                 .map(|d| format!(": {d}"))
                 .unwrap_or_default();
             let escaped_err = escape_html(&oauth_err);
@@ -248,7 +257,7 @@ async fn wait_for_callback_request(
         )
         .await;
 
-        return Ok(format!("http://127.0.0.1:{port}{target}"));
+        return Ok(callback_url);
     }
 }
 
@@ -265,52 +274,6 @@ async fn write_http_response(
     stream.flush().await
 }
 
-fn extract_query_param(query: &str, key: &str) -> Option<String> {
-    for pair in query.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k == key {
-            return Some(percent_decode_simple(v));
-        }
-    }
-    None
-}
-
-fn percent_decode_simple(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
 
 /// Escapes HTML special characters to prevent reflected XSS in browser callback responses.
 pub(crate) fn escape_html(input: &str) -> String {

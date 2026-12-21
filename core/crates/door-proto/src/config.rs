@@ -353,12 +353,6 @@ impl McpServerConfig {
         }
     }
 
-    pub fn eager_tools(&self) -> &[String] {
-        match self {
-            McpServerConfig::Stdio { eager_tools, .. } => eager_tools,
-            McpServerConfig::Http { eager_tools, .. } => eager_tools,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -409,17 +403,11 @@ impl DoorPaths {
         self.config_dir.join("hooks")
     }
 
-    pub fn skills_dir(&self) -> PathBuf {
-        self.config_dir.join("skills")
-    }
 
     pub fn agents_dir(&self) -> PathBuf {
         self.config_dir.join("agents")
     }
 
-    pub fn socket_path(&self) -> PathBuf {
-        self.runtime_dir.join("door.sock")
-    }
 }
 
 impl std::fmt::Debug for ProviderConfig {

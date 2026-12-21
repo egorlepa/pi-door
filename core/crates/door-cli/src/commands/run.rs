@@ -1,14 +1,15 @@
 use crate::cli::RunArgs;
-use crate::commands::{resolve_session, wait_for_shutdown_signal};
+use crate::commands::{
+    bootstrap_runtime, init_transport_and_discover, resolve_session, wait_for_shutdown_signal,
+};
 use crate::config;
 use anyhow::{Context, Result, bail};
-use door_llm::{HttpTransport, ModelCatalog};
-use door_mcp::McpManager;
+use door_llm::ModelCatalog;
 use door_proto::{
     CreateSessionRequest, DoorConfig, DoorPaths, NodePort, SessionAction, SessionEventPayload,
     SessionLifecycle, SessionStatus, StopReason, StreamDelta,
 };
-use door_runtime::{NodeRuntime, StoreMcpPersistence};
+use door_runtime::NodeRuntime;
 use door_store::DoorStore;
 use futures::StreamExt;
 use std::io::{self, IsTerminal, Read, Write};
@@ -16,7 +17,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const SYNC_EVENT_DRAIN_TIMEOUT: Duration = Duration::from_millis(75);
 const ABORT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -26,23 +26,16 @@ pub fn resolve_prompt_text<R: Read>(
     mut stdin_reader: R,
 ) -> Result<String> {
     let raw = match prompt_arg {
-        Some("-") => {
-            let mut buf = String::new();
-            stdin_reader
-                .read_to_string(&mut buf)
-                .context("failed to read prompt from stdin")?;
-            buf
-        }
-        Some(text) => text.to_string(),
-        None if !stdin_is_tty => {
-            let mut buf = String::new();
-            stdin_reader
-                .read_to_string(&mut buf)
-                .context("failed to read prompt from stdin")?;
-            buf
-        }
-        None => {
+        Some(text) if text != "-" => text.to_string(),
+        None if stdin_is_tty => {
             bail!("no prompt provided: pass -p <PROMPT> or pipe prompt text on stdin");
+        }
+        _ => {
+            let mut buf = String::new();
+            stdin_reader
+                .read_to_string(&mut buf)
+                .context("failed to read prompt from stdin")?;
+            buf
         }
     };
 
@@ -64,12 +57,12 @@ pub fn resolve_model_selection(
 
     match (provider_clean, model_clean) {
         (Some(p), Some(m)) => {
-            if cfg.model_aliases.contains_key(m) {
-                let (_, resolved_model) = catalog.resolve_alias(cfg, m);
-                (p.to_string(), resolved_model)
+            let model = if cfg.model_aliases.contains_key(m) {
+                catalog.resolve_alias(cfg, m).1
             } else {
-                (p.to_string(), m.to_string())
-            }
+                m.to_string()
+            };
+            (p.to_string(), model)
         }
         (None, Some(m)) => catalog.resolve_alias(cfg, m),
         (Some(p), None) => (p.to_string(), cfg.default_model.clone()),
@@ -82,43 +75,18 @@ pub async fn run(paths: &DoorPaths, args: RunArgs) -> Result<()> {
     let prompt = resolve_prompt_text(args.prompt.as_deref(), stdin.is_terminal(), stdin.lock())?;
 
     let mut loaded = config::load_all(paths)?;
-    let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
-        .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
-
-    let transport = Arc::new(HttpTransport::new());
-    if !args.no_discover {
-        loaded
-            .catalog
-            .discover_with_timeout(transport.client(), DISCOVERY_TIMEOUT)
-            .await;
-    }
-
-    let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store.clone())));
-    if !args.no_mcp && !loaded.mcp_servers.is_empty() {
-        mcp.connect_global(loaded.mcp_servers).await;
-    }
-
+    let transport = init_transport_and_discover(&mut loaded, args.no_discover).await;
     let (resolved_provider, resolved_model) = resolve_model_selection(
         &loaded.catalog,
         &loaded.config,
         args.provider.as_deref(),
         args.model.as_deref(),
     );
-
-    let runtime = NodeRuntime::new(
-        loaded.config,
-        paths.clone(),
-        store.clone(),
-        loaded.catalog,
-        transport,
-        mcp.clone(),
-        loaded.ext_catalog,
-        loaded.scopes,
-    );
+    let bundle = bootstrap_runtime(paths, loaded, transport, args.no_mcp).await?;
 
     let result = run_turn(
-        &runtime,
-        &store,
+        &bundle.runtime,
+        &bundle.store,
         &args,
         prompt,
         resolved_provider,
@@ -126,8 +94,8 @@ pub async fn run(paths: &DoorPaths, args: RunArgs) -> Result<()> {
     )
     .await;
 
-    runtime.shutdown().await;
-    mcp.shutdown_all().await;
+    bundle.runtime.shutdown().await;
+    bundle.mcp.shutdown_all().await;
 
     result
 }
@@ -186,7 +154,7 @@ async fn run_turn(
                 .to_string(),
         };
 
-        let summary = runtime
+        runtime
             .create_session(CreateSessionRequest {
                 cwd,
                 title: None,
@@ -196,8 +164,8 @@ async fn run_turn(
                 initial_message: None,
                 initial_images: Vec::new(),
             })
-            .await?;
-        summary.id
+            .await?
+            .id
     };
 
     let (_initial_snap, mut stream) = runtime.subscribe_session(&session_id, None).await?;
@@ -223,51 +191,35 @@ async fn run_turn(
     let mut last_stop_reason: Option<StopReason> = None;
     let mut last_error_message: Option<String> = None;
     let mut abort_sent = false;
-
     let mut stdout = io::stdout();
 
     loop {
-        let next_event = if abort_sent {
-            tokio::select! {
-                _ = wait_for_shutdown_signal() => {
+        let wait_timeout = if abort_sent {
+            Some(ABORT_SHUTDOWN_GRACE)
+        } else if !saw_running && !compacting {
+            Some(SYNC_EVENT_DRAIN_TIMEOUT)
+        } else {
+            None
+        };
+
+        let next_event = tokio::select! {
+            _ = wait_for_shutdown_signal() => {
+                if abort_sent {
                     break;
                 }
-                ev = tokio::time::timeout(ABORT_SHUTDOWN_GRACE, stream.next()) => {
-                    match ev {
-                        Ok(item) => item,
-                        Err(_) => break,
-                    }
+                abort_sent = true;
+                let _ = runtime.send_action(&session_id, SessionAction::Abort).await;
+                if !args.json {
+                    eprintln!("\n[door] aborting turn...");
                 }
+                continue;
             }
-        } else if !saw_running && !compacting {
-            tokio::select! {
-                _ = wait_for_shutdown_signal() => {
-                    abort_sent = true;
-                    let _ = runtime.send_action(&session_id, SessionAction::Abort).await;
-                    if !args.json {
-                        eprintln!("\n[door] aborting...");
-                    }
-                    continue;
+            ev = async {
+                match wait_timeout {
+                    Some(d) => tokio::time::timeout(d, stream.next()).await.ok().flatten(),
+                    None => stream.next().await,
                 }
-                ev = tokio::time::timeout(SYNC_EVENT_DRAIN_TIMEOUT, stream.next()) => {
-                    match ev {
-                        Ok(item) => item,
-                        Err(_) => break,
-                    }
-                }
-            }
-        } else {
-            tokio::select! {
-                _ = wait_for_shutdown_signal() => {
-                    abort_sent = true;
-                    let _ = runtime.send_action(&session_id, SessionAction::Abort).await;
-                    if !args.json {
-                        eprintln!("\n[door] aborting turn...");
-                    }
-                    continue;
-                }
-                item = stream.next() => item,
-            }
+            } => ev,
         };
 
         let Some(event) = next_event else {
@@ -275,8 +227,7 @@ async fn run_turn(
         };
 
         if args.json {
-            let line = serde_json::to_string(&event)?;
-            writeln!(stdout, "{line}")?;
+            writeln!(stdout, "{}", serde_json::to_string(&event)?)?;
             stdout.flush()?;
         }
 
@@ -331,15 +282,11 @@ async fn run_turn(
                 }
             }
             SessionEventPayload::SessionMetaUpdated { status, .. } => match status {
-                SessionStatus::Running => {
-                    saw_running = true;
+                SessionStatus::Running => saw_running = true,
+                SessionStatus::Idle | SessionStatus::Stopped if saw_running && !compacting => {
+                    break;
                 }
-                SessionStatus::Idle | SessionStatus::Stopped => {
-                    if saw_running && !compacting {
-                        break;
-                    }
-                }
-                SessionStatus::Saved => {}
+                _ => {}
             },
             _ => {}
         }
@@ -351,8 +298,10 @@ async fn run_turn(
     }
 
     if last_stop_reason == Some(StopReason::Error) {
-        let msg = last_error_message.unwrap_or_else(|| "turn ended with error".to_string());
-        bail!("{msg}");
+        bail!(
+            "{}",
+            last_error_message.unwrap_or_else(|| "turn ended with error".to_string())
+        );
     }
 
     Ok(())

@@ -13,7 +13,7 @@ pub use push::{KV_VAPID_PRIVATE_PEM, KV_VAPID_PUBLIC_KEY, PushSendReport, PushSe
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::header::{HeaderName, HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
+use axum::http::header::{HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -119,27 +119,13 @@ pub fn build_router(state: DoorServerState) -> Router {
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
-    insert_if_missing(
-        headers,
-        X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    insert_if_missing(
-        headers,
-        REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
     resp
-}
-
-fn insert_if_missing(
-    headers: &mut axum::http::HeaderMap,
-    name: HeaderName,
-    value: HeaderValue,
-) {
-    if !headers.contains_key(&name) {
-        headers.insert(name, value);
-    }
 }
 
 /// Runs the HTTP/SSE server until `cancel` is triggered.
@@ -185,26 +171,25 @@ pub async fn serve(state: DoorServerState, cancel: CancellationToken) -> DoorRes
         let lan_router = if state.config.allowed_hosts.is_empty() {
             router.clone()
         } else {
-            let mut accepted: HashSet<String> = HashSet::new();
-            accepted.insert(lan_host.to_ascii_lowercase());
-            for h in &state.config.allowed_hosts {
-                let h = h.trim().to_ascii_lowercase();
-                if !h.is_empty() {
-                    accepted.insert(h);
-                }
-            }
-            let accepted = Arc::new(accepted);
+            let accepted: Arc<HashSet<String>> = Arc::new(
+                std::iter::once(lan_host.as_str())
+                    .chain(state.config.allowed_hosts.iter().map(String::as_str))
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
+                    .collect(),
+            );
             router.clone().layer(middleware::from_fn(move |req: Request, next: Next| {
                 let accepted = accepted.clone();
                 async move {
-                    let hostname = req
+                    let allowed = req
                         .headers()
                         .get(axum::http::header::HOST)
                         .and_then(|v| v.to_str().ok())
                         .map(strip_host_port)
                         .or_else(|| req.uri().host())
-                        .map(|h| h.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase());
-                    let allowed = hostname.as_deref().is_some_and(|h| accepted.contains(h));
+                        .is_some_and(|h| {
+                            accepted.contains(&h.trim_matches(['[', ']']).to_ascii_lowercase())
+                        });
                     if !allowed {
                         return (
                             axum::http::StatusCode::FORBIDDEN,

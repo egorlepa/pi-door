@@ -1,3 +1,15 @@
+macro_rules! async_store {
+    ($( $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) -> $ret:ty => |$s:ident| $body:expr ; )*) => {
+        impl DoorStore {
+            $(
+                pub async fn $name(&self $(, $arg: $ty )*) -> DoorResult<$ret> {
+                    self.run_blocking(move |$s| $body).await
+                }
+            )*
+        }
+    };
+}
+
 pub mod blobs;
 pub mod entries;
 pub mod models;

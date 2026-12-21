@@ -4,7 +4,6 @@ use door_proto::{DoorError, DoorResult, PushPayload, PushSubscription, PushSubsc
 use door_store::DoorStore;
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::net::IpAddr;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -105,11 +104,6 @@ impl PushService {
         self.store
             .delete_push_subscription_async(trimmed.to_string())
             .await
-    }
-
-    /// Lists all persisted push subscriptions.
-    pub async fn list_subscriptions(&self) -> DoorResult<Vec<PushSubscription>> {
-        self.store.list_push_subscriptions_async().await
     }
 
     /// Encrypts `payload` with AES128GCM + VAPID JWT and dispatches it to all registered endpoints.
@@ -293,15 +287,6 @@ fn generate_vapid_keypair() -> DoorResult<(String, String, PartialVapidSignature
 }
 
 fn random_32_bytes() -> [u8; 32] {
-    #[cfg(unix)]
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let mut buf = [0u8; 32];
-        if file.read_exact(&mut buf).is_ok() {
-            return buf;
-        }
-    }
-
-    // Portable CSPRNG fallback using UUIDv4 (backed by getrandom) condensed via SHA-256.
     let mut hasher = Sha256::new();
     for _ in 0..4 {
         hasher.update(Uuid::new_v4().as_bytes());

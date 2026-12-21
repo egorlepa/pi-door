@@ -515,6 +515,16 @@ pub struct ActionAck {
     pub error: Option<String>,
 }
 
+impl ActionAck {
+    pub fn ok(client_id: Option<String>) -> Self {
+        Self {
+            ok: true,
+            client_id,
+            error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionRequest {

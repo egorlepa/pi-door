@@ -3,9 +3,56 @@ use async_trait::async_trait;
 use door_proto::{
     DoorError, DoorResult, Tool, ToolContext, ToolDefinition, ToolExposure, ToolOutput,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
+
+fn opt_cwd(ctx: &ToolContext) -> Option<&str> {
+    (!ctx.cwd.trim().is_empty()).then_some(ctx.cwd.as_str())
+}
+
+fn opt_server(args: &Value) -> DoorResult<Option<&str>> {
+    match args.get("server") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.as_str())),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(DoorError::InvalidArgument(
+            "'server' must be a non-empty string".to_string(),
+        )),
+    }
+}
+
+fn req_non_empty_str<'a>(args: &'a Value, tool: &str, key: &str) -> DoorResult<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            DoorError::InvalidArgument(format!("{tool} requires non-empty string '{key}'"))
+        })
+}
+
+fn list_tool_def(name: &str, description: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_string(),
+        description: description.to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "server": {
+                    "type": "string",
+                    "description": "Optional MCP server name to filter by."
+                }
+            },
+            "additionalProperties": false
+        }),
+        exposure: ToolExposure::Deferred,
+        source: "mcp".to_string(),
+    }
+}
+
+fn json_text_output<T: Serialize>(value: &T) -> DoorResult<ToolOutput> {
+    Ok(ToolOutput::text(serde_json::to_string_pretty(value)?))
+}
 
 /// Built-in eager tool that loads deferred tool schemas into the active session
 /// by exact name match only (no fuzzy matching or auto-substitution).
@@ -83,12 +130,7 @@ impl Tool for ToolSearchTool {
             requested.push(name.to_string());
         }
 
-        let cwd = if ctx.cwd.trim().is_empty() {
-            None
-        } else {
-            Some(ctx.cwd.as_str())
-        };
-
+        let cwd = opt_cwd(&ctx);
         let mut loaded_defs = Vec::new();
         let mut not_found = Vec::new();
         let mut seen = HashSet::new();
@@ -134,111 +176,51 @@ impl Tool for ToolSearchTool {
     }
 }
 
-/// Deferred built-in tool for listing MCP resources across connected servers.
-pub struct ListMcpResourcesTool {
-    manager: McpManager,
-}
-
-impl ListMcpResourcesTool {
-    pub fn new(manager: McpManager) -> Self {
-        Self { manager }
-    }
-}
-
-#[async_trait]
-impl Tool for ListMcpResourcesTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "list_mcp_resources".to_string(),
-            description: "List available resources from connected MCP servers, optionally filtered to a single server name.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "server": {
-                        "type": "string",
-                        "description": "Optional MCP server name to filter by."
-                    }
-                },
-                "additionalProperties": false
-            }),
-            exposure: ToolExposure::Deferred,
-            source: "mcp".to_string(),
+macro_rules! impl_mcp_list_tool {
+    ($struct_name:ident, $doc:expr, $tool_name:expr, $desc:expr, $method:ident) => {
+        #[doc = $doc]
+        pub struct $struct_name {
+            manager: McpManager,
         }
-    }
 
-    async fn execute(&self, args: Value, ctx: ToolContext) -> DoorResult<ToolOutput> {
-        let server = match args.get("server") {
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
-            Some(Value::Null) | None => None,
-            Some(_) => {
-                return Err(DoorError::InvalidArgument(
-                    "'server' must be a non-empty string".to_string(),
-                ));
+        impl $struct_name {
+            pub fn new(manager: McpManager) -> Self {
+                Self { manager }
             }
-        };
-        let cwd = if ctx.cwd.trim().is_empty() {
-            None
-        } else {
-            Some(ctx.cwd.as_str())
-        };
-        let resources = self.manager.list_resources(server, cwd).await?;
-        let text = serde_json::to_string_pretty(&resources)?;
-        Ok(ToolOutput::text(text))
-    }
-}
-
-/// Deferred built-in tool for listing MCP resource templates across connected servers.
-pub struct ListMcpResourceTemplatesTool {
-    manager: McpManager,
-}
-
-impl ListMcpResourceTemplatesTool {
-    pub fn new(manager: McpManager) -> Self {
-        Self { manager }
-    }
-}
-
-#[async_trait]
-impl Tool for ListMcpResourceTemplatesTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "list_mcp_resource_templates".to_string(),
-            description: "List available URI resource templates from connected MCP servers, optionally filtered to a single server name.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "server": {
-                        "type": "string",
-                        "description": "Optional MCP server name to filter by."
-                    }
-                },
-                "additionalProperties": false
-            }),
-            exposure: ToolExposure::Deferred,
-            source: "mcp".to_string(),
         }
-    }
 
-    async fn execute(&self, args: Value, ctx: ToolContext) -> DoorResult<ToolOutput> {
-        let server = match args.get("server") {
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
-            Some(Value::Null) | None => None,
-            Some(_) => {
-                return Err(DoorError::InvalidArgument(
-                    "'server' must be a non-empty string".to_string(),
-                ));
+        #[async_trait]
+        impl Tool for $struct_name {
+            fn definition(&self) -> ToolDefinition {
+                list_tool_def($tool_name, $desc)
             }
-        };
-        let cwd = if ctx.cwd.trim().is_empty() {
-            None
-        } else {
-            Some(ctx.cwd.as_str())
-        };
-        let templates = self.manager.list_resource_templates(server, cwd).await?;
-        let text = serde_json::to_string_pretty(&templates)?;
-        Ok(ToolOutput::text(text))
-    }
+
+            async fn execute(&self, args: Value, ctx: ToolContext) -> DoorResult<ToolOutput> {
+                let items = self
+                    .manager
+                    .$method(opt_server(&args)?, opt_cwd(&ctx))
+                    .await?;
+                json_text_output(&items)
+            }
+        }
+    };
 }
+
+impl_mcp_list_tool!(
+    ListMcpResourcesTool,
+    "Deferred built-in tool for listing MCP resources across connected servers.",
+    "list_mcp_resources",
+    "List available resources from connected MCP servers, optionally filtered to a single server name.",
+    list_resources
+);
+
+impl_mcp_list_tool!(
+    ListMcpResourceTemplatesTool,
+    "Deferred built-in tool for listing MCP resource templates across connected servers.",
+    "list_mcp_resource_templates",
+    "List available URI resource templates from connected MCP servers, optionally filtered to a single server name.",
+    list_resource_templates
+);
 
 /// Deferred built-in tool for reading a specific MCP resource by server and URI.
 pub struct ReadMcpResourceTool {
@@ -278,32 +260,13 @@ impl Tool for ReadMcpResourceTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> DoorResult<ToolOutput> {
-        let server = args
-            .get("server")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                DoorError::InvalidArgument(
-                    "read_mcp_resource requires non-empty string 'server'".to_string(),
-                )
-            })?;
-        let uri = args
-            .get("uri")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                DoorError::InvalidArgument(
-                    "read_mcp_resource requires non-empty string 'uri'".to_string(),
-                )
-            })?;
-        let cwd = if ctx.cwd.trim().is_empty() {
-            None
-        } else {
-            Some(ctx.cwd.as_str())
-        };
-        let output = self.manager.read_resource(server, uri, cwd).await?;
-        let text = serde_json::to_string_pretty(&output)?;
-        Ok(ToolOutput::text(text))
+        let server = req_non_empty_str(&args, "read_mcp_resource", "server")?;
+        let uri = req_non_empty_str(&args, "read_mcp_resource", "uri")?;
+        let output = self
+            .manager
+            .read_resource(server, uri, opt_cwd(&ctx))
+            .await?;
+        json_text_output(&output)
     }
 }
 

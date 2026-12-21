@@ -3,15 +3,15 @@ use crate::agent_bus::{
     AgentListTool, AgentSendTool, AgentSpawnTool, AgentStopTool, discover_agent_templates,
     render_agents_section,
 };
-use crate::background::{BgStopTool, MonitorTool, ProcessSupervisor};
+use crate::background::{BgStopTool, MonitorTool, ProcessSupervisor, truncate_utf8};
 use crate::prompt::{
     DynamicSections, build_fixed_prefix, compile_messages, diff_tail_sections,
     extract_compaction_summary, find_compaction_keep_from, latest_compaction_index,
     load_auto_title_prompt, load_compaction_prompt, prefix_inputs_for_session,
-    render_deferred_tools_section,
+    render_deferred_tools_section, strip_xml_blocks_ci,
 };
-use crate::runtime::NodeRuntime;
-use crate::system_tools::{PendingArchiveSlot, SessionArchiveTool, WebSearchTool};
+use crate::runtime::{NodeRuntime, resolve_provider_model, scope_agents_dirs};
+use crate::system_tools::{PendingArchiveSlot, SessionArchiveTool, WebSearchTool, collect_text_stream};
 use chrono::Utc;
 use door_ext::{
     BeforeTurnContext, SessionLuaRuntime, SessionStartContext, ToolCallContext, ToolCallDecision,
@@ -34,14 +34,13 @@ use door_proto::{
 use door_store::StoredSession;
 use door_tools::{
     BashTool, OutputGuard, ReadTool, SkillRegistry, SkillTool,
-    collect_environment_section, expand_home, resolve_scope,
+    collect_environment_section, resolve_scope,
 };
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -448,6 +447,174 @@ impl SessionHandle {
     }
 }
 
+#[derive(Clone)]
+struct SessionEmitter {
+    session_id: SessionId,
+    event_tx: broadcast::Sender<SessionEvent>,
+    seq: Arc<AtomicU64>,
+    live: Arc<RwLock<SessionLiveView>>,
+}
+
+impl SessionEmitter {
+    fn touch_activity(&self) {
+        if let Ok(mut v) = self.live.write() {
+            v.last_activity_at = Utc::now().timestamp_millis();
+        }
+    }
+
+    fn current_cwd(&self) -> String {
+        self.live
+            .read()
+            .map(|v| v.meta.cwd.clone())
+            .unwrap_or_default()
+    }
+
+    fn emit(&self, payload: SessionEventPayload) {
+        let _ = self.event_tx.send(SessionEvent {
+            session_id: self.session_id.clone(),
+            seq: self.seq.load(Ordering::SeqCst),
+            ts: Utc::now().timestamp_millis(),
+            payload,
+        });
+    }
+
+    fn emit_notice(&self, level: impl Into<String>, message: impl Into<String>) {
+        let ev = SessionEvent {
+            session_id: self.session_id.clone(),
+            seq: self.seq.load(Ordering::SeqCst),
+            ts: Utc::now().timestamp_millis(),
+            payload: SessionEventPayload::Notice {
+                level: level.into(),
+                message: message.into(),
+            },
+        };
+        if let Ok(mut v) = self.live.write() {
+            if self.event_tx.receiver_count() > 0 {
+                let _ = self.event_tx.send(ev);
+            } else {
+                if v.pending_notices.len() >= 8 {
+                    v.pending_notices.remove(0);
+                }
+                v.pending_notices.push(ev);
+            }
+        } else {
+            let _ = self.event_tx.send(ev);
+        }
+    }
+
+    fn emit_entry(&self, entry: Entry) {
+        let seq = entry.seq;
+        let ts = entry.created_at;
+        self.seq.fetch_max(seq, Ordering::SeqCst);
+        if let Ok(mut v) = self.live.write() {
+            v.updated_at = ts;
+            v.last_activity_at = ts;
+        }
+        let _ = self.event_tx.send(SessionEvent {
+            session_id: self.session_id.clone(),
+            seq,
+            ts,
+            payload: SessionEventPayload::EntryAppended { entry },
+        });
+    }
+
+    async fn append_and_emit(
+        &self,
+        rt: &NodeRuntime,
+        msg_id: Option<MsgId>,
+        payload: EntryPayload,
+    ) -> DoorResult<Option<Entry>> {
+        let maybe_entry = rt
+            .store()
+            .append_entry_async(self.session_id.clone(), None, msg_id, payload)
+            .await?;
+        if let Some(ref entry) = maybe_entry {
+            self.emit_entry(entry.clone());
+        }
+        Ok(maybe_entry)
+    }
+
+    fn emit_meta_updated(&self) {
+        if let Ok(v) = self.live.read().map(|v| v.clone()) {
+            self.emit(SessionEventPayload::SessionMetaUpdated {
+                meta: v.meta,
+                model: v.model,
+                thinking_level: v.thinking_level,
+                thinking_levels: v.thinking_levels,
+                status: v.status,
+            });
+        }
+    }
+
+    fn sync_queue(&self, pending_queue: &Mutex<VecDeque<QueuedEntry>>) {
+        let items: Vec<QueuedPromptItem> = pending_queue
+            .lock()
+            .map(|q| q.iter().map(QueuedEntry::to_item).collect())
+            .unwrap_or_default();
+        if let Ok(mut v) = self.live.write() {
+            v.queue = items.clone();
+        }
+        self.emit(SessionEventPayload::QueueUpdated { items });
+    }
+
+    fn refresh_mcp_statuses(&self, rt: &NodeRuntime, cwd: &str) {
+        let statuses = rt.mcp().list_statuses(Some(cwd));
+        if let Ok(mut v) = self.live.write() {
+            v.mcp_servers = statuses.clone();
+        }
+        self.emit(SessionEventPayload::McpServersUpdated { servers: statuses });
+    }
+
+    async fn recompute_stats(
+        &self,
+        rt: &NodeRuntime,
+        last_context_tokens: Option<u64>,
+        context_window_override: Option<usize>,
+        branch_override: Option<&[Entry]>,
+    ) {
+        let owned_branch;
+        let branch = match branch_override {
+            Some(b) => b,
+            None => match rt
+                .store()
+                .get_active_branch_async(self.session_id.clone())
+                .await
+            {
+                Ok(b) => {
+                    owned_branch = b;
+                    &owned_branch
+                }
+                Err(_) => return,
+            },
+        };
+        let Ok(Some(stored)) = rt
+            .store()
+            .get_session_async(self.session_id.clone())
+            .await
+        else {
+            return;
+        };
+        let context_window = match context_window_override {
+            Some(cw) => cw,
+            None => {
+                let catalog = rt.catalog_snapshot();
+                resolve_model_display(&catalog, &stored.model_provider, &stored.model_id).2
+            }
+        };
+        let stats = compute_session_stats(
+            branch,
+            &stored.usage,
+            stored.cost_usd,
+            last_context_tokens,
+            context_window,
+        );
+        if let Ok(mut v) = self.live.write() {
+            v.stats = stats.clone();
+        }
+        self.emit(SessionEventPayload::StatsUpdated { stats });
+    }
+}
+
 struct ActiveTurn {
     cancel: CancellationToken,
     _handle: JoinHandle<()>,
@@ -462,9 +629,7 @@ pub struct SessionActor {
     action_rx: mpsc::UnboundedReceiver<ActionEnvelope>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
     internal_rx: mpsc::UnboundedReceiver<InternalEvent>,
-    event_tx: broadcast::Sender<SessionEvent>,
-    seq: Arc<AtomicU64>,
-    live: Arc<RwLock<SessionLiveView>>,
+    emitter: SessionEmitter,
     pending_queue: Arc<Mutex<VecDeque<QueuedEntry>>>,
     buffered_bg_events: Vec<BufferedBgEvent>,
     loaded_deferred: Arc<RwLock<HashSet<String>>>,
@@ -519,18 +684,7 @@ impl SessionActor {
             context_window,
         );
 
-        let trusted_project = store
-            .is_trusted_async(door_mcp::normalize_project_path(&stored.cwd))
-            .await
-            .unwrap_or(false);
-        let scope_skills_dirs: Vec<PathBuf> = scope
-            .map(|s| s.skills_dirs.iter().map(|d| expand_home(d)).collect())
-            .unwrap_or_default();
-        let skills = Arc::new(SkillRegistry::scan_default(
-            &runtime.paths().config_dir,
-            &scope_skills_dirs,
-            trusted_project.then(|| Path::new(&stored.cwd)),
-        ));
+        let skills = Arc::new(runtime.scan_skills(&stored.cwd, scope).await);
 
         let mcp_servers = runtime.mcp().list_statuses(Some(&stored.cwd));
         let subagents = runtime
@@ -646,6 +800,13 @@ impl SessionActor {
         let auto_title_triggered =
             !stored.title.trim().is_empty() || stored.parent_session_id.is_some();
 
+        let emitter = SessionEmitter {
+            session_id: session_id.clone(),
+            event_tx,
+            seq,
+            live,
+        };
+
         let actor = SessionActor {
             session_id: session_id.clone(),
             runtime: Arc::downgrade(&runtime),
@@ -653,9 +814,7 @@ impl SessionActor {
             action_rx,
             internal_tx,
             internal_rx,
-            event_tx,
-            seq,
-            live,
+            emitter,
             pending_queue: Arc::new(Mutex::new(VecDeque::new())),
             buffered_bg_events: Vec::new(),
             loaded_deferred: Arc::new(RwLock::new(HashSet::new())),
@@ -688,7 +847,7 @@ impl SessionActor {
 
     async fn run(mut self) {
         // Fire Lua session_start hooks (errors isolated inside door-ext).
-        let start_view = self.live.read().ok().map(|v| v.clone());
+        let start_view = self.emitter.live.read().ok().map(|v| v.clone());
         if let Some(view) = start_view {
             let start_ctx = SessionStartContext {
                 session_id: self.session_id.0.clone(),
@@ -699,48 +858,32 @@ impl SessionActor {
             if let Ok(notices) = self.lua.fire_session_start(&start_ctx).await {
                 for n in notices {
                     if let Some(msg) = n.notice {
-                        self.emit_ephemeral(SessionEventPayload::Notice {
-                            level: "info".to_string(),
-                            message: msg,
-                        });
+                        self.emitter.emit_notice("info", msg);
                     }
                 }
             }
         }
 
         // Kick off scope MCP files and project MCP server discovery (non-blocking).
-        let init_cwd = self.live.read().ok().map(|v| v.meta.cwd.clone());
+        let init_cwd = self.emitter.live.read().ok().map(|v| v.meta.cwd.clone());
         if let Some(rt) = self.runtime.upgrade()
             && let Some(cwd) = init_cwd
         {
             let rt_clone = Arc::clone(&rt);
-            let event_tx = self.event_tx.clone();
-            let seq = Arc::clone(&self.seq);
-            let live = Arc::clone(&self.live);
-            let sid = self.session_id.clone();
+            let emitter = self.emitter.clone();
             tokio::spawn(async move {
                 rt_clone.ensure_scope_mcp_files(&cwd).await;
-                let mcp = rt_clone.mcp();
-                if let Err(err) = mcp.ensure_project_servers(&cwd).await {
-                    warn!(session_id = %sid, cwd = %cwd, error = %err, "failed to load project MCP servers");
+                if let Err(err) = rt_clone.mcp().ensure_project_servers(&cwd).await {
+                    warn!(session_id = %emitter.session_id, cwd = %cwd, error = %err, "failed to load project MCP servers");
                 }
-                let statuses = mcp.list_statuses(Some(&cwd));
-                if let Ok(mut v) = live.write() {
-                    v.mcp_servers = statuses.clone();
-                }
-                let _ = event_tx.send(SessionEvent {
-                    session_id: sid,
-                    seq: seq.load(Ordering::SeqCst),
-                    ts: Utc::now().timestamp_millis(),
-                    payload: SessionEventPayload::McpServersUpdated { servers: statuses },
-                });
+                emitter.refresh_mcp_statuses(&rt_clone, &cwd);
             });
         }
 
         loop {
             tokio::select! {
                 Some((action, ack_tx)) = self.action_rx.recv() => {
-                    self.touch_activity();
+                    self.emitter.touch_activity();
                     let res = self.handle_action(action).await;
                     let _ = ack_tx.send(res);
                     if self.should_exit {
@@ -748,7 +891,7 @@ impl SessionActor {
                     }
                 }
                 Some(cmd) = self.cmd_rx.recv() => {
-                    self.touch_activity();
+                    self.emitter.touch_activity();
                     if self.handle_command(cmd).await || self.should_exit {
                         break;
                     }
@@ -763,14 +906,9 @@ impl SessionActor {
         }
 
         // Clean shutdown: cancel in-flight turn/compaction and stop background processes.
-        if let Some(turn) = self.active_turn.take() {
-            turn.cancel.cancel();
-        }
-        if let Some(comp) = self.active_compaction.take() {
-            comp.cancel.cancel();
-        }
+        self.cancel_active_work();
         let _ = self.supervisor.stop_all().await;
-        if let Ok(mut v) = self.live.write() {
+        if let Ok(mut v) = self.emitter.live.write() {
             v.is_streaming = false;
             v.is_compacting = false;
             v.status = SessionStatus::Stopped;
@@ -782,82 +920,65 @@ impl SessionActor {
         let _ = self.shutdown_tx.send(true);
     }
 
-    fn touch_activity(&self) {
-        if let Ok(mut v) = self.live.write() {
-            v.last_activity_at = Utc::now().timestamp_millis();
+    fn cancel_active_work(&mut self) {
+        if let Some(turn) = self.active_turn.take() {
+            turn.cancel.cancel();
+        }
+        if let Some(comp) = self.active_compaction.take() {
+            comp.cancel.cancel();
         }
     }
 
-    fn emit_ephemeral(&self, payload: SessionEventPayload) {
-        let _ = self.event_tx.send(SessionEvent {
-            session_id: self.session_id.clone(),
-            seq: self.seq.load(Ordering::SeqCst),
-            ts: Utc::now().timestamp_millis(),
-            payload,
-        });
+    fn enqueue_prompt(&self, item: QueuedEntry) {
+        if let Ok(mut q) = self.pending_queue.lock() {
+            q.push_back(item);
+        }
+        self.emitter.sync_queue(&self.pending_queue);
     }
 
-    fn emit_notice(&self, level: impl Into<String>, message: impl Into<String>) {
-        let ev = SessionEvent {
-            session_id: self.session_id.clone(),
-            seq: self.seq.load(Ordering::SeqCst),
-            ts: Utc::now().timestamp_millis(),
-            payload: SessionEventPayload::Notice {
-                level: level.into(),
-                message: message.into(),
-            },
-        };
-        if let Ok(mut v) = self.live.write() {
-            if self.event_tx.receiver_count() > 0 {
-                let _ = self.event_tx.send(ev);
-            } else {
-                if v.pending_notices.len() >= 8 {
-                    v.pending_notices.remove(0);
-                }
-                v.pending_notices.push(ev);
+    async fn clear_dialog(&self, expected_id: &str) -> Option<SessionDialog> {
+        let matched = self.emitter.live.read().ok().and_then(|v| {
+            v.active_dialog
+                .as_ref()
+                .filter(|d| dialog_id(d) == expected_id)
+                .cloned()
+        })?;
+        if let Ok(mut v) = self.emitter.live.write() {
+            v.active_dialog = None;
+            if v.attention == SessionAttention::Dialog {
+                v.attention = SessionAttention::None;
+                v.attention_at = None;
             }
-        } else {
-            let _ = self.event_tx.send(ev);
         }
-    }
-
-    fn emit_entry(&self, entry: Entry) {
-        let entry_seq = entry.seq;
-        let ts = entry.created_at;
-        self.seq.fetch_max(entry_seq, Ordering::SeqCst);
-        if let Ok(mut v) = self.live.write() {
-            v.updated_at = ts;
-            v.last_activity_at = ts;
+        if let Some(rt) = self.runtime.upgrade() {
+            let _ = rt
+                .store()
+                .update_session_attention_async(
+                    self.session_id.clone(),
+                    SessionAttention::None,
+                )
+                .await;
+            rt.notify_catalog_changed();
         }
-        let _ = self.event_tx.send(SessionEvent {
-            session_id: self.session_id.clone(),
-            seq: entry_seq,
-            ts,
-            payload: SessionEventPayload::EntryAppended { entry },
+        self.emitter.emit(SessionEventPayload::DialogClosed {
+            id: expected_id.to_string(),
         });
+        Some(matched)
     }
 
-    fn sync_queue_to_live(&self) {
-        let items: Vec<QueuedPromptItem> = self
-            .pending_queue
-            .lock()
-            .map(|q| q.iter().map(QueuedEntry::to_item).collect())
-            .unwrap_or_default();
-        if let Ok(mut v) = self.live.write() {
-            v.queue = items.clone();
-        }
-        self.emit_ephemeral(SessionEventPayload::QueueUpdated { items });
-    }
-
-    fn emit_meta_updated(&self) {
-        if let Ok(v) = self.live.read().map(|v| v.clone()) {
-            self.emit_ephemeral(SessionEventPayload::SessionMetaUpdated {
-                meta: v.meta,
-                model: v.model,
-                thinking_level: v.thinking_level,
-                thinking_levels: v.thinking_levels,
-                status: v.status,
-            });
+    async fn drain_next_queued(&mut self) {
+        if let Some(item) = self.pop_next_queued() {
+            self.emitter.sync_queue(&self.pending_queue);
+            let is_user = item.source.as_deref() == Some("user");
+            let _ = self
+                .append_user_and_start_turn(
+                    item.text,
+                    item.images,
+                    item.msg_id,
+                    item.source,
+                    is_user,
+                )
+                .await;
         }
     }
 
@@ -865,10 +986,7 @@ impl SessionActor {
         match cmd {
             SessionCommand::Action(action) => {
                 if let Err(err) = self.handle_action(action).await {
-                    self.emit_ephemeral(SessionEventPayload::Notice {
-                        level: "error".to_string(),
-                        message: err.to_string(),
-                    });
+                    self.emitter.emit_notice("error", err.to_string());
                 }
                 false
             }
@@ -938,10 +1056,7 @@ impl SessionActor {
             }
             SessionCommand::Archive { reason, force } => {
                 if let Err(err) = self.perform_archive(reason, force).await {
-                    self.emit_ephemeral(SessionEventPayload::Notice {
-                        level: "error".to_string(),
-                        message: err.to_string(),
-                    });
+                    self.emitter.emit_notice("error", err.to_string());
                     false
                 } else {
                     true
@@ -953,8 +1068,8 @@ impl SessionActor {
                         .store()
                         .mark_session_seen_async(self.session_id.clone())
                         .await;
-                    let cur_seq = self.seq.load(Ordering::SeqCst);
-                    if let Ok(mut v) = self.live.write() {
+                    let cur_seq = self.emitter.seq.load(Ordering::SeqCst);
+                    if let Ok(mut v) = self.emitter.live.write() {
                         v.last_seen_seq = cur_seq;
                         v.attention = SessionAttention::None;
                         v.attention_at = None;
@@ -984,11 +1099,7 @@ impl SessionActor {
                     Some(client_id.clone())
                 };
                 self.handle_send(message, images, client_id, mode).await?;
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: cid,
-                    error: None,
-                })
+                Ok(ActionAck::ok(cid))
             }
             SessionAction::Abort => {
                 if let Some(turn) = &self.active_turn {
@@ -997,11 +1108,7 @@ impl SessionActor {
                 if let Some(comp) = &self.active_compaction {
                     comp.cancel.cancel();
                 }
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                Ok(ActionAck::ok(None))
             }
             SessionAction::SetModel { provider, model_id } => {
                 let rt = self.upgrade_runtime()?;
@@ -1010,6 +1117,7 @@ impl SessionActor {
                     resolve_model_display(&catalog, &provider, &model_id);
                 let (prev_provider, prev_model_id, cur_thinking) = {
                     let v = self
+                        .emitter
                         .live
                         .read()
                         .map_err(|_| DoorError::Internal("live lock poisoned".into()))?;
@@ -1035,11 +1143,9 @@ impl SessionActor {
                     )
                     .await?;
 
-                if let Some(entry) = rt
-                    .store()
-                    .append_entry_async(
-                        self.session_id.clone(),
-                        None,
+                self.emitter
+                    .append_and_emit(
+                        &rt,
                         None,
                         EntryPayload::ModelChange {
                             provider: provider.clone(),
@@ -1049,12 +1155,9 @@ impl SessionActor {
                             previous_model_id: Some(prev_model_id),
                         },
                     )
-                    .await?
-                {
-                    self.emit_entry(entry);
-                }
+                    .await?;
 
-                if let Ok(mut v) = self.live.write() {
+                if let Ok(mut v) = self.emitter.live.write() {
                     v.model = new_model_ref;
                     v.thinking_level = clamped_thinking;
                     v.thinking_levels = new_levels;
@@ -1063,19 +1166,16 @@ impl SessionActor {
                         cu.percent = cu.tokens.map(|t| pct(t, context_window));
                     }
                 }
-                self.emit_meta_updated();
+                self.emitter.emit_meta_updated();
                 rt.notify_catalog_changed();
 
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                Ok(ActionAck::ok(None))
             }
             SessionAction::SetThinkingLevel { level } => {
                 let rt = self.upgrade_runtime()?;
                 let clamped = {
                     let v = self
+                        .emitter
                         .live
                         .read()
                         .map_err(|_| DoorError::Internal("live lock poisoned".into()))?;
@@ -1084,28 +1184,20 @@ impl SessionActor {
                 rt.store()
                     .update_session_thinking_async(self.session_id.clone(), clamped.clone())
                     .await?;
-                if let Ok(mut v) = self.live.write() {
+                if let Ok(mut v) = self.emitter.live.write() {
                     v.thinking_level = clamped;
                 }
-                self.emit_meta_updated();
+                self.emitter.emit_meta_updated();
                 rt.notify_catalog_changed();
 
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                Ok(ActionAck::ok(None))
             }
             SessionAction::CancelQueued { id } => {
                 if let Ok(mut q) = self.pending_queue.lock() {
                     q.retain(|item| item.id != id);
                 }
-                self.sync_queue_to_live();
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                self.emitter.sync_queue(&self.pending_queue);
+                Ok(ActionAck::ok(None))
             }
             SessionAction::SendSteerNow => {
                 if let Ok(mut q) = self.pending_queue.lock() {
@@ -1113,51 +1205,31 @@ impl SessionActor {
                         item.mode = "steer".to_string();
                     }
                 }
-                self.sync_queue_to_live();
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                self.emitter.sync_queue(&self.pending_queue);
+                Ok(ActionAck::ok(None))
             }
             SessionAction::Compact => {
                 self.start_compaction(None).await?;
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                Ok(ActionAck::ok(None))
             }
             SessionAction::Reload => {
                 self.perform_reload().await?;
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                Ok(ActionAck::ok(None))
             }
             SessionAction::RefreshMcp => {
                 let rt = self.upgrade_runtime()?;
-                let cwd = self.current_cwd();
+                let cwd = self.emitter.current_cwd();
                 rt.ensure_scope_mcp_files(&cwd).await;
                 rt.mcp().ensure_project_servers(&cwd).await?;
-                let statuses = rt.mcp().list_statuses(Some(&cwd));
-                if let Ok(mut v) = self.live.write() {
-                    v.mcp_servers = statuses.clone();
-                }
-                self.emit_ephemeral(SessionEventPayload::McpServersUpdated { servers: statuses });
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                self.emitter.refresh_mcp_statuses(&rt, &cwd);
+                Ok(ActionAck::ok(None))
             }
             SessionAction::McpAction {
                 action,
                 server_name,
             } => {
                 let rt = self.upgrade_runtime()?;
-                let cwd = self.current_cwd();
+                let cwd = self.emitter.current_cwd();
                 if matches!(action, McpAction::Login) {
                     let flow = rt
                         .mcp()
@@ -1170,7 +1242,7 @@ impl SessionActor {
                         url: flow.authorization_url().to_string(),
                         server_name: server_name.clone(),
                     };
-                    if let Ok(mut v) = self.live.write() {
+                    if let Ok(mut v) = self.emitter.live.write() {
                         v.active_dialog = Some(dialog.clone());
                         v.attention = SessionAttention::Dialog;
                         v.attention_at = Some(Utc::now().timestamp_millis());
@@ -1182,7 +1254,7 @@ impl SessionActor {
                             SessionAttention::Dialog,
                         )
                         .await;
-                    self.emit_ephemeral(SessionEventPayload::DialogRequested { dialog });
+                    self.emitter.emit(SessionEventPayload::DialogRequested { dialog });
                     rt.notify_catalog_changed();
 
                     let internal_tx = self.internal_tx.clone();
@@ -1220,16 +1292,8 @@ impl SessionActor {
                         let _ = self.lua.reload(&rt.ext_catalog()).await;
                     }
                 }
-                let statuses = rt.mcp().list_statuses(Some(&cwd));
-                if let Ok(mut v) = self.live.write() {
-                    v.mcp_servers = statuses.clone();
-                }
-                self.emit_ephemeral(SessionEventPayload::McpServersUpdated { servers: statuses });
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                self.emitter.refresh_mcp_statuses(&rt, &cwd);
+                Ok(ActionAck::ok(None))
             }
             SessionAction::RespondDialog { id, response } => {
                 let is_cancelled = matches!(response, DialogResponse::Cancelled);
@@ -1240,43 +1304,15 @@ impl SessionActor {
                         self.pending_dialog_tx = Some((pending_id, tx));
                     }
                 }
-                let matched_dialog = self.live.read().ok().and_then(|v| {
-                    v.active_dialog
-                        .as_ref()
-                        .filter(|d| dialog_id(d) == id)
-                        .cloned()
-                });
-                if let Some(dialog) = matched_dialog {
-                    if let Ok(mut v) = self.live.write() {
-                        v.active_dialog = None;
-                        if v.attention == SessionAttention::Dialog {
-                            v.attention = SessionAttention::None;
-                            v.attention_at = None;
-                        }
-                    }
-                    if let Some(rt) = self.runtime.upgrade() {
-                        if is_cancelled
-                            && let SessionDialog::OAuth { server_name, .. } = dialog
-                        {
-                            let cwd = self.current_cwd();
-                            rt.mcp().cancel_oauth_login(&server_name, Some(&cwd));
-                        }
-                        let _ = rt
-                            .store()
-                            .update_session_attention_async(
-                                self.session_id.clone(),
-                                SessionAttention::None,
-                            )
-                            .await;
-                        rt.notify_catalog_changed();
-                    }
-                    self.emit_ephemeral(SessionEventPayload::DialogClosed { id });
+                if let Some(SessionDialog::OAuth { server_name, .. }) =
+                    self.clear_dialog(&id).await
+                    && is_cancelled
+                    && let Some(rt) = self.runtime.upgrade()
+                {
+                    let cwd = self.emitter.current_cwd();
+                    rt.mcp().cancel_oauth_login(&server_name, Some(&cwd));
                 }
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                Ok(ActionAck::ok(None))
             }
             SessionAction::Fork { entry_id } => {
                 if self.active_turn.is_some() || self.active_compaction.is_some() {
@@ -1290,14 +1326,13 @@ impl SessionActor {
                     .fork_session_at_async(self.session_id.clone(), entry_id)
                     .await?;
                 self.last_context_tokens = last_turn_context_tokens(&branch);
-                self.recompute_stats_from_branch(&rt, &branch).await;
-                self.emit_ephemeral(SessionEventPayload::EntriesReplaced { entries: branch });
+                self.emitter
+                    .recompute_stats(&rt, self.last_context_tokens, None, Some(&branch))
+                    .await;
+                self.emitter
+                    .emit(SessionEventPayload::EntriesReplaced { entries: branch });
                 rt.notify_catalog_changed();
-                Ok(ActionAck {
-                    ok: true,
-                    client_id: None,
-                    error: None,
-                })
+                Ok(ActionAck::ok(None))
             }
         }
     }
@@ -1323,10 +1358,7 @@ impl SessionActor {
             match cmd_name {
                 "reload" => {
                     self.perform_reload().await?;
-                    self.emit_ephemeral(SessionEventPayload::Notice {
-                        level: "info".to_string(),
-                        message: "Reloaded Lua extensions, skills, scopes, and models.".to_string(),
-                    });
+                    self.emitter.emit_notice("info", "Reloaded Lua extensions, skills, scopes, and models.");
                     return Ok(());
                 }
                 "compact" => {
@@ -1367,15 +1399,13 @@ impl SessionActor {
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
-                    self.emit_ephemeral(SessionEventPayload::Notice {
-                        level: "info".to_string(),
-                        message: text,
-                    });
+                    self.emitter.emit_notice("info", text);
                     return Ok(());
                 }
                 "subagents" | "agents" => {
                     self.refresh_subagents_now().await;
                     let subs = self
+                        .emitter
                         .live
                         .read()
                         .map(|v| v.subagents.clone())
@@ -1388,24 +1418,18 @@ impl SessionActor {
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
-                    self.emit_ephemeral(SessionEventPayload::Notice {
-                        level: "info".to_string(),
-                        message: text,
-                    });
+                    self.emitter.emit_notice("info", text);
                     return Ok(());
                 }
                 other => {
-                    let cwd = self.current_cwd();
+                    let cwd = self.emitter.current_cwd();
                     let lua_res = self
                         .lua
                         .run_command(other, rest, &cwd, self.session_id.as_str())
                         .await?;
                     if lua_res.handled {
                         if let Some(out) = lua_res.output {
-                            self.emit_ephemeral(SessionEventPayload::Notice {
-                                level: "info".to_string(),
-                                message: out,
-                            });
+                            self.emitter.emit_notice("info", out);
                         }
                         if let Some(injected) = lua_res.inject_prompt {
                             effective_message = injected;
@@ -1444,7 +1468,7 @@ impl SessionActor {
         }
 
         if self.active_turn.is_some() || self.active_compaction.is_some() {
-            let item = QueuedEntry {
+            self.enqueue_prompt(QueuedEntry {
                 id: if client_id.is_empty() {
                     Uuid::new_v4().to_string()
                 } else {
@@ -1456,11 +1480,7 @@ impl SessionActor {
                 msg_id: None,
                 source: Some("user".to_string()),
                 created_at: Utc::now().timestamp_millis(),
-            };
-            if let Ok(mut q) = self.pending_queue.lock() {
-                q.push_back(item);
-            }
-            self.sync_queue_to_live();
+            });
             return Ok(());
         }
 
@@ -1491,18 +1511,15 @@ impl SessionActor {
             if already_queued {
                 return;
             }
-            if let Ok(mut q) = self.pending_queue.lock() {
-                q.push_back(QueuedEntry {
-                    id: msg_id.0.clone(),
-                    mode,
-                    text: content,
-                    images: Vec::new(),
-                    msg_id: Some(msg_id),
-                    source,
-                    created_at: Utc::now().timestamp_millis(),
-                });
-            }
-            self.sync_queue_to_live();
+            self.enqueue_prompt(QueuedEntry {
+                id: msg_id.0.clone(),
+                mode,
+                text: content,
+                images: Vec::new(),
+                msg_id: Some(msg_id),
+                source,
+                created_at: Utc::now().timestamp_millis(),
+            });
             return;
         }
 
@@ -1529,18 +1546,15 @@ impl SessionActor {
         };
 
         if self.active_turn.is_some() {
-            if let Ok(mut q) = self.pending_queue.lock() {
-                q.push_back(QueuedEntry {
-                    id: format!("bg-{}", Uuid::new_v4()),
-                    mode: "followUp".to_string(),
-                    text,
-                    images: Vec::new(),
-                    msg_id: None,
-                    source: Some("bg_event".to_string()),
-                    created_at: Utc::now().timestamp_millis(),
-                });
-            }
-            self.sync_queue_to_live();
+            self.enqueue_prompt(QueuedEntry {
+                id: format!("bg-{}", Uuid::new_v4()),
+                mode: "followUp".to_string(),
+                text,
+                images: Vec::new(),
+                msg_id: None,
+                source: Some("bg_event".to_string()),
+                created_at: Utc::now().timestamp_millis(),
+            });
             return;
         }
 
@@ -1567,31 +1581,13 @@ impl SessionActor {
         trigger_auto_title: bool,
     ) -> DoorResult<()> {
         let rt = self.upgrade_runtime()?;
-        let stored_images = persist_image_blocks(images, rt.store(), rt.node_id()).await?;
-
-        let mut content = Vec::with_capacity(stored_images.len() + 1);
-        if !text.is_empty() {
-            content.push(ContentBlock::Text { text: text.clone() });
-        }
-        content.extend(stored_images);
-
-        let maybe_entry = rt
-            .store()
-            .append_entry_async(
-                self.session_id.clone(),
-                None,
-                msg_id,
-                EntryPayload::User { content, source },
-            )
-            .await?;
-
-        let Some(entry) = maybe_entry else {
+        let Some(_entry) =
+            persist_user_entry(&rt, &self.emitter, text.clone(), images, msg_id, source).await?
+        else {
             // Idempotent duplicate msg_id: skip without triggering a turn.
             debug!(session_id = %self.session_id, "skipped duplicate msg_id");
             return Ok(());
         };
-
-        self.emit_entry(entry);
 
         if trigger_auto_title && !self.auto_title_triggered {
             let provisional = fallback_title_from_text(&text);
@@ -1608,10 +1604,10 @@ impl SessionActor {
                         "failed to persist provisional session title"
                     );
                 }
-                if let Ok(mut v) = self.live.write() {
+                if let Ok(mut v) = self.emitter.live.write() {
                     v.meta.title = provisional.clone();
                 }
-                self.emit_meta_updated();
+                self.emitter.emit_meta_updated();
                 rt.notify_catalog_changed();
 
                 let cfg = rt.config_snapshot();
@@ -1634,22 +1630,21 @@ impl SessionActor {
         let catalog = rt.catalog_snapshot();
 
         // Never fall back to the session model (especially agy-cli) for detached auto-title.
-        let (provider, model_id) = match (&cfg.auto_title.provider, &cfg.auto_title.model) {
-            (Some(p), Some(m)) if !p.trim().is_empty() && !m.trim().is_empty() => {
-                (p.trim().to_string(), m.trim().to_string())
-            }
-            (None, Some(m)) if !m.trim().is_empty() => catalog.resolve_alias(&cfg, m),
-            _ => {
-                warn!(
-                    session_id = %self.session_id,
-                    "auto-title enabled but provider/model is not configured"
-                );
-                self.emit_notice(
-                    "warning",
-                    "Auto-title skipped: auto_title.model is not configured.",
-                );
-                return;
-            }
+        let Some((provider, model_id)) = resolve_provider_model(
+            &catalog,
+            &cfg,
+            cfg.auto_title.provider.as_deref(),
+            cfg.auto_title.model.as_deref(),
+        ) else {
+            warn!(
+                session_id = %self.session_id,
+                "auto-title enabled but provider/model is not configured"
+            );
+            self.emitter.emit_notice(
+                "warning",
+                "Auto-title skipped: auto_title.model is not configured.",
+            );
+            return;
         };
 
         if model_id.to_ascii_lowercase().contains("agy-cli") {
@@ -1659,7 +1654,7 @@ impl SessionActor {
                 model = %model_id,
                 "auto-title skipped: agy-cli models are not allowed"
             );
-            self.emit_notice(
+            self.emitter.emit_notice(
                 "warning",
                 format!(
                     "Auto-title skipped: {provider}/{model_id} is not allowed for auto-title."
@@ -1678,7 +1673,7 @@ impl SessionActor {
                     error = %err,
                     "auto-title model resolution failed"
                 );
-                self.emit_notice(
+                self.emitter.emit_notice(
                     "warning",
                     format!("Auto-title failed ({provider}/{model_id}): {err}"),
                 );
@@ -1717,19 +1712,13 @@ impl SessionActor {
             let cancel = CancellationToken::new();
             let cancel_for_stream = cancel.clone();
             let fetch_result = tokio::time::timeout(timeout, async move {
-                let mut stream = llm
+                let stream = llm
                     .stream(req, cancel_for_stream)
                     .await
                     .map_err(|e| e.to_string())?;
-                let mut raw = String::new();
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(LlmStreamEvent::TextDelta(t)) => raw.push_str(&t),
-                        Ok(LlmStreamEvent::Done { .. }) => break,
-                        Ok(_) => {}
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
+                let raw = collect_text_stream(stream)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let title = parse_auto_title(&raw);
                 if title.is_empty() {
                     return Err("model returned an empty title".to_string());
@@ -1811,7 +1800,7 @@ impl SessionActor {
         let started_at_ms = Utc::now().timestamp_millis();
         self.suppress_parent_notify_on_abort = false;
 
-        if let Ok(mut v) = self.live.write() {
+        if let Ok(mut v) = self.emitter.live.write() {
             v.is_streaming = true;
             v.status = SessionStatus::Running;
             v.run_started_at = Some(started_at_ms);
@@ -1822,7 +1811,7 @@ impl SessionActor {
             .store()
             .update_session_attention_async(self.session_id.clone(), SessionAttention::None)
             .await;
-        self.emit_meta_updated();
+        self.emitter.emit_meta_updated();
 
         if let Some(parent_id) = self.parent_session_id() {
             rt.refresh_parent_subagents(&parent_id).await;
@@ -1840,9 +1829,7 @@ impl SessionActor {
             pending_archive: self.pending_archive.clone(),
             loaded_deferred: Arc::clone(&self.loaded_deferred),
             pending_queue: Arc::clone(&self.pending_queue),
-            event_tx: self.event_tx.clone(),
-            seq: Arc::clone(&self.seq),
-            live: Arc::clone(&self.live),
+            emitter: self.emitter.clone(),
             internal_tx: self.internal_tx.clone(),
             cancel: cancel.clone(),
             turn_index: self.turn_index,
@@ -1883,7 +1870,7 @@ impl SessionActor {
                     SessionAttention::Done
                 };
 
-                if let Ok(mut v) = self.live.write() {
+                if let Ok(mut v) = self.emitter.live.write() {
                     v.is_streaming = false;
                     v.status = SessionStatus::Idle;
                     v.current_tool = None;
@@ -1900,13 +1887,14 @@ impl SessionActor {
                         .store()
                         .update_session_attention_async(self.session_id.clone(), attention)
                         .await;
-                    self.emit_meta_updated();
+                    self.emitter.emit_meta_updated();
 
                     // Notify parent if this session is a subagent.
                     if let Some(parent_id) = self.parent_session_id() {
                         rt.refresh_parent_subagents(&parent_id).await;
                         if !(aborted && self.suppress_parent_notify_on_abort) {
                             let sub_ref = self
+                                .emitter
                                 .live
                                 .read()
                                 .ok()
@@ -1959,20 +1947,8 @@ impl SessionActor {
                     }
 
                     // Drain next queued follow-up / steer item if not aborted.
-                    if !aborted
-                        && let Some(item) = self.pop_next_queued()
-                    {
-                        self.sync_queue_to_live();
-                        let is_user = item.source.as_deref() == Some("user");
-                        let _ = self
-                            .append_user_and_start_turn(
-                                item.text,
-                                item.images,
-                                item.msg_id,
-                                item.source,
-                                is_user,
-                            )
-                            .await;
+                    if !aborted {
+                        self.drain_next_queued().await;
                     }
                 }
                 false
@@ -1982,7 +1958,7 @@ impl SessionActor {
                 if error.is_none() {
                     self.last_context_tokens = None;
                 }
-                if let Ok(mut v) = self.live.write() {
+                if let Ok(mut v) = self.emitter.live.write() {
                     v.is_compacting = false;
                     v.last_activity_at = Utc::now().timestamp_millis();
                     if let Some(ref mut cu) = v.stats.context_usage
@@ -1992,7 +1968,7 @@ impl SessionActor {
                         cu.percent = None;
                     }
                 }
-                self.emit_ephemeral(SessionEventPayload::CompactionState {
+                self.emitter.emit(SessionEventPayload::CompactionState {
                     active: false,
                     error,
                 });
@@ -2004,20 +1980,8 @@ impl SessionActor {
                 }
 
                 // If idle and prompts are queued, prioritize steer over followUp.
-                if self.active_turn.is_none()
-                    && let Some(item) = self.pop_next_queued()
-                {
-                    self.sync_queue_to_live();
-                    let is_user = item.source.as_deref() == Some("user");
-                    let _ = self
-                        .append_user_and_start_turn(
-                            item.text,
-                            item.images,
-                            item.msg_id,
-                            item.source,
-                            is_user,
-                        )
-                        .await;
+                if self.active_turn.is_none() {
+                    self.drain_next_queued().await;
                 }
                 false
             }
@@ -2026,7 +1990,7 @@ impl SessionActor {
                 expected_provisional,
             } => {
                 let mut updated = false;
-                if let Ok(mut v) = self.live.write() {
+                if let Ok(mut v) = self.emitter.live.write() {
                     let can_replace = match expected_provisional {
                         None => true,
                         Some(ref prev) => v.meta.title.is_empty() || v.meta.title == *prev,
@@ -2037,7 +2001,7 @@ impl SessionActor {
                     }
                 }
                 if updated {
-                    self.emit_meta_updated();
+                    self.emitter.emit_meta_updated();
                     if let Some(rt) = self.runtime.upgrade() {
                         rt.notify_catalog_changed();
                     }
@@ -2045,14 +2009,15 @@ impl SessionActor {
                 false
             }
             InternalEvent::Notice { level, message } => {
-                self.emit_notice(level, message);
+                self.emitter.emit_notice(level, message);
                 false
             }
             InternalEvent::BackgroundTasksChanged(tasks) => {
-                if let Ok(mut v) = self.live.write() {
+                if let Ok(mut v) = self.emitter.live.write() {
                     v.background_tasks = tasks.clone();
                 }
-                self.emit_ephemeral(SessionEventPayload::BackgroundTasksUpdated { tasks });
+                self.emitter
+                    .emit(SessionEventPayload::BackgroundTasksUpdated { tasks });
                 if let Some(rt) = self.runtime.upgrade() {
                     rt.notify_catalog_changed();
                 }
@@ -2067,50 +2032,13 @@ impl SessionActor {
                 server_name,
                 error,
             } => {
-                let matched = self
-                    .live
-                    .read()
-                    .ok()
-                    .and_then(|v| {
-                        v.active_dialog
-                            .as_ref()
-                            .map(|d| dialog_id(d) == finished_dialog_id)
-                    })
-                    .unwrap_or(false);
-                if matched {
-                    if let Ok(mut v) = self.live.write() {
-                        v.active_dialog = None;
-                        if v.attention == SessionAttention::Dialog {
-                            v.attention = SessionAttention::None;
-                            v.attention_at = None;
-                        }
-                    }
-                    if let Some(rt) = self.runtime.upgrade() {
-                        let _ = rt
-                            .store()
-                            .update_session_attention_async(
-                                self.session_id.clone(),
-                                SessionAttention::None,
-                            )
-                            .await;
-                        rt.notify_catalog_changed();
-                    }
-                    self.emit_ephemeral(SessionEventPayload::DialogClosed {
-                        id: finished_dialog_id,
-                    });
-                }
+                let _ = self.clear_dialog(&finished_dialog_id).await;
                 if let Some(rt) = self.runtime.upgrade() {
-                    let cwd = self.current_cwd();
-                    let statuses = rt.mcp().list_statuses(Some(&cwd));
-                    if let Ok(mut v) = self.live.write() {
-                        v.mcp_servers = statuses.clone();
-                    }
-                    self.emit_ephemeral(SessionEventPayload::McpServersUpdated {
-                        servers: statuses,
-                    });
+                    let cwd = self.emitter.current_cwd();
+                    self.emitter.refresh_mcp_statuses(&rt, &cwd);
                 }
                 if let Some(err) = error {
-                    self.emit_notice("warning", format!("MCP login failed for '{server_name}': {err}"));
+                    self.emitter.emit_notice("warning", format!("MCP login failed for '{server_name}': {err}"));
                 }
                 false
             }
@@ -2121,10 +2049,11 @@ impl SessionActor {
         if let Some(rt) = self.runtime.upgrade()
             && let Ok(subs) = rt.list_subagent_summaries(&self.session_id).await
         {
-            if let Ok(mut v) = self.live.write() {
+            if let Ok(mut v) = self.emitter.live.write() {
                 v.subagents = subs.clone();
             }
-            self.emit_ephemeral(SessionEventPayload::SubagentsUpdated { agents: subs });
+            self.emitter
+                .emit(SessionEventPayload::SubagentsUpdated { agents: subs });
         }
     }
 
@@ -2151,15 +2080,16 @@ impl SessionActor {
         }
 
         let rt = self.upgrade_runtime()?;
-        if let Ok(mut v) = self.live.write() {
+        if let Ok(mut v) = self.emitter.live.write() {
             v.is_compacting = true;
         }
-        self.emit_ephemeral(SessionEventPayload::CompactionState {
+        self.emitter.emit(SessionEventPayload::CompactionState {
             active: true,
             error: None,
         });
 
         let (provider, model_id, thinking_level, cwd) = self
+            .emitter
             .live
             .read()
             .map(|v| {
@@ -2174,9 +2104,7 @@ impl SessionActor {
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
         let session_id = self.session_id.clone();
-        let event_tx = self.event_tx.clone();
-        let seq = Arc::clone(&self.seq);
-        let live = Arc::clone(&self.live);
+        let emitter = self.emitter.clone();
         let internal_tx = self.internal_tx.clone();
         let tokens_before_hint = self.last_context_tokens;
         let fixed_system_prefix = self.fixed_system_prefix.clone();
@@ -2244,15 +2172,8 @@ impl SessionActor {
                     Some(session_id.0.clone()),
                 );
 
-                let mut stream = rt.llm().stream(req, cancel_clone).await?;
-                let mut raw_summary = String::new();
-                while let Some(item) = stream.next().await {
-                    match item? {
-                        LlmStreamEvent::TextDelta(t) => raw_summary.push_str(&t),
-                        LlmStreamEvent::Done { .. } => break,
-                        _ => {}
-                    }
-                }
+                let stream = rt.llm().stream(req, cancel_clone).await?;
+                let raw_summary = collect_text_stream(stream).await?;
 
                 let summary = extract_compaction_summary(&raw_summary);
                 if summary.is_empty() {
@@ -2269,11 +2190,9 @@ impl SessionActor {
                     (chars / 4) as u64
                 });
 
-                if let Some(entry) = rt
-                    .store()
-                    .append_entry_async(
-                        session_id.clone(),
-                        None,
+                emitter
+                    .append_and_emit(
+                        &rt,
                         None,
                         EntryPayload::Compaction {
                             summary,
@@ -2281,19 +2200,7 @@ impl SessionActor {
                             kept_from_entry_id,
                         },
                     )
-                    .await?
-                {
-                    seq.fetch_max(entry.seq, Ordering::SeqCst);
-                    if let Ok(mut v) = live.write() {
-                        v.updated_at = entry.created_at;
-                    }
-                    let _ = event_tx.send(SessionEvent {
-                        session_id: session_id.clone(),
-                        seq: entry.seq,
-                        ts: entry.created_at,
-                        payload: SessionEventPayload::EntryAppended { entry },
-                    });
-                }
+                    .await?;
                 Ok(())
             }
             .await;
@@ -2311,7 +2218,7 @@ impl SessionActor {
 
     async fn perform_reload(&mut self) -> DoorResult<()> {
         let rt = self.upgrade_runtime()?;
-        let cwd = self.current_cwd();
+        let cwd = self.emitter.current_cwd();
         rt.reload_shared_configs().await;
         rt.ensure_trusted_project_hooks(&cwd).await;
         rt.ensure_scope_mcp_files(&cwd).await;
@@ -2322,44 +2229,28 @@ impl SessionActor {
         let scopes = rt.scopes_snapshot();
         let scope = resolve_scope(&scopes, &cwd);
         let catalog = rt.catalog_snapshot();
-        let mcp_servers = rt.mcp().list_statuses(Some(&cwd));
 
-        if let Ok(mut v) = self.live.write() {
+        if let Ok(mut v) = self.emitter.live.write() {
             v.meta.scope_label = scope.map(|s| s.label.clone());
             v.meta.scope_root = scope.and_then(|s| s.roots.first().cloned());
-            v.mcp_servers = mcp_servers.clone();
             let (model_ref, levels, _) =
                 resolve_model_display(&catalog, &v.model.provider, &v.model.id);
             v.model = model_ref;
             v.thinking_levels = levels;
             v.thinking_level = clamp_thinking_level(&v.thinking_levels, &v.thinking_level);
         }
-        self.emit_ephemeral(SessionEventPayload::McpServersUpdated {
-            servers: mcp_servers,
-        });
-        self.emit_meta_updated();
+        self.emitter.refresh_mcp_statuses(&rt, &cwd);
+        self.emitter.emit_meta_updated();
         Ok(())
     }
 
     async fn refresh_skills(&mut self) -> DoorResult<()> {
         let rt = self.upgrade_runtime()?;
-        let cwd = self.current_cwd();
+        let cwd = self.emitter.current_cwd();
         let scopes = rt.scopes_snapshot();
         let scope = resolve_scope(&scopes, &cwd);
-        let trusted = rt
-            .store()
-            .is_trusted_async(door_mcp::normalize_project_path(&cwd))
-            .await
-            .unwrap_or(false);
-        let scope_skills_dirs: Vec<PathBuf> = scope
-            .map(|s| s.skills_dirs.iter().map(|d| expand_home(d)).collect())
-            .unwrap_or_default();
-        self.skills = Arc::new(SkillRegistry::scan_default(
-            &rt.paths().config_dir,
-            &scope_skills_dirs,
-            trusted.then(|| Path::new(&cwd)),
-        ));
-        if let Ok(mut v) = self.live.write() {
+        self.skills = Arc::new(rt.scan_skills(&cwd, scope).await);
+        if let Ok(mut v) = self.emitter.live.write() {
             v.skills = self.skills.summaries();
         }
         Ok(())
@@ -2380,12 +2271,7 @@ impl SessionActor {
 
         if force {
             self.suppress_parent_notify_on_abort = true;
-            if let Some(turn) = self.active_turn.take() {
-                turn.cancel.cancel();
-            }
-            if let Some(comp) = self.active_compaction.take() {
-                comp.cancel.cancel();
-            }
+            self.cancel_active_work();
             let _ = self.supervisor.stop_all().await;
             let _ = rt.agent_bus().stop(&self.session_id, None).await;
         }
@@ -2398,7 +2284,7 @@ impl SessionActor {
             )
             .await?;
 
-        if let Ok(mut v) = self.live.write() {
+        if let Ok(mut v) = self.emitter.live.write() {
             v.meta.lifecycle = SessionLifecycle::Archived;
             v.meta.archive_reason = reason;
             v.status = SessionStatus::Stopped;
@@ -2406,43 +2292,13 @@ impl SessionActor {
             v.is_compacting = false;
         }
         self.should_exit = true;
-        self.emit_meta_updated();
+        self.emitter.emit_meta_updated();
         rt.notify_catalog_changed();
         Ok(())
     }
 
-    async fn recompute_stats_from_branch(&self, rt: &Arc<NodeRuntime>, branch: &[Entry]) {
-        if let Ok(Some(stored)) = rt
-            .store()
-            .get_session_async(self.session_id.clone())
-            .await
-        {
-            let catalog = rt.catalog_snapshot();
-            let (_, _, context_window) =
-                resolve_model_display(&catalog, &stored.model_provider, &stored.model_id);
-            let stats = compute_session_stats(
-                branch,
-                &stored.usage,
-                stored.cost_usd,
-                self.last_context_tokens,
-                context_window,
-            );
-            if let Ok(mut v) = self.live.write() {
-                v.stats = stats.clone();
-            }
-            self.emit_ephemeral(SessionEventPayload::StatsUpdated { stats });
-        }
-    }
-
-    fn current_cwd(&self) -> String {
-        self.live
-            .read()
-            .map(|v| v.meta.cwd.clone())
-            .unwrap_or_default()
-    }
-
     fn parent_session_id(&self) -> Option<SessionId> {
-        self.live
+        self.emitter.live
             .read()
             .ok()
             .and_then(|v| v.meta.parent_session_id.clone())
@@ -2465,23 +2321,36 @@ struct TurnRunContext {
     pending_archive: PendingArchiveSlot,
     loaded_deferred: Arc<RwLock<HashSet<String>>>,
     pending_queue: Arc<Mutex<VecDeque<QueuedEntry>>>,
-    event_tx: broadcast::Sender<SessionEvent>,
-    seq: Arc<AtomicU64>,
-    live: Arc<RwLock<SessionLiveView>>,
+    emitter: SessionEmitter,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
     cancel: CancellationToken,
     turn_index: u64,
     prompt_text: Option<String>,
 }
 
+async fn persist_user_entry(
+    rt: &NodeRuntime,
+    emitter: &SessionEmitter,
+    text: String,
+    images: Vec<ContentBlock>,
+    msg_id: Option<MsgId>,
+    source: Option<String>,
+) -> DoorResult<Option<Entry>> {
+    let stored_images = persist_image_blocks(images, rt.store(), rt.node_id()).await?;
+    let mut content = Vec::with_capacity(stored_images.len() + 1);
+    if !text.is_empty() {
+        content.push(ContentBlock::Text { text });
+    }
+    content.extend(stored_images);
+    emitter
+        .append_and_emit(rt, msg_id, EntryPayload::User { content, source })
+        .await
+}
+
 async fn run_agent_turn_loop(ctx: TurnRunContext) {
     let started = Instant::now();
     let cfg = ctx.runtime.config_snapshot();
-    let cwd = ctx
-        .live
-        .read()
-        .map(|v| v.meta.cwd.clone())
-        .unwrap_or_default();
+    let cwd = ctx.emitter.current_cwd();
 
     let blob_sink = Arc::new(StoreBlobSink::new(
         ctx.runtime.store().clone(),
@@ -2544,9 +2413,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
         // Compute dynamic tail sections and persist ONLY changed SystemUpdate entries.
         let scopes = ctx.runtime.scopes_snapshot();
         let scope = resolve_scope(&scopes, &cwd);
-        let scope_agents_dirs: Vec<PathBuf> = scope
-            .map(|s| s.agents_dirs.iter().map(|d| expand_home(d)).collect())
-            .unwrap_or_default();
+        let scope_agents_dirs = scope_agents_dirs(scope);
         let agent_templates =
             discover_agent_templates(&ctx.runtime.paths().config_dir, &scope_agents_dirs);
 
@@ -2578,23 +2445,21 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
         let diffs = diff_tail_sections(&branch, &dynamic);
         for (section, content) in diffs {
             if let Ok(Some(entry)) = ctx
-                .runtime
-                .store()
-                .append_entry_async(
-                    ctx.session_id.clone(),
-                    None,
+                .emitter
+                .append_and_emit(
+                    &ctx.runtime,
                     None,
                     EntryPayload::SystemUpdate { section, content },
                 )
                 .await
             {
-                emit_entry_from_turn(&ctx, entry.clone());
                 branch.push(entry);
             }
         }
 
         // Resolve model & compile wire messages (prefix is NEVER mutated!).
         let (provider, model_id, thinking_level) = ctx
+            .emitter
             .live
             .read()
             .map(|v| {
@@ -2644,8 +2509,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
             Some(ctx.session_id.0.clone()),
         );
 
-        emit_ephemeral_from_turn(
-            &ctx,
+        ctx.emitter.emit(
             SessionEventPayload::TurnStarted {
                 entry_id: provisional_entry_id.clone(),
             },
@@ -2662,8 +2526,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
             Err(DoorError::Aborted) => {
                 aborted = true;
                 final_stop_reason = StopReason::Aborted;
-                emit_ephemeral_from_turn(
-                    &ctx,
+                ctx.emitter.emit(
                     SessionEventPayload::TurnEnded {
                         entry_id: provisional_entry_id,
                         stop_reason: StopReason::Aborted,
@@ -2709,57 +2572,21 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
             match item {
                 Ok(LlmStreamEvent::TextDelta(delta)) => {
                     active_thinking_idx = None;
-                    let idx = match active_text_idx {
-                        Some(i) => i,
-                        None => {
-                            let i = blocks.len();
-                            blocks.push(ContentBlock::Text {
-                                text: String::new(),
-                            });
-                            active_text_idx = Some(i);
-                            i
-                        }
-                    };
-                    if let ContentBlock::Text { text } = &mut blocks[idx] {
-                        text.push_str(&delta);
-                    }
-                    emit_ephemeral_from_turn(
-                        &ctx,
-                        SessionEventPayload::ContentDelta {
-                            entry_id: provisional_entry_id.clone(),
-                            block_index: idx,
-                            delta: StreamDelta::Text { text: delta },
-                        },
-                    );
+                    let idx = push_stream_delta(&mut blocks, &mut active_text_idx, false, &delta, &mut thinking_started);
+                    ctx.emitter.emit(SessionEventPayload::ContentDelta {
+                        entry_id: provisional_entry_id.clone(),
+                        block_index: idx,
+                        delta: StreamDelta::Text { text: delta },
+                    });
                 }
                 Ok(LlmStreamEvent::ThinkingDelta(delta)) => {
                     active_text_idx = None;
-                    let idx = match active_thinking_idx {
-                        Some(i) => i,
-                        None => {
-                            let i = blocks.len();
-                            thinking_started = Some(Instant::now());
-                            blocks.push(ContentBlock::Thinking {
-                                thinking: String::new(),
-                                signature: None,
-                                redacted: false,
-                                duration_ms: None,
-                            });
-                            active_thinking_idx = Some(i);
-                            i
-                        }
-                    };
-                    if let ContentBlock::Thinking { thinking, .. } = &mut blocks[idx] {
-                        thinking.push_str(&delta);
-                    }
-                    emit_ephemeral_from_turn(
-                        &ctx,
-                        SessionEventPayload::ContentDelta {
-                            entry_id: provisional_entry_id.clone(),
-                            block_index: idx,
-                            delta: StreamDelta::Thinking { thinking: delta },
-                        },
-                    );
+                    let idx = push_stream_delta(&mut blocks, &mut active_thinking_idx, true, &delta, &mut thinking_started);
+                    ctx.emitter.emit(SessionEventPayload::ContentDelta {
+                        entry_id: provisional_entry_id.clone(),
+                        block_index: idx,
+                        delta: StreamDelta::Thinking { thinking: delta },
+                    });
                 }
                 Ok(LlmStreamEvent::ThinkingSignature(sig)) => {
                     if let Some(idx) = active_thinking_idx {
@@ -2809,8 +2636,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
                         arguments: json!({}),
                     });
                     tool_calls_acc.insert(index, (block_idx, id.clone(), name.clone(), String::new()));
-                    emit_ephemeral_from_turn(
-                        &ctx,
+                    ctx.emitter.emit(
                         SessionEventPayload::ContentDelta {
                             entry_id: provisional_entry_id.clone(),
                             block_index: block_idx,
@@ -2824,8 +2650,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
                 }) => {
                     if let Some((block_idx, _, _, buf)) = tool_calls_acc.get_mut(&index) {
                         buf.push_str(&partial_json);
-                        emit_ephemeral_from_turn(
-                            &ctx,
+                        ctx.emitter.emit(
                             SessionEventPayload::ContentDelta {
                                 entry_id: provisional_entry_id.clone(),
                                 block_index: *block_idx,
@@ -2937,7 +2762,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
             {
                 Ok(Some(entry)) => {
                     let eid = entry.id.clone();
-                    emit_entry_from_turn(&ctx, entry);
+                    ctx.emitter.emit_entry(entry);
                     eid
                 }
                 _ => provisional_entry_id,
@@ -2956,8 +2781,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
             }
         }
 
-        emit_ephemeral_from_turn(
-            &ctx,
+        ctx.emitter.emit(
             SessionEventPayload::TurnEnded {
                 entry_id: persisted_entry_id,
                 stop_reason: stop_reason.clone(),
@@ -2965,7 +2789,14 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
                 error_message: stream_error.clone(),
             },
         );
-        update_and_emit_stats(&ctx, last_context_tokens, resolved.context_window).await;
+        ctx.emitter
+            .recompute_stats(
+                &ctx.runtime,
+                last_context_tokens,
+                Some(resolved.context_window),
+                None,
+            )
+            .await;
 
         if aborted || is_error || stop_reason != StopReason::ToolUse || parsed_tool_calls.is_empty()
         {
@@ -2980,26 +2811,19 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
             let output_guard = output_guard.clone();
             let blob_sink = Arc::clone(&blob_sink);
             let cancel = ctx.cancel.clone();
-            let event_tx = ctx.event_tx.clone();
-            let seq = Arc::clone(&ctx.seq);
-            let live = Arc::clone(&ctx.live);
+            let emitter = ctx.emitter.clone();
             let session_id = ctx.session_id.clone();
             let cwd = cwd.clone();
 
             async move {
                 let tool_started = Instant::now();
-                if let Ok(mut v) = live.write() {
+                if let Ok(mut v) = emitter.live.write() {
                     v.current_tool = Some(tool_name.clone());
                 }
-                let _ = event_tx.send(SessionEvent {
-                    session_id: session_id.clone(),
-                    seq: seq.load(Ordering::SeqCst),
-                    ts: Utc::now().timestamp_millis(),
-                    payload: SessionEventPayload::ToolStarted {
-                        tool_call_id: call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        args: args.clone(),
-                    },
+                emitter.emit(SessionEventPayload::ToolStarted {
+                    tool_call_id: call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    args: args.clone(),
                 });
 
                 // 1. Fire Lua tool_call hook (allow / rewrite / block).
@@ -3029,20 +2853,13 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
                     Err(blocked_output) => Ok(blocked_output),
                     Ok(final_args) => {
                         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-                        let forward_tx = event_tx.clone();
-                        let forward_seq = Arc::clone(&seq);
-                        let forward_sid = session_id.clone();
+                        let forward_emitter = emitter.clone();
                         let forward_cid = call_id.clone();
                         let forwarder = tokio::spawn(async move {
                             while let Some(chunk) = out_rx.recv().await {
-                                let _ = forward_tx.send(SessionEvent {
-                                    session_id: forward_sid.clone(),
-                                    seq: forward_seq.load(Ordering::SeqCst),
-                                    ts: Utc::now().timestamp_millis(),
-                                    payload: SessionEventPayload::ToolOutputDelta {
-                                        tool_call_id: forward_cid.clone(),
-                                        chunk,
-                                    },
+                                forward_emitter.emit(SessionEventPayload::ToolOutputDelta {
+                                    tool_call_id: forward_cid.clone(),
+                                    chunk,
                                 });
                             }
                         });
@@ -3096,15 +2913,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
                 };
 
                 // 2. Fire Lua tool_result hook.
-                let plain_text = output
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let plain_text = extract_assistant_text(&output.content);
                 if let Ok(Some(patch)) = lua
                     .fire_tool_result(&ToolResultContext {
                         tool_name: tool_name.clone(),
@@ -3139,17 +2948,12 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
                 }
 
                 let duration_ms = tool_started.elapsed().as_millis() as u64;
-                let _ = event_tx.send(SessionEvent {
-                    session_id,
-                    seq: seq.load(Ordering::SeqCst),
-                    ts: Utc::now().timestamp_millis(),
-                    payload: SessionEventPayload::ToolFinished {
-                        tool_call_id: call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        is_error: guarded.is_error,
-                        duration_ms,
-                        details: guarded.details.clone(),
-                    },
+                emitter.emit(SessionEventPayload::ToolFinished {
+                    tool_call_id: call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    is_error: guarded.is_error,
+                    duration_ms,
+                    details: guarded.details.clone(),
                 });
 
                 (call_id, tool_name, Ok((guarded, duration_ms, full_blob)))
@@ -3157,7 +2961,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
         });
 
         let results = futures::future::join_all(tool_futs).await;
-        if let Ok(mut v) = ctx.live.write() {
+        if let Ok(mut v) = ctx.emitter.live.write() {
             v.current_tool = None;
         }
 
@@ -3165,12 +2969,10 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
         for (tool_call_id, tool_name, res) in results {
             match res {
                 Ok((guarded, duration_ms, full_output_blob)) => {
-                    if let Ok(Some(entry)) = ctx
-                        .runtime
-                        .store()
-                        .append_entry_async(
-                            ctx.session_id.clone(),
-                            None,
+                    let _ = ctx
+                        .emitter
+                        .append_and_emit(
+                            &ctx.runtime,
                             None,
                             EntryPayload::ToolResult {
                                 tool_call_id,
@@ -3182,10 +2984,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
                                 full_output_blob,
                             },
                         )
-                        .await
-                    {
-                        emit_entry_from_turn(&ctx, entry);
-                    }
+                        .await;
                 }
                 Err(DoorError::Aborted) => {
                     any_aborted = true;
@@ -3223,47 +3022,17 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
             .unwrap_or_default();
 
         if !steered.is_empty() {
-            let remaining_items: Vec<QueuedPromptItem> = ctx
-                .pending_queue
-                .lock()
-                .map(|q| q.iter().map(QueuedEntry::to_item).collect())
-                .unwrap_or_default();
-            if let Ok(mut v) = ctx.live.write() {
-                v.queue = remaining_items.clone();
-            }
-            emit_ephemeral_from_turn(
-                &ctx,
-                SessionEventPayload::QueueUpdated {
-                    items: remaining_items,
-                },
-            );
-
+            ctx.emitter.sync_queue(&ctx.pending_queue);
             for item in steered {
-                let stored_imgs =
-                    persist_image_blocks(item.images, ctx.runtime.store(), ctx.runtime.node_id())
-                        .await
-                        .unwrap_or_default();
-                let mut content = Vec::with_capacity(stored_imgs.len() + 1);
-                if !item.text.is_empty() {
-                    content.push(ContentBlock::Text { text: item.text });
-                }
-                content.extend(stored_imgs);
-                if let Ok(Some(entry)) = ctx
-                    .runtime
-                    .store()
-                    .append_entry_async(
-                        ctx.session_id.clone(),
-                        None,
-                        item.msg_id,
-                        EntryPayload::User {
-                            content,
-                            source: item.source,
-                        },
-                    )
-                    .await
-                {
-                    emit_entry_from_turn(&ctx, entry);
-                }
+                let _ = persist_user_entry(
+                    &ctx.runtime,
+                    &ctx.emitter,
+                    item.text,
+                    item.images,
+                    item.msg_id,
+                    item.source,
+                )
+                .await;
             }
         }
 
@@ -3405,12 +3174,10 @@ async fn persist_aborted_tool_result(
     tool_call_id: String,
     tool_name: String,
 ) {
-    if let Ok(Some(entry)) = ctx
-        .runtime
-        .store()
-        .append_entry_async(
-            ctx.session_id.clone(),
-            None,
+    let _ = ctx
+        .emitter
+        .append_and_emit(
+            &ctx.runtime,
             None,
             EntryPayload::ToolResult {
                 tool_call_id,
@@ -3424,10 +3191,7 @@ async fn persist_aborted_tool_result(
                 full_output_blob: None,
             },
         )
-        .await
-    {
-        emit_entry_from_turn(ctx, entry);
-    }
+        .await;
 }
 
 async fn persist_error_assistant(
@@ -3458,10 +3222,9 @@ async fn persist_error_assistant(
         .await
     {
         final_id = entry.id.clone();
-        emit_entry_from_turn(ctx, entry);
+        ctx.emitter.emit_entry(entry);
     }
-    emit_ephemeral_from_turn(
-        ctx,
+    ctx.emitter.emit(
         SessionEventPayload::TurnEnded {
             entry_id: final_id,
             stop_reason: StopReason::Error,
@@ -3471,66 +3234,43 @@ async fn persist_error_assistant(
     );
 }
 
-fn emit_ephemeral_from_turn(ctx: &TurnRunContext, payload: SessionEventPayload) {
-    let _ = ctx.event_tx.send(SessionEvent {
-        session_id: ctx.session_id.clone(),
-        seq: ctx.seq.load(Ordering::SeqCst),
-        ts: Utc::now().timestamp_millis(),
-        payload,
-    });
-}
-
-fn emit_entry_from_turn(ctx: &TurnRunContext, entry: Entry) {
-    let seq = entry.seq;
-    let ts = entry.created_at;
-    ctx.seq.fetch_max(seq, Ordering::SeqCst);
-    if let Ok(mut v) = ctx.live.write() {
-        v.updated_at = ts;
-        v.last_activity_at = ts;
-    }
-    let _ = ctx.event_tx.send(SessionEvent {
-        session_id: ctx.session_id.clone(),
-        seq,
-        ts,
-        payload: SessionEventPayload::EntryAppended { entry },
-    });
-}
-
-async fn update_and_emit_stats(
-    ctx: &TurnRunContext,
-    last_context_tokens: Option<u64>,
-    context_window: usize,
-) {
-    let Ok(branch) = ctx
-        .runtime
-        .store()
-        .get_active_branch_async(ctx.session_id.clone())
-        .await
-    else {
-        return;
+fn push_stream_delta(
+    blocks: &mut Vec<ContentBlock>,
+    active_idx: &mut Option<usize>,
+    is_thinking: bool,
+    delta: &str,
+    thinking_started: &mut Option<Instant>,
+) -> usize {
+    let idx = match *active_idx {
+        Some(i) => i,
+        None => {
+            let i = blocks.len();
+            if is_thinking {
+                *thinking_started = Some(Instant::now());
+                blocks.push(ContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: None,
+                    redacted: false,
+                    duration_ms: None,
+                });
+            } else {
+                blocks.push(ContentBlock::Text {
+                    text: String::new(),
+                });
+            }
+            *active_idx = Some(i);
+            i
+        }
     };
-    let Ok(Some(stored)) = ctx
-        .runtime
-        .store()
-        .get_session_async(ctx.session_id.clone())
-        .await
-    else {
-        return;
-    };
-    let stats = compute_session_stats(
-        &branch,
-        &stored.usage,
-        stored.cost_usd,
-        last_context_tokens,
-        context_window,
-    );
-    if let Ok(mut v) = ctx.live.write() {
-        v.stats = stats.clone();
+    match &mut blocks[idx] {
+        ContentBlock::Thinking { thinking, .. } if is_thinking => thinking.push_str(delta),
+        ContentBlock::Text { text } if !is_thinking => text.push_str(delta),
+        _ => {}
     }
-    emit_ephemeral_from_turn(ctx, SessionEventPayload::StatsUpdated { stats });
+    idx
 }
 
-fn extract_assistant_text(blocks: &[ContentBlock]) -> String {
+pub(crate) fn extract_assistant_text(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
         .filter_map(|b| match b {
@@ -3545,14 +3285,10 @@ fn cap_subagent_output(text: String, max_bytes: usize) -> String {
     if max_bytes == 0 || text.len() <= max_bytes {
         return text;
     }
-    let mut idx = max_bytes;
-    while idx > 0 && !text.is_char_boundary(idx) {
-        idx -= 1;
-    }
+    let head = truncate_utf8(&text, max_bytes);
     format!(
-        "{}\n... [subagent output truncated to {} bytes]",
-        &text[..idx],
-        idx
+        "{head}\n... [subagent output truncated to {} bytes]",
+        head.len()
     )
 }
 
@@ -3687,14 +3423,9 @@ pub(crate) fn fallback_title_from_text(raw: &str) -> String {
     if let Some(after_open) = rest.strip_prefix("<skill ")
         && let Some(end_tag_pos) = after_open.find("</skill>")
     {
-        if let Some(name_start) = after_open.find("name=\"") {
-            let after_name = &after_open[name_start + 6..];
-            if let Some(name_end) = after_name.find('"') {
-                let name = after_name[..name_end].trim();
-                if !name.is_empty() {
-                    skill_prefix = Some(format!("/{name}"));
-                }
-            }
+        let header = &after_open[..after_open.find('>').unwrap_or(end_tag_pos)];
+        if let Some(name) = extract_xml_attr(header, "name") {
+            skill_prefix = Some(format!("/{name}"));
         }
         rest = after_open[end_tag_pos + "</skill>".len()..].trim();
     }
@@ -3706,16 +3437,9 @@ pub(crate) fn fallback_title_from_text(raw: &str) -> String {
         cleaned.push_str(&cursor[..start]);
         let after_start = &cursor[start..];
         if let Some(end) = after_start.find("</attached_file>") {
-            let tag_header_end = after_start.find('>').unwrap_or(end);
-            let header = &after_start[..tag_header_end];
-            if let Some(name_pos) = header.find("name=\"") {
-                let after_name = &header[name_pos + 6..];
-                if let Some(name_end) = after_name.find('"') {
-                    let name = after_name[..name_end].trim();
-                    if !name.is_empty() {
-                        attached_names.push(name.to_string());
-                    }
-                }
+            let header = &after_start[..after_start.find('>').unwrap_or(end)];
+            if let Some(name) = extract_xml_attr(header, "name") {
+                attached_names.push(name.to_string());
             }
             cursor = &after_start[end + "</attached_file>".len()..];
         } else {
@@ -3763,26 +3487,11 @@ pub(crate) fn clip_auto_title_input(text: &str, max_chars: usize) -> String {
     format!("Title this user message.\n\n<user_message>\n{escaped}\n</user_message>")
 }
 
-fn strip_think_blocks(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find("<think>") else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + "<think>".len()..];
-        let lower_after = after_open.to_ascii_lowercase();
-        if let Some(end) = lower_after.find("</think>") {
-            rest = &after_open[end + "</think>".len()..];
-        } else {
-            // Unclosed reasoning block (e.g. truncated by max_tokens): drop remainder.
-            break;
-        }
-    }
-    out
+fn extract_xml_attr<'a>(header: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let after = header.get(header.find(&needle)? + needle.len()..)?;
+    let val = after.get(..after.find('"')?)?.trim();
+    (!val.is_empty()).then_some(val)
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -3808,7 +3517,7 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// Cleans raw auto-title model output into a single-line plain-text title.
 pub(crate) fn parse_auto_title(raw: &str) -> String {
-    let without_think = strip_think_blocks(raw);
+    let without_think = strip_xml_blocks_ci(raw, "think");
     let trimmed = without_think.trim();
     let without_fences = if let Some(after_open) = trimmed.strip_prefix("```") {
         let after_lang = match after_open.find('\n') {

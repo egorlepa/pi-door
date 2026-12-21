@@ -1,15 +1,13 @@
 use crate::cli::{ExportArgs, ExportFormat};
-use crate::commands::{format_utc_millis, resolve_session};
-use anyhow::{Context, Result};
+use crate::commands::{format_utc_millis, open_store, resolve_session};
+use anyhow::Result;
 use door_proto::{ContentBlock, DoorPaths, Entry, EntryPayload};
 use door_store::{DoorStore, StoredSession};
 use std::fmt::Write as _;
 
 pub fn run(paths: &DoorPaths, args: ExportArgs) -> Result<()> {
-    let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
-        .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
-    let output = export_session(&store, &args.session_id, args.format)?;
-    print!("{output}");
+    let store = open_store(paths)?;
+    print!("{}", export_session(&store, &args.session_id, args.format)?);
     Ok(())
 }
 
@@ -30,8 +28,7 @@ pub fn export_session(
 pub fn render_jsonl(entries: &[Entry]) -> Result<String> {
     let mut out = String::new();
     for entry in entries {
-        let line = serde_json::to_string(entry)?;
-        out.push_str(&line);
+        out.push_str(&serde_json::to_string(entry)?);
         out.push('\n');
     }
     Ok(out)
@@ -39,10 +36,9 @@ pub fn render_jsonl(entries: &[Entry]) -> Result<String> {
 
 pub fn render_markdown(session: &StoredSession, entries: &[Entry]) -> String {
     let mut out = String::new();
-    let title = if session.title.trim().is_empty() {
-        "(untitled session)"
-    } else {
-        session.title.trim()
+    let title = match session.title.trim() {
+        "" => "(untitled session)",
+        t => t,
     };
 
     let _ = writeln!(out, "# {title}\n");
@@ -53,26 +49,21 @@ pub fn render_markdown(session: &StoredSession, entries: &[Entry]) -> String {
         "- **Model:** `{}/{}` (thinking: `{}`)",
         session.model_provider, session.model_id, session.thinking_level
     );
-    let _ = writeln!(
-        out,
-        "- **Created:** {}",
-        format_utc_millis(session.created_at)
-    );
-    let _ = writeln!(
-        out,
-        "- **Updated:** {}\n",
-        format_utc_millis(session.updated_at)
-    );
+    let _ = writeln!(out, "- **Created:** {}", format_utc_millis(session.created_at));
+    let _ = writeln!(out, "- **Updated:** {}\n", format_utc_millis(session.updated_at));
 
     for entry in entries {
         match &entry.payload {
             EntryPayload::User { content, source } => {
-                if let Some(src) = source.as_deref().filter(|s| !s.is_empty()) {
-                    let _ = writeln!(out, "## User ({src})\n");
-                } else {
-                    let _ = writeln!(out, "## User\n");
+                match source.as_deref().filter(|s| !s.is_empty()) {
+                    Some(src) => {
+                        let _ = writeln!(out, "## User ({src})\n");
+                    }
+                    None => {
+                        let _ = writeln!(out, "## User\n");
+                    }
                 }
-                write_content_blocks(&mut out, content);
+                write_content_blocks(&mut out, content, false);
                 out.push('\n');
             }
             EntryPayload::Assistant {
@@ -83,21 +74,22 @@ pub fn render_markdown(session: &StoredSession, entries: &[Entry]) -> String {
                 error_message,
                 ..
             } => {
-                let mut meta_parts = Vec::new();
-                match (provider.as_deref(), model.as_deref()) {
-                    (Some(p), Some(m)) => meta_parts.push(format!("{p}/{m}")),
-                    (None, Some(m)) => meta_parts.push(m.to_string()),
-                    _ => {}
+                let mut meta = Vec::new();
+                if let Some(m) = model.as_deref() {
+                    meta.push(match provider.as_deref() {
+                        Some(p) => format!("{p}/{m}"),
+                        None => m.to_string(),
+                    });
                 }
                 if let Some(reason) = stop_reason {
-                    meta_parts.push(format!("{reason:?}"));
+                    meta.push(format!("{reason:?}"));
                 }
-                if meta_parts.is_empty() {
+                if meta.is_empty() {
                     let _ = writeln!(out, "## Assistant\n");
                 } else {
-                    let _ = writeln!(out, "## Assistant ({})\n", meta_parts.join(", "));
+                    let _ = writeln!(out, "## Assistant ({})\n", meta.join(", "));
                 }
-                write_content_blocks(&mut out, content);
+                write_content_blocks(&mut out, content, false);
                 if let Some(err) = error_message.as_deref().filter(|s| !s.is_empty()) {
                     let _ = writeln!(out, "> Error: {err}\n");
                 }
@@ -113,37 +105,14 @@ pub fn render_markdown(session: &StoredSession, entries: &[Entry]) -> String {
                 ..
             } => {
                 let status = if *is_error { "ERROR" } else { "OK" };
-                if let Some(ms) = duration_ms {
-                    let _ = writeln!(
-                        out,
-                        "### Tool Result: `{tool_name}` (`{tool_call_id}`) [{status}, {ms}ms]\n"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "### Tool Result: `{tool_name}` (`{tool_call_id}`) [{status}]\n"
-                    );
-                }
-                for block in content {
-                    match block {
-                        ContentBlock::Text { text } => {
-                            let fence = code_fence_for(text);
-                            let _ = writeln!(out, "{fence}text\n{text}\n{fence}\n");
-                        }
-                        ContentBlock::Image {
-                            mime_type,
-                            blob_hash,
-                            ..
-                        } => {
-                            let ref_label = blob_hash
-                                .as_ref()
-                                .map(|h| h.as_str())
-                                .unwrap_or("inline");
-                            let _ = writeln!(out, "[Image: `{mime_type}` ({ref_label})]\n");
-                        }
-                        other => write_content_blocks(&mut out, std::slice::from_ref(other)),
-                    }
-                }
+                let timing = duration_ms
+                    .map(|ms| format!(", {ms}ms"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "### Tool Result: `{tool_name}` (`{tool_call_id}`) [{status}{timing}]\n"
+                );
+                write_content_blocks(&mut out, content, true);
                 if let Some(blob) = full_output_blob {
                     let _ = writeln!(out, "_Full output stored in blob `{blob}`._\n");
                 }
@@ -175,7 +144,7 @@ pub fn render_markdown(session: &StoredSession, entries: &[Entry]) -> String {
                 ..
             } => {
                 let _ = writeln!(out, "## Custom (`{custom_type}`)\n");
-                write_content_blocks(&mut out, content);
+                write_content_blocks(&mut out, content, false);
                 out.push('\n');
             }
         }
@@ -184,9 +153,13 @@ pub fn render_markdown(session: &StoredSession, entries: &[Entry]) -> String {
     out
 }
 
-fn write_content_blocks(out: &mut String, blocks: &[ContentBlock]) {
+fn write_content_blocks(out: &mut String, blocks: &[ContentBlock], fence_text: bool) {
     for block in blocks {
         match block {
+            ContentBlock::Text { text } if fence_text => {
+                let fence = code_fence_for(text);
+                let _ = writeln!(out, "{fence}text\n{text}\n{fence}\n");
+            }
             ContentBlock::Text { text } => {
                 let _ = writeln!(out, "{text}\n");
             }
@@ -211,7 +184,7 @@ fn write_content_blocks(out: &mut String, blocks: &[ContentBlock]) {
                 let detail = blob_hash
                     .as_ref()
                     .map(|h| h.as_str())
-                    .or(url.as_deref())
+                    .or(if fence_text { None } else { url.as_deref() })
                     .unwrap_or("inline");
                 let _ = writeln!(out, "[Image: `{mime_type}` ({detail})]\n");
             }

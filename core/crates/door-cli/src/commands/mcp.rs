@@ -1,11 +1,10 @@
 use crate::cli::McpCommand;
-use crate::commands::{format_table, truncate_cell, wait_for_shutdown_signal};
+use crate::commands::{format_table, open_store, truncate_cell, wait_for_shutdown_signal};
 use crate::config;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use door_mcp::McpManager;
 use door_proto::{DoorPaths, McpAction, McpServerConfig};
 use door_runtime::StoreMcpPersistence;
-use door_store::DoorStore;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -21,32 +20,35 @@ pub async fn run(paths: &DoorPaths, cmd: McpCommand) -> Result<()> {
 fn load_all_configured_mcps(paths: &DoorPaths) -> Result<HashMap<String, McpServerConfig>> {
     let mut configs = config::load_mcp_configs(&paths.mcp_file(), &paths.mcp_dir())?;
     let scopes = config::load_scopes_config(&paths.scopes_file())?;
-    let scope_mcps = config::load_scope_mcp_configs(&paths.config_dir, &scopes)?;
-    for (name, cfg) in scope_mcps {
+    for (name, cfg) in config::load_scope_mcp_configs(&paths.config_dir, &scopes)? {
         configs.entry(name).or_insert(cfg);
     }
     Ok(configs)
 }
 
+async fn ensure_project_mcps(mcp: &McpManager, cwd: Option<&str>) {
+    if let Some(cwd_str) = cwd
+        && std::path::Path::new(cwd_str).join(".mcp.json").is_file()
+    {
+        let _ = mcp.ensure_project_servers(cwd_str).await;
+    }
+}
+
+fn current_cwd() -> Option<String> {
+    std::env::current_dir().ok().map(|p| p.display().to_string())
+}
+
 async fn run_list(paths: &DoorPaths) -> Result<()> {
     let configs = load_all_configured_mcps(paths)?;
-    let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
-        .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
+    let store = open_store(paths)?;
     let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store)));
 
     if !configs.is_empty() {
         mcp.connect_global(configs).await;
     }
 
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
-    if let Some(ref cwd_str) = cwd {
-        let project_mcp = std::path::Path::new(cwd_str).join(".mcp.json");
-        if project_mcp.is_file() {
-            let _ = mcp.ensure_project_servers(cwd_str).await;
-        }
-    }
+    let cwd = current_cwd();
+    ensure_project_mcps(&mcp, cwd.as_deref()).await;
 
     let statuses = mcp.list_statuses(cwd.as_deref());
     mcp.shutdown_all().await;
@@ -86,31 +88,21 @@ async fn run_list(paths: &DoorPaths) -> Result<()> {
 
 async fn run_login(paths: &DoorPaths, server: &str, port_override: Option<u16>) -> Result<()> {
     let configs = load_all_configured_mcps(paths)?;
-    let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
-        .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
+    let store = open_store(paths)?;
     let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store)));
 
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
-
+    let cwd = current_cwd();
     let mut configured_port: Option<u16> = None;
     if let Some(cfg) = configs.get(server).cloned() {
         if let McpServerConfig::Http {
-            oauth_redirect_port,
-            ..
+            oauth_redirect_port, ..
         } = &cfg
         {
             configured_port = *oauth_redirect_port;
         }
-        let mut single = HashMap::new();
-        single.insert(server.to_string(), cfg);
-        mcp.connect_global(single).await;
-    } else if let Some(ref cwd_str) = cwd {
-        let project_mcp = std::path::Path::new(cwd_str).join(".mcp.json");
-        if project_mcp.is_file() {
-            let _ = mcp.ensure_project_servers(cwd_str).await;
-        }
+        mcp.connect_global(HashMap::from([(server.to_string(), cfg)])).await;
+    } else {
+        ensure_project_mcps(&mcp, cwd.as_deref()).await;
     }
 
     let redirect_port = port_override.or(configured_port).unwrap_or(0);
@@ -152,15 +144,12 @@ async fn run_login(paths: &DoorPaths, server: &str, port_override: Option<u16>) 
 
 async fn run_logout(paths: &DoorPaths, server: &str) -> Result<()> {
     let configs = load_all_configured_mcps(paths)?;
-    let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
-        .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
+    let store = open_store(paths)?;
     let legacy_removed = store.delete_oauth_token(server)?;
     let mut scoped_removed = false;
     if let Some(cfg) = configs.get(server).cloned() {
         let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store)));
-        let mut single = HashMap::new();
-        single.insert(server.to_string(), cfg);
-        mcp.connect_global(single).await;
+        mcp.connect_global(HashMap::from([(server.to_string(), cfg)])).await;
         if mcp.perform_action(server, McpAction::Logout, None).await.is_ok() {
             scoped_removed = true;
         }

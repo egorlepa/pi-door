@@ -1,9 +1,9 @@
 use crate::actor::{
-    SessionActor, SessionHandle, compute_session_stats, last_turn_context_tokens,
-    resolve_model_display,
+    SessionActor, SessionHandle, compute_session_stats, extract_assistant_text,
+    last_turn_context_tokens, resolve_model_display,
 };
 use crate::agent_bus::{LocalAgentBus, load_agent_template};
-use crate::toml_lite::parse_toml_str;
+use serde::de::DeserializeOwned;
 use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
@@ -11,11 +11,11 @@ use door_ext::LuaExtCatalog;
 use door_llm::{HttpTransport, ModelCatalog, clamp_thinking_level};
 use door_mcp::{McpManager, normalize_project_path, parse_trusted_mcp_json};
 use door_proto::{
-    ActionAck, AgentBus, BlobHash, ContentBlock, CreateSessionRequest, DoorConfig, DoorError,
+    ActionAck, AgentBus, BlobHash, CreateSessionRequest, DoorConfig, DoorError,
     DoorPaths, DoorResult, DraftModelsResponse, Entry, EntryPayload, FileContentResponse,
     FileSearchResponse, FileTreeResponse, FileWatchEvent, FolderListing, FolderSearchResponse,
     GitDiffResponse, GitStatusResponse, LlmTransport, McpFileConfig, McpServerConfig, ModelRef,
-    NodeId, NodePort, RawFileData, ScopesConfig, ScopesResponse, SessionAction, SessionCommand,
+    NodeId, NodePort, RawFileData, ScopeConfig, ScopesConfig, ScopesResponse, SessionAction, SessionCommand,
     SessionEvent, SessionEventPayload, SessionId, SessionLifecycle, SessionMeta, SessionSnapshot,
     SessionStatus, SessionSummary, StopReason, SubagentStatus, SubagentSummary,
 };
@@ -219,14 +219,7 @@ impl NodeRuntime {
             match ev.payload {
                 SessionEventPayload::EntryAppended { entry } => {
                     if let EntryPayload::Assistant { content, .. } = entry.payload {
-                        let text = content
-                            .iter()
-                            .filter_map(|b| match b {
-                                ContentBlock::Text { text } => Some(text.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let text = extract_assistant_text(&content);
                         if !text.is_empty() {
                             last_assistant_text = text;
                         }
@@ -303,39 +296,8 @@ impl NodeRuntime {
     }
 
     pub(crate) async fn reload_shared_configs(&self) {
-        let config_path = self.paths.config_file();
-        if config_path.is_file() {
-            match std::fs::read_to_string(&config_path)
-                .map_err(DoorError::from)
-                .and_then(|raw| parse_toml_str::<DoorConfig>(&raw))
-            {
-                Ok(new_cfg) => {
-                    if let Ok(mut guard) = self.config.write() {
-                        *guard = new_cfg;
-                    }
-                }
-                Err(err) => {
-                    warn!(path = %config_path.display(), error = %err, "failed to reload config.toml");
-                }
-            }
-        }
-
-        let scopes_path = self.paths.scopes_file();
-        if scopes_path.is_file() {
-            match std::fs::read_to_string(&scopes_path)
-                .map_err(DoorError::from)
-                .and_then(|raw| parse_toml_str::<ScopesConfig>(&raw))
-            {
-                Ok(new_scopes) => {
-                    if let Ok(mut guard) = self.scopes.write() {
-                        *guard = new_scopes;
-                    }
-                }
-                Err(err) => {
-                    warn!(path = %scopes_path.display(), error = %err, "failed to reload scopes.toml");
-                }
-            }
-        }
+        reload_toml_slot(&self.paths.config_file(), &self.config, "config.toml");
+        reload_toml_slot(&self.paths.scopes_file(), &self.scopes, "scopes.toml");
 
         let providers_path = self.paths.providers_file();
         let mut next_catalog = if providers_path.is_file() {
@@ -365,6 +327,36 @@ impl NodeRuntime {
                 *guard = cat.clone();
             }
         }
+    }
+
+    pub(crate) async fn scan_skills(&self, cwd: &str, scope: Option<&ScopeConfig>) -> SkillRegistry {
+        let trusted = self
+            .store
+            .is_trusted_async(normalize_project_path(cwd))
+            .await
+            .unwrap_or(false);
+        let scope_skills_dirs: Vec<PathBuf> = scope
+            .map(|s| s.skills_dirs.iter().map(|d| expand_home(d)).collect())
+            .unwrap_or_default();
+        SkillRegistry::scan_default(
+            &self.paths.config_dir,
+            &scope_skills_dirs,
+            trusted.then(|| Path::new(cwd)),
+        )
+    }
+
+    async fn finalize_lifecycle_change(&self, session_id: &SessionId) -> DoorResult<SessionSummary> {
+        let stored = self
+            .store
+            .get_session_async(session_id.clone())
+            .await?
+            .ok_or_else(|| DoorError::NotFound(format!("session {session_id}")))?;
+        let subs = self.list_subagent_summaries(session_id).await?;
+        let scopes = self.scopes_snapshot();
+        let catalog = self.catalog_snapshot();
+        let summary = self.build_session_summary(&stored, subs, &scopes, &catalog);
+        self.notify_catalog_changed();
+        Ok(summary)
     }
 
     pub(crate) async fn ensure_trusted_project_hooks(&self, cwd: &str) {
@@ -451,7 +443,7 @@ impl NodeRuntime {
                         }
                     }
                 } else {
-                    match parse_toml_str::<McpFileConfig>(&raw) {
+                    match toml::from_str::<McpFileConfig>(&raw) {
                         Ok(cfg) => merged.extend(cfg.servers),
                         Err(err) => {
                             warn!(path = %path.display(), error = %err, "failed to parse scope TOML mcp_file");
@@ -516,9 +508,7 @@ impl NodeRuntime {
         let template_body = stored.subagent_type.as_deref().and_then(|tpl_name| {
             let scopes = self.scopes_snapshot();
             let scope = resolve_scope(&scopes, &stored.cwd);
-            let scope_agents_dirs: Vec<PathBuf> = scope
-                .map(|s| s.agents_dirs.iter().map(|d| expand_home(d)).collect())
-                .unwrap_or_default();
+            let scope_agents_dirs = scope_agents_dirs(scope);
             load_agent_template(tpl_name, &self.paths.config_dir, &scope_agents_dirs)
                 .map(|t| t.body)
                 .filter(|b| !b.is_empty())
@@ -777,20 +767,7 @@ impl NodeRuntime {
         let bg_tasks = self.store.list_bg_tasks_async(stored.id.clone()).await?;
         let mcp_servers = self.mcp.list_statuses(Some(&stored.cwd));
 
-        let trusted = self
-            .store
-            .is_trusted_async(door_mcp::normalize_project_path(&stored.cwd))
-            .await
-            .unwrap_or(false);
-        let scope_skills_dirs: Vec<PathBuf> = scope
-            .map(|s| s.skills_dirs.iter().map(|d| expand_home(d)).collect())
-            .unwrap_or_default();
-        let skills = SkillRegistry::scan_default(
-            &self.paths.config_dir,
-            &scope_skills_dirs,
-            trusted.then(|| Path::new(&stored.cwd)),
-        )
-        .summaries();
+        let skills = self.scan_skills(&stored.cwd, scope).await.summaries();
 
         let draft = catalog.to_draft_models_response(&cfg);
         let models: Vec<ModelRef> = draft.models.into_iter().map(|m| m.model).collect();
@@ -885,15 +862,21 @@ impl NodePort for NodeRuntime {
 
         let scope = resolve_scope(&scopes, &cwd);
 
-        let (provider, model_id) = match (
-            req.provider.as_deref().filter(|s| !s.trim().is_empty()),
-            req.model_id.as_deref().filter(|s| !s.trim().is_empty()),
-        ) {
-            (Some(p), Some(m)) => (p.trim().to_string(), m.trim().to_string()),
-            (None, Some(m)) => catalog.resolve_alias(&cfg, m),
-            (Some(p), None) => (p.trim().to_string(), cfg.default_model.clone()),
-            (None, None) => (cfg.default_provider.clone(), cfg.default_model.clone()),
-        };
+        let (provider, model_id) = resolve_provider_model(
+            &catalog,
+            &cfg,
+            req.provider.as_deref(),
+            req.model_id.as_deref(),
+        )
+        .unwrap_or_else(|| {
+            let p = req
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg.default_provider);
+            (p.to_string(), cfg.default_model.clone())
+        });
 
         let raw_thinking = req
             .thinking_level
@@ -1047,34 +1030,14 @@ impl NodePort for NodeRuntime {
             )
             .await?;
 
-        let stored = self
-            .store
-            .get_session_async(session_id.clone())
-            .await?
-            .ok_or_else(|| DoorError::NotFound(format!("session {session_id}")))?;
-        let subs = self.list_subagent_summaries(session_id).await?;
-        let scopes = self.scopes_snapshot();
-        let catalog = self.catalog_snapshot();
-        let summary = self.build_session_summary(&stored, subs, &scopes, &catalog);
-        self.notify_catalog_changed();
-        Ok(summary)
+        self.finalize_lifecycle_change(session_id).await
     }
 
     async fn reopen_session(&self, session_id: &SessionId) -> DoorResult<SessionSummary> {
         self.store
             .update_session_lifecycle_async(session_id.clone(), SessionLifecycle::Active, None)
             .await?;
-        let stored = self
-            .store
-            .get_session_async(session_id.clone())
-            .await?
-            .ok_or_else(|| DoorError::NotFound(format!("session {session_id}")))?;
-        let subs = self.list_subagent_summaries(session_id).await?;
-        let scopes = self.scopes_snapshot();
-        let catalog = self.catalog_snapshot();
-        let summary = self.build_session_summary(&stored, subs, &scopes, &catalog);
-        self.notify_catalog_changed();
-        Ok(summary)
+        self.finalize_lifecycle_change(session_id).await
     }
 
     async fn get_scopes(&self) -> DoorResult<ScopesResponse> {
@@ -1137,5 +1100,46 @@ impl NodePort for NodeRuntime {
 
     async fn search_entries(&self, query: &str, limit: usize) -> DoorResult<Vec<Entry>> {
         self.store.search_entries_async(query.to_string(), limit).await
+    }
+}
+
+fn reload_toml_slot<T: DeserializeOwned>(path: &Path, slot: &RwLock<T>, label: &str) {
+    if !path.is_file() {
+        return;
+    }
+    match std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|raw| toml::from_str::<T>(&raw).map_err(|e| e.to_string()))
+    {
+        Ok(parsed) => {
+            if let Ok(mut guard) = slot.write() {
+                *guard = parsed;
+            }
+        }
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to reload {label}");
+        }
+    }
+}
+
+pub(crate) fn scope_agents_dirs(scope: Option<&ScopeConfig>) -> Vec<PathBuf> {
+    scope
+        .map(|s| s.agents_dirs.iter().map(|d| expand_home(d)).collect())
+        .unwrap_or_default()
+}
+
+/// Resolves an explicit `(provider, model)` pair or model alias via `ModelCatalog`.
+/// Returns `None` when no non-empty model identifier was supplied.
+pub(crate) fn resolve_provider_model(
+    catalog: &ModelCatalog,
+    cfg: &DoorConfig,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Option<(String, String)> {
+    let p = provider.map(str::trim).filter(|s| !s.is_empty());
+    let m = model.map(str::trim).filter(|s| !s.is_empty())?;
+    match p {
+        Some(prov) => Some((prov.to_string(), m.to_string())),
+        None => Some(catalog.resolve_alias(cfg, m)),
     }
 }

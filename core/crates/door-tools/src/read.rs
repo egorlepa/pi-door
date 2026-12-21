@@ -333,14 +333,12 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
 }
 
 fn image_format_from_ext(path: &Path) -> Option<ImageFormat> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some(ImageFormat::Png),
-        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
-        "gif" => Some(ImageFormat::Gif),
-        "webp" => Some(ImageFormat::WebP),
-        _ => None,
-    }
+    ImageFormat::from_path(path).ok().filter(|f| {
+        matches!(
+            f,
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+        )
+    })
 }
 
 async fn stream_text_output(
@@ -420,30 +418,20 @@ async fn stream_text_output(
                 eof = true;
                 break;
             }
-            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let take_len = pos;
-                let remaining_cap = (DEFAULT_READ_MAX_BYTES + 1).saturating_sub(line_buf.len());
-                if take_len > remaining_cap {
-                    line_buf.extend_from_slice(&buf[..remaining_cap]);
-                    reader.consume(remaining_cap);
-                    line_capped = true;
-                    break;
-                }
-                line_buf.extend_from_slice(&buf[..take_len]);
-                reader.consume(pos + 1);
+            let nl = buf.iter().position(|&b| b == b'\n');
+            let chunk_len = nl.unwrap_or(buf.len());
+            let remaining_cap = (DEFAULT_READ_MAX_BYTES + 1).saturating_sub(line_buf.len());
+            if chunk_len > remaining_cap {
+                line_buf.extend_from_slice(&buf[..remaining_cap]);
+                reader.consume(remaining_cap);
+                line_capped = true;
+                break;
+            }
+            line_buf.extend_from_slice(&buf[..chunk_len]);
+            reader.consume(chunk_len + usize::from(nl.is_some()));
+            if nl.is_some() {
                 hit_newline = true;
                 break;
-            } else {
-                let remaining_cap = (DEFAULT_READ_MAX_BYTES + 1).saturating_sub(line_buf.len());
-                if buf.len() > remaining_cap {
-                    line_buf.extend_from_slice(&buf[..remaining_cap]);
-                    reader.consume(remaining_cap);
-                    line_capped = true;
-                    break;
-                }
-                let len = buf.len();
-                line_buf.extend_from_slice(buf);
-                reader.consume(len);
             }
         }
 
@@ -454,7 +442,7 @@ async fn stream_text_output(
         let sep = usize::from(emitted_lines > 0);
         if out_bytes.len() + sep + line_buf.len() > DEFAULT_READ_MAX_BYTES {
             if emitted_lines == 0 {
-                let cut = floor_utf8_prefix_len(&line_buf, DEFAULT_READ_MAX_BYTES);
+                let cut = crate::trim_incomplete_utf8(&line_buf[..line_buf.len().min(DEFAULT_READ_MAX_BYTES)]).len();
                 out_bytes.extend_from_slice(&line_buf[..cut]);
                 emitted_lines = 1;
                 mid_line_truncated = true;
@@ -531,12 +519,4 @@ async fn stream_text_output(
             "hasMore": has_more,
         })),
     })
-}
-
-fn floor_utf8_prefix_len(bytes: &[u8], max_bytes: usize) -> usize {
-    let slice = &bytes[..bytes.len().min(max_bytes)];
-    match std::str::from_utf8(slice) {
-        Ok(_) => slice.len(),
-        Err(err) => err.valid_up_to(),
-    }
 }

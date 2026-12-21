@@ -3,11 +3,11 @@ pub mod environment;
 pub mod output_guard;
 pub mod read;
 pub mod scopes;
-pub(crate) mod sha256;
 pub mod skills;
 pub mod workspace;
 
 pub use bash::{kill_process_group, BackgroundHandoff, BashTool, MAX_BASH_CAPTURE_BYTES};
+pub use door_proto::{expand_home, home_dir};
 pub use environment::{collect_environment_section, collect_environment_section_async};
 pub use output_guard::OutputGuard;
 pub use read::ReadTool;
@@ -24,94 +24,6 @@ use std::sync::Arc;
 #[async_trait]
 pub trait BlobSink: Send + Sync {
     async fn put_blob(&self, bytes: &[u8], mime_type: &str) -> DoorResult<BlobHash>;
-}
-
-/// No-op `BlobSink` that computes deterministic SHA-256 hashes without persisting bytes.
-#[derive(Debug, Default, Clone)]
-pub struct NoopBlobSink;
-
-#[async_trait]
-impl BlobSink for NoopBlobSink {
-    async fn put_blob(&self, bytes: &[u8], _mime_type: &str) -> DoorResult<BlobHash> {
-        Ok(BlobHash(sha256::sha256_hex(bytes)))
-    }
-}
-
-/// Filesystem-backed `BlobSink` intended for tests and standalone usage.
-#[derive(Debug, Clone)]
-pub struct TempFileBlobSink {
-    dir: PathBuf,
-}
-
-impl TempFileBlobSink {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
-    }
-
-    pub fn default_temp() -> Self {
-        Self::new(std::env::temp_dir().join("door-blobs"))
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    pub fn path_for(&self, hash: &BlobHash, mime_type: &str) -> PathBuf {
-        let ext = ext_for_mime(mime_type);
-        if ext.is_empty() {
-            self.dir.join(hash.as_str())
-        } else {
-            self.dir.join(format!("{}.{}", hash.as_str(), ext))
-        }
-    }
-}
-
-#[async_trait]
-impl BlobSink for TempFileBlobSink {
-    async fn put_blob(&self, bytes: &[u8], mime_type: &str) -> DoorResult<BlobHash> {
-        let hash = BlobHash(sha256::sha256_hex(bytes));
-        let path = self.path_for(&hash, mime_type);
-        tokio::fs::create_dir_all(&self.dir).await?;
-        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            tokio::fs::write(&path, bytes).await?;
-        }
-        Ok(hash)
-    }
-}
-
-fn ext_for_mime(mime_type: &str) -> &'static str {
-    let base = mime_type.split(';').next().unwrap_or("").trim();
-    match base {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/svg+xml" => "svg",
-        "text/plain" => "txt",
-        "application/json" => "json",
-        _ => "bin",
-    }
-}
-
-/// Returns the current user's home directory from `$HOME`.
-pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-/// Expands leading `~` or `~/` using `$HOME`.
-pub fn expand_home(raw: &str) -> PathBuf {
-    if raw == "~" {
-        if let Some(home) = home_dir() {
-            return home;
-        }
-    } else if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = home_dir()
-    {
-        return home.join(rest);
-    }
-    PathBuf::from(raw)
 }
 
 /// Normalizes a path lexically by resolving `.` and `..` without touching the filesystem.
@@ -181,7 +93,9 @@ fn is_credential_path(path: &Path) -> bool {
     if matches!(filename.as_str(), "door.db" | "door.db-wal" | "door.db-shm") {
         return true;
     }
-    if filename.starts_with("door.db") && contains_seq(&parts[..parts.len() - 1], &[".local", "share", "door"]) {
+    if filename.starts_with("door.db")
+        && contains_seq(&parts[..parts.len() - 1], &[".local", "share", "door"])
+    {
         return true;
     }
     if let Some(home) = home_dir() {
@@ -249,10 +163,7 @@ pub(crate) fn trim_incomplete_utf8(bytes: &[u8]) -> &[u8] {
 
 /// Returns the 2 core built-in tools (`read`, `bash`).
 pub fn core_tools() -> Vec<Arc<dyn Tool>> {
-    vec![
-        Arc::new(ReadTool::new()),
-        Arc::new(BashTool::new()),
-    ]
+    vec![Arc::new(ReadTool::new()), Arc::new(BashTool::new())]
 }
 
 #[cfg(test)]

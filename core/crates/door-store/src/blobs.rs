@@ -99,20 +99,11 @@ impl DoorStore {
 
         Ok((bytes, mime_type))
     }
+}
 
-    // Async wrappers executed on Tokio's blocking pool.
-
-    pub async fn put_blob_async(
-        &self,
-        node_id: NodeId,
-        bytes: Vec<u8>,
-        mime_type: String,
-    ) -> DoorResult<BlobHash> {
-        self.run_blocking(move |s| s.put_blob(&node_id, &bytes, &mime_type))
-            .await
-    }
-
-    pub async fn get_blob_async(&self, hash: BlobHash) -> DoorResult<(Vec<u8>, String)> {
-        self.run_blocking(move |s| s.get_blob(&hash)).await
-    }
+async_store! {
+    put_blob_async(node_id: NodeId, bytes: Vec<u8>, mime_type: String) -> BlobHash =>
+        |s| s.put_blob(&node_id, &bytes, &mime_type);
+    get_blob_async(hash: BlobHash) -> (Vec<u8>, String) =>
+        |s| s.get_blob(&hash);
 }

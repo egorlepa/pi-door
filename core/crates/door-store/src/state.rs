@@ -5,6 +5,18 @@ use door_proto::{
 use rusqlite::{OptionalExtension, params};
 
 impl DoorStore {
+    fn get_string_by_key(&self, sql: &str, key: &str) -> DoorResult<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(sql, params![key], |row| row.get(0))
+            .optional()
+            .map_err(sql_err)
+    }
+
+    fn delete_by_key(&self, sql: &str, key: &str) -> DoorResult<bool> {
+        let conn = self.lock_conn()?;
+        Ok(conn.execute(sql, params![key]).map_err(sql_err)? > 0)
+    }
+
     // --- Background tasks ---
 
     pub fn upsert_bg_task(
@@ -37,30 +49,6 @@ impl DoorStore {
         Ok(())
     }
 
-    pub fn get_bg_task(&self, id: &str) -> DoorResult<Option<(SessionId, BackgroundTaskSummary)>> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT session_id, id, kind, command, started_at, running, exit_code
-             FROM bg_tasks WHERE id = ?1",
-            params![id],
-            |row| {
-                Ok((
-                    SessionId(row.get(0)?),
-                    BackgroundTaskSummary {
-                        id: row.get(1)?,
-                        kind: row.get(2)?,
-                        command: row.get(3)?,
-                        started_at: row.get(4)?,
-                        running: row.get::<_, i32>(5)? != 0,
-                        exit_code: row.get(6)?,
-                    },
-                ))
-            },
-        )
-        .optional()
-        .map_err(sql_err)
-    }
-
     pub fn list_bg_tasks(&self, session_id: &SessionId) -> DoorResult<Vec<BackgroundTaskSummary>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -71,30 +59,19 @@ impl DoorStore {
                  ORDER BY started_at ASC, id ASC",
             )
             .map_err(sql_err)?;
-
-        let rows = stmt
-            .query_map(params![session_id.as_str()], |row| {
-                Ok(BackgroundTaskSummary {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    command: row.get(2)?,
-                    started_at: row.get(3)?,
-                    running: row.get::<_, i32>(4)? != 0,
-                    exit_code: row.get(5)?,
-                })
+        stmt.query_map(params![session_id.as_str()], |row| {
+            Ok(BackgroundTaskSummary {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                command: row.get(2)?,
+                started_at: row.get(3)?,
+                running: row.get::<_, i32>(4)? != 0,
+                exit_code: row.get(5)?,
             })
-            .map_err(sql_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql_err)?;
-        Ok(rows)
-    }
-
-    pub fn delete_bg_task(&self, id: &str) -> DoorResult<bool> {
-        let conn = self.lock_conn()?;
-        let changed = conn
-            .execute("DELETE FROM bg_tasks WHERE id = ?1", params![id])
-            .map_err(sql_err)?;
-        Ok(changed > 0)
+        })
+        .map_err(sql_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_err)
     }
 
     pub fn mark_all_bg_tasks_stopped(&self) -> DoorResult<usize> {
@@ -106,14 +83,10 @@ impl DoorStore {
     // --- MCP OAuth tokens ---
 
     pub fn get_oauth_token(&self, server_name: &str) -> DoorResult<Option<String>> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
+        self.get_string_by_key(
             "SELECT token_json FROM mcp_oauth_tokens WHERE server_name = ?1",
-            params![server_name],
-            |row| row.get(0),
+            server_name,
         )
-        .optional()
-        .map_err(sql_err)
     }
 
     pub fn set_oauth_token(&self, server_name: &str, token_json: &str) -> DoorResult<()> {
@@ -131,14 +104,10 @@ impl DoorStore {
     }
 
     pub fn delete_oauth_token(&self, server_name: &str) -> DoorResult<bool> {
-        let conn = self.lock_conn()?;
-        let changed = conn
-            .execute(
-                "DELETE FROM mcp_oauth_tokens WHERE server_name = ?1",
-                params![server_name],
-            )
-            .map_err(sql_err)?;
-        Ok(changed > 0)
+        self.delete_by_key(
+            "DELETE FROM mcp_oauth_tokens WHERE server_name = ?1",
+            server_name,
+        )
     }
 
     // --- Project trust ---
@@ -181,21 +150,18 @@ impl DoorStore {
                  ORDER BY created_at ASC, endpoint ASC",
             )
             .map_err(sql_err)?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(PushSubscription {
-                    endpoint: row.get(0)?,
-                    keys: PushSubscriptionKeys {
-                        p256dh: row.get(1)?,
-                        auth: row.get(2)?,
-                    },
-                })
+        stmt.query_map([], |row| {
+            Ok(PushSubscription {
+                endpoint: row.get(0)?,
+                keys: PushSubscriptionKeys {
+                    p256dh: row.get(1)?,
+                    auth: row.get(2)?,
+                },
             })
-            .map_err(sql_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql_err)?;
-        Ok(rows)
+        })
+        .map_err(sql_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_err)
     }
 
     pub fn upsert_push_subscription(&self, sub: &PushSubscription) -> DoorResult<()> {
@@ -213,27 +179,16 @@ impl DoorStore {
     }
 
     pub fn delete_push_subscription(&self, endpoint: &str) -> DoorResult<bool> {
-        let conn = self.lock_conn()?;
-        let changed = conn
-            .execute(
-                "DELETE FROM push_subscriptions WHERE endpoint = ?1",
-                params![endpoint],
-            )
-            .map_err(sql_err)?;
-        Ok(changed > 0)
+        self.delete_by_key(
+            "DELETE FROM push_subscriptions WHERE endpoint = ?1",
+            endpoint,
+        )
     }
 
     // --- KV state ---
 
     pub fn get_kv(&self, key: &str) -> DoorResult<Option<String>> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT value FROM kv_state WHERE key = ?1",
-            params![key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_err)
+        self.get_string_by_key("SELECT value FROM kv_state WHERE key = ?1", key)
     }
 
     pub fn set_kv(&self, key: &str, value: &str) -> DoorResult<()> {
@@ -249,100 +204,27 @@ impl DoorStore {
         .map_err(sql_err)?;
         Ok(())
     }
+}
 
-    pub fn delete_kv(&self, key: &str) -> DoorResult<bool> {
-        let conn = self.lock_conn()?;
-        let changed = conn
-            .execute("DELETE FROM kv_state WHERE key = ?1", params![key])
-            .map_err(sql_err)?;
-        Ok(changed > 0)
-    }
-
-    // Async wrappers executed on Tokio's blocking pool.
-
-    pub async fn upsert_bg_task_async(
-        &self,
-        session_id: SessionId,
-        task: BackgroundTaskSummary,
-    ) -> DoorResult<()> {
-        self.run_blocking(move |s| s.upsert_bg_task(&session_id, &task))
-            .await
-    }
-
-    pub async fn get_bg_task_async(
-        &self,
-        id: String,
-    ) -> DoorResult<Option<(SessionId, BackgroundTaskSummary)>> {
-        self.run_blocking(move |s| s.get_bg_task(&id)).await
-    }
-
-    pub async fn list_bg_tasks_async(
-        &self,
-        session_id: SessionId,
-    ) -> DoorResult<Vec<BackgroundTaskSummary>> {
-        self.run_blocking(move |s| s.list_bg_tasks(&session_id))
-            .await
-    }
-
-    pub async fn delete_bg_task_async(&self, id: String) -> DoorResult<bool> {
-        self.run_blocking(move |s| s.delete_bg_task(&id)).await
-    }
-
-    pub async fn mark_all_bg_tasks_stopped_async(&self) -> DoorResult<usize> {
-        self.run_blocking(|s| s.mark_all_bg_tasks_stopped()).await
-    }
-
-    pub async fn get_oauth_token_async(&self, server_name: String) -> DoorResult<Option<String>> {
-        self.run_blocking(move |s| s.get_oauth_token(&server_name))
-            .await
-    }
-
-    pub async fn set_oauth_token_async(
-        &self,
-        server_name: String,
-        token_json: String,
-    ) -> DoorResult<()> {
-        self.run_blocking(move |s| s.set_oauth_token(&server_name, &token_json))
-            .await
-    }
-
-    pub async fn delete_oauth_token_async(&self, server_name: String) -> DoorResult<bool> {
-        self.run_blocking(move |s| s.delete_oauth_token(&server_name))
-            .await
-    }
-
-    pub async fn is_trusted_async(&self, project_path: String) -> DoorResult<bool> {
-        self.run_blocking(move |s| s.is_trusted(&project_path)).await
-    }
-
-    pub async fn set_trusted_async(&self, project_path: String, trusted: bool) -> DoorResult<()> {
-        self.run_blocking(move |s| s.set_trusted(&project_path, trusted))
-            .await
-    }
-
-    pub async fn list_push_subscriptions_async(&self) -> DoorResult<Vec<PushSubscription>> {
-        self.run_blocking(|s| s.list_push_subscriptions()).await
-    }
-
-    pub async fn upsert_push_subscription_async(&self, sub: PushSubscription) -> DoorResult<()> {
-        self.run_blocking(move |s| s.upsert_push_subscription(&sub))
-            .await
-    }
-
-    pub async fn delete_push_subscription_async(&self, endpoint: String) -> DoorResult<bool> {
-        self.run_blocking(move |s| s.delete_push_subscription(&endpoint))
-            .await
-    }
-
-    pub async fn get_kv_async(&self, key: String) -> DoorResult<Option<String>> {
-        self.run_blocking(move |s| s.get_kv(&key)).await
-    }
-
-    pub async fn set_kv_async(&self, key: String, value: String) -> DoorResult<()> {
-        self.run_blocking(move |s| s.set_kv(&key, &value)).await
-    }
-
-    pub async fn delete_kv_async(&self, key: String) -> DoorResult<bool> {
-        self.run_blocking(move |s| s.delete_kv(&key)).await
-    }
+async_store! {
+    upsert_bg_task_async(session_id: SessionId, task: BackgroundTaskSummary) -> () =>
+        |s| s.upsert_bg_task(&session_id, &task);
+    list_bg_tasks_async(session_id: SessionId) -> Vec<BackgroundTaskSummary> =>
+        |s| s.list_bg_tasks(&session_id);
+    get_oauth_token_async(server_name: String) -> Option<String> =>
+        |s| s.get_oauth_token(&server_name);
+    set_oauth_token_async(server_name: String, token_json: String) -> () =>
+        |s| s.set_oauth_token(&server_name, &token_json);
+    delete_oauth_token_async(server_name: String) -> bool =>
+        |s| s.delete_oauth_token(&server_name);
+    is_trusted_async(project_path: String) -> bool =>
+        |s| s.is_trusted(&project_path);
+    set_trusted_async(project_path: String, trusted: bool) -> () =>
+        |s| s.set_trusted(&project_path, trusted);
+    list_push_subscriptions_async() -> Vec<PushSubscription> =>
+        |s| s.list_push_subscriptions();
+    upsert_push_subscription_async(sub: PushSubscription) -> () =>
+        |s| s.upsert_push_subscription(&sub);
+    delete_push_subscription_async(endpoint: String) -> bool =>
+        |s| s.delete_push_subscription(&endpoint);
 }

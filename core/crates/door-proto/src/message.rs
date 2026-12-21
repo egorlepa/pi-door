@@ -114,20 +114,6 @@ impl EntryKind {
             EntryKind::Custom => "custom",
         }
     }
-
-    pub fn from_db(s: &str) -> Option<Self> {
-        match s {
-            "user" => Some(EntryKind::User),
-            "assistant" => Some(EntryKind::Assistant),
-            "tool_result" => Some(EntryKind::ToolResult),
-            "system_update" => Some(EntryKind::SystemUpdate),
-            "compaction" => Some(EntryKind::Compaction),
-            "branch_summary" => Some(EntryKind::BranchSummary),
-            "model_change" => Some(EntryKind::ModelChange),
-            "custom" => Some(EntryKind::Custom),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

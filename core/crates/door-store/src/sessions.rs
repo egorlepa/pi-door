@@ -1,10 +1,11 @@
+use crate::entries::{INSERT_ENTRY_FTS_SQL, INSERT_ENTRY_SQL, insert_entry_row};
 use crate::models::{ImportOutcome, ImportSessionData, NewSessionRecord, StoredSession};
 use crate::{DoorStore, now_ms, sql_err, u64_to_i64};
 use door_proto::{
-    DoorError, DoorResult, EntryId, MsgId, NodeId, SessionAttention, SessionId, SessionLifecycle,
+    DoorError, DoorResult, EntryId, NodeId, SessionAttention, SessionId, SessionLifecycle,
     TokenUsage,
 };
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, TransactionBehavior, params};
 
 const SESSION_COLUMNS: &str = "\
     id, node_id, parent_session_id, parent_node_id, subagent_ref, subagent_name, subagent_type, \
@@ -14,65 +15,108 @@ const SESSION_COLUMNS: &str = "\
     created_at, updated_at";
 
 fn row_to_session(row: &Row<'_>) -> rusqlite::Result<StoredSession> {
-    let id: String = row.get(0)?;
-    let node_id: String = row.get(1)?;
-    let parent_session_id: Option<String> = row.get(2)?;
-    let parent_node_id: Option<String> = row.get(3)?;
-    let subagent_ref: Option<String> = row.get(4)?;
-    let subagent_name: Option<String> = row.get(5)?;
-    let subagent_type: Option<String> = row.get(6)?;
-    let cwd: String = row.get(7)?;
-    let scope_id: Option<String> = row.get(8)?;
-    let title: String = row.get(9)?;
     let lifecycle_str: String = row.get(10)?;
-    let archive_reason: Option<String> = row.get(11)?;
-    let model_provider: String = row.get(12)?;
-    let model_id: String = row.get(13)?;
-    let thinking_level: String = row.get(14)?;
-    let head_entry_id: Option<String> = row.get(15)?;
-    let last_seq: i64 = row.get(16)?;
-    let last_seen_seq: i64 = row.get(17)?;
     let attention_str: String = row.get(18)?;
-    let attention_at: Option<i64> = row.get(19)?;
-    let tokens_in: i64 = row.get(20)?;
-    let tokens_out: i64 = row.get(21)?;
-    let tokens_cache_read: i64 = row.get(22)?;
-    let tokens_cache_write: i64 = row.get(23)?;
-    let cost_usd: f64 = row.get(24)?;
-    let created_at: i64 = row.get(25)?;
-    let updated_at: i64 = row.get(26)?;
-
     Ok(StoredSession {
-        id: SessionId(id),
-        node_id: NodeId(node_id),
-        parent_session_id: parent_session_id.map(SessionId),
-        parent_node_id: parent_node_id.map(NodeId),
-        subagent_ref,
-        subagent_name,
-        subagent_type,
-        cwd,
-        scope_id,
-        title,
+        id: SessionId(row.get(0)?),
+        node_id: NodeId(row.get(1)?),
+        parent_session_id: row.get::<_, Option<String>>(2)?.map(SessionId),
+        parent_node_id: row.get::<_, Option<String>>(3)?.map(NodeId),
+        subagent_ref: row.get(4)?,
+        subagent_name: row.get(5)?,
+        subagent_type: row.get(6)?,
+        cwd: row.get(7)?,
+        scope_id: row.get(8)?,
+        title: row.get(9)?,
         lifecycle: SessionLifecycle::from_db(&lifecycle_str),
-        archive_reason,
-        model_provider,
-        model_id,
-        thinking_level,
-        head_entry_id: head_entry_id.map(EntryId),
-        last_seq: last_seq.max(0) as u64,
-        last_seen_seq: last_seen_seq.max(0) as u64,
+        archive_reason: row.get(11)?,
+        model_provider: row.get(12)?,
+        model_id: row.get(13)?,
+        thinking_level: row.get(14)?,
+        head_entry_id: row.get::<_, Option<String>>(15)?.map(EntryId),
+        last_seq: row.get::<_, i64>(16)?.max(0) as u64,
+        last_seen_seq: row.get::<_, i64>(17)?.max(0) as u64,
         attention: SessionAttention::from_db(&attention_str),
-        attention_at,
+        attention_at: row.get(19)?,
         usage: TokenUsage {
-            input: tokens_in.max(0) as u64,
-            output: tokens_out.max(0) as u64,
-            cache_read: tokens_cache_read.max(0) as u64,
-            cache_write: tokens_cache_write.max(0) as u64,
+            input: row.get::<_, i64>(20)?.max(0) as u64,
+            output: row.get::<_, i64>(21)?.max(0) as u64,
+            cache_read: row.get::<_, i64>(22)?.max(0) as u64,
+            cache_write: row.get::<_, i64>(23)?.max(0) as u64,
         },
-        cost_usd,
-        created_at,
-        updated_at,
+        cost_usd: row.get(24)?,
+        created_at: row.get(25)?,
+        updated_at: row.get(26)?,
     })
+}
+
+fn session_i64_fields(s: &StoredSession) -> DoorResult<[i64; 6]> {
+    Ok([
+        u64_to_i64(s.last_seq, "last_seq")?,
+        u64_to_i64(s.last_seen_seq, "last_seen_seq")?,
+        u64_to_i64(s.usage.input, "tokens_in")?,
+        u64_to_i64(s.usage.output, "tokens_out")?,
+        u64_to_i64(s.usage.cache_read, "tokens_cache_read")?,
+        u64_to_i64(s.usage.cache_write, "tokens_cache_write")?,
+    ])
+}
+
+fn exec_insert_session(
+    conn: &Connection,
+    s: &StoredSession,
+    ints: [i64; 6],
+) -> rusqlite::Result<usize> {
+    let sql = format!(
+        "INSERT INTO sessions ({SESSION_COLUMNS}) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
+        )"
+    );
+    conn.execute(
+        &sql,
+        params![
+            s.id.as_str(),
+            s.node_id.as_str(),
+            s.parent_session_id.as_ref().map(SessionId::as_str),
+            s.parent_node_id.as_ref().map(NodeId::as_str),
+            s.subagent_ref.as_deref(),
+            s.subagent_name.as_deref(),
+            s.subagent_type.as_deref(),
+            s.cwd,
+            s.scope_id.as_deref(),
+            s.title,
+            s.lifecycle.as_str(),
+            s.archive_reason.as_deref(),
+            s.model_provider,
+            s.model_id,
+            s.thinking_level,
+            s.head_entry_id.as_ref().map(EntryId::as_str),
+            ints[0],
+            ints[1],
+            s.attention.as_str(),
+            s.attention_at,
+            ints[2],
+            ints[3],
+            ints[4],
+            ints[5],
+            s.cost_usd,
+            s.created_at,
+            s.updated_at,
+        ],
+    )
+}
+
+fn query_sessions(
+    conn: &Connection,
+    clause: &str,
+    params: impl Params,
+) -> DoorResult<Vec<StoredSession>> {
+    let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions {clause}");
+    let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+    stmt.query_map(params, row_to_session)
+        .map_err(sql_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_err)
 }
 
 fn ensure_updated(changed: usize, session_id: &SessionId) -> DoorResult<()> {
@@ -86,77 +130,42 @@ fn ensure_updated(changed: usize, session_id: &SessionId) -> DoorResult<()> {
 impl DoorStore {
     pub fn create_session(&self, rec: NewSessionRecord) -> DoorResult<StoredSession> {
         let now = now_ms();
+        let session = StoredSession {
+            id: rec.id,
+            node_id: rec.node_id,
+            parent_session_id: rec.parent_session_id,
+            parent_node_id: rec.parent_node_id,
+            subagent_ref: rec.subagent_ref,
+            subagent_name: rec.subagent_name,
+            subagent_type: rec.subagent_type,
+            cwd: rec.cwd,
+            scope_id: rec.scope_id,
+            title: rec.title,
+            lifecycle: SessionLifecycle::Active,
+            archive_reason: None,
+            model_provider: rec.model_provider,
+            model_id: rec.model_id,
+            thinking_level: rec.thinking_level,
+            head_entry_id: None,
+            last_seq: 0,
+            last_seen_seq: 0,
+            attention: SessionAttention::None,
+            attention_at: None,
+            usage: TokenUsage::default(),
+            cost_usd: 0.0,
+            created_at: now,
+            updated_at: now,
+        };
         let conn = self.lock_conn()?;
-
-        let inserted = conn.execute(
-            "INSERT INTO sessions (
-                id, node_id, parent_session_id, parent_node_id,
-                subagent_ref, subagent_name, subagent_type,
-                cwd, scope_id, title, lifecycle, archive_reason,
-                model_provider, model_id, thinking_level,
-                head_entry_id, last_seq, last_seen_seq,
-                attention, attention_at,
-                tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, cost_usd,
-                created_at, updated_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4,
-                ?5, ?6, ?7,
-                ?8, ?9, ?10, 'active', NULL,
-                ?11, ?12, ?13,
-                NULL, 0, 0,
-                'none', NULL,
-                0, 0, 0, 0, 0.0,
-                ?14, ?14
-            )",
-            params![
-                rec.id.as_str(),
-                rec.node_id.as_str(),
-                rec.parent_session_id.as_ref().map(SessionId::as_str),
-                rec.parent_node_id.as_ref().map(NodeId::as_str),
-                rec.subagent_ref.as_deref(),
-                rec.subagent_name.as_deref(),
-                rec.subagent_type.as_deref(),
-                rec.cwd,
-                rec.scope_id.as_deref(),
-                rec.title,
-                rec.model_provider,
-                rec.model_id,
-                rec.thinking_level,
-                now,
-            ],
-        );
-
-        match inserted {
-            Ok(_) => Ok(StoredSession {
-                id: rec.id,
-                node_id: rec.node_id,
-                parent_session_id: rec.parent_session_id,
-                parent_node_id: rec.parent_node_id,
-                subagent_ref: rec.subagent_ref,
-                subagent_name: rec.subagent_name,
-                subagent_type: rec.subagent_type,
-                cwd: rec.cwd,
-                scope_id: rec.scope_id,
-                title: rec.title,
-                lifecycle: SessionLifecycle::Active,
-                archive_reason: None,
-                model_provider: rec.model_provider,
-                model_id: rec.model_id,
-                thinking_level: rec.thinking_level,
-                head_entry_id: None,
-                last_seq: 0,
-                last_seen_seq: 0,
-                attention: SessionAttention::None,
-                attention_at: None,
-                usage: TokenUsage::default(),
-                cost_usd: 0.0,
-                created_at: now,
-                updated_at: now,
-            }),
+        match exec_insert_session(&conn, &session, [0; 6]) {
+            Ok(_) => Ok(session),
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if err.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
-                Err(DoorError::Conflict(format!("session {} already exists", rec.id)))
+                Err(DoorError::Conflict(format!(
+                    "session {} already exists",
+                    session.id
+                )))
             }
             Err(e) => Err(sql_err(e)),
         }
@@ -172,30 +181,16 @@ impl DoorStore {
 
     pub fn list_sessions(&self) -> DoorResult<Vec<StoredSession>> {
         let conn = self.lock_conn()?;
-        let sql = format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
-        let rows = stmt
-            .query_map([], row_to_session)
-            .map_err(sql_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql_err)?;
-        Ok(rows)
+        query_sessions(&conn, "ORDER BY updated_at DESC, created_at DESC, id DESC", [])
     }
 
     pub fn list_subagents(&self, parent_session_id: &SessionId) -> DoorResult<Vec<StoredSession>> {
         let conn = self.lock_conn()?;
-        let sql = format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions WHERE parent_session_id = ?1 ORDER BY created_at ASC, id ASC"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
-        let rows = stmt
-            .query_map(params![parent_session_id.as_str()], row_to_session)
-            .map_err(sql_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql_err)?;
-        Ok(rows)
+        query_sessions(
+            &conn,
+            "WHERE parent_session_id = ?1 ORDER BY created_at ASC, id ASC",
+            params![parent_session_id.as_str()],
+        )
     }
 
     pub fn update_session_title(&self, session_id: &SessionId, title: &str) -> DoorResult<()> {
@@ -326,57 +321,6 @@ impl DoorStore {
         ensure_updated(changed, session_id)
     }
 
-    pub fn set_head_entry(
-        &self,
-        session_id: &SessionId,
-        head_entry_id: Option<&EntryId>,
-    ) -> DoorResult<()> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(sql_err)?;
-
-        let exists: Option<String> = tx
-            .query_row(
-                "SELECT id FROM sessions WHERE id = ?1",
-                params![session_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        if exists.is_none() {
-            return Err(DoorError::NotFound(format!("session {session_id}")));
-        }
-
-        if let Some(entry_id) = head_entry_id {
-            let entry_exists: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM entries WHERE id = ?1 AND session_id = ?2",
-                    params![entry_id.as_str(), session_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_err)?;
-            if entry_exists.is_none() {
-                return Err(DoorError::NotFound(format!(
-                    "entry {entry_id} in session {session_id}"
-                )));
-            }
-        }
-
-        tx.execute(
-            "UPDATE sessions SET head_entry_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![
-                head_entry_id.map(EntryId::as_str),
-                now_ms(),
-                session_id.as_str()
-            ],
-        )
-        .map_err(sql_err)?;
-        tx.commit().map_err(sql_err)?;
-        Ok(())
-    }
-
     /// Returns true if a session with `session_id` already exists in the store.
     pub fn session_exists(&self, session_id: &SessionId) -> DoorResult<bool> {
         let conn = self.lock_conn()?;
@@ -429,221 +373,82 @@ impl DoorStore {
             .map_err(sql_err)?;
         }
 
-        let last_seq_i64 = u64_to_i64(data.last_seq, "last_seq")?;
-        let last_seen_seq_i64 = u64_to_i64(data.last_seen_seq, "last_seen_seq")?;
-        let tokens_in = u64_to_i64(data.usage.input, "tokens_in")?;
-        let tokens_out = u64_to_i64(data.usage.output, "tokens_out")?;
-        let tokens_cache_read = u64_to_i64(data.usage.cache_read, "tokens_cache_read")?;
-        let tokens_cache_write = u64_to_i64(data.usage.cache_write, "tokens_cache_write")?;
-        let archive_reason = match data.lifecycle {
-            SessionLifecycle::Active => None,
-            SessionLifecycle::Archived => data.archive_reason.as_deref(),
+        let session = StoredSession {
+            id: data.id,
+            node_id: data.node_id,
+            parent_session_id: data.parent_session_id,
+            parent_node_id: data.parent_node_id,
+            subagent_ref: data.subagent_ref,
+            subagent_name: data.subagent_name,
+            subagent_type: data.subagent_type,
+            cwd: data.cwd,
+            scope_id: data.scope_id,
+            title: data.title,
+            archive_reason: match data.lifecycle {
+                SessionLifecycle::Active => None,
+                SessionLifecycle::Archived => data.archive_reason,
+            },
+            lifecycle: data.lifecycle,
+            model_provider: data.model_provider,
+            model_id: data.model_id,
+            thinking_level: data.thinking_level,
+            head_entry_id: data.head_entry_id,
+            last_seq: data.last_seq,
+            last_seen_seq: data.last_seen_seq,
+            attention: SessionAttention::None,
+            attention_at: None,
+            usage: data.usage,
+            cost_usd: data.cost_usd,
+            created_at: data.created_at,
+            updated_at: data.updated_at,
         };
-
-        tx.execute(
-            "INSERT INTO sessions (
-                id, node_id, parent_session_id, parent_node_id,
-                subagent_ref, subagent_name, subagent_type,
-                cwd, scope_id, title, lifecycle, archive_reason,
-                model_provider, model_id, thinking_level,
-                head_entry_id, last_seq, last_seen_seq,
-                attention, attention_at,
-                tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, cost_usd,
-                created_at, updated_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4,
-                ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15,
-                ?16, ?17, ?18,
-                'none', NULL,
-                ?19, ?20, ?21, ?22, ?23,
-                ?24, ?25
-            )",
-            params![
-                data.id.as_str(),
-                data.node_id.as_str(),
-                data.parent_session_id.as_ref().map(SessionId::as_str),
-                data.parent_node_id.as_ref().map(NodeId::as_str),
-                data.subagent_ref.as_deref(),
-                data.subagent_name.as_deref(),
-                data.subagent_type.as_deref(),
-                data.cwd,
-                data.scope_id.as_deref(),
-                data.title,
-                data.lifecycle.as_str(),
-                archive_reason,
-                data.model_provider,
-                data.model_id,
-                data.thinking_level,
-                data.head_entry_id.as_ref().map(EntryId::as_str),
-                last_seq_i64,
-                last_seen_seq_i64,
-                tokens_in,
-                tokens_out,
-                tokens_cache_read,
-                tokens_cache_write,
-                data.cost_usd,
-                data.created_at,
-                data.updated_at,
-            ],
-        )
-        .map_err(sql_err)?;
+        let ints = session_i64_fields(&session)?;
+        exec_insert_session(&tx, &session, ints).map_err(sql_err)?;
 
         {
-            let mut insert_entry = tx
-                .prepare_cached(
-                    "INSERT INTO entries (id, session_id, seq, parent_entry_id, kind, msg_id, payload, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                )
-                .map_err(sql_err)?;
-            let mut insert_fts = tx
-                .prepare_cached(
-                    "INSERT INTO entries_fts (entry_id, session_id, content) VALUES (?1, ?2, ?3)",
-                )
-                .map_err(sql_err)?;
-
+            let mut insert_entry = tx.prepare_cached(INSERT_ENTRY_SQL).map_err(sql_err)?;
+            let mut insert_fts = tx.prepare_cached(INSERT_ENTRY_FTS_SQL).map_err(sql_err)?;
             for entry in &data.entries {
-                if entry.session_id != data.id {
+                if entry.session_id != session.id {
                     return Err(DoorError::InvalidArgument(format!(
                         "entry {} belongs to session {}, expected {}",
-                        entry.id, entry.session_id, data.id
+                        entry.id, entry.session_id, session.id
                     )));
                 }
-                let seq_i64 = u64_to_i64(entry.seq, "entry.seq")?;
-                let kind = entry.payload.kind();
-                let payload_json = serde_json::to_string(&entry.payload)?;
-                let searchable = entry.payload.searchable_text();
-
-                insert_entry
-                    .execute(params![
-                        entry.id.as_str(),
-                        data.id.as_str(),
-                        seq_i64,
-                        entry.parent_entry_id.as_ref().map(EntryId::as_str),
-                        kind.as_str(),
-                        entry.msg_id.as_ref().map(MsgId::as_str),
-                        payload_json,
-                        entry.created_at,
-                    ])
-                    .map_err(sql_err)?;
-
-                if !searchable.is_empty() {
-                    insert_fts
-                        .execute(params![entry.id.as_str(), data.id.as_str(), searchable])
-                        .map_err(sql_err)?;
-                }
+                insert_entry_row(&mut insert_entry, &mut insert_fts, entry)?;
             }
         }
 
         tx.commit().map_err(sql_err)?;
         Ok(ImportOutcome::Imported)
     }
+}
 
-    // Async wrappers executed on Tokio's blocking pool.
-
-    pub async fn create_session_async(&self, rec: NewSessionRecord) -> DoorResult<StoredSession> {
-        self.run_blocking(move |s| s.create_session(rec)).await
-    }
-
-    pub async fn get_session_async(
-        &self,
-        session_id: SessionId,
-    ) -> DoorResult<Option<StoredSession>> {
-        self.run_blocking(move |s| s.get_session(&session_id)).await
-    }
-
-    pub async fn list_sessions_async(&self) -> DoorResult<Vec<StoredSession>> {
-        self.run_blocking(|s| s.list_sessions()).await
-    }
-
-    pub async fn list_subagents_async(
-        &self,
-        parent_session_id: SessionId,
-    ) -> DoorResult<Vec<StoredSession>> {
-        self.run_blocking(move |s| s.list_subagents(&parent_session_id))
-            .await
-    }
-
-    pub async fn update_session_title_async(
-        &self,
-        session_id: SessionId,
-        title: String,
-    ) -> DoorResult<()> {
-        self.run_blocking(move |s| s.update_session_title(&session_id, &title))
-            .await
-    }
-
-    pub async fn update_session_model_async(
-        &self,
-        session_id: SessionId,
-        provider: String,
-        model_id: String,
-    ) -> DoorResult<()> {
-        self.run_blocking(move |s| s.update_session_model(&session_id, &provider, &model_id))
-            .await
-    }
-
-    pub async fn update_session_thinking_async(
-        &self,
-        session_id: SessionId,
-        thinking_level: String,
-    ) -> DoorResult<()> {
-        self.run_blocking(move |s| s.update_session_thinking(&session_id, &thinking_level))
-            .await
-    }
-
-    pub async fn update_session_lifecycle_async(
-        &self,
+async_store! {
+    create_session_async(rec: NewSessionRecord) -> StoredSession =>
+        |s| s.create_session(rec);
+    get_session_async(session_id: SessionId) -> Option<StoredSession> =>
+        |s| s.get_session(&session_id);
+    list_sessions_async() -> Vec<StoredSession> =>
+        |s| s.list_sessions();
+    list_subagents_async(parent_session_id: SessionId) -> Vec<StoredSession> =>
+        |s| s.list_subagents(&parent_session_id);
+    update_session_title_async(session_id: SessionId, title: String) -> () =>
+        |s| s.update_session_title(&session_id, &title);
+    update_session_model_async(session_id: SessionId, provider: String, model_id: String) -> () =>
+        |s| s.update_session_model(&session_id, &provider, &model_id);
+    update_session_thinking_async(session_id: SessionId, thinking_level: String) -> () =>
+        |s| s.update_session_thinking(&session_id, &thinking_level);
+    update_session_lifecycle_async(
         session_id: SessionId,
         lifecycle: SessionLifecycle,
         archive_reason: Option<String>,
-    ) -> DoorResult<()> {
-        self.run_blocking(move |s| {
-            s.update_session_lifecycle(&session_id, lifecycle, archive_reason.as_deref())
-        })
-        .await
-    }
-
-    pub async fn update_session_attention_async(
-        &self,
-        session_id: SessionId,
-        attention: SessionAttention,
-    ) -> DoorResult<()> {
-        self.run_blocking(move |s| s.update_session_attention(&session_id, attention))
-            .await
-    }
-
-    pub async fn mark_session_seen_async(&self, session_id: SessionId) -> DoorResult<()> {
-        self.run_blocking(move |s| s.mark_session_seen(&session_id))
-            .await
-    }
-
-    pub async fn add_session_usage_async(
-        &self,
-        session_id: SessionId,
-        usage: TokenUsage,
-        cost_usd: f64,
-    ) -> DoorResult<()> {
-        self.run_blocking(move |s| s.add_session_usage(&session_id, &usage, cost_usd))
-            .await
-    }
-
-    pub async fn set_head_entry_async(
-        &self,
-        session_id: SessionId,
-        head_entry_id: Option<EntryId>,
-    ) -> DoorResult<()> {
-        self.run_blocking(move |s| s.set_head_entry(&session_id, head_entry_id.as_ref()))
-            .await
-    }
-
-    pub async fn import_session_async(
-        &self,
-        data: ImportSessionData,
-        overwrite: bool,
-    ) -> DoorResult<ImportOutcome> {
-        self.run_blocking(move |s| s.import_session(data, overwrite))
-            .await
-    }
+    ) -> () =>
+        |s| s.update_session_lifecycle(&session_id, lifecycle, archive_reason.as_deref());
+    update_session_attention_async(session_id: SessionId, attention: SessionAttention) -> () =>
+        |s| s.update_session_attention(&session_id, attention);
+    mark_session_seen_async(session_id: SessionId) -> () =>
+        |s| s.mark_session_seen(&session_id);
+    add_session_usage_async(session_id: SessionId, usage: TokenUsage, cost_usd: f64) -> () =>
+        |s| s.add_session_usage(&session_id, &usage, cost_usd);
 }

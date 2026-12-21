@@ -1,6 +1,6 @@
 use crate::background::ProcessSupervisor;
 use crate::prompt::load_web_search_prompt;
-use crate::runtime::NodeRuntime;
+use crate::runtime::{NodeRuntime, resolve_provider_model};
 use async_trait::async_trait;
 use door_proto::{
     ContentBlock, DoorError, DoorResult, LlmMessage, LlmRole, LlmStreamEvent, Tool, ToolContext,
@@ -147,9 +147,9 @@ impl Tool for WebSearchTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> DoorResult<ToolOutput> {
-        let query = match args.get("query").and_then(Value::as_str) {
-            Some(q) if !q.trim().is_empty() => q.trim().to_string(),
-            _ => return Ok(ToolOutput::error("Missing required parameter: query")),
+        let query = match req_str(&args, "query") {
+            Ok(q) => q.trim().to_string(),
+            Err(err_out) => return Ok(err_out),
         };
 
         let rt = self
@@ -165,16 +165,15 @@ impl Tool for WebSearchTool {
         }
 
         let catalog = rt.catalog_snapshot();
-        let (provider, model_id) = match (&cfg.web_search.provider, &cfg.web_search.model) {
-            (Some(p), Some(m)) if !p.trim().is_empty() && !m.trim().is_empty() => {
-                (p.trim().to_string(), m.trim().to_string())
-            }
-            (None, Some(m)) if !m.trim().is_empty() => catalog.resolve_alias(&cfg, m),
-            _ => {
-                return Ok(ToolOutput::error(
-                    "web_search is enabled but no model is configured. Set web_search.provider and web_search.model in config.toml.",
-                ));
-            }
+        let Some((provider, model_id)) = resolve_provider_model(
+            &catalog,
+            &cfg,
+            cfg.web_search.provider.as_deref(),
+            cfg.web_search.model.as_deref(),
+        ) else {
+            return Ok(ToolOutput::error(
+                "web_search is enabled but no model is configured. Set web_search.provider and web_search.model in config.toml.",
+            ));
         };
 
         let mut resolved = match catalog.resolve(&provider, &model_id) {
@@ -202,19 +201,14 @@ impl Tool for WebSearchTool {
         }];
         let request = resolved.into_request(system_prompt, messages, Vec::new(), "off", None);
 
-        let mut stream = rt.llm().stream(request, ctx.cancel.clone()).await?;
-        let mut answer = String::new();
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(LlmStreamEvent::TextDelta(delta)) => answer.push_str(&delta),
-                Ok(LlmStreamEvent::Done { .. }) => break,
-                Ok(_) => {}
-                Err(DoorError::Aborted) => return Err(DoorError::Aborted),
-                Err(err) => {
-                    return Ok(ToolOutput::error(format!("web_search request failed: {err}")));
-                }
+        let stream = rt.llm().stream(request, ctx.cancel.clone()).await?;
+        let answer = match collect_text_stream(stream).await {
+            Ok(text) => text,
+            Err(DoorError::Aborted) => return Err(DoorError::Aborted),
+            Err(err) => {
+                return Ok(ToolOutput::error(format!("web_search request failed: {err}")));
             }
-        }
+        };
 
         let trimmed = answer.trim();
         if trimmed.is_empty() {
@@ -223,4 +217,28 @@ impl Tool for WebSearchTool {
             Ok(ToolOutput::text(trimmed))
         }
     }
+}
+
+/// Extracts a required non-blank string parameter from JSON tool arguments.
+pub(crate) fn req_str(args: &Value, key: &str) -> Result<String, ToolOutput> {
+    match args.get(key).and_then(Value::as_str) {
+        Some(v) if !v.trim().is_empty() => Ok(v.to_string()),
+        _ => Err(ToolOutput::error(format!("Missing required parameter: {key}"))),
+    }
+}
+
+/// Drains an LLM event stream and concatenates all `TextDelta` chunks until `Done` or EOF.
+pub(crate) async fn collect_text_stream<S>(mut stream: S) -> DoorResult<String>
+where
+    S: futures::Stream<Item = DoorResult<LlmStreamEvent>> + Unpin,
+{
+    let mut out = String::new();
+    while let Some(item) = stream.next().await {
+        match item? {
+            LlmStreamEvent::TextDelta(delta) => out.push_str(&delta),
+            LlmStreamEvent::Done { .. } => break,
+            _ => {}
+        }
+    }
+    Ok(out)
 }

@@ -5,7 +5,6 @@ pub mod background;
 pub mod prompt;
 pub mod runtime;
 pub mod system_tools;
-pub(crate) mod toml_lite;
 
 #[cfg(test)]
 mod tests;

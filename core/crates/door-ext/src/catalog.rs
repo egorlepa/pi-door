@@ -26,6 +26,24 @@ struct CatalogInner {
     bundles: RwLock<Arc<Vec<HookScriptBundle>>>,
 }
 
+fn ext_err(hook: impl Into<String>, message: impl Into<String>) -> DoorError {
+    DoorError::Extension { hook: hook.into(), message: message.into() }
+}
+
+fn compile_bundle(
+    name: String,
+    source: String,
+    path: Option<PathBuf>,
+    trusted_project: bool,
+) -> DoorResult<HookScriptBundle> {
+    let bytecode = compile_lua_source(&name, &source).inspect_err(|e| {
+        if let Some(ref p) = path {
+            warn!(hook = %name, path = %p.display(), error = %e, "failed to compile Lua hook");
+        }
+    })?;
+    Ok(HookScriptBundle { name, path, source, bytecode, trusted_project })
+}
+
 impl LuaExtCatalog {
     /// Creates a catalog bound to the given global hooks directory without loading yet.
     pub fn new(global_dir: impl Into<PathBuf>) -> Self {
@@ -45,17 +63,12 @@ impl LuaExtCatalog {
 
     /// Resolves the default global hooks directory path.
     pub fn default_global_dir() -> PathBuf {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
-        {
-            return PathBuf::from(xdg).join(DEFAULT_CONFIG_SUBDIR);
-        }
-        if let Some(home) = std::env::var_os("HOME")
-            && !home.is_empty()
-        {
-            return PathBuf::from(home).join(".config").join(DEFAULT_CONFIG_SUBDIR);
-        }
-        PathBuf::from(".config").join(DEFAULT_CONFIG_SUBDIR)
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| door_proto::home_dir().map(|h| h.join(".config")))
+            .unwrap_or_else(|| PathBuf::from(".config"))
+            .join(DEFAULT_CONFIG_SUBDIR)
     }
 
     /// Creates an empty in-memory catalog not backed by disk files.
@@ -70,19 +83,10 @@ impl LuaExtCatalog {
         N: Into<String>,
         S: Into<String>,
     {
-        let mut compiled = Vec::new();
-        for (name, source) in scripts {
-            let name = name.into();
-            let source = source.into();
-            let bytecode = compile_lua_source(&name, &source)?;
-            compiled.push(HookScriptBundle {
-                name,
-                path: None,
-                source,
-                bytecode,
-                trusted_project: false,
-            });
-        }
+        let compiled = scripts
+            .into_iter()
+            .map(|(n, s)| compile_bundle(n.into(), s.into(), None, false))
+            .collect::<DoorResult<Vec<_>>>()?;
         Ok(Self {
             inner: Arc::new(CatalogInner {
                 global_dir: PathBuf::new(),
@@ -102,14 +106,11 @@ impl LuaExtCatalog {
 
     /// Replaces the trusted project hooks directories and immediately reloads the catalog.
     pub fn set_project_dirs(&self, dirs: Vec<PathBuf>) -> DoorResult<usize> {
-        {
-            let mut guard = self
-                .inner
-                .project_dirs
-                .write()
-                .map_err(|_| DoorError::Internal("catalog project_dirs lock poisoned".into()))?;
-            *guard = dirs;
-        }
+        *self
+            .inner
+            .project_dirs
+            .write()
+            .map_err(|_| DoorError::Internal("catalog project_dirs lock poisoned".into()))? = dirs;
         self.reload()
     }
 
@@ -131,22 +132,21 @@ impl LuaExtCatalog {
             .clone();
 
         let mut loaded = Vec::new();
-        if !self.inner.global_dir.as_os_str().is_empty() {
-            load_dir(&self.inner.global_dir, false, &mut loaded)?;
-        }
-        for dir in &project_dirs {
+        for (dir, trusted) in std::iter::once((&self.inner.global_dir, false))
+            .chain(project_dirs.iter().map(|d| (d, true)))
+        {
             if !dir.as_os_str().is_empty() {
-                load_dir(dir, true, &mut loaded)?;
+                load_dir(dir, trusted, &mut loaded)?;
             }
         }
 
         let count = loaded.len();
-        let mut guard = self
+        *self
             .inner
             .bundles
             .write()
-            .map_err(|_| DoorError::Internal("catalog bundles lock poisoned".into()))?;
-        *guard = Arc::new(loaded);
+            .map_err(|_| DoorError::Internal("catalog bundles lock poisoned".into()))? =
+            Arc::new(loaded);
         Ok(count)
     }
 
@@ -156,16 +156,7 @@ impl LuaExtCatalog {
         name: impl Into<String>,
         source: impl Into<String>,
     ) -> DoorResult<()> {
-        let name = name.into();
-        let source = source.into();
-        let bytecode = compile_lua_source(&name, &source)?;
-        let bundle = HookScriptBundle {
-            name,
-            path: None,
-            source,
-            bytecode,
-            trusted_project: false,
-        };
+        let bundle = compile_bundle(name.into(), source.into(), None, false)?;
         let mut guard = self
             .inner
             .bundles
@@ -196,19 +187,13 @@ impl LuaExtCatalog {
 /// Always uses `ChunkMode::Text` so untrusted binary bytecode cannot be loaded from source files.
 pub fn compile_lua_source(name: &str, source: &str) -> DoorResult<Vec<u8>> {
     let lua = Lua::new_with(StdLib::NONE, LuaOptions::new())
-        .map_err(|e| DoorError::Extension {
-            hook: name.to_string(),
-            message: format!("failed to initialize Lua compiler: {e}"),
-        })?;
+        .map_err(|e| ext_err(name, format!("failed to initialize Lua compiler: {e}")))?;
     let func = lua
         .load(source)
         .set_name(format!("@{name}"))
         .set_mode(ChunkMode::Text)
         .into_function()
-        .map_err(|e| DoorError::Extension {
-            hook: name.to_string(),
-            message: format!("syntax error: {e}"),
-        })?;
+        .map_err(|e| ext_err(name, format!("syntax error: {e}")))?;
     Ok(func.dump(false))
 }
 
@@ -216,30 +201,21 @@ fn load_dir(dir: &Path, trusted_project: bool, out: &mut Vec<HookScriptBundle>) 
     if !dir.exists() {
         return Ok(());
     }
-    let read_dir = fs::read_dir(dir).map_err(|e| DoorError::Extension {
-        hook: dir.display().to_string(),
-        message: format!("failed to read hooks directory: {e}"),
-    })?;
+    let dir_err = |msg: &str, e: std::io::Error| {
+        ext_err(dir.display().to_string(), format!("{msg}: {e}"))
+    };
 
     let mut files = Vec::new();
-    for entry in read_dir {
-        let entry = entry.map_err(|e| DoorError::Extension {
-            hook: dir.display().to_string(),
-            message: format!("failed to iterate hooks directory: {e}"),
-        })?;
-        let path = entry.path();
+    for entry in fs::read_dir(dir).map_err(|e| dir_err("failed to read hooks directory", e))? {
+        let path = entry.map_err(|e| dir_err("failed to iterate hooks directory", e))?.path();
         if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("lua") {
             files.push(path);
         }
     }
-
     files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
     for path in files {
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown.lua");
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("unknown.lua");
         let name = if trusted_project {
             format!("project:{file_name}")
         } else {
@@ -247,21 +223,9 @@ fn load_dir(dir: &Path, trusted_project: bool, out: &mut Vec<HookScriptBundle>) 
         };
         let source = fs::read_to_string(&path).map_err(|e| {
             warn!(hook = %name, path = %path.display(), error = %e, "failed to read Lua hook");
-            DoorError::Extension {
-                hook: name.clone(),
-                message: format!("failed to read {}: {e}", path.display()),
-            }
+            ext_err(&name, format!("failed to read {}: {e}", path.display()))
         })?;
-        let bytecode = compile_lua_source(&name, &source).inspect_err(|e| {
-            warn!(hook = %name, path = %path.display(), error = %e, "failed to compile Lua hook");
-        })?;
-        out.push(HookScriptBundle {
-            name,
-            path: Some(path),
-            source,
-            bytecode,
-            trusted_project,
-        });
+        out.push(compile_bundle(name, source, Some(path), trusted_project)?);
     }
 
     Ok(())

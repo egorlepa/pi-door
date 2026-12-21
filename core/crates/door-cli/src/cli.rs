@@ -222,16 +222,11 @@ pub fn resolve_paths(config_dir: Option<&Path>, data_dir: Option<&Path>) -> Door
 }
 
 fn default_xdg_dir(env_key: &str, dirs_fallback: Option<PathBuf>, home_suffix: &str) -> PathBuf {
-    if let Some(val) = std::env::var_os(env_key)
-        && !val.is_empty()
-    {
-        return PathBuf::from(val).join("door");
-    }
-    if let Some(base) = dirs_fallback {
-        return base.join("door");
-    }
-    if let Some(home) = dirs::home_dir() {
-        return home.join(home_suffix).join("door");
-    }
-    PathBuf::from(home_suffix).join("door")
+    std::env::var_os(env_key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or(dirs_fallback)
+        .or_else(|| dirs::home_dir().map(|h| h.join(home_suffix)))
+        .unwrap_or_else(|| PathBuf::from(home_suffix))
+        .join("door")
 }

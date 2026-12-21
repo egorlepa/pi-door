@@ -1,11 +1,13 @@
 use crate::util::{
-    SseProtocolParser, apply_extra_headers, ensure_object_schema, join_v1_endpoint,
+    SseProtocolParser, build_json_sse_headers, emit_done, emit_sse_error, ensure_object_schema,
+    extract_error_message_value, image_source_url, join_text_blocks, join_v1_endpoint,
+    non_empty_str, parse_sse_json, stringify_tool_args, wrap_system_update,
 };
 use door_proto::{
-    ContentBlock, DoorError, DoorResult, LlmMessage, LlmRequest, LlmRole, LlmStreamEvent,
-    StopReason, TokenUsage,
+    ContentBlock, DoorResult, LlmMessage, LlmRequest, LlmRole, LlmStreamEvent, StopReason,
+    TokenUsage,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -29,23 +31,7 @@ pub fn reasoning_effort(level: &str) -> Option<&'static str> {
 
 /// Builds HTTP headers for an OpenAI Responses API request.
 pub fn build_headers(request: &LlmRequest) -> DoorResult<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-
-    if let Some(key) = request.api_key.as_deref().map(str::trim)
-        && !key.is_empty()
-    {
-        let val = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|e| DoorError::Llm {
-            provider: request.provider.clone(),
-            status: None,
-            message: format!("invalid authorization header: {e}"),
-        })?;
-        headers.insert(AUTHORIZATION, val);
-    }
-
-    apply_extra_headers(&mut headers, &request.extra_headers, &request.provider)?;
-    Ok(headers)
+    build_json_sse_headers(request, true, &[])
 }
 
 /// Serializes an `LlmRequest` into an OpenAI Responses API JSON payload.
@@ -57,36 +43,21 @@ pub fn build_request_body(request: &LlmRequest) -> Value {
     if !request.system_prompt.is_empty() {
         body.insert("instructions".to_string(), json!(request.system_prompt));
     }
-
     if request.max_tokens > 0 {
         body.insert("max_output_tokens".to_string(), json!(request.max_tokens));
     }
-
     if let Some(cache_key) = request.cache_key.as_deref().map(str::trim)
         && !cache_key.is_empty()
     {
         body.insert("prompt_cache_key".to_string(), json!(cache_key));
     }
-
     if let Some(effort) = reasoning_effort(&request.thinking_level) {
-        body.insert(
-            "reasoning".to_string(),
-            json!({
-                "effort": effort,
-                "summary": "auto",
-            }),
-        );
-        body.insert(
-            "include".to_string(),
-            json!(["reasoning.encrypted_content"]),
-        );
+        body.insert("reasoning".to_string(), json!({ "effort": effort, "summary": "auto" }));
+        body.insert("include".to_string(), json!(["reasoning.encrypted_content"]));
         body.insert("store".to_string(), json!(false));
     }
 
-    let input = build_input_items(
-        &request.messages,
-        request.supports_mid_convo_system_messages,
-    );
+    let input = build_input_items(&request.messages, request.supports_mid_convo_system_messages);
     body.insert("input".to_string(), Value::Array(input));
 
     if !request.tools.is_empty() {
@@ -109,6 +80,22 @@ pub fn build_request_body(request: &LlmRequest) -> Value {
     Value::Object(body)
 }
 
+fn input_parts(blocks: &[ContentBlock], skip_empty_text: bool) -> Vec<Value> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if !skip_empty_text || !text.is_empty() => {
+                Some(json!({ "type": "input_text", "text": text }))
+            }
+            ContentBlock::Image { data, mime_type, url, .. } => {
+                image_source_url(data.as_deref(), mime_type, url.as_deref())
+                    .map(|u| json!({ "type": "input_image", "image_url": u }))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn build_input_items(messages: &[LlmMessage], supports_mid_convo_system: bool) -> Vec<Value> {
     let mut items = Vec::with_capacity(messages.len());
 
@@ -116,61 +103,21 @@ fn build_input_items(messages: &[LlmMessage], supports_mid_convo_system: bool) -
         match msg.role {
             LlmRole::System => {
                 let text = join_text_blocks(&msg.content);
-                if supports_mid_convo_system {
-                    items.push(json!({
-                        "type": "message",
-                        "role": "developer",
-                        "content": [
-                            { "type": "input_text", "text": text }
-                        ]
-                    }));
+                let (role, text) = if supports_mid_convo_system {
+                    ("developer", text)
                 } else {
-                    items.push(json!({
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": format!("<system-update>\n{text}\n</system-update>")
-                            }
-                        ]
-                    }));
-                }
+                    ("user", wrap_system_update(&text))
+                };
+                items.push(json!({
+                    "type": "message",
+                    "role": role,
+                    "content": [{ "type": "input_text", "text": text }]
+                }));
             }
             LlmRole::User => {
-                let mut content = Vec::with_capacity(msg.content.len());
-                for block in &msg.content {
-                    match block {
-                        ContentBlock::Text { text } => {
-                            content.push(json!({ "type": "input_text", "text": text }));
-                        }
-                        ContentBlock::Image {
-                            data,
-                            mime_type,
-                            url,
-                            ..
-                        } => {
-                            if let Some(b64) = data {
-                                content.push(json!({
-                                    "type": "input_image",
-                                    "image_url": format!("data:{mime_type};base64,{b64}"),
-                                }));
-                            } else if let Some(u) = url {
-                                content.push(json!({
-                                    "type": "input_image",
-                                    "image_url": u,
-                                }));
-                            }
-                        }
-                        ContentBlock::Thinking { .. } | ContentBlock::ToolCall { .. } => {}
-                    }
-                }
+                let content = input_parts(&msg.content, false);
                 if !content.is_empty() {
-                    items.push(json!({
-                        "type": "message",
-                        "role": "user",
-                        "content": content,
-                    }));
+                    items.push(json!({ "type": "message", "role": "user", "content": content }));
                 }
             }
             LlmRole::Assistant => {
@@ -187,66 +134,38 @@ fn build_input_items(messages: &[LlmMessage], supports_mid_convo_system: bool) -
 
                 for block in &msg.content {
                     match block {
-                        ContentBlock::Thinking {
-                            thinking,
-                            signature,
-                            redacted,
-                            ..
-                        } => {
+                        ContentBlock::Thinking { thinking, signature, redacted, .. } => {
                             flush_text(&mut items, &mut pending_text);
                             let mut obj = Map::new();
                             obj.insert("type".to_string(), json!("reasoning"));
-                            if *redacted {
-                                obj.insert("summary".to_string(), json!([]));
-                                if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
-                                    obj.insert("encrypted_content".to_string(), json!(sig));
-                                }
+                            let summary = if *redacted || thinking.is_empty() {
+                                json!([])
                             } else {
-                                let summary = if thinking.is_empty() {
-                                    json!([])
-                                } else {
-                                    json!([{ "type": "summary_text", "text": thinking }])
-                                };
-                                obj.insert("summary".to_string(), summary);
-                                if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
-                                    obj.insert("encrypted_content".to_string(), json!(sig));
-                                }
+                                json!([{ "type": "summary_text", "text": thinking }])
+                            };
+                            obj.insert("summary".to_string(), summary);
+                            let has_summary = !*redacted && !thinking.is_empty();
+                            let has_sig = signature.as_deref().is_some_and(|s| !s.is_empty());
+                            if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                                obj.insert("encrypted_content".to_string(), json!(sig));
                             }
-                            let has_summary = obj
-                                .get("summary")
-                                .and_then(Value::as_array)
-                                .is_some_and(|a| !a.is_empty());
-                            if has_summary || obj.contains_key("encrypted_content") {
+                            if has_summary || has_sig {
                                 items.push(Value::Object(obj));
                             }
                         }
-                        ContentBlock::Text { text } => {
-                            if !text.is_empty() {
-                                pending_text.push(json!({
-                                    "type": "output_text",
-                                    "text": text,
-                                }));
-                            }
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            pending_text.push(json!({ "type": "output_text", "text": text }));
                         }
-                        ContentBlock::ToolCall {
-                            id,
-                            name,
-                            arguments,
-                        } => {
+                        ContentBlock::ToolCall { id, name, arguments } => {
                             flush_text(&mut items, &mut pending_text);
-                            let args_str = match arguments {
-                                Value::String(s) => s.clone(),
-                                other => serde_json::to_string(other)
-                                    .unwrap_or_else(|_| "{}".to_string()),
-                            };
                             items.push(json!({
                                 "type": "function_call",
                                 "call_id": id,
                                 "name": name,
-                                "arguments": args_str,
+                                "arguments": stringify_tool_args(arguments),
                             }));
                         }
-                        ContentBlock::Image { .. } => {}
+                        _ => {}
                     }
                 }
                 flush_text(&mut items, &mut pending_text);
@@ -259,39 +178,10 @@ fn build_input_items(messages: &[LlmMessage], supports_mid_convo_system: bool) -
                             | ContentBlock::Image { url: Some(_), .. }
                     )
                 });
-                let output = if !has_images {
-                    Value::String(join_text_blocks(&msg.content))
+                let output = if has_images {
+                    Value::Array(input_parts(&msg.content, true))
                 } else {
-                    let mut parts = Vec::with_capacity(msg.content.len());
-                    for block in &msg.content {
-                        match block {
-                            ContentBlock::Text { text } => {
-                                if !text.is_empty() {
-                                    parts.push(json!({ "type": "input_text", "text": text }));
-                                }
-                            }
-                            ContentBlock::Image {
-                                data,
-                                mime_type,
-                                url,
-                                ..
-                            } => {
-                                if let Some(b64) = data {
-                                    parts.push(json!({
-                                        "type": "input_image",
-                                        "image_url": format!("data:{mime_type};base64,{b64}"),
-                                    }));
-                                } else if let Some(u) = url {
-                                    parts.push(json!({
-                                        "type": "input_image",
-                                        "image_url": u,
-                                    }));
-                                }
-                            }
-                            ContentBlock::Thinking { .. } | ContentBlock::ToolCall { .. } => {}
-                        }
-                    }
-                    Value::Array(parts)
+                    Value::String(join_text_blocks(&msg.content))
                 };
                 items.push(json!({
                     "type": "function_call_output",
@@ -303,17 +193,6 @@ fn build_input_items(messages: &[LlmMessage], supports_mid_convo_system: bool) -
     }
 
     items
-}
-
-fn join_text_blocks(blocks: &[ContentBlock]) -> String {
-    blocks
-        .iter()
-        .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Stateful SSE parser for OpenAI Responses API streams.
@@ -349,12 +228,16 @@ impl ResponsesSseParser {
                 .pointer("/input_tokens_details/cached_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-
             self.usage.cache_read = cached;
             self.usage.input = raw_input.saturating_sub(cached);
-            self.usage.output = output;
+            self.usage.output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
         }
+    }
+
+    fn alloc_tool_index(&mut self) -> usize {
+        let idx = self.next_tool_index;
+        self.next_tool_index += 1;
+        idx
     }
 
     fn lookup_tool_index(&mut self, payload: &Value) -> usize {
@@ -368,14 +251,80 @@ impl ResponsesSseParser {
             if let Some(&idx) = self.output_index_to_tool.get(&out_idx) {
                 return idx;
             }
-            let tool_idx = self.next_tool_index;
-            self.next_tool_index += 1;
+            let tool_idx = self.alloc_tool_index();
             self.output_index_to_tool.insert(out_idx, tool_idx);
             return tool_idx;
         }
-        let tool_idx = self.next_tool_index;
-        self.next_tool_index += 1;
-        tool_idx
+        self.alloc_tool_index()
+    }
+
+    fn emit_function_call(
+        &mut self,
+        item: &Value,
+        output_index: Option<usize>,
+        events: &mut Vec<DoorResult<LlmStreamEvent>>,
+    ) {
+        let call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        let name = item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+        let tool_idx = self.alloc_tool_index();
+        self.saw_tool_call = true;
+        if let Some(out_idx) = output_index {
+            self.output_index_to_tool.insert(out_idx, tool_idx);
+        }
+        if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+            self.item_id_to_tool.insert(item_id.to_string(), tool_idx);
+        }
+        events.push(Ok(LlmStreamEvent::ToolCallStart {
+            index: tool_idx,
+            id: call_id,
+            name,
+        }));
+        if let Some(args) = non_empty_str(item, "arguments") {
+            events.push(Ok(LlmStreamEvent::ToolCallArgsDelta {
+                index: tool_idx,
+                partial_json: args.to_string(),
+            }));
+        }
+    }
+
+    fn finish_response(
+        &mut self,
+        payload: &Value,
+        completed: bool,
+        events: &mut Vec<DoorResult<LlmStreamEvent>>,
+    ) {
+        let response = payload.get("response").unwrap_or(payload);
+        self.parse_usage(response);
+
+        let incomplete_reason = response
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.stop_reason = if completed
+            && (self.saw_tool_call
+                || response
+                    .get("output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
+                    }))
+        {
+            StopReason::ToolUse
+        } else {
+            match incomplete_reason {
+                "max_output_tokens" => StopReason::MaxTokens,
+                "content_filter" if !completed => StopReason::StopSequence,
+                _ => StopReason::EndTurn,
+            }
+        };
+
+        self.done_emitted = false;
+        events.extend(emit_done(&mut self.done_emitted, self.stop_reason.clone(), &self.usage));
     }
 }
 
@@ -385,91 +334,40 @@ impl SseProtocolParser for ResponsesSseParser {
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Vec::new();
         }
-
-        let payload: Value = match serde_json::from_str(trimmed) {
+        let payload = match parse_sse_json(&self.provider, "openai-responses", trimmed) {
             Ok(v) => v,
-            Err(e) => {
-                return vec![Err(DoorError::Llm {
-                    provider: self.provider.clone(),
-                    status: None,
-                    message: format!("invalid openai-responses SSE JSON: {e}"),
-                })];
-            }
+            Err(err) => return err,
         };
 
-        let event_type = payload
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or(event);
-
+        let event_type = payload.get("type").and_then(Value::as_str).unwrap_or(event);
         let mut events = Vec::new();
 
         match event_type {
             "response.output_text.delta" => {
-                if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                    && !delta.is_empty()
-                {
-                    events.push(Ok(LlmStreamEvent::TextDelta(delta.to_string())));
+                if let Some(d) = non_empty_str(&payload, "delta") {
+                    events.push(Ok(LlmStreamEvent::TextDelta(d.to_string())));
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                    && !delta.is_empty()
-                {
-                    events.push(Ok(LlmStreamEvent::ThinkingDelta(delta.to_string())));
+                if let Some(d) = non_empty_str(&payload, "delta") {
+                    events.push(Ok(LlmStreamEvent::ThinkingDelta(d.to_string())));
                 }
             }
             "response.output_item.added" => {
                 if let Some(item) = payload.get("item")
                     && item.get("type").and_then(Value::as_str) == Some("function_call")
                 {
-                    let call_id = item
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .or_else(|| item.get("id").and_then(Value::as_str))
-                        .unwrap_or_default()
-                        .to_string();
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let tool_idx = self.next_tool_index;
-                    self.next_tool_index += 1;
-                    self.saw_tool_call = true;
-
-                    if let Some(out_idx) = payload.get("output_index").and_then(Value::as_u64) {
-                        self.output_index_to_tool.insert(out_idx as usize, tool_idx);
-                    }
-                    if let Some(item_id) = item.get("id").and_then(Value::as_str) {
-                        self.item_id_to_tool.insert(item_id.to_string(), tool_idx);
-                    }
-
-                    events.push(Ok(LlmStreamEvent::ToolCallStart {
-                        index: tool_idx,
-                        id: call_id,
-                        name,
-                    }));
-
-                    if let Some(args) = item.get("arguments").and_then(Value::as_str)
-                        && !args.is_empty()
-                    {
-                        events.push(Ok(LlmStreamEvent::ToolCallArgsDelta {
-                            index: tool_idx,
-                            partial_json: args.to_string(),
-                        }));
-                    }
+                    let out_idx = payload.get("output_index").and_then(Value::as_u64).map(|i| i as usize);
+                    self.emit_function_call(item, out_idx, &mut events);
                 }
             }
             "response.function_call_arguments.delta" => {
-                if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                    && !delta.is_empty()
-                {
-                    let tool_idx = self.lookup_tool_index(&payload);
+                if let Some(d) = non_empty_str(&payload, "delta") {
+                    let index = self.lookup_tool_index(&payload);
                     self.saw_tool_call = true;
                     events.push(Ok(LlmStreamEvent::ToolCallArgsDelta {
-                        index: tool_idx,
-                        partial_json: delta.to_string(),
+                        index,
+                        partial_json: d.to_string(),
                     }));
                 }
             }
@@ -477,140 +375,40 @@ impl SseProtocolParser for ResponsesSseParser {
                 if let Some(item) = payload.get("item") {
                     match item.get("type").and_then(Value::as_str) {
                         Some("reasoning") => {
-                            if let Some(enc) = item.get("encrypted_content").and_then(Value::as_str)
-                                && !enc.is_empty()
-                            {
-                                events.push(Ok(LlmStreamEvent::ThinkingSignature(
-                                    enc.to_string(),
-                                )));
+                            if let Some(enc) = non_empty_str(item, "encrypted_content") {
+                                events.push(Ok(LlmStreamEvent::ThinkingSignature(enc.to_string())));
                             }
                         }
                         Some("function_call") => {
-                            let already_tracked = payload
+                            let tracked = payload
                                 .get("output_index")
                                 .and_then(Value::as_u64)
-                                .is_some_and(|i| {
-                                    self.output_index_to_tool.contains_key(&(i as usize))
-                                })
+                                .is_some_and(|i| self.output_index_to_tool.contains_key(&(i as usize)))
                                 || item
                                     .get("id")
                                     .and_then(Value::as_str)
                                     .is_some_and(|id| self.item_id_to_tool.contains_key(id));
-
-                            if !already_tracked {
-                                let call_id = item
-                                    .get("call_id")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| item.get("id").and_then(Value::as_str))
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let name = item
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let tool_idx = self.next_tool_index;
-                                self.next_tool_index += 1;
-                                self.saw_tool_call = true;
-                                events.push(Ok(LlmStreamEvent::ToolCallStart {
-                                    index: tool_idx,
-                                    id: call_id,
-                                    name,
-                                }));
-                                if let Some(args) = item.get("arguments").and_then(Value::as_str)
-                                    && !args.is_empty()
-                                {
-                                    events.push(Ok(LlmStreamEvent::ToolCallArgsDelta {
-                                        index: tool_idx,
-                                        partial_json: args.to_string(),
-                                    }));
-                                }
+                            if !tracked {
+                                self.emit_function_call(item, None, &mut events);
                             }
                         }
                         _ => {}
                     }
                 }
             }
-            "response.completed" => {
-                let response = payload.get("response").unwrap_or(&payload);
-                self.parse_usage(response);
-
-                let has_function_call = self.saw_tool_call
-                    || response
-                        .get("output")
-                        .and_then(Value::as_array)
-                        .is_some_and(|arr| {
-                            arr.iter().any(|item| {
-                                item.get("type").and_then(Value::as_str) == Some("function_call")
-                            })
-                        });
-
-                self.stop_reason = if has_function_call {
-                    StopReason::ToolUse
-                } else if response
-                    .pointer("/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                    == Some("max_output_tokens")
-                {
-                    StopReason::MaxTokens
-                } else {
-                    StopReason::EndTurn
-                };
-
-                self.done_emitted = true;
-                events.push(Ok(LlmStreamEvent::Done {
-                    stop_reason: self.stop_reason.clone(),
-                    usage: self.usage.clone(),
-                }));
-            }
-            "response.incomplete" => {
-                let response = payload.get("response").unwrap_or(&payload);
-                self.parse_usage(response);
-
-                let reason = response
-                    .pointer("/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                self.stop_reason = match reason {
-                    "max_output_tokens" => StopReason::MaxTokens,
-                    "content_filter" => StopReason::StopSequence,
-                    _ => StopReason::EndTurn,
-                };
-
-                self.done_emitted = true;
-                events.push(Ok(LlmStreamEvent::Done {
-                    stop_reason: self.stop_reason.clone(),
-                    usage: self.usage.clone(),
-                }));
-            }
+            "response.completed" => self.finish_response(&payload, true, &mut events),
+            "response.incomplete" => self.finish_response(&payload, false, &mut events),
             "response.failed" => {
                 let response = payload.get("response").unwrap_or(&payload);
-                let message = response
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .or_else(|| payload.pointer("/error/message").and_then(Value::as_str))
-                    .unwrap_or("response failed")
-                    .to_string();
-                self.done_emitted = true;
-                events.push(Err(DoorError::Llm {
-                    provider: self.provider.clone(),
-                    status: None,
-                    message,
-                }));
+                let message = extract_error_message_value(response)
+                    .or_else(|| extract_error_message_value(&payload))
+                    .unwrap_or_else(|| "response failed".to_string());
+                return emit_sse_error(&self.provider, &mut self.done_emitted, message);
             }
             "error" => {
-                let message = payload
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .or_else(|| payload.pointer("/error/message").and_then(Value::as_str))
-                    .unwrap_or("unknown openai-responses stream error")
-                    .to_string();
-                self.done_emitted = true;
-                events.push(Err(DoorError::Llm {
-                    provider: self.provider.clone(),
-                    status: None,
-                    message,
-                }));
+                let message = extract_error_message_value(&payload)
+                    .unwrap_or_else(|| "unknown openai-responses stream error".to_string());
+                return emit_sse_error(&self.provider, &mut self.done_emitted, message);
             }
             _ => {}
         }
@@ -619,19 +417,11 @@ impl SseProtocolParser for ResponsesSseParser {
     }
 
     fn finish(&mut self) -> Vec<DoorResult<LlmStreamEvent>> {
-        if !self.done_emitted {
-            self.done_emitted = true;
-            let stop_reason = if self.saw_tool_call {
-                StopReason::ToolUse
-            } else {
-                self.stop_reason.clone()
-            };
-            vec![Ok(LlmStreamEvent::Done {
-                stop_reason,
-                usage: self.usage.clone(),
-            })]
+        let stop_reason = if self.saw_tool_call {
+            StopReason::ToolUse
         } else {
-            Vec::new()
-        }
+            self.stop_reason.clone()
+        };
+        emit_done(&mut self.done_emitted, stop_reason, &self.usage)
     }
 }

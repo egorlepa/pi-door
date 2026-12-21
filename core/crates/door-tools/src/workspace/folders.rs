@@ -61,38 +61,20 @@ fn list_folders_sync(
             (canonical, None)
         }
         Err(orig_err) => {
+            let not_found = || DoorError::NotFound(format!("{}: {orig_err}", target.display()));
             if ends_with_sep {
-                return Err(DoorError::NotFound(format!(
-                    "{}: {orig_err}",
-                    target.display()
-                )));
+                return Err(not_found());
             }
-            let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) else {
-                return Err(DoorError::NotFound(format!(
-                    "{}: {orig_err}",
-                    target.display()
-                )));
-            };
-            let Some(file_name) = target.file_name() else {
-                return Err(DoorError::NotFound(format!(
-                    "{}: {orig_err}",
-                    target.display()
-                )));
-            };
-            let Ok(canon_parent) = std::fs::canonicalize(parent) else {
-                return Err(DoorError::NotFound(format!(
-                    "{}: {orig_err}",
-                    target.display()
-                )));
-            };
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(not_found)?;
+            let file_name = target.file_name().ok_or_else(not_found)?;
+            let canon_parent = std::fs::canonicalize(parent).map_err(|_| not_found())?;
             if !canon_parent.is_dir() {
-                return Err(DoorError::NotFound(format!(
-                    "{}: {orig_err}",
-                    target.display()
-                )));
+                return Err(not_found());
             }
-            let prefix = file_name.to_string_lossy().to_lowercase();
-            (canon_parent, Some(prefix))
+            (canon_parent, Some(file_name.to_string_lossy().to_lowercase()))
         }
     };
 
@@ -209,20 +191,7 @@ fn search_folders_sync(query: &str, scopes: &ScopesConfig) -> DoorResult<FolderS
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let path_str = path.display().to_string();
-            let name_lower = name.to_ascii_lowercase();
-            let path_lower = path_str.to_ascii_lowercase();
-
-            let score = if q_lower.is_empty() {
-                3u8
-            } else if name_lower == q_lower {
-                0
-            } else if name_lower.starts_with(&q_lower) {
-                1
-            } else if name_lower.contains(&q_lower) {
-                2
-            } else if path_lower.contains(&q_lower) {
-                3
-            } else {
+            let Some(score) = super::match_score(&q_lower, &name, &path_str) else {
                 continue;
             };
 
@@ -237,11 +206,7 @@ fn search_folders_sync(query: &str, scopes: &ScopesConfig) -> DoorResult<FolderS
         }
     }
 
-    matches.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.path.len().cmp(&b.1.path.len()))
-            .then_with(|| a.1.path.cmp(&b.1.path))
-    });
+    super::sort_scored(&mut matches, |d| &d.path);
 
     if matches.len() > MAX_FOLDER_SEARCH_RESULTS {
         matches.truncate(MAX_FOLDER_SEARCH_RESULTS);

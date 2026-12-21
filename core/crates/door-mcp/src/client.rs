@@ -1,4 +1,4 @@
-use crate::config::{expand_tilde_str, format_mcp_tool_name, oauth_credential_key};
+use crate::config::{expand_tilde_str, format_mcp_tool_name, oauth_credential_key, strip_bearer_prefix};
 use crate::persistence::{McpPersistence, PersistenceCredentialStore};
 use door_proto::{ContentBlock, McpServerConfig, ToolDefinition, ToolExposure, ToolOutput};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -340,14 +340,6 @@ async fn finalize_connection(
     }
 }
 
-fn strip_bearer_prefix(value: &str) -> Option<&str> {
-    let trimmed = value.trim();
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-        Some(trimmed[7..].trim())
-    } else {
-        None
-    }
-}
 
 /// Converts an rmcp [`McpTool`] into Door's normalized [`ToolDefinition`].
 pub fn map_mcp_tool_to_definition(

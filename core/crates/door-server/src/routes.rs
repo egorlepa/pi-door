@@ -12,13 +12,14 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use door_proto::{
-    ActionAck, BlobHash, CreateSessionRequest, DoorError, DraftModelsResponse, Entry,
+    ActionAck, BlobHash, CreateSessionRequest, DoorError, DraftModelsResponse,
     FileContentResponse, FileSearchResponse, FileTreeResponse, FileWatchEvent, GitDiffResponse,
-    GitStatusResponse, NodeId, PushSubscription, ScopesResponse, SessionAction, SessionId,
+    GitStatusResponse, PushSubscription, ScopesResponse, SessionAction, SessionId,
     SessionSnapshot, SessionSummary,
 };
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::{self, BoxStream, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::Path as FsPath;
@@ -37,36 +38,8 @@ static SERVICE_WORKER_ALLOWED: HeaderName = HeaderName::from_static("service-wor
 // --- Response / request DTOs ---
 
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HealthResponse {
-    pub ok: bool,
-    pub node_id: NodeId,
-}
-
-#[derive(Debug, Serialize)]
-pub struct OkResponse {
-    pub ok: bool,
-}
-
-#[derive(Debug, Serialize)]
 pub struct SessionsResponse {
     pub sessions: Vec<SessionSummary>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SessionResponse {
-    pub session: SessionSummary,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SearchResponse {
-    pub entries: Vec<Entry>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VapidKeyResponse {
-    pub public_key: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,11 +64,6 @@ pub struct ArchiveSessionRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct UnsubscribeRequest {
-    pub endpoint: String,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionEventsQuery {
     #[serde(default)]
@@ -117,13 +85,21 @@ pub struct FileTreeQuery {
     pub hidden: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct FoldersQuery {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct FileSearchQuery {
     pub root: String,
     #[serde(default)]
     pub q: String,
-    #[serde(default)]
-    pub hidden: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,26 +110,15 @@ pub struct FilePathQuery {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct DirQuery {
-    pub dir: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GitDiffQuery {
     pub dir: String,
     pub path: String,
-    #[serde(default)]
-    pub old_path: Option<String>,
 }
 
 // --- API handlers ---
 
-pub async fn health(State(state): State<DoorServerState>) -> Json<HealthResponse> {
-    Json(HealthResponse {
-        ok: true,
-        node_id: state.node.node_id().clone(),
-    })
+pub async fn health(State(state): State<DoorServerState>) -> Json<Value> {
+    Json(json!({ "ok": true, "nodeId": state.node.node_id() }))
 }
 
 pub async fn list_sessions(
@@ -166,35 +131,25 @@ pub async fn list_sessions(
 pub async fn create_session(
     State(state): State<DoorServerState>,
     ApiJson(req): ApiJson<CreateSessionRequest>,
-) -> Result<(StatusCode, Json<SessionResponse>), ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let session = state.node.create_session(req).await?;
-    Ok((StatusCode::CREATED, Json(SessionResponse { session })))
+    Ok((StatusCode::CREATED, Json(json!({ "session": session }))))
 }
 
-pub async fn catalog_events(
-    State(state): State<DoorServerState>,
-) -> Result<Response, ApiError> {
+pub async fn catalog_events(State(state): State<DoorServerState>) -> Result<Response, ApiError> {
     let live_stream = state.node.subscribe_catalog().await?;
-    let initial_sessions = state.node.list_sessions().await?;
-
-    let initial_json = serde_json::to_string(&SessionsResponse {
-        sessions: initial_sessions,
-    })
-    .map_err(DoorError::from)?;
-    let initial_event = Ok::<Event, Infallible>(Event::default().event("catalog").data(initial_json));
-
-    let updates = live_stream.filter_map(|sessions| async move {
-        match serde_json::to_string(&SessionsResponse { sessions }) {
-            Ok(data) => Some(Ok::<Event, Infallible>(
-                Event::default().event("catalog").data(data),
-            )),
-            Err(_) => None,
-        }
-    });
-
-    let combined = stream::once(async move { initial_event }).chain(updates);
-    let sse = Sse::new(combined).keep_alive(sse_keep_alive());
-    Ok(with_sse_headers(sse.into_response()))
+    let sessions = state.node.list_sessions().await?;
+    let initial_json =
+        serde_json::to_string(&SessionsResponse { sessions }).map_err(DoorError::from)?;
+    Ok(sse_with_initial(
+        Event::default().event("catalog").data(initial_json),
+        live_stream,
+        |sessions| {
+            serde_json::to_string(&SessionsResponse { sessions })
+                .ok()
+                .map(|data| Event::default().event("catalog").data(data))
+        },
+    ))
 }
 
 pub async fn session_snapshot(
@@ -216,29 +171,19 @@ pub async fn session_events(
         .node
         .subscribe_session(&session_id, query.from_seq)
         .await?;
-
-    let snapshot_seq = snapshot.last_seq.to_string();
     let snapshot_json = serde_json::to_string(&snapshot).map_err(DoorError::from)?;
-    let initial_event = Ok::<Event, Infallible>(
+    Ok(sse_with_initial(
         Event::default()
             .event("snapshot")
-            .id(snapshot_seq)
+            .id(snapshot.last_seq.to_string())
             .data(snapshot_json),
-    );
-
-    let updates = live_stream.filter_map(|ev| async move {
-        let seq = ev.seq.to_string();
-        match serde_json::to_string(&ev) {
-            Ok(data) => Some(Ok::<Event, Infallible>(
-                Event::default().event("session").id(seq).data(data),
-            )),
-            Err(_) => None,
-        }
-    });
-
-    let combined = stream::once(async move { initial_event }).chain(updates);
-    let sse = Sse::new(combined).keep_alive(sse_keep_alive());
-    Ok(with_sse_headers(sse.into_response()))
+        live_stream,
+        |ev| {
+            serde_json::to_string(&ev)
+                .ok()
+                .map(|data| Event::default().event("session").id(ev.seq.to_string()).data(data))
+        },
+    ))
 }
 
 pub async fn session_action(
@@ -254,17 +199,17 @@ pub async fn session_action(
 pub async fn session_seen(
     State(state): State<DoorServerState>,
     Path(id): Path<String>,
-) -> Result<Json<OkResponse>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let session_id = parse_session_id(&id)?;
     state.node.mark_seen(&session_id).await?;
-    Ok(Json(OkResponse { ok: true }))
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn session_archive(
     State(state): State<DoorServerState>,
     Path(id): Path<String>,
     body: Bytes,
-) -> Result<Json<SessionResponse>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let session_id = parse_session_id(&id)?;
     let req: ArchiveSessionRequest = if body.is_empty() {
         ArchiveSessionRequest::default()
@@ -276,28 +221,28 @@ pub async fn session_archive(
         .node
         .archive_session(&session_id, req.reason, req.force)
         .await?;
-    Ok(Json(SessionResponse { session }))
+    Ok(Json(json!({ "session": session })))
 }
 
 pub async fn session_reopen(
     State(state): State<DoorServerState>,
     Path(id): Path<String>,
-) -> Result<Json<SessionResponse>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let session_id = parse_session_id(&id)?;
     let session = state.node.reopen_session(&session_id).await?;
-    Ok(Json(SessionResponse { session }))
+    Ok(Json(json!({ "session": session })))
 }
 
 pub async fn search_entries(
     State(state): State<DoorServerState>,
     ApiQuery(query): ApiQuery<SearchQuery>,
-) -> Result<Json<SearchResponse>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let limit = query
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
     let entries = state.node.search_entries(&query.q, limit).await?;
-    Ok(Json(SearchResponse { entries }))
+    Ok(Json(json!({ "entries": entries })))
 }
 
 pub async fn get_scopes(
@@ -316,48 +261,20 @@ pub async fn get_models(
 
 pub async fn folders(
     State(state): State<DoorServerState>,
-    uri: Uri,
+    ApiQuery(query): ApiQuery<FoldersQuery>,
 ) -> Result<Response, ApiError> {
-    let mut path: Option<String> = None;
-    let mut query: Option<String> = None;
-    let mut search: Option<String> = None;
-    let mut _roots: Vec<String> = Vec::new();
-    let mut _complete = false;
-    let mut _select = false;
-
-    for (key, value) in parse_query_pairs(uri.query()) {
-        match key.as_str() {
-            "path" => path = Some(value),
-            "query" => query = Some(value),
-            "search" => search = Some(value),
-            "root" => {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    _roots.push(trimmed.to_string());
-                }
-            }
-            "complete" => _complete = parse_bool_flag(Some(value.as_str())),
-            "select" => _select = parse_bool_flag(Some(value.as_str())),
-            _ => {}
-        }
-    }
-
     let search_term = query
+        .query
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| search.as_deref().map(str::trim));
+        .or_else(|| query.search.as_deref().map(str::trim));
 
     if let Some(q) = search_term {
-        let res = state.node.search_folders(q).await?;
-        Ok(Json(res).into_response())
+        Ok(Json(state.node.search_folders(q).await?).into_response())
     } else {
-        let dir = path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let res = state.node.list_folders(dir).await?;
-        Ok(Json(res).into_response())
+        let dir = query.path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        Ok(Json(state.node.list_folders(dir).await?).into_response())
     }
 }
 
@@ -376,9 +293,7 @@ pub async fn files_search(
     ApiQuery(query): ApiQuery<FileSearchQuery>,
 ) -> Result<Json<FileSearchResponse>, ApiError> {
     require_non_empty(&query.root, "root")?;
-    let _include_hidden = parse_bool_flag(query.hidden.as_deref());
-    let res = state.node.files_search(&query.root, &query.q).await?;
-    Ok(Json(res))
+    Ok(Json(state.node.files_search(&query.root, &query.q).await?))
 }
 
 pub async fn files_content(
@@ -478,17 +393,16 @@ pub async fn files_watch(
         }
     });
 
-    let sse = Sse::new(updates).keep_alive(sse_keep_alive());
-    Ok(with_sse_headers(sse.into_response()))
+    Ok(sse_stream_response(updates))
 }
 
 pub async fn git_status(
     State(state): State<DoorServerState>,
-    ApiQuery(query): ApiQuery<DirQuery>,
+    ApiQuery(query): ApiQuery<HashMap<String, String>>,
 ) -> Result<Json<GitStatusResponse>, ApiError> {
-    require_non_empty(&query.dir, "dir")?;
-    let res = state.node.git_status(&query.dir).await?;
-    Ok(Json(res))
+    let dir = query.get("dir").map(String::as_str).unwrap_or("");
+    require_non_empty(dir, "dir")?;
+    Ok(Json(state.node.git_status(dir).await?))
 }
 
 pub async fn git_diff(
@@ -497,9 +411,7 @@ pub async fn git_diff(
 ) -> Result<Json<GitDiffResponse>, ApiError> {
     require_non_empty(&query.dir, "dir")?;
     require_non_empty(&query.path, "path")?;
-    let _old_path = query.old_path.as_deref();
-    let res = state.node.git_diff(&query.dir, &query.path).await?;
-    Ok(Json(res))
+    Ok(Json(state.node.git_diff(&query.dir, &query.path).await?))
 }
 
 pub async fn read_blob(
@@ -512,20 +424,15 @@ pub async fn read_blob(
     }
     let normalized = sha256.to_ascii_lowercase();
     let (bytes, mime_type) = state.node.read_blob(&BlobHash(normalized.clone())).await?;
-    let etag = format!("\"{normalized}\"");
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=31536000, immutable"),
-    );
-    if let Ok(val) = HeaderValue::from_str(&etag) {
-        headers.insert(ETAG, val);
-    }
-
-    if etag_matches(&req_headers, &etag) {
-        return Ok((StatusCode::NOT_MODIFIED, headers).into_response());
-    }
+    let mut headers = match etag_or_304(
+        &req_headers,
+        &format!("\"{normalized}\""),
+        "private, max-age=31536000, immutable",
+        false,
+    ) {
+        Ok(h) => h,
+        Err(resp) => return Ok(resp),
+    };
 
     let content_type = HeaderValue::from_str(&mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
@@ -537,26 +444,28 @@ pub async fn read_blob(
     Ok((StatusCode::OK, headers, bytes).into_response())
 }
 
-pub async fn push_vapid_key(State(state): State<DoorServerState>) -> Json<VapidKeyResponse> {
-    Json(VapidKeyResponse {
-        public_key: state.push.public_key().to_string(),
-    })
+pub async fn push_vapid_key(State(state): State<DoorServerState>) -> Json<Value> {
+    Json(json!({ "publicKey": state.push.public_key() }))
 }
 
 pub async fn push_subscribe(
     State(state): State<DoorServerState>,
     ApiJson(sub): ApiJson<PushSubscription>,
-) -> Result<Json<OkResponse>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     state.push.subscribe(sub).await?;
-    Ok(Json(OkResponse { ok: true }))
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn push_unsubscribe(
     State(state): State<DoorServerState>,
-    ApiJson(req): ApiJson<UnsubscribeRequest>,
-) -> Result<Json<OkResponse>, ApiError> {
-    state.push.unsubscribe(&req.endpoint).await?;
-    Ok(Json(OkResponse { ok: true }))
+    ApiJson(body): ApiJson<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint = body
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("missing required field 'endpoint'"))?;
+    state.push.unsubscribe(endpoint).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn api_not_found() -> ApiError {
@@ -573,26 +482,32 @@ pub async fn serve_index(
     asset_response(asset, &req_headers, "no-store", false)
 }
 
+fn serve_named_asset(
+    state: &DoorServerState,
+    key: &str,
+    req_headers: &HeaderMap,
+    cache_control: &'static str,
+    is_sw: bool,
+) -> Result<Response, ApiError> {
+    let asset = state
+        .assets
+        .get(key)
+        .ok_or_else(|| ApiError::not_found(format!("asset not found: {key}")))?;
+    Ok(asset_response(asset, req_headers, cache_control, is_sw))
+}
+
 pub async fn serve_sw(
     State(state): State<DoorServerState>,
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let asset = state
-        .assets
-        .get("/sw.js")
-        .ok_or_else(|| ApiError::not_found("asset not found: /sw.js"))?;
-    Ok(asset_response(asset, &req_headers, "no-cache", true))
+    serve_named_asset(&state, "/sw.js", &req_headers, "no-cache", true)
 }
 
 pub async fn serve_manifest(
     State(state): State<DoorServerState>,
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let asset = state
-        .assets
-        .get("/manifest.json")
-        .ok_or_else(|| ApiError::not_found("asset not found: /manifest.json"))?;
-    Ok(asset_response(asset, &req_headers, "no-cache", false))
+    serve_named_asset(&state, "/manifest.json", &req_headers, "no-cache", false)
 }
 
 pub async fn serve_assets_wildcard(
@@ -600,17 +515,7 @@ pub async fn serve_assets_wildcard(
     Path(path): Path<String>,
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let key = format!("/assets/{path}");
-    let asset = state
-        .assets
-        .get(&key)
-        .ok_or_else(|| ApiError::not_found(format!("asset not found: {key}")))?;
-    Ok(asset_response(
-        asset,
-        &req_headers,
-        "public, max-age=3600",
-        false,
-    ))
+    serve_named_asset(&state, &format!("/assets/{path}"), &req_headers, "public, max-age=3600", false)
 }
 
 pub async fn serve_icons_wildcard(
@@ -618,17 +523,7 @@ pub async fn serve_icons_wildcard(
     Path(path): Path<String>,
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let key = format!("/icons/{path}");
-    let asset = state
-        .assets
-        .get(&key)
-        .ok_or_else(|| ApiError::not_found(format!("asset not found: {key}")))?;
-    Ok(asset_response(
-        asset,
-        &req_headers,
-        "public, max-age=3600",
-        false,
-    ))
+    serve_named_asset(&state, &format!("/icons/{path}"), &req_headers, "public, max-age=3600", false)
 }
 
 pub async fn serve_fallback_asset(
@@ -730,54 +625,83 @@ fn parse_bool_flag(raw: Option<&str>) -> bool {
     )
 }
 
-fn sse_keep_alive() -> KeepAlive {
-    KeepAlive::new()
+fn sse_stream_response<S>(events: S) -> Response
+where
+    S: Stream<Item = Result<Event, Infallible>> + Send + 'static,
+{
+    let keep_alive = KeepAlive::new()
         .interval(SSE_KEEPALIVE_INTERVAL)
-        .event(Event::default().event("ping").data(""))
-}
-
-fn with_sse_headers(mut resp: Response) -> Response {
+        .event(Event::default().event("ping").data(""));
+    let mut resp = Sse::new(events).keep_alive(keep_alive).into_response();
     let headers = resp.headers_mut();
     headers.insert(X_ACCEL_BUFFERING.clone(), HeaderValue::from_static("no"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
-fn asset_response(
-    asset: CachedAsset,
+fn sse_with_initial<T, S>(
+    initial: Event,
+    live: S,
+    map_event: impl Fn(T) -> Option<Event> + Send + 'static,
+) -> Response
+where
+    T: Send + 'static,
+    S: Stream<Item = T> + Send + 'static,
+{
+    let updates = live.filter_map(move |item| {
+        let ev = map_event(item).map(Ok::<Event, Infallible>);
+        async move { ev }
+    });
+    sse_stream_response(
+        stream::once(async move { Ok::<Event, Infallible>(initial) }).chain(updates),
+    )
+}
+
+fn etag_or_304(
     req_headers: &HeaderMap,
+    etag: &str,
     cache_control: &'static str,
-    is_service_worker: bool,
-) -> Response {
+    is_sw: bool,
+) -> Result<HeaderMap, Response> {
     let mut headers = HeaderMap::new();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
-    if let Ok(val) = HeaderValue::from_str(&asset.etag) {
+    if let Ok(val) = HeaderValue::from_str(etag) {
         headers.insert(ETAG, val);
     }
-    if is_service_worker {
+    if is_sw {
         headers.insert(
             SERVICE_WORKER_ALLOWED.clone(),
             HeaderValue::from_static("/"),
         );
     }
-
-    if etag_matches(req_headers, &asset.etag) {
-        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    let matched = req_headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',').any(|candidate| {
+                let trimmed = candidate.trim();
+                let unweak = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+                unweak == etag || trimmed == "*"
+            })
+        });
+    if matched {
+        return Err((StatusCode::NOT_MODIFIED, headers).into_response());
     }
-
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
-    (StatusCode::OK, headers, asset.bytes).into_response()
+    Ok(headers)
 }
 
-fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
-    let Some(raw) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
-        return false;
+fn asset_response(
+    asset: CachedAsset,
+    req_headers: &HeaderMap,
+    cache_control: &'static str,
+    is_sw: bool,
+) -> Response {
+    let mut headers = match etag_or_304(req_headers, &asset.etag, cache_control, is_sw) {
+        Ok(h) => h,
+        Err(resp) => return resp,
     };
-    raw.split(',').any(|candidate| {
-        let trimmed = candidate.trim();
-        let unweak = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-        unweak == etag || trimmed == "*"
-    })
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
+    (StatusCode::OK, headers, asset.bytes).into_response()
 }
 
 fn is_sandboxed_mime(mime: &str) -> bool {

@@ -1,4 +1,6 @@
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use door_mcp::McpPersistence;
 use door_proto::{BlobHash, ContentBlock, DoorResult, NodeId};
 use door_store::DoorStore;
@@ -185,77 +187,24 @@ pub fn hydrate_image_blocks(blocks: &[ContentBlock], store: Option<&DoorStore>) 
         .collect()
 }
 
-/// Pure-Rust standard base64 encoder (RFC 4648) avoiding extra crate dependencies.
+/// Standard base64 encoder (RFC 4648).
 pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        out.push(TABLE[(n & 63) as usize] as char);
-        i += 3;
-    }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        out.push('=');
-    }
-    out
+    STANDARD.encode(input)
 }
 
-/// Pure-Rust standard base64 decoder ignoring ASCII whitespace.
+/// Base64 decoder ignoring ASCII whitespace, accepting standard (`+`/`/`) and
+/// URL-safe (`-`/`_`) alphabets with or without `=` padding.
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    let mut pad = 0usize;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'=' {
-            pad += 1;
-            vals.push(0u8);
-            continue;
-        }
-        if pad > 0 {
-            return None;
-        }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        vals.push(v);
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.contains(&b'=') {
+        STANDARD
+            .decode(&clean)
+            .or_else(|_| URL_SAFE.decode(&clean))
+            .ok()
+    } else {
+        STANDARD_NO_PAD
+            .decode(&clean)
+            .or_else(|_| URL_SAFE_NO_PAD.decode(&clean))
+            .ok()
     }
-    if vals.len() % 4 != 0 || pad > 2 {
-        return None;
-    }
-    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for chunk in vals.as_chunks::<4>().0 {
-        let n = ((chunk[0] as u32) << 18)
-            | ((chunk[1] as u32) << 12)
-            | ((chunk[2] as u32) << 6)
-            | (chunk[3] as u32);
-        out.push(((n >> 16) & 0xff) as u8);
-        out.push(((n >> 8) & 0xff) as u8);
-        out.push((n & 0xff) as u8);
-    }
-    for _ in 0..pad {
-        out.pop();
-    }
-    Some(out)
 }

@@ -3,6 +3,7 @@ use door_ext::LuaExtCatalog;
 use door_llm::ModelCatalog;
 use door_mcp::{merge_mcp_configs, parse_trusted_mcp_json};
 use door_proto::{DoorConfig, DoorPaths, McpFileConfig, McpServerConfig, ScopesConfig};
+use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,14 +39,27 @@ pub fn load_all(paths: &DoorPaths) -> Result<LoadedConfig> {
     })
 }
 
-pub fn load_door_config(path: &Path) -> Result<DoorConfig> {
+fn load_toml_or_default<T: DeserializeOwned + Default>(
+    path: &Path,
+    missing_msg: &str,
+) -> Result<T> {
     if !path.exists() {
-        debug!(path = %path.display(), "config.toml not found; using defaults");
-        return Ok(DoorConfig::default());
+        debug!(path = %path.display(), "{missing_msg}");
+        return Ok(T::default());
     }
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+fn ext_lower(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+pub fn load_door_config(path: &Path) -> Result<DoorConfig> {
+    load_toml_or_default(path, "config.toml not found; using defaults")
 }
 
 pub fn load_model_catalog(path: &Path) -> Result<ModelCatalog> {
@@ -61,27 +75,15 @@ pub fn load_model_catalog(path: &Path) -> Result<ModelCatalog> {
 }
 
 pub fn load_scopes_config(path: &Path) -> Result<ScopesConfig> {
-    if !path.exists() {
-        debug!(path = %path.display(), "scopes.toml not found; using empty scopes");
-        return Ok(ScopesConfig::default());
-    }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+    load_toml_or_default(path, "scopes.toml not found; using empty scopes")
 }
 
 pub fn load_mcp_configs(
     mcp_file: &Path,
     mcp_dir: &Path,
 ) -> Result<HashMap<String, McpServerConfig>> {
-    let base: McpFileConfig = if mcp_file.exists() {
-        let raw = fs::read_to_string(mcp_file)
-            .with_context(|| format!("failed to read {}", mcp_file.display()))?;
-        toml::from_str(&raw)
-            .with_context(|| format!("failed to parse {}", mcp_file.display()))?
-    } else {
-        McpFileConfig::default()
-    };
+    let base: McpFileConfig =
+        load_toml_or_default(mcp_file, "mcp.toml not found; using empty MCP config")?;
 
     let mut extras = Vec::new();
     if mcp_dir.is_dir() {
@@ -89,21 +91,15 @@ pub fn load_mcp_configs(
         for entry in fs::read_dir(mcp_dir)
             .with_context(|| format!("failed to read directory {}", mcp_dir.display()))?
         {
-            let entry = entry?;
-            let path = entry.path();
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase());
-            if path.is_file() && matches!(ext.as_deref(), Some("toml" | "json")) {
+            let path = entry?.path();
+            if path.is_file() && matches!(ext_lower(&path).as_deref(), Some("toml" | "json")) {
                 files.push(path);
             }
         }
         files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
         for path in files {
-            let parsed = load_single_mcp_file(&path)?;
-            extras.push(parsed);
+            extras.push(load_single_mcp_file(&path)?);
         }
     }
 
@@ -113,11 +109,7 @@ pub fn load_mcp_configs(
 pub fn load_single_mcp_file(path: &Path) -> Result<McpFileConfig> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    if ext.as_deref() == Some("json") {
+    if ext_lower(path).as_deref() == Some("json") {
         let servers = parse_trusted_mcp_json(&raw)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         Ok(McpFileConfig { servers })
@@ -143,11 +135,9 @@ pub fn load_scope_mcp_configs(
             } else {
                 expanded
             };
-            if !path.is_file() {
-                continue;
+            if path.is_file() {
+                merged.extend(load_single_mcp_file(&path)?.servers);
             }
-            let parsed = load_single_mcp_file(&path)?;
-            merged.extend(parsed.servers);
         }
     }
     Ok(merged)
@@ -160,11 +150,10 @@ pub fn load_ext_catalog(hooks_dir: &Path, enabled: bool) -> Arc<LuaExtCatalog> {
         return catalog;
     }
     match catalog.reload() {
-        Ok(count) => {
-            if count > 0 {
-                debug!(count, dir = %hooks_dir.display(), "loaded Lua hooks");
-            }
+        Ok(count) if count > 0 => {
+            debug!(count, dir = %hooks_dir.display(), "loaded Lua hooks");
         }
+        Ok(_) => {}
         Err(err) => {
             warn!(
                 dir = %hooks_dir.display(),
@@ -186,10 +175,7 @@ pub fn resolve_ui_dist_dir(
     cwd: &Path,
     exe_path: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(path) = cli_override {
-        return Some(door_tools::expand_home(&path.to_string_lossy()));
-    }
-    if let Some(path) = config_value {
+    if let Some(path) = cli_override.or(config_value) {
         return Some(door_tools::expand_home(&path.to_string_lossy()));
     }
 
@@ -199,20 +185,9 @@ pub fn resolve_ui_dist_dir(
         candidates.push(exe_dir.join("..").join("dist-ui"));
     }
 
-    for candidate in &candidates {
-        if candidate.is_dir()
-            && (candidate.join("index.html").is_file()
-                || candidate.join("workspace.html").is_file())
-        {
-            return Some(fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone()));
-        }
-    }
-
-    for candidate in &candidates {
-        if candidate.is_dir() {
-            return Some(fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone()));
-        }
-    }
-
-    None
+    candidates
+        .iter()
+        .find(|c| c.is_dir() && (c.join("index.html").is_file() || c.join("workspace.html").is_file()))
+        .or_else(|| candidates.iter().find(|c| c.is_dir()))
+        .map(|c| fs::canonicalize(c).unwrap_or_else(|_| c.clone()))
 }

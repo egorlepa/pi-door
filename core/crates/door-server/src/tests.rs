@@ -1118,7 +1118,7 @@ async fn push_vapid_persistence_and_subscribe_unsubscribe_routes() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(read_json(resp).await, json!({ "ok": true }));
-    assert_eq!(state.push.list_subscriptions().await.unwrap().len(), 1);
+    assert_eq!(state.store.list_push_subscriptions_async().await.unwrap().len(), 1);
 
     // Invalid endpoint (non-https) rejected with 400
     let bad_sub = json!({
@@ -1158,7 +1158,7 @@ async fn push_vapid_persistence_and_subscribe_unsubscribe_routes() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(read_json(resp).await, json!({ "ok": true }));
-    assert!(state.push.list_subscriptions().await.unwrap().is_empty());
+    assert!(state.store.list_push_subscriptions_async().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1166,7 +1166,7 @@ async fn push_delivery_encrypts_and_removes_404_410_subscriptions() {
     let tmp = temp_dir("push-delivery");
     let _guard = TempDirGuard(tmp.clone());
     let store = DoorStore::open_in_memory(tmp.join("blobs")).unwrap();
-    let push = PushService::new_for_test(store, "https://github.com/egorlepa/pi-door").unwrap();
+    let push = PushService::new_for_test(store.clone(), "https://github.com/egorlepa/pi-door").unwrap();
 
     struct CapturedPushRequest {
         encoding: String,
@@ -1233,7 +1233,7 @@ async fn push_delivery_encrypts_and_removes_404_410_subscriptions() {
         .await
         .unwrap();
     }
-    assert_eq!(push.list_subscriptions().await.unwrap().len(), 3);
+    assert_eq!(store.list_push_subscriptions_async().await.unwrap().len(), 3);
 
     let report = push
         .send_notification(&PushPayload {
@@ -1253,7 +1253,7 @@ async fn push_delivery_encrypts_and_removes_404_410_subscriptions() {
     assert_eq!(report.failed, 0);
 
     // 410 and 404 endpoints must have been deleted; only /ok remains.
-    let remaining = push.list_subscriptions().await.unwrap();
+    let remaining = store.list_push_subscriptions_async().await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert!(remaining[0].endpoint.ends_with("/ok"));
 

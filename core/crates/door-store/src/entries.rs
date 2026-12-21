@@ -1,19 +1,62 @@
 use crate::{DoorStore, now_ms, sql_err, u64_to_i64};
 use door_proto::{DoorError, DoorResult, Entry, EntryId, EntryPayload, MsgId, SessionId};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Statement, TransactionBehavior, params};
 use std::collections::HashSet;
 
-fn row_to_entry(row: &Row<'_>) -> DoorResult<Entry> {
-    let id: String = row.get(0).map_err(sql_err)?;
-    let session_id: String = row.get(1).map_err(sql_err)?;
-    let seq: i64 = row.get(2).map_err(sql_err)?;
-    let parent_entry_id: Option<String> = row.get(3).map_err(sql_err)?;
-    let _kind: String = row.get(4).map_err(sql_err)?;
-    let msg_id: Option<String> = row.get(5).map_err(sql_err)?;
-    let payload_json: String = row.get(6).map_err(sql_err)?;
-    let created_at: i64 = row.get(7).map_err(sql_err)?;
+const ENTRY_COLUMNS: &str = "id, session_id, seq, parent_entry_id, kind, msg_id, payload, created_at";
+const ENTRY_COLUMNS_ALIASED: &str =
+    "e.id, e.session_id, e.seq, e.parent_entry_id, e.kind, e.msg_id, e.payload, e.created_at";
 
-    let payload: EntryPayload = serde_json::from_str(&payload_json)?;
+pub(crate) const INSERT_ENTRY_SQL: &str =
+    "INSERT INTO entries (id, session_id, seq, parent_entry_id, kind, msg_id, payload, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+pub(crate) const INSERT_ENTRY_FTS_SQL: &str =
+    "INSERT INTO entries_fts (entry_id, session_id, content) VALUES (?1, ?2, ?3)";
+
+pub(crate) fn insert_entry_row(
+    insert_entry: &mut Statement<'_>,
+    insert_fts: &mut Statement<'_>,
+    entry: &Entry,
+) -> DoorResult<()> {
+    let seq_i64 = u64_to_i64(entry.seq, "entry.seq")?;
+    let kind = entry.payload.kind();
+    let payload_json = serde_json::to_string(&entry.payload)?;
+    let searchable = entry.payload.searchable_text();
+
+    insert_entry
+        .execute(params![
+            entry.id.as_str(),
+            entry.session_id.as_str(),
+            seq_i64,
+            entry.parent_entry_id.as_ref().map(EntryId::as_str),
+            kind.as_str(),
+            entry.msg_id.as_ref().map(MsgId::as_str),
+            payload_json,
+            entry.created_at,
+        ])
+        .map_err(sql_err)?;
+
+    if !searchable.is_empty() {
+        insert_fts
+            .execute(params![entry.id.as_str(), entry.session_id.as_str(), searchable])
+            .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
+    let id: String = row.get(0)?;
+    let session_id: String = row.get(1)?;
+    let seq: i64 = row.get(2)?;
+    let parent_entry_id: Option<String> = row.get(3)?;
+    let _kind: String = row.get(4)?;
+    let msg_id: Option<String> = row.get(5)?;
+    let payload_json: String = row.get(6)?;
+    let created_at: i64 = row.get(7)?;
+
+    let payload: EntryPayload = serde_json::from_str(&payload_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
 
     Ok(Entry {
         id: EntryId(id),
@@ -35,13 +78,8 @@ fn collect_branch(
         return Ok(Vec::new());
     };
 
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT id, session_id, seq, parent_entry_id, kind, msg_id, payload, created_at
-             FROM entries
-             WHERE id = ?1 AND session_id = ?2",
-        )
-        .map_err(sql_err)?;
+    let sql = format!("SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?1 AND session_id = ?2");
+    let mut stmt = conn.prepare_cached(&sql).map_err(sql_err)?;
 
     let mut visited = HashSet::new();
     let mut branch = Vec::new();
@@ -53,41 +91,19 @@ fn collect_branch(
             )));
         }
 
-        let row_opt = stmt
-            .query_row(params![cursor.as_str(), session_id.as_str()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, i64>(7)?,
-                ))
-            })
+        let entry_opt = stmt
+            .query_row(params![cursor.as_str(), session_id.as_str()], row_to_entry)
             .optional()
             .map_err(sql_err)?;
 
-        let Some((id, sid, seq, parent_id, _kind, msg_id, payload_json, created_at)) = row_opt
-        else {
+        let Some(entry) = entry_opt else {
             return Err(DoorError::Storage(format!(
                 "dangling entry reference {cursor} in session {session_id}"
             )));
         };
 
-        let payload: EntryPayload = serde_json::from_str(&payload_json)?;
-        let next = parent_id.clone().map(EntryId);
-
-        branch.push(Entry {
-            id: EntryId(id),
-            session_id: SessionId(sid),
-            seq: seq.max(0) as u64,
-            parent_entry_id: parent_id.map(EntryId),
-            msg_id: msg_id.map(MsgId),
-            payload,
-            created_at,
-        });
+        let next = entry.parent_entry_id.clone();
+        branch.push(entry);
 
         match next {
             Some(parent) => cursor = parent,
@@ -107,48 +123,17 @@ fn quote_fts_terms(raw: &str) -> String {
 }
 
 fn execute_fts_query(conn: &Connection, match_expr: &str, limit: i64) -> rusqlite::Result<Vec<Entry>> {
-    let mut stmt = conn.prepare(
-        "SELECT e.id, e.session_id, e.seq, e.parent_entry_id, e.kind, e.msg_id, e.payload, e.created_at
+    let sql = format!(
+        "SELECT {ENTRY_COLUMNS_ALIASED}
          FROM entries_fts f
          JOIN entries e ON e.id = f.entry_id
          WHERE entries_fts MATCH ?1
          ORDER BY bm25(entries_fts), e.created_at DESC
-         LIMIT ?2",
-    )?;
-    let raw_rows = stmt.query_map(params![match_expr, limit], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, i64>(7)?,
-        ))
-    })?;
-
-    let mut results = Vec::new();
-    for item in raw_rows {
-        let (id, session_id, seq, parent_entry_id, _kind, msg_id, payload_json, created_at) = item?;
-        let payload: EntryPayload = serde_json::from_str(&payload_json).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                6,
-                rusqlite::types::Type::Text,
-                Box::new(e),
-            )
-        })?;
-        results.push(Entry {
-            id: EntryId(id),
-            session_id: SessionId(session_id),
-            seq: seq.max(0) as u64,
-            parent_entry_id: parent_entry_id.map(EntryId),
-            msg_id: msg_id.map(MsgId),
-            payload,
-            created_at,
-        });
-    }
-    Ok(results)
+         LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    stmt.query_map(params![match_expr, limit], row_to_entry)?
+        .collect()
 }
 
 impl DoorStore {
@@ -233,43 +218,7 @@ impl DoorStore {
         let seq = last_seq_i64.max(0) as u64 + 1;
         let seq_i64 = u64_to_i64(seq, "seq")?;
         let created_at = now_ms();
-        let kind = payload.kind();
-        let payload_json = serde_json::to_string(&payload)?;
-        let searchable = payload.searchable_text();
-
-        tx.execute(
-            "INSERT INTO entries (id, session_id, seq, parent_entry_id, kind, msg_id, payload, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                id.as_str(),
-                session_id.as_str(),
-                seq_i64,
-                parent_entry_id.as_ref().map(EntryId::as_str),
-                kind.as_str(),
-                msg_id.as_ref().map(MsgId::as_str),
-                payload_json,
-                created_at,
-            ],
-        )
-        .map_err(sql_err)?;
-
-        if !searchable.is_empty() {
-            tx.execute(
-                "INSERT INTO entries_fts (entry_id, session_id, content) VALUES (?1, ?2, ?3)",
-                params![id.as_str(), session_id.as_str(), searchable],
-            )
-            .map_err(sql_err)?;
-        }
-
-        tx.execute(
-            "UPDATE sessions SET head_entry_id = ?1, last_seq = ?2, updated_at = ?3 WHERE id = ?4",
-            params![id.as_str(), seq_i64, created_at, session_id.as_str()],
-        )
-        .map_err(sql_err)?;
-
-        tx.commit().map_err(sql_err)?;
-
-        Ok(Some(Entry {
+        let entry = Entry {
             id,
             session_id: session_id.clone(),
             seq,
@@ -277,7 +226,22 @@ impl DoorStore {
             msg_id,
             payload,
             created_at,
-        }))
+        };
+
+        {
+            let mut insert_entry = tx.prepare_cached(INSERT_ENTRY_SQL).map_err(sql_err)?;
+            let mut insert_fts = tx.prepare_cached(INSERT_ENTRY_FTS_SQL).map_err(sql_err)?;
+            insert_entry_row(&mut insert_entry, &mut insert_fts, &entry)?;
+        }
+
+        tx.execute(
+            "UPDATE sessions SET head_entry_id = ?1, last_seq = ?2, updated_at = ?3 WHERE id = ?4",
+            params![entry.id.as_str(), seq_i64, created_at, session_id.as_str()],
+        )
+        .map_err(sql_err)?;
+
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(entry))
     }
 
     /// Walks backwards from `sessions.head_entry_id` via `parent_entry_id` to root
@@ -321,23 +285,14 @@ impl DoorStore {
             return Err(DoorError::NotFound(format!("session {session_id}")));
         }
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, session_id, seq, parent_entry_id, kind, msg_id, payload, created_at
-                 FROM entries
-                 WHERE session_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC",
-            )
-            .map_err(sql_err)?;
-
-        let mut rows = stmt
-            .query(params![session_id.as_str(), after_seq_i64])
-            .map_err(sql_err)?;
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next().map_err(sql_err)? {
-            entries.push(row_to_entry(row)?);
-        }
-        Ok(entries)
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM entries WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+        stmt.query_map(params![session_id.as_str(), after_seq_i64], row_to_entry)
+            .map_err(sql_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_err)
     }
 
     /// Moves `sessions.head_entry_id` to `target_entry_id` after verifying it belongs to the session,
@@ -413,71 +368,30 @@ impl DoorStore {
             Err(e) => Err(sql_err(e)),
         }
     }
+}
 
-    // Async wrappers executed on Tokio's blocking pool.
-
-    pub async fn append_entry_with_id_async(
-        &self,
+async_store! {
+    append_entry_with_id_async(
         session_id: SessionId,
         id: EntryId,
         parent_entry_id_override: Option<EntryId>,
         msg_id: Option<MsgId>,
         payload: EntryPayload,
-    ) -> DoorResult<Option<Entry>> {
-        self.run_blocking(move |store| {
-            store.append_entry_with_id(
-                &session_id,
-                id,
-                parent_entry_id_override,
-                msg_id,
-                payload,
-            )
-        })
-        .await
-    }
-
-    pub async fn append_entry_async(
-        &self,
+    ) -> Option<Entry> =>
+        |s| s.append_entry_with_id(&session_id, id, parent_entry_id_override, msg_id, payload);
+    append_entry_async(
         session_id: SessionId,
         parent_entry_id_override: Option<EntryId>,
         msg_id: Option<MsgId>,
         payload: EntryPayload,
-    ) -> DoorResult<Option<Entry>> {
-        self.run_blocking(move |s| {
-            s.append_entry(&session_id, parent_entry_id_override, msg_id, payload)
-        })
-        .await
-    }
-
-    pub async fn get_active_branch_async(&self, session_id: SessionId) -> DoorResult<Vec<Entry>> {
-        self.run_blocking(move |s| s.get_active_branch(&session_id))
-            .await
-    }
-
-    pub async fn get_entries_since_async(
-        &self,
-        session_id: SessionId,
-        after_seq: u64,
-    ) -> DoorResult<Vec<Entry>> {
-        self.run_blocking(move |s| s.get_entries_since(&session_id, after_seq))
-            .await
-    }
-
-    pub async fn fork_session_at_async(
-        &self,
-        session_id: SessionId,
-        target_entry_id: EntryId,
-    ) -> DoorResult<Vec<Entry>> {
-        self.run_blocking(move |s| s.fork_session_at(&session_id, &target_entry_id))
-            .await
-    }
-
-    pub async fn search_entries_async(
-        &self,
-        query: String,
-        limit: usize,
-    ) -> DoorResult<Vec<Entry>> {
-        self.run_blocking(move |s| s.search_entries(&query, limit))
-            .await
-    }
+    ) -> Option<Entry> =>
+        |s| s.append_entry(&session_id, parent_entry_id_override, msg_id, payload);
+    get_active_branch_async(session_id: SessionId) -> Vec<Entry> =>
+        |s| s.get_active_branch(&session_id);
+    get_entries_since_async(session_id: SessionId, after_seq: u64) -> Vec<Entry> =>
+        |s| s.get_entries_since(&session_id, after_seq);
+    fork_session_at_async(session_id: SessionId, target_entry_id: EntryId) -> Vec<Entry> =>
+        |s| s.fork_session_at(&session_id, &target_entry_id);
+    search_entries_async(query: String, limit: usize) -> Vec<Entry> =>
+        |s| s.search_entries(&query, limit);
 }

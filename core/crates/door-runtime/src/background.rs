@@ -1,3 +1,4 @@
+use crate::system_tools::req_str;
 use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
@@ -97,6 +98,56 @@ impl ProcessSupervisor {
         format!("{prefix}-{}", &raw[..8])
     }
 
+    async fn register_task(
+        &self,
+        prefix: &str,
+        kind: &str,
+        command: String,
+        pgid: u32,
+    ) -> (String, CancellationToken) {
+        let task_id = Self::next_task_id(prefix);
+        let summary = BackgroundTaskSummary {
+            id: task_id.clone(),
+            kind: kind.to_string(),
+            command,
+            started_at: Utc::now().timestamp_millis(),
+            running: true,
+            exit_code: None,
+        };
+        let cancel = CancellationToken::new();
+        self.tasks.insert(
+            task_id.clone(),
+            ManagedTask {
+                summary: summary.clone(),
+                pgid,
+                cancel: cancel.clone(),
+            },
+        );
+        let _ = self
+            .store
+            .upsert_bg_task_async(self.session_id.clone(), summary)
+            .await;
+        self.notify_tasks_changed();
+        (task_id, cancel)
+    }
+
+    async fn finish_task(&self, id: &str, exit_code: Option<i32>) {
+        let updated = self.tasks.get_mut(id).map(|mut entry| {
+            entry.summary.running = false;
+            if let Some(code) = exit_code {
+                entry.summary.exit_code = Some(code);
+            }
+            entry.summary.clone()
+        });
+        if let Some(summary) = updated {
+            let _ = self
+                .store
+                .upsert_bg_task_async(self.session_id.clone(), summary)
+                .await;
+        }
+        self.notify_tasks_changed();
+    }
+
     /// Stops a single background or monitor task by id, killing its entire process group.
     pub async fn stop_task(&self, id: &str) -> DoorResult<bool> {
         let target = self
@@ -109,27 +160,8 @@ impl ProcessSupervisor {
         };
 
         cancel.cancel();
-        if pgid != 0 {
-            kill_process_group(pgid, Signal::SIGTERM);
-            tokio::time::sleep(Duration::from_millis(KILL_GRACE_MS)).await;
-            kill_process_group(pgid, Signal::SIGKILL);
-        }
-
-        let updated_summary = if let Some(mut entry) = self.tasks.get_mut(id) {
-            entry.summary.running = false;
-            Some(entry.summary.clone())
-        } else {
-            None
-        };
-
-        if let Some(summary) = updated_summary {
-            let _ = self
-                .store
-                .upsert_bg_task_async(self.session_id.clone(), summary)
-                .await;
-        }
-
-        self.notify_tasks_changed();
+        kill_pg_graceful(pgid, None).await;
+        self.finish_task(id, None).await;
         Ok(was_running)
     }
 
@@ -179,32 +211,14 @@ impl ProcessSupervisor {
         })?;
 
         let pgid = child.id().unwrap_or(0);
-        let task_id = Self::next_task_id("mon");
-        let started_at = Utc::now().timestamp_millis();
-
-        let summary = BackgroundTaskSummary {
-            id: task_id.clone(),
-            kind: "monitor".to_string(),
-            command: description.clone().unwrap_or_else(|| command.clone()),
-            started_at,
-            running: true,
-            exit_code: None,
-        };
-
-        let cancel = CancellationToken::new();
-        self.tasks.insert(
-            task_id.clone(),
-            ManagedTask {
-                summary: summary.clone(),
+        let (task_id, cancel) = self
+            .register_task(
+                "mon",
+                "monitor",
+                description.clone().unwrap_or_else(|| command.clone()),
                 pgid,
-                cancel: cancel.clone(),
-            },
-        );
-        let _ = self
-            .store
-            .upsert_bg_task_async(self.session_id.clone(), summary)
+            )
             .await;
-        self.notify_tasks_changed();
 
         let sup = self.clone();
         let tid = task_id.clone();
@@ -364,20 +378,7 @@ impl ProcessSupervisor {
                 });
             }
 
-            let updated = if let Some(mut entry) = sup.tasks.get_mut(&tid) {
-                entry.summary.running = false;
-                entry.summary.exit_code = exit_code;
-                Some(entry.summary.clone())
-            } else {
-                None
-            };
-            if let Some(summary) = updated {
-                let _ = sup
-                    .store
-                    .upsert_bg_task_async(sup.session_id.clone(), summary)
-                    .await;
-            }
-            sup.notify_tasks_changed();
+            sup.finish_task(&tid, exit_code).await;
         });
 
         Ok(ToolOutput {
@@ -413,21 +414,30 @@ fn exceeds_rate_limit(window: &mut VecDeque<Instant>, max_per_min: usize) -> boo
 }
 
 async fn terminate_pg(pgid: u32, child: &mut Child) {
+    kill_pg_graceful(pgid, Some(child)).await;
+}
+
+async fn kill_pg_graceful(pgid: u32, child: Option<&mut Child>) {
     if pgid != 0 {
         kill_process_group(pgid, Signal::SIGTERM);
     }
-    match tokio::time::timeout(Duration::from_millis(KILL_GRACE_MS), child.wait()).await {
-        Ok(_) => {
+    match child {
+        Some(c) => {
+            let timed_out = tokio::time::timeout(Duration::from_millis(KILL_GRACE_MS), c.wait())
+                .await
+                .is_err();
             if pgid != 0 {
                 kill_process_group(pgid, Signal::SIGKILL);
             }
-        }
-        Err(_) => {
-            if pgid != 0 {
-                kill_process_group(pgid, Signal::SIGKILL);
+            if timed_out {
+                let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
             }
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
+        None if pgid != 0 => {
+            tokio::time::sleep(Duration::from_millis(KILL_GRACE_MS)).await;
+            kill_process_group(pgid, Signal::SIGKILL);
+        }
+        None => {}
     }
 }
 
@@ -444,7 +454,7 @@ fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, dropped: &mut usiz
     }
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -467,32 +477,14 @@ impl BackgroundHandoff for ProcessSupervisor {
         initial_output: Vec<u8>,
         _ctx: &ToolContext,
     ) -> DoorResult<ToolOutput> {
-        let task_id = Self::next_task_id("bg");
-        let started_at = Utc::now().timestamp_millis();
-
-        let summary = BackgroundTaskSummary {
-            id: task_id.clone(),
-            kind: "bash".to_string(),
-            command: description.clone().unwrap_or_else(|| command.clone()),
-            started_at,
-            running: true,
-            exit_code: None,
-        };
-
-        let cancel = CancellationToken::new();
-        self.tasks.insert(
-            task_id.clone(),
-            ManagedTask {
-                summary: summary.clone(),
+        let (task_id, cancel) = self
+            .register_task(
+                "bg",
+                "bash",
+                description.clone().unwrap_or_else(|| command.clone()),
                 pgid,
-                cancel: cancel.clone(),
-            },
-        );
-        let _ = self
-            .store
-            .upsert_bg_task_async(self.session_id.clone(), summary)
+            )
             .await;
-        self.notify_tasks_changed();
 
         let sup = self.clone();
         let tid = task_id.clone();
@@ -576,20 +568,7 @@ impl BackgroundHandoff for ProcessSupervisor {
 
             let exit_code = exit_status.flatten().and_then(|s| s.code());
 
-            let updated = if let Some(mut entry) = sup.tasks.get_mut(&tid) {
-                entry.summary.running = false;
-                entry.summary.exit_code = exit_code;
-                Some(entry.summary.clone())
-            } else {
-                None
-            };
-            if let Some(summary) = updated {
-                let _ = sup
-                    .store
-                    .upsert_bg_task_async(sup.session_id.clone(), summary)
-                    .await;
-            }
-            sup.notify_tasks_changed();
+            sup.finish_task(&tid, exit_code).await;
 
             if !manually_stopped {
                 let blob_note = if !captured.is_empty() {
@@ -700,9 +679,9 @@ impl Tool for MonitorTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> DoorResult<ToolOutput> {
-        let command = match args.get("command").and_then(Value::as_str) {
-            Some(c) if !c.trim().is_empty() => c.to_string(),
-            _ => return Ok(ToolOutput::error("Missing required parameter: command")),
+        let command = match req_str(&args, "command") {
+            Ok(c) => c,
+            Err(err_out) => return Ok(err_out),
         };
         let description = args
             .get("description")

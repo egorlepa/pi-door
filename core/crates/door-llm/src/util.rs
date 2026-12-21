@@ -1,8 +1,11 @@
 use bytes::Bytes;
-use door_proto::{DoorError, DoorResult, LlmEventStream, LlmStreamEvent};
+use door_proto::{
+    ContentBlock, DoorError, DoorResult, LlmEventStream, LlmRequest, LlmStreamEvent, StopReason,
+    TokenUsage,
+};
 use eventsource_stream::Eventsource;
 use futures::stream::{self, Stream, StreamExt};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use tokio_util::sync::CancellationToken;
@@ -27,17 +30,11 @@ pub fn clamp_thinking_level(levels: &[String], requested: &str) -> String {
     let Some(req_idx) = THINKING_LEVEL_ORDER.iter().position(|&l| l == req) else {
         return levels[0].clone();
     };
-    for &candidate in &THINKING_LEVEL_ORDER[req_idx..] {
-        if levels.iter().any(|l| l == candidate) {
-            return candidate.to_string();
-        }
-    }
-    for &candidate in THINKING_LEVEL_ORDER[..req_idx].iter().rev() {
-        if levels.iter().any(|l| l == candidate) {
-            return candidate.to_string();
-        }
-    }
-    levels[0].clone()
+    THINKING_LEVEL_ORDER[req_idx..]
+        .iter()
+        .chain(THINKING_LEVEL_ORDER[..req_idx].iter().rev())
+        .find(|&&c| levels.iter().any(|l| l == c))
+        .map_or_else(|| levels[0].clone(), |&c| c.to_string())
 }
 
 /// Glob-style wildcard matcher supporting `*` (0+ chars) and `?` (single char).
@@ -45,8 +42,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
+    let (mut star_pi, mut star_ti) = (None, 0usize);
 
     while ti < t.len() {
         if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
@@ -90,11 +86,47 @@ pub fn ensure_object_schema(schema: &Value) -> Value {
                 .or_insert_with(|| json!({}));
             Value::Object(out)
         }
-        _ => json!({
-            "type": "object",
-            "properties": {}
-        }),
+        _ => json!({ "type": "object", "properties": {} }),
     }
+}
+
+/// Builds a `DoorError::Llm` with no HTTP status code.
+pub fn llm_error(provider: &str, message: impl Into<String>) -> DoorError {
+    DoorError::Llm {
+        provider: provider.to_string(),
+        status: None,
+        message: message.into(),
+    }
+}
+
+/// Builds standard JSON/SSE request headers with optional auth and extra headers.
+pub fn build_json_sse_headers(
+    request: &LlmRequest,
+    bearer_auth: bool,
+    extra_static: &[(&'static str, &'static str)],
+) -> DoorResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    for &(name, value) in extra_static {
+        headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+    }
+
+    if let Some(key) = request.api_key.as_deref().map(str::trim)
+        && !key.is_empty()
+    {
+        let (header_name, raw, label) = if bearer_auth {
+            (AUTHORIZATION, format!("Bearer {key}"), "authorization")
+        } else {
+            (HeaderName::from_static("x-api-key"), key.to_string(), "api key")
+        };
+        let val = HeaderValue::from_str(&raw)
+            .map_err(|e| llm_error(&request.provider, format!("invalid {label} header: {e}")))?;
+        headers.insert(header_name, val);
+    }
+
+    apply_extra_headers(&mut headers, &request.extra_headers, &request.provider)?;
+    Ok(headers)
 }
 
 /// Applies user-specified extra headers onto an HTTP `HeaderMap`.
@@ -104,19 +136,98 @@ pub fn apply_extra_headers(
     provider: &str,
 ) -> DoorResult<()> {
     for (k, v) in extra {
-        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| DoorError::Llm {
-            provider: provider.to_string(),
-            status: None,
-            message: format!("invalid header name '{k}': {e}"),
-        })?;
-        let value = HeaderValue::from_str(v).map_err(|e| DoorError::Llm {
-            provider: provider.to_string(),
-            status: None,
-            message: format!("invalid header value for '{k}': {e}"),
-        })?;
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| llm_error(provider, format!("invalid header name '{k}': {e}")))?;
+        let value = HeaderValue::from_str(v)
+            .map_err(|e| llm_error(provider, format!("invalid header value for '{k}': {e}")))?;
         headers.insert(name, value);
     }
     Ok(())
+}
+
+/// Joins all `ContentBlock::Text` entries with newlines.
+pub fn join_text_blocks(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Wraps mid-conversation system text for models without native mid-convo system messages.
+pub fn wrap_system_update(text: &str) -> String {
+    format!("<system-update>\n{text}\n</system-update>")
+}
+
+/// Builds a `data:<mime>;base64,...` URI or returns the image URL.
+pub fn image_source_url(data: Option<&str>, mime_type: &str, url: Option<&str>) -> Option<String> {
+    data.map(|b64| format!("data:{mime_type};base64,{b64}"))
+        .or_else(|| url.map(str::to_string))
+}
+
+/// Serializes tool-call arguments to a JSON string, passing string arguments through unchanged.
+pub fn stringify_tool_args(arguments: &Value) -> String {
+    match arguments {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+    }
+}
+
+/// Returns a non-empty string field from a JSON object value.
+pub fn non_empty_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// Decodes an SSE JSON payload or returns a single `DoorError::Llm` stream event.
+pub fn parse_sse_json(
+    provider: &str,
+    protocol: &str,
+    data: &str,
+) -> Result<Value, Vec<DoorResult<LlmStreamEvent>>> {
+    serde_json::from_str(data)
+        .map_err(|e| vec![Err(llm_error(provider, format!("invalid {protocol} SSE JSON: {e}")))])
+}
+
+/// Emits a terminal `Done` event at most once per stream parser.
+pub fn emit_done(
+    done_emitted: &mut bool,
+    stop_reason: StopReason,
+    usage: &TokenUsage,
+) -> Vec<DoorResult<LlmStreamEvent>> {
+    if std::mem::replace(done_emitted, true) {
+        return Vec::new();
+    }
+    vec![Ok(LlmStreamEvent::Done {
+        stop_reason,
+        usage: usage.clone(),
+    })]
+}
+
+/// Marks the parser done and constructs a single `DoorError::Llm` stream event.
+pub fn emit_sse_error(
+    provider: &str,
+    done_emitted: &mut bool,
+    message: impl Into<String>,
+) -> Vec<DoorResult<LlmStreamEvent>> {
+    *done_emitted = true;
+    vec![Err(llm_error(provider, message))]
+}
+
+/// Extracts a human-readable error message from a structured JSON error payload.
+pub fn extract_error_message_value(val: &Value) -> Option<String> {
+    if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
+        return Some(match val.pointer("/error/type").and_then(Value::as_str) {
+            Some(err_type) => format!("{err_type}: {msg}"),
+            None => msg.to_string(),
+        });
+    }
+    val.get("error")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("message").and_then(Value::as_str))
+        .map(ToString::to_string)
 }
 
 /// Extracts a human-readable error message from a JSON or plain-text HTTP error body.
@@ -125,27 +236,11 @@ pub fn extract_error_message(body: &str) -> String {
     if trimmed.is_empty() {
         return "empty error response".to_string();
     }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(msg) = val
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-        {
-            if let Some(err_type) = val
-                .get("error")
-                .and_then(|e| e.get("type"))
-                .and_then(Value::as_str)
-            {
-                return format!("{err_type}: {msg}");
-            }
-            return msg.to_string();
-        }
-        if let Some(msg) = val.get("error").and_then(Value::as_str) {
-            return msg.to_string();
-        }
-        if let Some(msg) = val.get("message").and_then(Value::as_str) {
-            return msg.to_string();
-        }
+    if let Some(msg) = serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|v| extract_error_message_value(&v))
+    {
+        return msg;
     }
     if trimmed.len() > 512 {
         let mut end = 512;
@@ -177,8 +272,6 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
     E: std::fmt::Display + Send + 'static,
 {
-    let sse = byte_stream.eventsource();
-
     struct State<P, S> {
         sse: S,
         parser: P,
@@ -189,7 +282,7 @@ where
     }
 
     let initial = State {
-        sse,
+        sse: byte_stream.eventsource(),
         parser,
         provider,
         cancel,
@@ -221,8 +314,7 @@ where
 
             match next_item {
                 Some(Ok(evt)) => {
-                    let emitted = state.parser.feed(&evt.event, &evt.data);
-                    for item in emitted {
+                    for item in state.parser.feed(&evt.event, &evt.data) {
                         let is_err = item.is_err();
                         state.pending.push_back(item);
                         if is_err {
@@ -234,23 +326,14 @@ where
                 Some(Err(err)) => {
                     state.terminated = true;
                     return Some((
-                        Err(DoorError::Llm {
-                            provider: state.provider.clone(),
-                            status: None,
-                            message: format!("SSE stream error: {err}"),
-                        }),
+                        Err(llm_error(&state.provider, format!("SSE stream error: {err}"))),
                         state,
                     ));
                 }
                 None => {
                     state.terminated = true;
-                    for item in state.parser.finish() {
-                        state.pending.push_back(item);
-                    }
-                    if let Some(item) = state.pending.pop_front() {
-                        return Some((item, state));
-                    }
-                    return None;
+                    state.pending.extend(state.parser.finish());
+                    return state.pending.pop_front().map(|item| (item, state));
                 }
             }
         }

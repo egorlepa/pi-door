@@ -330,7 +330,7 @@ fn dag_branching_and_fork_session_at() {
     assert_eq!(session_after_fork.head_entry_id, Some(e3.id.clone()));
     assert_eq!(session_after_fork.last_seq, 4);
 
-    // Cross-session entry fork and set_head_entry must fail.
+    // Cross-session entry fork and append must fail.
     let foreign_entry = store
         .append_entry(&s2, None, None, user_payload("other"))
         .expect("s2 entry")
@@ -340,17 +340,9 @@ fn dag_branching_and_fork_session_at() {
         Err(DoorError::NotFound(_))
     ));
     assert!(matches!(
-        store.set_head_entry(&s1, Some(&foreign_entry.id)),
-        Err(DoorError::NotFound(_))
-    ));
-    assert!(matches!(
         store.append_entry(&s1, Some(foreign_entry.id), None, user_payload("bad parent")),
         Err(DoorError::NotFound(_))
     ));
-
-    // Clearing head_entry_id works cleanly.
-    store.set_head_entry(&s1, None).expect("clear head");
-    assert!(store.get_active_branch(&s1).expect("branch").is_empty());
 }
 
 #[test]
@@ -542,9 +534,7 @@ fn state_tables_bg_tasks_oauth_trust_push_and_kv() {
         exit_code: None,
     };
     store.upsert_bg_task(&sid, &t1).expect("upsert bg");
-    let fetched = store.get_bg_task("bg-1").expect("get bg").expect("exists");
-    assert_eq!(fetched.0, sid);
-    assert_eq!(fetched.1, t1);
+    assert_eq!(store.list_bg_tasks(&sid).expect("list bg"), vec![t1.clone()]);
 
     let mut t1_done = t1.clone();
     t1_done.running = false;
@@ -562,9 +552,7 @@ fn state_tables_bg_tasks_oauth_trust_push_and_kv() {
     };
     store.upsert_bg_task(&sid, &t2).expect("upsert bg-2");
     assert_eq!(store.mark_all_bg_tasks_stopped().expect("stop all"), 1);
-    assert!(!store.get_bg_task("bg-2").expect("get").unwrap().1.running);
-    assert!(store.delete_bg_task("bg-1").expect("delete bg-1"));
-    assert!(!store.delete_bg_task("bg-1").expect("delete missing"));
+    assert!(store.list_bg_tasks(&sid).expect("list bg").iter().all(|t| !t.running));
 
     // MCP OAuth tokens.
     assert_eq!(store.get_oauth_token("github").expect("get none"), None);
@@ -643,8 +631,6 @@ fn state_tables_bg_tasks_oauth_trust_push_and_kv() {
         store.get_kv("vapid_public").expect("get kv 2"),
         Some("pub456".to_string())
     );
-    assert!(store.delete_kv("vapid_public").expect("del kv"));
-    assert_eq!(store.get_kv("vapid_public").expect("deleted kv"), None);
 }
 
 #[tokio::test]
@@ -686,15 +672,6 @@ async fn async_wrappers_round_trip() {
     let (data, mime) = store.get_blob_async(hash).await.expect("get blob async");
     assert_eq!(data, b"async-bytes");
     assert_eq!(mime, "text/plain");
-
-    store
-        .set_kv_async("k".to_string(), "v".to_string())
-        .await
-        .expect("set kv async");
-    assert_eq!(
-        store.get_kv_async("k".to_string()).await.expect("get kv async"),
-        Some("v".to_string())
-    );
 }
 
 #[test]

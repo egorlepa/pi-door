@@ -1,6 +1,8 @@
 use crate::cli::ImportPiArgs;
-use crate::commands::truncate_cell;
+use crate::commands::{open_store, truncate_cell};
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use door_proto::{
     BlobHash, ContentBlock, DoorError, DoorPaths, Entry, EntryId, EntryPayload, NodeId, SessionId,
     SessionLifecycle, StopReason, TokenUsage,
@@ -28,19 +30,11 @@ pub struct ImportSummary {
 
 impl ImportSummary {
     pub fn format_line(&self, dry_run: bool) -> String {
-        let core = format!(
-            "Imported: {}, Skipped: {}, Subagents linked: {}, Blobs stored: {}, Warnings: {}",
-            self.imported,
-            self.skipped,
-            self.subagents_linked,
-            self.blobs_stored,
-            self.warnings
-        );
-        if dry_run {
-            format!("[dry-run] {core}")
-        } else {
-            core
-        }
+        let prefix = if dry_run { "[dry-run] " } else { "" };
+        format!(
+            "{prefix}Imported: {}, Skipped: {}, Subagents linked: {}, Blobs stored: {}, Warnings: {}",
+            self.imported, self.skipped, self.subagents_linked, self.blobs_stored, self.warnings
+        )
     }
 }
 
@@ -58,9 +52,10 @@ struct SubagentRegistryEntry {
 
 #[derive(Debug, Default)]
 struct SubagentIndex {
-    by_dir_and_id: HashMap<(PathBuf, String), SubagentRegistryEntry>,
-    by_file: HashMap<PathBuf, SubagentRegistryEntry>,
-    by_id: HashMap<String, SubagentRegistryEntry>,
+    entries: Vec<SubagentRegistryEntry>,
+    by_dir_and_id: HashMap<(PathBuf, String), usize>,
+    by_file: HashMap<PathBuf, usize>,
+    by_id: HashMap<String, usize>,
     dir_to_parent: HashMap<PathBuf, SessionId>,
 }
 
@@ -78,54 +73,48 @@ impl SubagentIndex {
         child_id: String,
         entry: SubagentRegistryEntry,
     ) {
+        let idx = self.entries.len();
         if let Some(sub_dir) = subagents_dir_for_session_file(parent_file) {
             self.by_dir_and_id
-                .insert((normalize_path(&sub_dir), child_id.clone()), entry.clone());
+                .insert((normalize_path(&sub_dir), child_id.clone()), idx);
         }
         if let Some(ref sf) = entry.session_file {
-            self.by_file.insert(normalize_path(sf), entry.clone());
+            self.by_file.insert(normalize_path(sf), idx);
         }
-        self.by_id.insert(child_id, entry);
+        self.by_id.insert(child_id, idx);
+        self.entries.push(entry);
     }
 
     fn lookup(&self, file_path: &Path, child_session_id: &str) -> Option<SubagentRegistryEntry> {
         let parent_dir = file_path.parent().map(normalize_path);
-        let file_stem = file_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::to_string);
-
-        if let Some(ref dir) = parent_dir {
-            if let Some(rec) = self
-                .by_dir_and_id
-                .get(&(dir.clone(), child_session_id.to_string()))
-            {
-                return Some(rec.clone());
-            }
-            if let Some(ref stem) = file_stem
-                && let Some(rec) = self.by_dir_and_id.get(&(dir.clone(), stem.clone()))
-            {
-                return Some(rec.clone());
-            }
-        }
-
-        if let Some(rec) = self.by_file.get(&normalize_path(file_path)) {
-            return Some(rec.clone());
-        }
-
-        if let Some(rec) = self.by_id.get(child_session_id) {
-            return Some(rec.clone());
-        }
-        if let Some(ref stem) = file_stem
-            && let Some(rec) = self.by_id.get(stem)
-        {
-            return Some(rec.clone());
-        }
+        let file_stem = file_path.file_stem().and_then(|s| s.to_str());
+        let id_candidates = [Some(child_session_id), file_stem];
 
         if let Some(ref dir) = parent_dir
-            && let Some(parent_session_id) = self.dir_to_parent.get(dir)
+            && let Some(&idx) = id_candidates
+                .iter()
+                .flatten()
+                .find_map(|id| self.by_dir_and_id.get(&(dir.clone(), (*id).to_string())))
         {
-            return Some(SubagentRegistryEntry {
+            return Some(self.entries[idx].clone());
+        }
+
+        if let Some(&idx) = self.by_file.get(&normalize_path(file_path)) {
+            return Some(self.entries[idx].clone());
+        }
+
+        if let Some(&idx) = id_candidates
+            .iter()
+            .flatten()
+            .find_map(|id| self.by_id.get(*id))
+        {
+            return Some(self.entries[idx].clone());
+        }
+
+        parent_dir
+            .as_ref()
+            .and_then(|dir| self.dir_to_parent.get(dir))
+            .map(|parent_session_id| SubagentRegistryEntry {
                 parent_session_id: parent_session_id.clone(),
                 ref_id: None,
                 name: None,
@@ -134,10 +123,7 @@ impl SubagentIndex {
                 model: None,
                 thinking: None,
                 session_file: None,
-            });
-        }
-
-        None
+            })
     }
 }
 
@@ -169,27 +155,17 @@ pub fn run(paths: &DoorPaths, args: ImportPiArgs) -> Result<()> {
         );
     }
 
-    let summary = if args.dry_run {
-        let existing_store = if paths.db_path().exists() {
-            Some(
-                DoorStore::open(paths.db_path(), paths.blobs_dir()).with_context(|| {
-                    format!("failed to open store at {}", paths.db_path().display())
-                })?,
-            )
-        } else {
-            None
-        };
-        import_pi_directory(
-            existing_store.as_ref(),
-            &args.source_dir,
-            args.overwrite,
-            true,
-        )?
+    let store = if !args.dry_run || paths.db_path().exists() {
+        Some(open_store(paths)?)
     } else {
-        let store = DoorStore::open(paths.db_path(), paths.blobs_dir())
-            .with_context(|| format!("failed to open store at {}", paths.db_path().display()))?;
-        import_pi_directory(Some(&store), &args.source_dir, args.overwrite, false)?
+        None
     };
+    let summary = import_pi_directory(
+        store.as_ref(),
+        &args.source_dir,
+        args.overwrite,
+        args.dry_run,
+    )?;
 
     println!("{}", summary.format_line(args.dry_run));
     Ok(())
@@ -207,11 +183,7 @@ pub fn import_pi_directory(
     discover_jsonl_files(source_dir, &mut files, &mut summary.warnings);
 
     // Import top-level sessions first (subagent_depth == 0), then direct subagents (1), etc.
-    files.sort_by(|a, b| {
-        let da = subagent_depth(a, source_dir);
-        let db = subagent_depth(b, source_dir);
-        da.cmp(&db).then_with(|| a.cmp(b))
-    });
+    files.sort_by_key(|p| (subagent_depth(p, source_dir), p.clone()));
 
     let mut subagent_index = SubagentIndex::default();
     let mut stored_blob_hashes: HashSet<BlobHash> = HashSet::new();
@@ -244,15 +216,9 @@ pub fn import_pi_directory(
         if let Some(link) = subagent_index.lookup(&file_path, data.id.as_str()) {
             data.parent_session_id = Some(link.parent_session_id);
             data.parent_node_id = Some(NodeId::local());
-            if data.subagent_ref.is_none() {
-                data.subagent_ref = link.ref_id;
-            }
-            if data.subagent_name.is_none() {
-                data.subagent_name = link.name;
-            }
-            if data.subagent_type.is_none() {
-                data.subagent_type = link.subagent_type;
-            }
+            data.subagent_ref = data.subagent_ref.or(link.ref_id);
+            data.subagent_name = data.subagent_name.or(link.name);
+            data.subagent_type = data.subagent_type.or(link.subagent_type);
             if data.cwd.is_empty()
                 && let Some(cwd) = link.cwd
             {
@@ -291,12 +257,12 @@ pub fn import_pi_directory(
             Some(s) => s.session_exists(&data.id)?,
             None => false,
         };
-
         if already_exists && !overwrite {
             summary.skipped += 1;
             continue;
         }
 
+        let is_linked_subagent = data.parent_session_id.is_some();
         if dry_run {
             for blob in parsed.pending_blobs {
                 if stored_blob_hashes.insert(blob.hash) {
@@ -304,15 +270,11 @@ pub fn import_pi_directory(
                 }
             }
             summary.imported += 1;
-            if data.parent_session_id.is_some() {
-                summary.subagents_linked += 1;
-            }
+            summary.subagents_linked += usize::from(is_linked_subagent);
             continue;
         }
 
         let store = store.expect("store must be present when dry_run is false");
-        let is_linked_subagent = data.parent_session_id.is_some();
-
         for blob in parsed.pending_blobs {
             let hash = store
                 .put_blob(&NodeId::local(), &blob.bytes, &blob.mime_type)
@@ -339,8 +301,7 @@ pub fn import_pi_directory(
                     path = %file_path.display(),
                     "entry id collision across sessions; namespacing entry ids for this session"
                 );
-                let remapped = namespace_session_entry_ids(data);
-                store.import_session(remapped, overwrite)?
+                store.import_session(namespace_session_entry_ids(data), overwrite)?
             }
             Err(err) => {
                 summary.warnings += 1;
@@ -357,9 +318,7 @@ pub fn import_pi_directory(
         match outcome {
             ImportOutcome::Imported => {
                 summary.imported += 1;
-                if is_linked_subagent {
-                    summary.subagents_linked += 1;
-                }
+                summary.subagents_linked += usize::from(is_linked_subagent);
             }
             ImportOutcome::SkippedExisting => {
                 summary.skipped += 1;
@@ -370,33 +329,35 @@ pub fn import_pi_directory(
     Ok(summary)
 }
 
-fn discover_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>, warnings: &mut usize) {
-    let entries = match fs::read_dir(dir) {
-        Ok(it) => it,
+fn warn_skip<T>(
+    res: std::io::Result<T>,
+    path: &Path,
+    msg: &str,
+    warnings: &mut usize,
+) -> Option<T> {
+    match res {
+        Ok(val) => Some(val),
         Err(err) => {
             *warnings += 1;
-            tracing::warn!(dir = %dir.display(), error = %err, "cannot read directory");
-            return;
+            tracing::warn!(path = %path.display(), error = %err, "{msg}");
+            None
         }
+    }
+}
+
+fn discover_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>, warnings: &mut usize) {
+    let Some(entries) = warn_skip(fs::read_dir(dir), dir, "cannot read directory", warnings) else {
+        return;
     };
 
     for entry_res in entries {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                *warnings += 1;
-                tracing::warn!(dir = %dir.display(), error = %err, "cannot read dir entry");
-                continue;
-            }
+        let Some(entry) = warn_skip(entry_res, dir, "cannot read dir entry", warnings) else {
+            continue;
         };
         let path = entry.path();
-        let file_type = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(err) => {
-                *warnings += 1;
-                tracing::warn!(path = %path.display(), error = %err, "cannot stat path");
-                continue;
-            }
+        let Some(file_type) = warn_skip(entry.file_type(), &path, "cannot stat path", warnings)
+        else {
+            continue;
         };
 
         // Never follow symlinks and never touch non-.jsonl files (e.g. auth.json, models.json).
@@ -413,24 +374,20 @@ fn discover_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>, warnings: &mut usize
 }
 
 fn subagent_depth(path: &Path, root: &Path) -> usize {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    rel.parent()
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .parent()
         .map(|p| {
             p.components()
-                .filter(|c| {
-                    c.as_os_str()
-                        .to_str()
-                        .is_some_and(|s| s.ends_with(".subagents"))
-                })
+                .filter(|c| c.as_os_str().to_str().is_some_and(|s| s.ends_with(".subagents")))
                 .count()
         })
         .unwrap_or(0)
 }
 
 fn subagents_dir_for_session_file(session_file: &Path) -> Option<PathBuf> {
-    let parent = session_file.parent()?;
     let stem = session_file.file_stem()?.to_str()?;
-    Some(parent.join(format!("{stem}.subagents")))
+    Some(session_file.parent()?.join(format!("{stem}.subagents")))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -438,9 +395,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn file_mtime_ms(path: &Path) -> Option<i64> {
-    let meta = fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?;
-    let dur = modified.duration_since(UNIX_EPOCH).ok()?;
+    let dur = fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     i64::try_from(dur.as_millis()).ok()
 }
 
@@ -460,9 +415,24 @@ fn fallback_session_id_from_path(path: &Path) -> Option<String> {
     }
 }
 
+fn get_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| obj.get(*k).and_then(Value::as_str))
+}
+
+fn get_non_empty<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    get_str(obj, keys).filter(|s| !s.trim().is_empty())
+}
+
+fn get_u64(obj: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| obj.get(*k).and_then(Value::as_u64))
+}
+
+fn get_bool(obj: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|k| obj.get(*k).and_then(Value::as_bool))
+}
+
 fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(File::open(path)?);
 
     let mut warnings = 0usize;
     let mut has_session_header = false;
@@ -481,7 +451,6 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
 
     let mut total_usage = TokenUsage::default();
     let mut total_cost_usd = 0.0_f64;
-
     let mut min_entry_ts: Option<i64> = None;
     let mut max_entry_ts: Option<i64> = None;
 
@@ -489,14 +458,11 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
     let mut subagent_records: Vec<(String, SubagentRegistryEntry)> = Vec::new();
     let mut raw_lines_parsed = 0usize;
 
-    // Track seen JSONL entry IDs to skip duplicate lines cleanly.
     let mut seen_ids: HashSet<String> = HashSet::new();
-    // Map any original JSONL entry ID (persisted or skipped) to its nearest persisted EntryId.
     let mut resolved_ancestor: HashMap<String, Option<EntryId>> = HashMap::new();
     let mut last_resolved_head: Option<EntryId> = None;
     let mut last_persisted_id: Option<EntryId> = None;
 
-    // Collect persisted entries first; fill session_id after reading header/fallback.
     struct DraftEntry {
         id: EntryId,
         seq: u64,
@@ -506,11 +472,15 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
     }
     let mut draft_entries: Vec<DraftEntry> = Vec::new();
 
+    let mut record_ts = |ts: i64| {
+        min_entry_ts = Some(min_entry_ts.map_or(ts, |m| m.min(ts)));
+        max_entry_ts = Some(max_entry_ts.map_or(ts, |m| m.max(ts)));
+    };
+
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let read_bytes = reader.read_until(b'\n', &mut buf)?;
-        if read_bytes == 0 {
+        if reader.read_until(b'\n', &mut buf)? == 0 {
             break;
         }
         let Ok(line_str) = std::str::from_utf8(&buf) else {
@@ -522,19 +492,15 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
             continue;
         }
 
-        let value: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => {
-                warnings += 1;
-                continue;
-            }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            warnings += 1;
+            continue;
         };
         let Some(obj) = value.as_object() else {
             warnings += 1;
             continue;
         };
-
-        let Some(entry_type) = obj.get("type").and_then(Value::as_str) else {
+        let Some(entry_type) = get_str(obj, &["type"]) else {
             warnings += 1;
             continue;
         };
@@ -543,10 +509,10 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
 
         if entry_type == "session" {
             has_session_header = true;
-            if let Some(id) = non_empty_str(obj.get("id")) {
+            if let Some(id) = get_non_empty(obj, &["id"]) {
                 raw_session_id = Some(id.to_string());
             }
-            if let Some(c) = obj.get("cwd").and_then(Value::as_str) {
+            if let Some(c) = get_str(obj, &["cwd"]) {
                 cwd = c.to_string();
             }
             if let Some(ts) = parse_timestamp_value(obj.get("timestamp")) {
@@ -555,7 +521,7 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
             continue;
         }
 
-        let raw_id = non_empty_str(obj.get("id")).map(str::to_string);
+        let raw_id = get_non_empty(obj, &["id"]).map(str::to_string);
         if let Some(ref id_str) = raw_id
             && !seen_ids.insert(id_str.clone())
         {
@@ -563,56 +529,44 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
             continue;
         }
 
-        let raw_parent_id = non_empty_str(obj.get("parentId")).map(str::to_string);
-        let parent_entry_id = match raw_parent_id.as_deref() {
-            Some(pid) => match resolved_ancestor.get(pid) {
+        let parent_entry_id = get_non_empty(obj, &["parentId"]).and_then(|pid| {
+            match resolved_ancestor.get(pid) {
                 Some(resolved) => resolved.clone(),
                 None => {
                     // Dangling parentId (e.g. corrupt earlier line skipped).
                     warnings += 1;
                     None
                 }
-            },
-            None => None,
-        };
+            }
+        });
 
         let entry_ts = parse_timestamp_value(obj.get("timestamp"));
         if let Some(ts) = entry_ts {
-            min_entry_ts = Some(min_entry_ts.map_or(ts, |m| m.min(ts)));
-            max_entry_ts = Some(max_entry_ts.map_or(ts, |m| m.max(ts)));
+            record_ts(ts);
         }
 
         let mut persisted_payload: Option<(EntryPayload, i64)> = None;
+        let fallback_ts = entry_ts.or(header_ts).unwrap_or(0);
 
         match entry_type {
             "session_info" => {
-                if let Some(name) = non_empty_str(obj.get("name")) {
+                if let Some(name) = get_non_empty(obj, &["name"]) {
                     session_name = Some(name.trim().to_string());
                 }
             }
             "thinking_level_change" => {
-                if let Some(level) = non_empty_str(obj.get("thinkingLevel")) {
+                if let Some(level) = get_non_empty(obj, &["thinkingLevel"]) {
                     thinking_level = level.to_string();
                     has_explicit_thinking = true;
                 }
             }
             "model_change" => {
-                let provider = obj
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let mid = obj
-                    .get("modelId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let model_name = non_empty_str(obj.get("modelName")).map(str::to_string);
+                let provider = get_str(obj, &["provider"]).unwrap_or("").trim().to_string();
+                let mid = get_str(obj, &["modelId"]).unwrap_or("").trim().to_string();
+                let model_name = get_non_empty(obj, &["modelName"]).map(str::to_string);
 
-                let prev_provider = (!model_provider.is_empty()).then(|| model_provider.clone());
-                let prev_model_id = (!model_id.is_empty()).then(|| model_id.clone());
+                let previous_provider = (!model_provider.is_empty()).then(|| model_provider.clone());
+                let previous_model_id = (!model_id.is_empty()).then(|| model_id.clone());
 
                 if !provider.is_empty() {
                     model_provider = provider.clone();
@@ -621,23 +575,22 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
                     model_id = mid.clone();
                 }
 
-                let ts = entry_ts.or(header_ts).unwrap_or(0);
                 persisted_payload = Some((
                     EntryPayload::ModelChange {
                         provider,
                         model_id: mid,
                         model_name,
-                        previous_provider: prev_provider,
-                        previous_model_id: prev_model_id,
+                        previous_provider,
+                        previous_model_id,
                     },
-                    ts,
+                    fallback_ts,
                 ));
             }
             "custom" => {
-                let custom_type = obj.get("customType").and_then(Value::as_str).unwrap_or("");
-                if custom_type == LIFECYCLE_CUSTOM_TYPE {
-                    if let Some(data_obj) = obj.get("data").and_then(Value::as_object) {
-                        match data_obj.get("state").and_then(Value::as_str) {
+                let custom_type = get_str(obj, &["customType"]).unwrap_or("");
+                if let Some(data_obj) = obj.get("data").and_then(Value::as_object) {
+                    if custom_type == LIFECYCLE_CUSTOM_TYPE {
+                        match get_str(data_obj, &["state"]) {
                             Some("active") => {
                                 lifecycle = SessionLifecycle::Active;
                                 archive_reason = None;
@@ -645,296 +598,232 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
                             Some("archived") => {
                                 lifecycle = SessionLifecycle::Archived;
                                 archive_reason =
-                                    non_empty_str(data_obj.get("reason")).map(|s| s.trim().to_string());
+                                    get_non_empty(data_obj, &["reason"]).map(|s| s.trim().to_string());
                             }
                             _ => {}
                         }
+                    } else if custom_type == SUBAGENT_REGISTRY_CUSTOM_TYPE
+                        && let Some(child_id) = get_non_empty(data_obj, &["id"])
+                    {
+                        subagent_records.push((
+                            child_id.to_string(),
+                            SubagentRegistryEntry {
+                                parent_session_id: SessionId::from(""), // populated once finalized
+                                ref_id: get_non_empty(data_obj, &["ref"]).map(str::to_string),
+                                name: get_non_empty(data_obj, &["name"]).map(str::to_string),
+                                subagent_type: get_non_empty(data_obj, &["type"]).map(str::to_string),
+                                cwd: get_non_empty(data_obj, &["cwd"]).map(str::to_string),
+                                model: get_non_empty(data_obj, &["model"]).map(str::to_string),
+                                thinking: get_non_empty(data_obj, &["thinking"]).map(str::to_string),
+                                session_file: get_non_empty(data_obj, &["sessionFile"])
+                                    .map(PathBuf::from),
+                            },
+                        ));
                     }
-                } else if custom_type == SUBAGENT_REGISTRY_CUSTOM_TYPE
-                    && let Some(data_obj) = obj.get("data").and_then(Value::as_object)
-                    && let Some(child_id) = non_empty_str(data_obj.get("id"))
-                {
-                    let rec = SubagentRegistryEntry {
-                        parent_session_id: SessionId::from(""), // populated once session_id finalized
-                        ref_id: non_empty_str(data_obj.get("ref")).map(str::to_string),
-                        name: non_empty_str(data_obj.get("name")).map(str::to_string),
-                        subagent_type: non_empty_str(data_obj.get("type")).map(str::to_string),
-                        cwd: non_empty_str(data_obj.get("cwd")).map(str::to_string),
-                        model: non_empty_str(data_obj.get("model")).map(str::to_string),
-                        thinking: non_empty_str(data_obj.get("thinking")).map(str::to_string),
-                        session_file: non_empty_str(data_obj.get("sessionFile")).map(PathBuf::from),
-                    };
-                    subagent_records.push((child_id.to_string(), rec));
                 }
             }
             "message" => {
-                if let Some(msg) = obj.get("message").and_then(Value::as_object) {
-                    let msg_ts = parse_timestamp_value(msg.get("timestamp"))
-                        .or(entry_ts)
-                        .or(header_ts)
-                        .unwrap_or(0);
-                    if msg_ts > 0 {
-                        min_entry_ts = Some(min_entry_ts.map_or(msg_ts, |m| m.min(msg_ts)));
-                        max_entry_ts = Some(max_entry_ts.map_or(msg_ts, |m| m.max(msg_ts)));
-                    }
-
-                    match msg.get("role").and_then(Value::as_str) {
-                        Some("user") => {
-                            let content = convert_content_blocks(
-                                msg.get("content"),
-                                &mut pending_blobs,
-                                &mut warnings,
-                            );
-                            if first_user_text.is_none() {
-                                let extracted = extract_first_text(&content);
-                                if !extracted.is_empty() {
-                                    first_user_text = Some(extracted);
-                                }
-                            }
-                            persisted_payload =
-                                Some((EntryPayload::User { content, source: None }, msg_ts));
-                        }
-                        Some("assistant") => {
-                            let content = convert_assistant_blocks(
-                                msg.get("content"),
-                                &mut pending_blobs,
-                                &mut warnings,
-                            );
-                            let provider = non_empty_str(msg.get("provider")).map(str::to_string);
-                            let model = non_empty_str(msg.get("model")).map(str::to_string);
-
-                            if let Some(ref p) = provider {
-                                model_provider = p.clone();
-                            }
-                            if let Some(ref m) = model {
-                                model_id = m.clone();
-                            }
-
-                            let stop_reason = msg
-                                .get("stopReason")
-                                .or_else(|| msg.get("stop_reason"))
-                                .and_then(Value::as_str)
-                                .and_then(map_stop_reason);
-
-                            let error_message = msg
-                                .get("errorMessage")
-                                .or_else(|| msg.get("error_message"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string);
-
-                            let (entry_usage, entry_cost) = parse_usage(msg.get("usage"));
-                            if let Some(ref u) = entry_usage {
-                                total_usage.add_assign(u);
-                            }
-                            if let Some(cost) = entry_cost
-                                && cost.is_finite()
-                                && cost >= 0.0
-                            {
-                                total_cost_usd += cost;
-                            }
-
-                            persisted_payload = Some((
-                                EntryPayload::Assistant {
-                                    content,
-                                    model,
-                                    provider,
-                                    stop_reason,
-                                    error_message,
-                                    usage: entry_usage,
-                                },
-                                msg_ts,
-                            ));
-                        }
-                        Some("toolResult") => {
-                            let tool_call_id = msg
-                                .get("toolCallId")
-                                .or_else(|| msg.get("tool_call_id"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let tool_name = msg
-                                .get("toolName")
-                                .or_else(|| msg.get("tool_name"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let content = convert_content_blocks(
-                                msg.get("content"),
-                                &mut pending_blobs,
-                                &mut warnings,
-                            );
-                            let is_error = msg
-                                .get("isError")
-                                .or_else(|| msg.get("is_error"))
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let duration_ms = msg
-                                .get("durationMs")
-                                .or_else(|| msg.get("duration_ms"))
-                                .and_then(Value::as_u64);
-                            let details = msg.get("details").filter(|v| !v.is_null()).cloned();
-
-                            persisted_payload = Some((
-                                EntryPayload::ToolResult {
-                                    tool_call_id,
-                                    tool_name,
-                                    content,
-                                    is_error,
-                                    duration_ms,
-                                    details,
-                                    full_output_blob: None,
-                                },
-                                msg_ts,
-                            ));
-                        }
-                        Some("bashExecution") => {
-                            let command = msg
-                                .get("command")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let output = msg
-                                .get("output")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let exit_code = msg.get("exitCode").and_then(Value::as_i64);
-                            let cancelled = msg.get("cancelled").and_then(Value::as_bool);
-                            let truncated = msg.get("truncated").and_then(Value::as_bool);
-
-                            let mut text = format!("$ {command}");
-                            if !output.is_empty() {
-                                text.push('\n');
-                                text.push_str(&output);
-                            }
-                            if let Some(code) = exit_code
-                                && code != 0
-                            {
-                                text.push_str(&format!("\n[exit code: {code}]"));
-                            }
-                            if cancelled == Some(true) {
-                                text.push_str("\n[cancelled]");
-                            }
-
-                            let mut details_map = Map::new();
-                            details_map.insert("command".to_string(), Value::String(command));
-                            details_map.insert("output".to_string(), Value::String(output));
-                            if let Some(code) = exit_code {
-                                details_map
-                                    .insert("exitCode".to_string(), Value::Number(code.into()));
-                            }
-                            if let Some(c) = cancelled {
-                                details_map.insert("cancelled".to_string(), Value::Bool(c));
-                            }
-                            if let Some(t) = truncated {
-                                details_map.insert("truncated".to_string(), Value::Bool(t));
-                            }
-
-                            persisted_payload = Some((
-                                EntryPayload::Custom {
-                                    custom_type: "bash_execution".to_string(),
-                                    content: vec![ContentBlock::Text { text }],
-                                    display: true,
-                                    details: Some(Value::Object(details_map)),
-                                },
-                                msg_ts,
-                            ));
-                        }
-                        Some("system") => {
-                            let content = extract_raw_text(msg.get("content"));
-                            persisted_payload = Some((
-                                EntryPayload::SystemUpdate {
-                                    section: "system".to_string(),
-                                    content,
-                                },
-                                msg_ts,
-                            ));
-                        }
-                        _ => {
-                            warnings += 1;
-                        }
-                    }
-                } else {
+                let Some(msg) = obj.get("message").and_then(Value::as_object) else {
                     warnings += 1;
+                    continue;
+                };
+                let msg_ts = parse_timestamp_value(msg.get("timestamp")).unwrap_or(fallback_ts);
+                if msg_ts > 0 {
+                    record_ts(msg_ts);
+                }
+
+                match get_str(msg, &["role"]) {
+                    Some("user") => {
+                        let content = convert_blocks(
+                            msg.get("content"),
+                            &mut pending_blobs,
+                            &mut warnings,
+                            false,
+                        );
+                        if first_user_text.is_none() {
+                            let extracted = extract_first_text(&content);
+                            if !extracted.is_empty() {
+                                first_user_text = Some(extracted);
+                            }
+                        }
+                        persisted_payload =
+                            Some((EntryPayload::User { content, source: None }, msg_ts));
+                    }
+                    Some("assistant") => {
+                        let content = convert_blocks(
+                            msg.get("content"),
+                            &mut pending_blobs,
+                            &mut warnings,
+                            true,
+                        );
+                        let provider = get_non_empty(msg, &["provider"]).map(str::to_string);
+                        let model = get_non_empty(msg, &["model"]).map(str::to_string);
+                        if let Some(ref p) = provider {
+                            model_provider = p.clone();
+                        }
+                        if let Some(ref m) = model {
+                            model_id = m.clone();
+                        }
+
+                        let stop_reason =
+                            get_str(msg, &["stopReason", "stop_reason"]).and_then(map_stop_reason);
+                        let error_message =
+                            get_str(msg, &["errorMessage", "error_message"]).map(str::to_string);
+
+                        let (entry_usage, entry_cost) = parse_usage(msg.get("usage"));
+                        if let Some(ref u) = entry_usage {
+                            total_usage.add_assign(u);
+                        }
+                        if let Some(cost) = entry_cost
+                            && cost.is_finite()
+                            && cost >= 0.0
+                        {
+                            total_cost_usd += cost;
+                        }
+
+                        persisted_payload = Some((
+                            EntryPayload::Assistant {
+                                content,
+                                model,
+                                provider,
+                                stop_reason,
+                                error_message,
+                                usage: entry_usage,
+                            },
+                            msg_ts,
+                        ));
+                    }
+                    Some("toolResult") => {
+                        let content = convert_blocks(
+                            msg.get("content"),
+                            &mut pending_blobs,
+                            &mut warnings,
+                            false,
+                        );
+                        persisted_payload = Some((
+                            EntryPayload::ToolResult {
+                                tool_call_id: get_str(msg, &["toolCallId", "tool_call_id"])
+                                    .unwrap_or("")
+                                    .to_string(),
+                                tool_name: get_str(msg, &["toolName", "tool_name"])
+                                    .unwrap_or("")
+                                    .to_string(),
+                                content,
+                                is_error: get_bool(msg, &["isError", "is_error"]).unwrap_or(false),
+                                duration_ms: get_u64(msg, &["durationMs", "duration_ms"]),
+                                details: msg.get("details").filter(|v| !v.is_null()).cloned(),
+                                full_output_blob: None,
+                            },
+                            msg_ts,
+                        ));
+                    }
+                    Some("bashExecution") => {
+                        let command = get_str(msg, &["command"]).unwrap_or("").to_string();
+                        let output = get_str(msg, &["output"]).unwrap_or("").to_string();
+                        let exit_code = msg.get("exitCode").and_then(Value::as_i64);
+                        let cancelled = get_bool(msg, &["cancelled"]);
+                        let truncated = get_bool(msg, &["truncated"]);
+
+                        let mut text = format!("$ {command}");
+                        if !output.is_empty() {
+                            text.push('\n');
+                            text.push_str(&output);
+                        }
+                        if let Some(code) = exit_code
+                            && code != 0
+                        {
+                            text.push_str(&format!("\n[exit code: {code}]"));
+                        }
+                        if cancelled == Some(true) {
+                            text.push_str("\n[cancelled]");
+                        }
+
+                        let mut details_map = Map::new();
+                        details_map.insert("command".to_string(), Value::String(command));
+                        details_map.insert("output".to_string(), Value::String(output));
+                        if let Some(code) = exit_code {
+                            details_map.insert("exitCode".to_string(), Value::Number(code.into()));
+                        }
+                        if let Some(c) = cancelled {
+                            details_map.insert("cancelled".to_string(), Value::Bool(c));
+                        }
+                        if let Some(t) = truncated {
+                            details_map.insert("truncated".to_string(), Value::Bool(t));
+                        }
+
+                        persisted_payload = Some((
+                            EntryPayload::Custom {
+                                custom_type: "bash_execution".to_string(),
+                                content: vec![ContentBlock::Text { text }],
+                                display: true,
+                                details: Some(Value::Object(details_map)),
+                            },
+                            msg_ts,
+                        ));
+                    }
+                    Some("system") => {
+                        persisted_payload = Some((
+                            EntryPayload::SystemUpdate {
+                                section: "system".to_string(),
+                                content: extract_raw_text(msg.get("content")),
+                            },
+                            msg_ts,
+                        ));
+                    }
+                    _ => {
+                        warnings += 1;
+                    }
                 }
             }
             "compaction" => {
-                let summary = obj
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let tokens_before = obj
-                    .get("tokensBefore")
-                    .or_else(|| obj.get("tokens_before"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let kept_from_entry_id = obj
-                    .get("firstKeptEntryId")
-                    .or_else(|| obj.get("keptFromEntryId"))
-                    .or_else(|| obj.get("kept_from_entry_id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|raw_kept| {
-                        resolved_ancestor
-                            .get(raw_kept)
-                            .and_then(Clone::clone)
-                            .unwrap_or_else(|| EntryId::from(raw_kept.to_string()))
-                    });
-                let ts = entry_ts.or(header_ts).unwrap_or(0);
+                let kept_from_entry_id =
+                    get_non_empty(obj, &["firstKeptEntryId", "keptFromEntryId", "kept_from_entry_id"])
+                        .map(|raw_kept| {
+                            resolved_ancestor
+                                .get(raw_kept)
+                                .and_then(Clone::clone)
+                                .unwrap_or_else(|| EntryId::from(raw_kept.to_string()))
+                        });
                 persisted_payload = Some((
                     EntryPayload::Compaction {
-                        summary,
-                        tokens_before,
+                        summary: get_str(obj, &["summary"]).unwrap_or("").to_string(),
+                        tokens_before: get_u64(obj, &["tokensBefore", "tokens_before"]).unwrap_or(0),
                         kept_from_entry_id,
                     },
-                    ts,
+                    fallback_ts,
                 ));
             }
             "branch_summary" => {
-                let summary = obj
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let ts = entry_ts.or(header_ts).unwrap_or(0);
-                persisted_payload = Some((EntryPayload::BranchSummary { summary }, ts));
+                persisted_payload = Some((
+                    EntryPayload::BranchSummary {
+                        summary: get_str(obj, &["summary"]).unwrap_or("").to_string(),
+                    },
+                    fallback_ts,
+                ));
             }
             "custom_message" => {
-                let custom_type = obj
-                    .get("customType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("custom")
-                    .to_string();
-                let content = convert_content_blocks(
-                    obj.get("content"),
-                    &mut pending_blobs,
-                    &mut warnings,
-                );
-                let display = obj.get("display").and_then(Value::as_bool).unwrap_or(true);
-                let details = obj.get("details").filter(|v| !v.is_null()).cloned();
-                let ts = entry_ts.or(header_ts).unwrap_or(0);
                 persisted_payload = Some((
                     EntryPayload::Custom {
-                        custom_type,
-                        content,
-                        display,
-                        details,
+                        custom_type: get_str(obj, &["customType"]).unwrap_or("custom").to_string(),
+                        content: convert_blocks(
+                            obj.get("content"),
+                            &mut pending_blobs,
+                            &mut warnings,
+                            false,
+                        ),
+                        display: get_bool(obj, &["display"]).unwrap_or(true),
+                        details: obj.get("details").filter(|v| !v.is_null()).cloned(),
                     },
-                    ts,
+                    fallback_ts,
                 ));
             }
             _ => {
-                // Non-persisted metadata/unknown entry type (e.g. label, context_edit):
-                // skip persistence while preserving DAG ancestor rewiring below.
+                // Non-persisted metadata/unknown entry type: skip while preserving DAG rewiring.
             }
         }
 
         if let Some((payload, created_at)) = persisted_payload {
-            let entry_id = match raw_id {
-                Some(ref id_str) => EntryId::from(id_str.clone()),
-                None => EntryId::new(),
-            };
+            let entry_id = raw_id.as_deref().map(EntryId::from).unwrap_or_default();
             let seq = (draft_entries.len() as u64) + 1;
             draft_entries.push(DraftEntry {
                 id: entry_id.clone(),
@@ -962,20 +851,18 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
         return Ok(None);
     }
 
-    let session_id_str = raw_session_id
-        .or_else(|| fallback_session_id_from_path(path))
-        .unwrap_or_else(|| SessionId::new().0);
-    let session_id = SessionId::from(session_id_str);
-
+    let session_id = SessionId::from(
+        raw_session_id
+            .or_else(|| fallback_session_id_from_path(path))
+            .unwrap_or_else(|| SessionId::new().0),
+    );
     for (_, rec) in &mut subagent_records {
         rec.parent_session_id = session_id.clone();
     }
 
     let mtime = file_mtime_ms(path).unwrap_or(0);
     let created_at = header_ts.or(min_entry_ts).unwrap_or(mtime);
-    let updated_at = max_entry_ts
-        .map(|ts| ts.max(created_at))
-        .unwrap_or(created_at);
+    let updated_at = max_entry_ts.map_or(created_at, |ts| ts.max(created_at));
 
     let entries: Vec<Entry> = draft_entries
         .into_iter()
@@ -986,17 +873,11 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
             parent_entry_id: d.parent_entry_id,
             msg_id: None,
             payload: d.payload,
-            created_at: if d.created_at > 0 {
-                d.created_at
-            } else {
-                created_at
-            },
+            created_at: if d.created_at > 0 { d.created_at } else { created_at },
         })
         .collect();
 
     let last_seq = entries.len() as u64;
-    let head_entry_id = last_resolved_head.or(last_persisted_id);
-
     let title = session_name
         .filter(|s| !s.is_empty())
         .or_else(|| first_user_text.map(|t| truncate_cell(&t, TITLE_MAX_CHARS)))
@@ -1009,34 +890,32 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
         model_id = "unknown".to_string();
     }
 
-    let data = ImportSessionData {
-        id: session_id,
-        node_id: NodeId::local(),
-        parent_session_id: None,
-        parent_node_id: None,
-        subagent_ref: None,
-        subagent_name: None,
-        subagent_type: None,
-        cwd,
-        scope_id: None,
-        title,
-        lifecycle,
-        archive_reason,
-        model_provider,
-        model_id,
-        thinking_level,
-        head_entry_id,
-        last_seq,
-        last_seen_seq: last_seq,
-        usage: total_usage,
-        cost_usd: total_cost_usd,
-        created_at,
-        updated_at,
-        entries,
-    };
-
     Ok(Some(ParsedSessionFile {
-        data,
+        data: ImportSessionData {
+            id: session_id,
+            node_id: NodeId::local(),
+            parent_session_id: None,
+            parent_node_id: None,
+            subagent_ref: None,
+            subagent_name: None,
+            subagent_type: None,
+            cwd,
+            scope_id: None,
+            title,
+            lifecycle,
+            archive_reason,
+            model_provider,
+            model_id,
+            thinking_level,
+            head_entry_id: last_resolved_head.or(last_persisted_id),
+            last_seq,
+            last_seen_seq: last_seq,
+            usage: total_usage,
+            cost_usd: total_cost_usd,
+            created_at,
+            updated_at,
+            entries,
+        },
         pending_blobs,
         subagents: subagent_records,
         warnings,
@@ -1046,13 +925,11 @@ fn parse_pi_jsonl_file(path: &Path) -> Result<Option<ParsedSessionFile>> {
 
 fn namespace_session_entry_ids(mut data: ImportSessionData) -> ImportSessionData {
     let prefix = data.id.as_str().to_string();
-    let mut id_map: HashMap<String, EntryId> = HashMap::with_capacity(data.entries.len());
-    for entry in &data.entries {
-        id_map.insert(
-            entry.id.0.clone(),
-            EntryId::from(format!("{prefix}:{}", entry.id.0)),
-        );
-    }
+    let id_map: HashMap<String, EntryId> = data
+        .entries
+        .iter()
+        .map(|e| (e.id.0.clone(), EntryId::from(format!("{prefix}:{}", e.id.0))))
+        .collect();
 
     for entry in &mut data.entries {
         if let Some(new_id) = id_map.get(entry.id.as_str()) {
@@ -1082,10 +959,11 @@ fn namespace_session_entry_ids(mut data: ImportSessionData) -> ImportSessionData
     data
 }
 
-fn convert_content_blocks(
+fn convert_blocks(
     value: Option<&Value>,
     pending_blobs: &mut Vec<PendingBlob>,
     warnings: &mut usize,
+    allow_assistant: bool,
 ) -> Vec<ContentBlock> {
     let Some(val) = value else {
         return Vec::new();
@@ -1104,9 +982,9 @@ fn convert_content_blocks(
         let Some(obj) = item.as_object() else {
             continue;
         };
-        match obj.get("type").and_then(Value::as_str) {
+        match get_str(obj, &["type"]) {
             Some("text") => {
-                if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                if let Some(text) = get_str(obj, &["text"]) {
                     out.push(ContentBlock::Text {
                         text: text.to_string(),
                     });
@@ -1115,104 +993,23 @@ fn convert_content_blocks(
             Some("image") => {
                 out.push(convert_image_block(obj, pending_blobs, warnings));
             }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn convert_assistant_blocks(
-    value: Option<&Value>,
-    pending_blobs: &mut Vec<PendingBlob>,
-    warnings: &mut usize,
-) -> Vec<ContentBlock> {
-    let Some(val) = value else {
-        return Vec::new();
-    };
-    if let Some(s) = val.as_str() {
-        return vec![ContentBlock::Text {
-            text: s.to_string(),
-        }];
-    }
-    let Some(arr) = val.as_array() else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        match obj.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(text) = obj.get("text").and_then(Value::as_str) {
-                    out.push(ContentBlock::Text {
-                        text: text.to_string(),
-                    });
-                }
-            }
-            Some("thinking") => {
-                let thinking = obj
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let signature = obj
-                    .get("thinkingSignature")
-                    .or_else(|| obj.get("signature"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let redacted = obj
-                    .get("redacted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let duration_ms = obj
-                    .get("durationMs")
-                    .or_else(|| obj.get("duration_ms"))
-                    .and_then(Value::as_u64);
+            Some(kind @ ("thinking" | "redactedThinking" | "redacted_thinking"))
+                if allow_assistant =>
+            {
+                let is_redacted = kind != "thinking";
+                let sig_keys: &[&str] = if is_redacted {
+                    &["data", "thinkingSignature", "signature"]
+                } else {
+                    &["thinkingSignature", "signature"]
+                };
                 out.push(ContentBlock::Thinking {
-                    thinking,
-                    signature,
-                    redacted,
-                    duration_ms,
+                    thinking: get_str(obj, &["thinking"]).unwrap_or("").to_string(),
+                    signature: get_non_empty(obj, sig_keys).map(str::to_string),
+                    redacted: is_redacted || get_bool(obj, &["redacted"]).unwrap_or(false),
+                    duration_ms: get_u64(obj, &["durationMs", "duration_ms"]),
                 });
             }
-            Some("redactedThinking") | Some("redacted_thinking") => {
-                let thinking = obj
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let signature = obj
-                    .get("data")
-                    .or_else(|| obj.get("thinkingSignature"))
-                    .or_else(|| obj.get("signature"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let duration_ms = obj
-                    .get("durationMs")
-                    .or_else(|| obj.get("duration_ms"))
-                    .and_then(Value::as_u64);
-                out.push(ContentBlock::Thinking {
-                    thinking,
-                    signature,
-                    redacted: true,
-                    duration_ms,
-                });
-            }
-            Some("toolCall") | Some("tool_call") => {
-                let id = obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+            Some("toolCall" | "tool_call") if allow_assistant => {
                 let arguments = match obj.get("arguments") {
                     Some(Value::String(raw)) => {
                         serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({ "raw": raw }))
@@ -1221,13 +1018,10 @@ fn convert_assistant_blocks(
                     _ => json!({}),
                 };
                 out.push(ContentBlock::ToolCall {
-                    id,
-                    name,
+                    id: get_str(obj, &["id"]).unwrap_or("").to_string(),
+                    name: get_str(obj, &["name"]).unwrap_or("").to_string(),
                     arguments,
                 });
-            }
-            Some("image") => {
-                out.push(convert_image_block(obj, pending_blobs, warnings));
             }
             _ => {}
         }
@@ -1240,30 +1034,23 @@ fn convert_image_block(
     pending_blobs: &mut Vec<PendingBlob>,
     warnings: &mut usize,
 ) -> ContentBlock {
-    let mut mime_type = obj
-        .get("mimeType")
-        .or_else(|| obj.get("mime_type"))
-        .and_then(Value::as_str)
+    let mut mime_type = get_str(obj, &["mimeType", "mime_type"])
         .unwrap_or("")
         .trim()
         .to_string();
-
-    let existing_url = non_empty_str(obj.get("url")).map(str::to_string);
-    let existing_hash = obj
-        .get("blobHash")
-        .or_else(|| obj.get("blob_hash"))
-        .and_then(Value::as_str)
+    let existing_url = get_non_empty(obj, &["url"]).map(str::to_string);
+    let existing_hash = get_str(obj, &["blobHash", "blob_hash"])
         .filter(|s| BlobHash::is_valid(s))
         .map(|s| BlobHash(s.to_ascii_lowercase()));
 
-    if let Some(raw_data) = non_empty_str(obj.get("data")) {
+    if let Some(raw_data) = get_non_empty(obj, &["data"]) {
         let (uri_mime, b64_payload) = strip_data_uri_prefix(raw_data);
         if mime_type.is_empty() {
             mime_type = uri_mime
-                .map(str::to_string)
-                .unwrap_or_else(|| "application/octet-stream".to_string());
+                .unwrap_or("application/octet-stream")
+                .to_string();
         }
-        match decode_base64(b64_payload) {
+        return match decode_base64(b64_payload) {
             Ok(bytes) => {
                 let hash = DoorStore::hash_blob(&bytes);
                 let url = format!("/api/blobs/{}", hash.as_str());
@@ -1272,23 +1059,23 @@ fn convert_image_block(
                     bytes,
                     mime_type: mime_type.clone(),
                 });
-                return ContentBlock::Image {
+                ContentBlock::Image {
                     data: None,
                     mime_type,
                     blob_hash: Some(hash),
                     url: Some(url),
-                };
+                }
             }
             Err(_) => {
                 *warnings += 1;
-                return ContentBlock::Image {
+                ContentBlock::Image {
                     data: Some(raw_data.to_string()),
                     mime_type,
                     blob_hash: None,
                     url: existing_url,
-                };
+                }
             }
-        }
+        };
     }
 
     if mime_type.is_empty() {
@@ -1335,18 +1122,12 @@ fn parse_usage(val: Option<&Value>) -> (Option<TokenUsage>, Option<f64>) {
         return (None, None);
     };
 
-    let input = obj.get("input").and_then(Value::as_u64).unwrap_or(0);
-    let output = obj.get("output").and_then(Value::as_u64).unwrap_or(0);
-    let cache_read = obj
-        .get("cacheRead")
-        .or_else(|| obj.get("cache_read"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = obj
-        .get("cacheWrite")
-        .or_else(|| obj.get("cache_write"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let usage = TokenUsage {
+        input: get_u64(obj, &["input"]).unwrap_or(0),
+        output: get_u64(obj, &["output"]).unwrap_or(0),
+        cache_read: get_u64(obj, &["cacheRead", "cache_read"]).unwrap_or(0),
+        cache_write: get_u64(obj, &["cacheWrite", "cache_write"]).unwrap_or(0),
+    };
 
     let cost = match obj.get("cost") {
         Some(Value::Number(n)) => n.as_f64(),
@@ -1360,12 +1141,6 @@ fn parse_usage(val: Option<&Value>) -> (Option<TokenUsage>, Option<f64>) {
         _ => None,
     };
 
-    let usage = TokenUsage {
-        input,
-        output,
-        cache_read,
-        cache_write,
-    };
     (Some(usage), cost)
 }
 
@@ -1380,14 +1155,14 @@ fn parse_timestamp_value(val: Option<&Value>) -> Option<i64> {
 }
 
 fn extract_first_text(blocks: &[ContentBlock]) -> String {
-    let parts: Vec<&str> = blocks
+    blocks
         .iter()
         .filter_map(|b| match b {
             ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.trim()),
             _ => None,
         })
-        .collect();
-    parts.join(" ")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn extract_raw_text(val: Option<&Value>) -> String {
@@ -1397,39 +1172,32 @@ fn extract_raw_text(val: Option<&Value>) -> String {
     if let Some(s) = v.as_str() {
         return s.to_string();
     }
-    let Some(arr) = v.as_array() else {
-        return String::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            let obj = item.as_object()?;
-            if obj.get("type").and_then(Value::as_str) == Some("text") {
-                obj.get("text").and_then(Value::as_str)
-            } else {
-                None
-            }
+    v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    (get_str(obj, &["type"]) == Some("text"))
+                        .then(|| get_str(obj, &["text"]))
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .unwrap_or_default()
 }
 
 fn split_model_spec(spec: &str) -> (String, String) {
     let trimmed = spec.trim();
-    if let Some((provider, model_id)) = trimmed.split_once('/') {
-        (provider.trim().to_string(), model_id.trim().to_string())
-    } else {
-        (String::new(), trimmed.to_string())
+    match trimmed.split_once('/') {
+        Some((p, m)) => (p.trim().to_string(), m.trim().to_string()),
+        None => (String::new(), trimmed.to_string()),
     }
-}
-
-fn non_empty_str(val: Option<&Value>) -> Option<&str> {
-    val.and_then(Value::as_str).filter(|s| !s.trim().is_empty())
 }
 
 /// Decodes standard or URL-safe Base64 (ignoring ASCII whitespace, tolerant of omitted `=` padding).
 pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
-    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
-    let mut saw_pad = false;
+    let mut cleaned = Vec::with_capacity(input.len());
     let mut pad_count = 0usize;
 
     for b in input.bytes() {
@@ -1437,63 +1205,26 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
             continue;
         }
         if b == b'=' {
-            saw_pad = true;
             pad_count += 1;
             continue;
         }
-        if saw_pad {
+        if pad_count > 0 {
             return Err(());
         }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return Err(()),
-        };
-        vals.push(v);
+        cleaned.push(match b {
+            b'+' => b'-',
+            b'/' => b'_',
+            _ => b,
+        });
     }
 
-    if vals.is_empty() || pad_count > 2 {
-        return Err(());
-    }
-    let rem = vals.len() % 4;
-    if rem == 1 {
-        return Err(());
-    }
-    if pad_count > 0 && !(vals.len() + pad_count).is_multiple_of(4) {
+    if cleaned.is_empty()
+        || pad_count > 2
+        || cleaned.len() % 4 == 1
+        || (pad_count > 0 && !(cleaned.len() + pad_count).is_multiple_of(4))
+    {
         return Err(());
     }
 
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut i = 0;
-    while i + 4 <= vals.len() {
-        let n = ((vals[i] as u32) << 18)
-            | ((vals[i + 1] as u32) << 12)
-            | ((vals[i + 2] as u32) << 6)
-            | (vals[i + 3] as u32);
-        out.push(((n >> 16) & 0xff) as u8);
-        out.push(((n >> 8) & 0xff) as u8);
-        out.push((n & 0xff) as u8);
-        i += 4;
-    }
-
-    match rem {
-        0 => {}
-        2 => {
-            let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
-            out.push(((n >> 16) & 0xff) as u8);
-        }
-        3 => {
-            let n = ((vals[i] as u32) << 18)
-                | ((vals[i + 1] as u32) << 12)
-                | ((vals[i + 2] as u32) << 6);
-            out.push(((n >> 16) & 0xff) as u8);
-            out.push(((n >> 8) & 0xff) as u8);
-        }
-        _ => unreachable!(),
-    }
-
-    Ok(out)
+    URL_SAFE_NO_PAD.decode(&cleaned).map_err(|_| ())
 }

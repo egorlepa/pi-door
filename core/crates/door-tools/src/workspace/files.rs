@@ -27,10 +27,14 @@ fn percent_decode_utf8(input: &str) -> DoorResult<String> {
             if i + 2 >= bytes.len() {
                 return Err(DoorError::InvalidArgument("Invalid file URL.".to_string()));
             }
-            let hi = hex_val(bytes[i + 1])
-                .ok_or_else(|| DoorError::InvalidArgument("Invalid file URL.".to_string()))?;
-            let lo = hex_val(bytes[i + 2])
-                .ok_or_else(|| DoorError::InvalidArgument("Invalid file URL.".to_string()))?;
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| DoorError::InvalidArgument("Invalid file URL.".to_string()))?
+                as u8;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| DoorError::InvalidArgument("Invalid file URL.".to_string()))?
+                as u8;
             out.push((hi << 4) | lo);
             i += 3;
         } else {
@@ -46,14 +50,6 @@ fn percent_decode_utf8(input: &str) -> DoorResult<String> {
     Ok(decoded)
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
 
 fn parse_file_url(raw: &str) -> DoorResult<PathBuf> {
     let trimmed = raw.trim();
@@ -348,20 +344,7 @@ fn search_workspace_files_sync(
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let name = entry.file_name().to_string_lossy().into_owned();
-        let name_lower = name.to_ascii_lowercase();
-        let rel_lower = rel_str.to_ascii_lowercase();
-
-        let score = if q_lower.is_empty() {
-            3u8
-        } else if name_lower == q_lower {
-            0
-        } else if name_lower.starts_with(&q_lower) {
-            1
-        } else if name_lower.contains(&q_lower) {
-            2
-        } else if rel_lower.contains(&q_lower) {
-            3
-        } else {
+        let Some(score) = super::match_score(&q_lower, &name, &rel_str) else {
             continue;
         };
 
@@ -382,11 +365,7 @@ fn search_workspace_files_sync(
         }
     }
 
-    scored.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.relative_path.len().cmp(&b.1.relative_path.len()))
-            .then_with(|| a.1.relative_path.cmp(&b.1.relative_path))
-    });
+    super::sort_scored(&mut scored, |r| &r.relative_path);
 
     if scored.len() > MAX_SEARCH_RESULTS {
         scored.truncate(MAX_SEARCH_RESULTS);
@@ -401,21 +380,39 @@ fn search_workspace_files_sync(
     })
 }
 
+async fn resolve_checked_entry(
+    path: &str,
+    base_dir: Option<&str>,
+    allow_dir: bool,
+) -> DoorResult<(PathBuf, std::fs::Metadata)> {
+    let resolved = resolve_workspace_path(path, base_dir)?;
+    assert_not_credential_file(&resolved)?;
+
+    let canonical = tokio::fs::canonicalize(&resolved)
+        .await
+        .map_err(|e| DoorError::NotFound(format!("{}: {e}", resolved.display())))?;
+    assert_not_credential_file(&canonical)?;
+
+    let meta = tokio::fs::metadata(&canonical).await?;
+    if meta.is_dir() {
+        if !allow_dir {
+            return Err(DoorError::InvalidArgument(format!(
+                "Path is a directory: {}",
+                canonical.display()
+            )));
+        }
+    } else if !meta.is_file() {
+        return Err(DoorError::InvalidArgument("not a regular file".to_string()));
+    }
+    Ok((canonical, meta))
+}
+
 /// Reads a bounded preview of a file or directory for the workspace viewer.
 pub async fn read_file_preview(
     path: &str,
     base_dir: Option<&str>,
 ) -> DoorResult<FileContentResponse> {
-    let resolved = resolve_workspace_path(path, base_dir)?;
-    assert_not_credential_file(&resolved)?;
-
-    let meta = tokio::fs::metadata(&resolved)
-        .await
-        .map_err(|e| DoorError::NotFound(format!("{}: {e}", resolved.display())))?;
-    let canonical = tokio::fs::canonicalize(&resolved)
-        .await
-        .unwrap_or_else(|_| resolved.clone());
-    assert_not_credential_file(&canonical)?;
+    let (canonical, meta) = resolve_checked_entry(path, base_dir, true).await?;
 
     let name = canonical
         .file_name()
@@ -428,10 +425,6 @@ pub async fn read_file_preview(
             path: path_str,
             name,
         });
-    }
-
-    if !meta.is_file() {
-        return Err(DoorError::InvalidArgument("not a regular file".to_string()));
     }
 
     let size = meta.len();
@@ -505,24 +498,7 @@ pub async fn read_file_preview(
 
 /// Reads raw file bytes and metadata for serving `/api/files/raw`, capped at `MAX_RAW_FILE_BYTES`.
 pub async fn read_raw_file(path: &str, base_dir: Option<&str>) -> DoorResult<RawFileData> {
-    let resolved = resolve_workspace_path(path, base_dir)?;
-    assert_not_credential_file(&resolved)?;
-
-    let canonical = tokio::fs::canonicalize(&resolved)
-        .await
-        .map_err(|e| DoorError::NotFound(format!("{}: {e}", resolved.display())))?;
-    assert_not_credential_file(&canonical)?;
-
-    let meta = tokio::fs::metadata(&canonical).await?;
-    if meta.is_dir() {
-        return Err(DoorError::InvalidArgument(format!(
-            "Path is a directory: {}",
-            canonical.display()
-        )));
-    }
-    if !meta.is_file() {
-        return Err(DoorError::InvalidArgument("not a regular file".to_string()));
-    }
+    let (canonical, meta) = resolve_checked_entry(path, base_dir, false).await?;
     if meta.len() > MAX_RAW_FILE_BYTES {
         return Err(DoorError::InvalidArgument(format!(
             "file exceeds maximum raw size ({} > {} bytes)",

@@ -280,6 +280,25 @@ fn normalize_status(x: char, y: char) -> &'static str {
     "M"
 }
 
+fn pathspec_args<'a>(
+    prefix: &[&'a str],
+    old_path: Option<&'a str>,
+    rel_path: &'a str,
+    with_move: bool,
+) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(prefix.len() + 4);
+    args.extend_from_slice(prefix);
+    if with_move && old_path.is_some() {
+        args.push("-M");
+    }
+    args.push("--");
+    if let Some(old_rel) = old_path {
+        args.push(old_rel);
+    }
+    args.push(rel_path);
+    args
+}
+
 fn join_repo_path(repo_root: &str, rel_path: &str) -> String {
     let clean_root = if repo_root == "/" {
         ""
@@ -335,19 +354,8 @@ pub async fn get_git_diff_with_old_path(
                 .replace('\\', "/")
         });
 
-    let status_out = if let Some(ref old_rel) = normalized_old {
-        run_git(
-            root_path,
-            &["status", "--porcelain=v1", "-z", "--", old_rel, &rel_path],
-        )
-        .await?
-    } else {
-        run_git(
-            root_path,
-            &["status", "--porcelain=v1", "-z", "--", &rel_path],
-        )
-        .await?
-    };
+    let status_args = pathspec_args(&["status", "--porcelain=v1", "-z"], normalized_old.as_deref(), &rel_path, false);
+    let status_out = run_git(root_path, &status_args).await?;
 
     let matched_files = parse_porcelain_z(&status_out.stdout, &repo_root).files;
     let entry = matched_files.into_iter().find(|f| f.path == rel_path);
@@ -388,61 +396,20 @@ pub async fn get_git_diff_with_old_path(
             .await
             .is_ok_and(|o| o.code == 0);
         if has_head {
-            let out = if let Some(ref old_rel) = old_path {
-                run_git(
-                    root_path,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-color",
-                        "-M",
-                        "HEAD",
-                        "--",
-                        old_rel,
-                        &rel_path,
-                    ],
-                )
-                .await?
-            } else {
-                run_git(
-                    root_path,
-                    &["diff", "--no-ext-diff", "--no-color", "HEAD", "--", &rel_path],
-                )
-                .await?
-            };
-            out.stdout
+            let args = pathspec_args(&["diff", "--no-ext-diff", "--no-color", "HEAD"], old_path.as_deref(), &rel_path, true);
+            run_git(root_path, &args).await?.stdout
         } else {
-            let cached = if let Some(ref old_rel) = old_path {
-                run_git(
-                    root_path,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-color",
-                        "-M",
-                        "--cached",
-                        "--",
-                        old_rel,
-                        &rel_path,
-                    ],
-                )
-                .await?
-            } else {
-                run_git(
-                    root_path,
-                    &["diff", "--no-ext-diff", "--no-color", "--cached", "--", &rel_path],
-                )
-                .await?
-            };
+            let cached_args = pathspec_args(&["diff", "--no-ext-diff", "--no-color", "--cached"], old_path.as_deref(), &rel_path, true);
+            let cached = run_git(root_path, &cached_args).await?;
             if !cached.stdout.is_empty() {
                 cached.stdout
             } else {
-                let unstaged = run_git(
+                run_git(
                     root_path,
                     &["diff", "--no-ext-diff", "--no-color", "--", &rel_path],
                 )
-                .await?;
-                unstaged.stdout
+                .await?
+                .stdout
             }
         }
     };

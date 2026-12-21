@@ -826,6 +826,8 @@ name = "door-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "chrono",
  "clap",
  "dirs",
  "door-ext",
@@ -920,6 +922,7 @@ name = "door-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "dashmap",
  "door-ext",
@@ -937,6 +940,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml",
  "tracing",
  "uuid",
 ]
@@ -949,7 +953,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
- "dashmap",
  "door-proto",
  "door-store",
  "futures",
@@ -962,7 +965,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -1000,7 +1002,6 @@ dependencies = [
  "chrono",
  "door-proto",
  "door-store",
- "globset",
  "ignore",
  "image",
  "nix 0.31.4",

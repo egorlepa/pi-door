@@ -1,11 +1,12 @@
-use crate::runtime::NodeRuntime;
+use crate::runtime::{NodeRuntime, resolve_provider_model, scope_agents_dirs};
+use crate::system_tools::req_str;
 use async_trait::async_trait;
 use door_proto::{
     AgentBus, AgentPeer, AgentSendMode, AgentSendRequest, AgentSendResult, AgentSpawnRequest,
     AgentSpawnResult, DoorError, DoorResult, MsgId, SessionAction, SessionCommand, SessionId,
     SessionLifecycle, SessionStatus, Tool, ToolContext, ToolDefinition, ToolExposure, ToolOutput,
 };
-use door_store::NewSessionRecord;
+use door_store::{NewSessionRecord, StoredSession};
 use door_tools::{expand_home, resolve_scope};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -116,25 +117,21 @@ fn parse_agent_template(default_name: &str, raw: &str, path: PathBuf) -> AgentTe
     let mut meta: HashMap<String, String> = HashMap::new();
     let mut body = trimmed.to_string();
 
-    if let Some(after_open) = trimmed
+    if let Some((fm, rest)) = trimmed
         .strip_prefix("---\n")
         .or_else(|| trimmed.strip_prefix("---\r\n"))
-        && let Some((fm, rest)) = split_frontmatter(after_open)
+        .and_then(split_frontmatter)
     {
-        for line in fm.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .to_string();
+        for line in fm.lines().map(str::trim) {
+            if let Some((k, v)) = line
+                .strip_prefix('#')
+                .is_none()
+                .then(|| line.split_once(':'))
+                .flatten()
+            {
+                let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
                 if !val.is_empty() {
-                    meta.insert(key, val);
+                    meta.insert(k.trim().to_ascii_lowercase(), val.to_string());
                 }
             }
         }
@@ -159,13 +156,25 @@ fn parse_agent_template(default_name: &str, raw: &str, path: PathBuf) -> AgentTe
 fn split_frontmatter(s: &str) -> Option<(&str, &str)> {
     let mut offset = 0usize;
     for line in s.split_inclusive('\n') {
-        let stripped = line.trim_end_matches(&['\r', '\n'][..]).trim();
-        if stripped == "---" {
+        if line.trim() == "---" {
             return Some((&s[..offset], &s[offset + line.len()..]));
         }
         offset += line.len();
     }
     None
+}
+
+fn matches_agent_key(s: &StoredSession, key: &str) -> bool {
+    s.subagent_ref.as_deref() == Some(key)
+        || s.subagent_name.as_deref() == Some(key)
+        || s.id.as_str() == key
+}
+
+fn opt_str(args: &Value, k1: &str, k2: Option<&str>) -> Option<String> {
+    args.get(k1)
+        .or_else(|| k2.and_then(|k| args.get(k)))
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// In-process `AgentBus` backed by `Weak<NodeRuntime>` to avoid `Arc` cycles.
@@ -245,42 +254,40 @@ impl AgentBus for LocalAgentBus {
             .unwrap_or_else(|| parent.cwd.clone());
 
         let scope = resolve_scope(&scopes, &cwd);
-        let scope_agents_dirs: Vec<PathBuf> = scope
-            .map(|s| s.agents_dirs.iter().map(|d| expand_home(d)).collect())
-            .unwrap_or_default();
+        let scope_agents_dirs = scope_agents_dirs(scope);
 
         let template = req
             .template
             .as_deref()
             .and_then(|name| load_agent_template(name, &rt.paths().config_dir, &scope_agents_dirs));
 
-        let (provider, model_id) = match (
-            req.provider.as_deref().filter(|s| !s.trim().is_empty()),
-            req.model_id.as_deref().filter(|s| !s.trim().is_empty()),
-        ) {
-            (Some(p), Some(m)) => (p.trim().to_string(), m.trim().to_string()),
-            (None, Some(m)) => catalog.resolve_alias(&cfg, m),
-            (Some(p), None) => (p.trim().to_string(), parent.model_id.clone()),
-            (None, None) => {
-                if let Some(ref tpl) = template
-                    && let Some(ref tpl_model) = tpl.model
-                {
-                    if let Some(ref tpl_prov) = tpl.provider {
-                        (tpl_prov.clone(), tpl_model.clone())
-                    } else {
-                        catalog.resolve_alias(&cfg, tpl_model)
-                    }
-                } else if let (Some(dp), Some(dm)) =
-                    (&cfg.subagent.default_provider, &cfg.subagent.default_model)
-                {
-                    (dp.clone(), dm.clone())
-                } else if let Some(ref dm) = cfg.subagent.default_model {
-                    catalog.resolve_alias(&cfg, dm)
-                } else {
-                    (parent.model_provider.clone(), parent.model_id.clone())
-                }
-            }
-        };
+        let (provider, model_id) = resolve_provider_model(
+            &catalog,
+            &cfg,
+            req.provider.as_deref(),
+            req.model_id.as_deref(),
+        )
+        .or_else(|| {
+            req.provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| (p.to_string(), parent.model_id.clone()))
+        })
+        .or_else(|| {
+            template.as_ref().and_then(|tpl| {
+                resolve_provider_model(&catalog, &cfg, tpl.provider.as_deref(), tpl.model.as_deref())
+            })
+        })
+        .or_else(|| {
+            resolve_provider_model(
+                &catalog,
+                &cfg,
+                cfg.subagent.default_provider.as_deref(),
+                cfg.subagent.default_model.as_deref(),
+            )
+        })
+        .unwrap_or_else(|| (parent.model_provider.clone(), parent.model_id.clone()));
 
         let raw_thinking = req
             .thinking_level
@@ -350,32 +357,17 @@ impl AgentBus for LocalAgentBus {
             let sid = SessionId(raw_id.trim().to_string());
             store.get_session_async(sid).await?
         } else {
-            let mut found = None;
             let subs = store
                 .list_subagents_async(req.from_session_id.clone())
                 .await?;
-            for s in subs {
-                if s.subagent_ref.as_deref() == Some(to_clean)
-                    || s.subagent_name.as_deref() == Some(to_clean)
-                    || s.id.as_str() == to_clean
-                {
-                    found = Some(s);
-                    break;
-                }
+            match subs.into_iter().find(|s| matches_agent_key(s, to_clean)) {
+                Some(s) => Some(s),
+                None => store
+                    .list_sessions_async()
+                    .await?
+                    .into_iter()
+                    .find(|s| matches_agent_key(s, to_clean)),
             }
-            if found.is_none() {
-                let all = store.list_sessions_async().await?;
-                for s in all {
-                    if s.id.as_str() == to_clean
-                        || s.subagent_ref.as_deref() == Some(to_clean)
-                        || s.subagent_name.as_deref() == Some(to_clean)
-                    {
-                        found = Some(s);
-                        break;
-                    }
-                }
-            }
-            found
         };
 
         let Some(target) = target_session else {
@@ -492,12 +484,7 @@ impl AgentBus for LocalAgentBus {
         for sub in subs {
             let matches = match filter {
                 None => true,
-                Some(t) => {
-                    let t_clean = t.strip_prefix("id:").unwrap_or(t);
-                    sub.subagent_ref.as_deref() == Some(t_clean)
-                        || sub.subagent_name.as_deref() == Some(t_clean)
-                        || sub.id.as_str() == t_clean
-                }
+                Some(t) => matches_agent_key(&sub, t.strip_prefix("id:").unwrap_or(t)),
             };
             if !matches {
                 continue;
@@ -573,42 +560,24 @@ impl Tool for AgentSpawnTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> DoorResult<ToolOutput> {
-        let name = match args.get("name").and_then(Value::as_str) {
-            Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-            _ => return Ok(ToolOutput::error("Missing required parameter: name")),
+        let name = match req_str(&args, "name") {
+            Ok(n) => n.trim().to_string(),
+            Err(err_out) => return Ok(err_out),
         };
-        let prompt = match args.get("prompt").and_then(Value::as_str) {
-            Some(p) if !p.trim().is_empty() => p.to_string(),
-            _ => return Ok(ToolOutput::error("Missing required parameter: prompt")),
+        let prompt = match req_str(&args, "prompt") {
+            Ok(p) => p,
+            Err(err_out) => return Ok(err_out),
         };
 
         let req = AgentSpawnRequest {
             parent_session_id: ctx.session_id,
             name: name.clone(),
             prompt,
-            cwd: args
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            template: args
-                .get("template")
-                .or_else(|| args.get("type"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            provider: args
-                .get("provider")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            model_id: args
-                .get("model")
-                .or_else(|| args.get("model_id"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            thinking_level: args
-                .get("thinking")
-                .or_else(|| args.get("thinking_level"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            cwd: opt_str(&args, "cwd", None),
+            template: opt_str(&args, "template", Some("type")),
+            provider: opt_str(&args, "provider", None),
+            model_id: opt_str(&args, "model", Some("model_id")),
+            thinking_level: opt_str(&args, "thinking", Some("thinking_level")),
             node_id: None,
         };
 
@@ -673,13 +642,13 @@ impl Tool for AgentSendTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> DoorResult<ToolOutput> {
-        let to = match args.get("to").and_then(Value::as_str) {
-            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
-            _ => return Ok(ToolOutput::error("Missing required parameter: to")),
+        let to = match req_str(&args, "to") {
+            Ok(t) => t.trim().to_string(),
+            Err(err_out) => return Ok(err_out),
         };
-        let message = match args.get("message").and_then(Value::as_str) {
-            Some(m) if !m.trim().is_empty() => m.to_string(),
-            _ => return Ok(ToolOutput::error("Missing required parameter: message")),
+        let message = match req_str(&args, "message") {
+            Ok(m) => m,
+            Err(err_out) => return Ok(err_out),
         };
         let mode = match args.get("mode").and_then(Value::as_str) {
             Some("steer") => AgentSendMode::Steer,

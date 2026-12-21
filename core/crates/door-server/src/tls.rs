@@ -6,22 +6,15 @@ use hyper_util::service::TowerToHyperService;
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-pub fn expand_tilde(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    path.to_path_buf()
+fn tls_err(msg: impl std::fmt::Display) -> DoorError {
+    DoorError::InvalidArgument(msg.to_string())
 }
 
 pub fn load_tls_acceptor(
@@ -34,49 +27,28 @@ pub fn load_tls_acceptor(
             "both server.tls_cert and server.tls_key must be set together".to_string(),
         )),
         (Some(cert_raw), Some(key_raw)) => {
-            let cert_file = expand_tilde(cert_raw);
-            let key_file = expand_tilde(key_raw);
+            let cert_file = door_proto::expand_home(&cert_raw.to_string_lossy());
+            let key_file = door_proto::expand_home(&key_raw.to_string_lossy());
 
             let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cert_file)
-                .map_err(|err| {
-                    DoorError::InvalidArgument(format!(
-                        "failed to open TLS certificate {}: {err}",
-                        cert_file.display()
-                    ))
-                })?
+                .map_err(|e| tls_err(format!("failed to open TLS certificate {}: {e}", cert_file.display())))?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| {
-                    DoorError::InvalidArgument(format!(
-                        "failed to parse TLS certificate {}: {err}",
-                        cert_file.display()
-                    ))
-                })?;
+                .map_err(|e| tls_err(format!("failed to parse TLS certificate {}: {e}", cert_file.display())))?;
 
             if certs.is_empty() {
-                return Err(DoorError::InvalidArgument(format!(
-                    "no certificates found in {}",
-                    cert_file.display()
-                )));
+                return Err(tls_err(format!("no certificates found in {}", cert_file.display())));
             }
 
-            let key = PrivateKeyDer::from_pem_file(&key_file).map_err(|err| {
-                DoorError::InvalidArgument(format!(
-                    "failed to load TLS private key {}: {err}",
-                    key_file.display()
-                ))
-            })?;
+            let key = PrivateKeyDer::from_pem_file(&key_file)
+                .map_err(|e| tls_err(format!("failed to load TLS private key {}: {e}", key_file.display())))?;
 
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let mut server_config = RustlsServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
-                .map_err(|err| {
-                    DoorError::InvalidArgument(format!("failed to initialize TLS protocol versions: {err}"))
-                })?
+                .map_err(|e| tls_err(format!("failed to initialize TLS protocol versions: {e}")))?
                 .with_no_client_auth()
                 .with_single_cert(certs, key)
-                .map_err(|err| {
-                    DoorError::InvalidArgument(format!("invalid TLS certificate/key pair: {err}"))
-                })?;
+                .map_err(|e| tls_err(format!("invalid TLS certificate/key pair: {e}")))?;
             server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
             Ok(Some(TlsAcceptor::from(Arc::new(server_config))))

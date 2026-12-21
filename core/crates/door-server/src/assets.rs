@@ -89,31 +89,19 @@ impl UiAssets {
         assets
     }
 
-    pub fn dist_dir(&self) -> Option<&Path> {
-        self.dist_dir.as_deref()
-    }
-
     /// Reloads all static files from `dist_dir` into memory atomically.
     /// Returns the number of cached asset paths.
     pub fn reload(&self) -> DoorResult<usize> {
-        let Some(dir) = &self.dist_dir else {
-            let mut guard = self
-                .files
+        let Some(dir) = self.dist_dir.as_deref().filter(|d| d.exists()) else {
+            if let Some(d) = &self.dist_dir {
+                debug!(path = %d.display(), "ui_dist_dir does not exist; using fallback UI");
+            }
+            self.files
                 .write()
-                .map_err(|_| DoorError::Internal("ui assets lock poisoned".to_string()))?;
-            guard.clear();
+                .map_err(|_| DoorError::Internal("ui assets lock poisoned".to_string()))?
+                .clear();
             return Ok(0);
         };
-
-        if !dir.exists() {
-            let mut guard = self
-                .files
-                .write()
-                .map_err(|_| DoorError::Internal("ui assets lock poisoned".to_string()))?;
-            guard.clear();
-            debug!(path = %dir.display(), "ui_dist_dir does not exist; using fallback UI");
-            return Ok(0);
-        }
 
         let canonical_root = fs::canonicalize(dir)?;
         if !canonical_root.is_dir() {
@@ -157,15 +145,6 @@ impl UiAssets {
             return index.clone();
         }
         self.fallback_index.clone()
-    }
-
-    /// Returns the number of currently loaded static files.
-    pub fn len(&self) -> usize {
-        self.files.read().map(|g| g.len()).unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
