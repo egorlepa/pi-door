@@ -69,3 +69,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 ts-rs = { version = "12.0", features = ["serde-json-impl"] }
 uuid = { version = "1.20", features = ["v7", "v4", "serde"] }
 web-push = { version = "0.11", default-features = false }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
