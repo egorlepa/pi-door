@@ -219,9 +219,13 @@ pub fn emit_sse_error(
 /// Extracts a human-readable error message from a structured JSON error payload.
 pub fn extract_error_message_value(val: &Value) -> Option<String> {
     if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
-        return Some(match val.pointer("/error/type").and_then(Value::as_str) {
-            Some(err_type) => format!("{err_type}: {msg}"),
-            None => msg.to_string(),
+        let err_type = val.pointer("/error/type").and_then(Value::as_str);
+        let err_code = val.pointer("/error/code").and_then(Value::as_str);
+        return Some(match (err_type, err_code) {
+            (Some(t), Some(c)) if c != t && !msg.contains(c) => format!("{t} ({c}): {msg}"),
+            (Some(t), _) => format!("{t}: {msg}"),
+            (None, Some(c)) if !msg.contains(c) => format!("{c}: {msg}"),
+            (None, _) => msg.to_string(),
         });
     }
     val.get("error")

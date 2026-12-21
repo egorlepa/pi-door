@@ -707,3 +707,121 @@ pub(crate) fn render_harness_event_for_llm(event: &HarnessEvent) -> String {
         }
     }
 }
+
+/// Renders conversation messages into a bounded plain-text transcript for emergency
+/// compaction when the full session already exceeds the model's context window.
+///
+/// Drops `System` boilerplate (re-emitted after compaction), `Thinking` blocks, and
+/// image payloads, caps individual blocks, and keeps the newest messages fitting
+/// within `max_bytes`.
+pub fn build_trimmed_compaction_transcript(messages: &[LlmMessage], max_bytes: usize) -> String {
+    let max_bytes = max_bytes.max(4096);
+    let max_block_bytes = (max_bytes / 4).clamp(1024, 16_384);
+
+    let mut rendered: Vec<String> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if matches!(msg.role, LlmRole::System) {
+            continue;
+        }
+        let header = match msg.role {
+            LlmRole::User => "[user]".to_string(),
+            LlmRole::Assistant => "[assistant]".to_string(),
+            LlmRole::ToolResult => {
+                let name = msg.tool_name.as_deref().unwrap_or("tool");
+                if msg.is_error {
+                    format!("[tool_result: {name} (error)]")
+                } else {
+                    format!("[tool_result: {name}]")
+                }
+            }
+            LlmRole::System => continue,
+        };
+
+        let mut parts: Vec<String> = Vec::new();
+        for block in &msg.content {
+            match block {
+                ContentBlock::Text { text } if !text.trim().is_empty() => {
+                    parts.push(truncate_head_tail_utf8(text.trim(), max_block_bytes));
+                }
+                ContentBlock::Text { .. } | ContentBlock::Thinking { .. } => {}
+                ContentBlock::Image { .. } => {
+                    parts.push("[image omitted]".to_string());
+                }
+                ContentBlock::ToolCall { name, arguments, .. } => {
+                    let args_str = arguments.to_string();
+                    let args_capped = truncate_head_tail_utf8(&args_str, max_block_bytes.min(4096));
+                    parts.push(format!("tool_call {name}({args_capped})"));
+                }
+            }
+        }
+        if !parts.is_empty() {
+            rendered.push(format!("{header}
+{}", parts.join("
+")));
+        }
+    }
+
+    if rendered.is_empty() {
+        return "[empty conversation]".to_string();
+    }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let total = rendered.len();
+    for item in rendered.into_iter().rev() {
+        let sep = if kept.is_empty() { 0 } else { 2 };
+        if kept.is_empty() && item.len() > max_bytes {
+            kept.push(truncate_head_tail_utf8(&item, max_bytes));
+            break;
+        }
+        if used + sep + item.len() > max_bytes {
+            break;
+        }
+        used += sep + item.len();
+        kept.push(item);
+    }
+    kept.reverse();
+
+    let dropped = total.saturating_sub(kept.len());
+    let mut out = String::new();
+    if dropped > 0 {
+        out.push_str(&format!(
+            "[... {dropped} earlier messages omitted due to context overflow ...]
+
+"
+        ));
+    }
+    out.push_str(&kept.join("
+
+"));
+    out
+}
+
+fn truncate_head_tail_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const MARKER: &str = "
+...[truncated]...
+";
+    if max_bytes <= MARKER.len() + 16 {
+        let mut end = max_bytes.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let budget = max_bytes - MARKER.len();
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+
+    let mut head_end = head_budget.min(s.len());
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(tail_budget);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!("{}{MARKER}{}", &s[..head_end], &s[tail_start..])
+}

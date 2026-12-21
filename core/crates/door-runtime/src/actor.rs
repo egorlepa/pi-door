@@ -5,10 +5,11 @@ use crate::agent_bus::{
 };
 use crate::background::{BgStopTool, MonitorTool, ProcessSupervisor, truncate_utf8};
 use crate::prompt::{
-    DynamicSections, build_fixed_prefix, build_project_context, compile_messages, diff_tail_sections,
-    extract_compaction_summary, find_compaction_keep_from, latest_compaction_index,
-    load_auto_title_prompt, load_compaction_prompt, prefix_inputs_for_session,
-    render_deferred_tools_section, strip_xml_blocks_ci,
+    DynamicSections, build_fixed_prefix, build_project_context,
+    build_trimmed_compaction_transcript, compile_messages, diff_tail_sections,
+    estimate_entry_tokens, extract_compaction_summary, find_compaction_keep_from,
+    latest_compaction_index, load_auto_title_prompt, load_compaction_prompt,
+    prefix_inputs_for_session, render_deferred_tools_section, strip_xml_blocks_ci,
 };
 use crate::runtime::{NodeRuntime, resolve_provider_model, scope_agents_dirs};
 use crate::system_tools::{PendingArchiveSlot, SessionArchiveTool, WebSearchTool, collect_text_stream};
@@ -2518,77 +2519,20 @@ impl SessionActor {
         );
 
         let handle = tokio::spawn(async move {
-            let res: DoorResult<()> = async {
-                let branch = rt
-                    .store()
-                    .get_active_branch_async(session_id.clone())
-                    .await?;
-                let start_idx = latest_compaction_index(&branch).unwrap_or(0);
-                let slice = &branch[start_idx..];
-
-                let kept_from_entry_id =
-                    find_compaction_keep_from(&branch, cfg.compaction.keep_recent_tokens);
-
-                let mut messages = compile_messages(&branch, Some(rt.store()));
-                let mut prompt = load_compaction_prompt(&rt.paths().config_dir);
-                if let Some(extra) = custom_instructions
-                    && !extra.trim().is_empty()
-                {
-                    prompt.push_str("\n\nAdditional user instructions:\n");
-                    prompt.push_str(extra.trim());
-                }
-
-                messages.push(LlmMessage {
-                    role: LlmRole::User,
-                    content: vec![ContentBlock::Text { text: prompt }],
-                    tool_call_id: None,
-                    tool_name: None,
-                    is_error: false,
-                });
-
-                let catalog = rt.catalog_snapshot();
-                let resolved = catalog.resolve(&provider, &model_id)?;
-                // Preserve fixed_system_prefix, active tools, and session cache_key so
-                // prompt cache and stateful bridges (agy-cli) stay warm without drop_live.
-                let req = resolved.into_request(
-                    fixed_system_prefix,
-                    messages,
-                    active_tools,
-                    &thinking_level,
-                    Some(session_id.0.clone()),
-                );
-
-                let stream = rt.llm().stream(req, cancel_clone).await?;
-                let raw_summary = collect_text_stream(stream).await?;
-
-                let summary = extract_compaction_summary(&raw_summary);
-                if summary.is_empty() {
-                    return Err(DoorError::Internal(
-                        "compaction LLM returned an empty summary".to_string(),
-                    ));
-                }
-
-                let tokens_before = tokens_before_hint.unwrap_or_else(|| {
-                    let chars: usize = slice
-                        .iter()
-                        .map(|e| e.payload.searchable_text().len())
-                        .sum();
-                    (chars / 4) as u64
-                });
-
-                emitter
-                    .append_and_emit(
-                        &rt,
-                        None,
-                        EntryPayload::Compaction {
-                            summary,
-                            tokens_before,
-                            kept_from_entry_id,
-                        },
-                    )
-                    .await?;
-                Ok(())
-            }
+            let res = run_compaction_task(CompactionParams {
+                rt,
+                emitter,
+                session_id,
+                provider,
+                model_id,
+                thinking_level,
+                fixed_system_prefix,
+                active_tools,
+                custom_instructions,
+                tokens_before_hint,
+                overflow_recovery: false,
+                cancel: cancel_clone,
+            })
             .await;
 
             let error = res.err().map(|e| e.to_string());
@@ -2810,6 +2754,305 @@ pub(crate) async fn wait_for_mcp_ready(rx: &mut watch::Receiver<bool>, cancel: &
     .await;
 }
 
+const MAX_EMPTY_STREAM_RETRIES: usize = 2;
+const MAX_OVERFLOW_RECOVERIES_PER_TURN: usize = 2;
+
+struct CompactionParams {
+    rt: Arc<NodeRuntime>,
+    emitter: SessionEmitter,
+    session_id: SessionId,
+    provider: String,
+    model_id: String,
+    thinking_level: String,
+    fixed_system_prefix: String,
+    active_tools: Vec<ToolDefinition>,
+    custom_instructions: Option<String>,
+    tokens_before_hint: Option<u64>,
+    overflow_recovery: bool,
+    cancel: CancellationToken,
+}
+
+fn retry_sleep_duration(attempt: usize) -> Duration {
+    #[cfg(test)]
+    {
+        let _ = attempt;
+        Duration::from_millis(10)
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_secs((attempt as u64).clamp(1, 5))
+    }
+}
+
+async fn sleep_or_cancel(delay: Duration, cancel: &CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => true,
+        _ = tokio::time::sleep(delay) => false,
+    }
+}
+
+async fn call_compaction_llm(
+    rt: &NodeRuntime,
+    req: door_proto::LlmRequest,
+    cancel: &CancellationToken,
+) -> DoorResult<String> {
+    let mut attempt = 0usize;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(DoorError::Aborted);
+        }
+        let res = match rt.llm().stream(req.clone(), cancel.clone()).await {
+            Ok(stream) => collect_text_stream(stream).await,
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(text) => return Ok(text),
+            Err(DoorError::Aborted) => return Err(DoorError::Aborted),
+            Err(err) if err.is_retryable_llm() && attempt < MAX_EMPTY_STREAM_RETRIES => {
+                attempt += 1;
+                warn!(
+                    attempt = attempt,
+                    error = %err,
+                    "transient compaction LLM error, retrying"
+                );
+                if sleep_or_cancel(retry_sleep_duration(attempt), cancel).await {
+                    return Err(DoorError::Aborted);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn run_compaction_task(params: CompactionParams) -> DoorResult<()> {
+    let CompactionParams {
+        rt,
+        emitter,
+        session_id,
+        provider,
+        model_id,
+        thinking_level,
+        fixed_system_prefix,
+        active_tools,
+        custom_instructions,
+        tokens_before_hint,
+        overflow_recovery,
+        cancel,
+    } = params;
+
+    let cfg = rt.config_snapshot();
+    let branch = rt
+        .store()
+        .get_active_branch_async(session_id.clone())
+        .await?;
+    let start_idx = latest_compaction_index(&branch).unwrap_or(0);
+    let slice = &branch[start_idx..];
+
+    let catalog = rt.catalog_snapshot();
+    let resolved = catalog.resolve(&provider, &model_id)?;
+
+    let mut kept_from_entry_id = if overflow_recovery {
+        None
+    } else {
+        let kept = find_compaction_keep_from(&branch, cfg.compaction.keep_recent_tokens);
+        // Ensure keeping the recent suffix actually frees at least half the window.
+        if let Some(ref kept_id) = kept
+            && resolved.context_window > 0
+            && let Some(kept_idx) = branch.iter().position(|e| &e.id == kept_id)
+        {
+            let kept_tokens: usize = branch[kept_idx..].iter().map(estimate_entry_tokens).sum();
+            if kept_tokens > resolved.context_window / 2 {
+                None
+            } else {
+                kept
+            }
+        } else {
+            kept
+        }
+    };
+
+    let base_messages = compile_messages(&branch, Some(rt.store()));
+    let mut prompt = load_compaction_prompt(&rt.paths().config_dir);
+    if let Some(extra) = custom_instructions
+        && !extra.trim().is_empty()
+    {
+        prompt.push_str("\n\nAdditional user instructions:\n");
+        prompt.push_str(extra.trim());
+    }
+
+    let mut raw_summary: Option<String> = None;
+
+    if !overflow_recovery {
+        let mut messages = base_messages.clone();
+        messages.push(LlmMessage {
+            role: LlmRole::User,
+            content: vec![ContentBlock::Text {
+                text: prompt.clone(),
+            }],
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+        });
+        // Preserve fixed_system_prefix, active tools, and session cache_key so
+        // prompt cache and stateful bridges (agy-cli) stay warm without drop_live.
+        let req = resolved.into_request(
+            fixed_system_prefix.clone(),
+            messages,
+            active_tools,
+            &thinking_level,
+            Some(session_id.0.clone()),
+        );
+        match call_compaction_llm(&rt, req, &cancel).await {
+            Ok(text) => raw_summary = Some(text),
+            Err(err) if err.is_context_overflow() => {
+                warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "in-session compaction overflowed context window; falling back to trimmed compaction"
+                );
+                kept_from_entry_id = None;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let raw_summary = match raw_summary {
+        Some(text) => text,
+        None => {
+            // Conservative byte budgets (~50% then ~18% of available context window at ~2 bytes/token)
+            // so both English and Cyrillic/code transcripts fit below the hard limit.
+            let avail_tokens = resolved
+                .context_window
+                .saturating_sub(cfg.compaction.reserve_tokens)
+                .max(4096);
+            let budgets = [avail_tokens.max(8192), (avail_tokens / 3).max(4096)];
+            let mut last_err: Option<DoorError> = None;
+            let mut result: Option<String> = None;
+
+            for (idx, budget_bytes) in budgets.into_iter().enumerate() {
+                let transcript = build_trimmed_compaction_transcript(&base_messages, budget_bytes);
+                let content = format!("<conversation>\n{transcript}\n</conversation>\n\n{prompt}");
+                let req = resolved.into_request(
+                    fixed_system_prefix.clone(),
+                    vec![LlmMessage {
+                        role: LlmRole::User,
+                        content: vec![ContentBlock::Text { text: content }],
+                        tool_call_id: None,
+                        tool_name: None,
+                        is_error: false,
+                    }],
+                    Vec::new(),
+                    &thinking_level,
+                    None,
+                );
+                match call_compaction_llm(&rt, req, &cancel).await {
+                    Ok(text) => {
+                        result = Some(text);
+                        break;
+                    }
+                    Err(err) if err.is_context_overflow() && idx + 1 < budgets.len() => {
+                        warn!(
+                            session_id = %session_id,
+                            budget_bytes = budget_bytes,
+                            error = %err,
+                            "trimmed compaction still overflowed, shrinking budget"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            match result {
+                Some(text) => text,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        DoorError::Internal("overflow compaction exhausted budgets".to_string())
+                    }));
+                }
+            }
+        }
+    };
+
+    let summary = extract_compaction_summary(&raw_summary);
+    if summary.is_empty() {
+        return Err(DoorError::Internal(
+            "compaction LLM returned an empty summary".to_string(),
+        ));
+    }
+
+    let tokens_before = tokens_before_hint.unwrap_or_else(|| {
+        let chars: usize = slice
+            .iter()
+            .map(|e| e.payload.searchable_text().len())
+            .sum();
+        (chars / 4) as u64
+    });
+
+    emitter
+        .append_and_emit(
+            &rt,
+            None,
+            EntryPayload::Compaction {
+                summary,
+                tokens_before,
+                kept_from_entry_id,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+async fn run_inline_compaction(
+    ctx: &TurnRunContext,
+    provider: &str,
+    model_id: &str,
+    thinking_level: &str,
+    active_tools: Vec<ToolDefinition>,
+    tokens_before_hint: Option<u64>,
+    overflow_recovery: bool,
+) -> DoorResult<()> {
+    if let Ok(mut v) = ctx.emitter.live.write() {
+        v.is_compacting = true;
+    }
+    ctx.emitter.emit(SessionEventPayload::CompactionState {
+        active: true,
+        error: None,
+    });
+
+    let res = run_compaction_task(CompactionParams {
+        rt: Arc::clone(&ctx.runtime),
+        emitter: ctx.emitter.clone(),
+        session_id: ctx.session_id.clone(),
+        provider: provider.to_string(),
+        model_id: model_id.to_string(),
+        thinking_level: thinking_level.to_string(),
+        fixed_system_prefix: ctx.fixed_system_prefix.clone(),
+        active_tools,
+        custom_instructions: None,
+        tokens_before_hint,
+        overflow_recovery,
+        cancel: ctx.cancel.clone(),
+    })
+    .await;
+
+    if let Ok(mut v) = ctx.emitter.live.write() {
+        v.is_compacting = false;
+        v.last_activity_at = Utc::now().timestamp_millis();
+        if res.is_ok()
+            && let Some(ref mut cu) = v.stats.context_usage
+        {
+            cu.tokens = None;
+            cu.percent = None;
+        }
+    }
+    ctx.emitter.emit(SessionEventPayload::CompactionState {
+        active: false,
+        error: None,
+    });
+    res
+}
+
 async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
     let started = Instant::now();
     let cfg = ctx.runtime.config_snapshot();
@@ -2832,8 +3075,10 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
     let mut last_context_tokens = None;
     let mut last_context_window = 200_000usize;
     let mut round = 0u64;
+    let mut overflow_recoveries = 0usize;
+    let mut compacted_this_round = false;
 
-    loop {
+    'round: loop {
         if ctx.cancel.is_cancelled() {
             aborted = true;
             final_stop_reason = StopReason::Aborted;
@@ -2980,7 +3225,7 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
         let llm_request = resolved.into_request(
             ctx.fixed_system_prefix.clone(),
             messages,
-            active_tool_defs,
+            active_tool_defs.clone(),
             &thinking_level,
             Some(ctx.session_id.0.clone()),
         );
@@ -2991,173 +3236,283 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
             },
         );
 
-        let stream_res = ctx
-            .runtime
-            .llm()
-            .stream(llm_request, ctx.cancel.clone())
-            .await;
+        let mut stream_retry = 0usize;
 
-        let mut stream = match stream_res {
-            Ok(s) => s,
-            Err(DoorError::Aborted) => {
-                aborted = true;
-                final_stop_reason = StopReason::Aborted;
-                ctx.emitter.emit(
-                    SessionEventPayload::TurnEnded {
-                        entry_id: provisional_entry_id,
-                        stop_reason: StopReason::Aborted,
-                        usage: TokenUsage::default(),
-                        error_message: None,
-                    },
-                );
-                break;
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                is_error = true;
-                final_stop_reason = StopReason::Error;
-                final_text = err_msg.clone();
-                persist_error_assistant(
-                    &ctx,
-                    provisional_entry_id,
-                    &provider,
-                    &model_id,
-                    &err_msg,
-                )
-                .await;
-                break;
-            }
-        };
+        let (
+            mut blocks,
+            active_thinking_idx,
+            thinking_started,
+            tool_calls_acc,
+            usage,
+            mut stop_reason,
+            stream_error,
+            stream_aborted,
+        ) = loop {
+            let mut blocks: Vec<ContentBlock> = Vec::new();
+            let mut active_text_idx: Option<usize> = None;
+            let mut active_thinking_idx: Option<usize> = None;
+            let mut thinking_started: Option<Instant> = None;
+            // Map tool call stream index -> (block_index, id, name, partial_json)
+            let mut tool_calls_acc: BTreeMap<usize, (usize, String, String, String)> = BTreeMap::new();
+            let mut usage = TokenUsage::default();
+            let mut stop_reason = StopReason::EndTurn;
+            let mut stream_error: Option<String> = None;
+            let mut stream_aborted = false;
 
-        let mut blocks: Vec<ContentBlock> = Vec::new();
-        let mut active_text_idx: Option<usize> = None;
-        let mut active_thinking_idx: Option<usize> = None;
-        let mut thinking_started: Option<Instant> = None;
-        // Map tool call stream index -> (block_index, id, name, partial_json)
-        let mut tool_calls_acc: BTreeMap<usize, (usize, String, String, String)> = BTreeMap::new();
-        let mut usage = TokenUsage::default();
-        let mut stop_reason = StopReason::EndTurn;
-        let mut stream_error: Option<String> = None;
-        let mut stream_aborted = false;
+            let mut round_err: Option<DoorError> = None;
+            let mut stream_opened = false;
 
-        while let Some(item) = stream.next().await {
-            if ctx.cancel.is_cancelled() {
-                stream_aborted = true;
-                break;
-            }
-            match item {
-                Ok(LlmStreamEvent::TextDelta(delta)) => {
-                    active_thinking_idx = None;
-                    let idx = push_stream_delta(&mut blocks, &mut active_text_idx, false, &delta, &mut thinking_started);
-                    ctx.emitter.emit(SessionEventPayload::ContentDelta {
-                        entry_id: provisional_entry_id.clone(),
-                        block_index: idx,
-                        delta: StreamDelta::Text { text: delta },
-                    });
-                }
-                Ok(LlmStreamEvent::ThinkingDelta(delta)) => {
-                    active_text_idx = None;
-                    let idx = push_stream_delta(&mut blocks, &mut active_thinking_idx, true, &delta, &mut thinking_started);
-                    ctx.emitter.emit(SessionEventPayload::ContentDelta {
-                        entry_id: provisional_entry_id.clone(),
-                        block_index: idx,
-                        delta: StreamDelta::Thinking { thinking: delta },
-                    });
-                }
-                Ok(LlmStreamEvent::ThinkingSignature(sig)) => {
-                    if let Some(idx) = active_thinking_idx {
-                        if let ContentBlock::Thinking {
-                            signature,
-                            duration_ms,
-                            ..
-                        } = &mut blocks[idx]
-                        {
-                            signature.get_or_insert_with(String::new).push_str(&sig);
-                            if let Some(st) = thinking_started {
-                                *duration_ms = Some(st.elapsed().as_millis() as u64);
+            match ctx
+                .runtime
+                .llm()
+                .stream(llm_request.clone(), ctx.cancel.clone())
+                .await
+            {
+                Ok(mut stream) => {
+                    stream_opened = true;
+                    while let Some(item) = stream.next().await {
+                        if ctx.cancel.is_cancelled() {
+                            stream_aborted = true;
+                            break;
+                        }
+                        match item {
+                            Ok(LlmStreamEvent::TextDelta(delta)) => {
+                                active_thinking_idx = None;
+                                let idx = push_stream_delta(
+                                    &mut blocks,
+                                    &mut active_text_idx,
+                                    false,
+                                    &delta,
+                                    &mut thinking_started,
+                                );
+                                ctx.emitter.emit(SessionEventPayload::ContentDelta {
+                                    entry_id: provisional_entry_id.clone(),
+                                    block_index: idx,
+                                    delta: StreamDelta::Text { text: delta },
+                                });
+                            }
+                            Ok(LlmStreamEvent::ThinkingDelta(delta)) => {
+                                active_text_idx = None;
+                                let idx = push_stream_delta(
+                                    &mut blocks,
+                                    &mut active_thinking_idx,
+                                    true,
+                                    &delta,
+                                    &mut thinking_started,
+                                );
+                                ctx.emitter.emit(SessionEventPayload::ContentDelta {
+                                    entry_id: provisional_entry_id.clone(),
+                                    block_index: idx,
+                                    delta: StreamDelta::Thinking { thinking: delta },
+                                });
+                            }
+                            Ok(LlmStreamEvent::ThinkingSignature(sig)) => {
+                                if let Some(idx) = active_thinking_idx {
+                                    if let ContentBlock::Thinking {
+                                        signature,
+                                        duration_ms,
+                                        ..
+                                    } = &mut blocks[idx]
+                                    {
+                                        signature.get_or_insert_with(String::new).push_str(&sig);
+                                        if let Some(st) = thinking_started {
+                                            *duration_ms = Some(st.elapsed().as_millis() as u64);
+                                        }
+                                    }
+                                } else if let Some(ContentBlock::Thinking { signature, .. }) =
+                                    blocks.iter_mut().rev().find(|b| {
+                                        matches!(b, ContentBlock::Thinking { redacted: false, .. })
+                                    })
+                                {
+                                    signature.get_or_insert_with(String::new).push_str(&sig);
+                                } else {
+                                    blocks.push(ContentBlock::Thinking {
+                                        thinking: String::new(),
+                                        signature: Some(sig),
+                                        redacted: false,
+                                        duration_ms: None,
+                                    });
+                                }
+                            }
+                            Ok(LlmStreamEvent::RedactedThinking(data)) => {
+                                active_text_idx = None;
+                                active_thinking_idx = None;
+                                blocks.push(ContentBlock::Thinking {
+                                    thinking: data,
+                                    signature: None,
+                                    redacted: true,
+                                    duration_ms: None,
+                                });
+                            }
+                            Ok(LlmStreamEvent::ToolCallStart { index, id, name }) => {
+                                active_text_idx = None;
+                                active_thinking_idx = None;
+                                let block_idx = blocks.len();
+                                blocks.push(ContentBlock::ToolCall {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    arguments: json!({}),
+                                });
+                                tool_calls_acc
+                                    .insert(index, (block_idx, id.clone(), name.clone(), String::new()));
+                                ctx.emitter.emit(SessionEventPayload::ContentDelta {
+                                    entry_id: provisional_entry_id.clone(),
+                                    block_index: block_idx,
+                                    delta: StreamDelta::ToolCallStart { id, name },
+                                });
+                            }
+                            Ok(LlmStreamEvent::ToolCallArgsDelta {
+                                index,
+                                partial_json,
+                            }) => {
+                                if let Some((block_idx, _, _, buf)) = tool_calls_acc.get_mut(&index)
+                                {
+                                    buf.push_str(&partial_json);
+                                    ctx.emitter.emit(SessionEventPayload::ContentDelta {
+                                        entry_id: provisional_entry_id.clone(),
+                                        block_index: *block_idx,
+                                        delta: StreamDelta::ToolCallArgs { partial_json },
+                                    });
+                                }
+                            }
+                            Ok(LlmStreamEvent::Usage(u)) => {
+                                usage = u;
+                            }
+                            Ok(LlmStreamEvent::Done {
+                                stop_reason: sr,
+                                usage: done_usage,
+                            }) => {
+                                stop_reason = sr;
+                                if done_usage.total() > 0 {
+                                    usage = done_usage;
+                                }
+                                break;
+                            }
+                            Err(DoorError::Aborted) => {
+                                stream_aborted = true;
+                                break;
+                            }
+                            Err(err) => {
+                                round_err = Some(err);
+                                break;
                             }
                         }
-                    } else if let Some(ContentBlock::Thinking { signature, .. }) =
-                        blocks.iter_mut().rev().find(|b| {
-                            matches!(b, ContentBlock::Thinking { redacted: false, .. })
-                        })
-                    {
-                        signature.get_or_insert_with(String::new).push_str(&sig);
-                    } else {
-                        blocks.push(ContentBlock::Thinking {
-                            thinking: String::new(),
-                            signature: Some(sig),
-                            redacted: false,
-                            duration_ms: None,
-                        });
                     }
-                }
-                Ok(LlmStreamEvent::RedactedThinking(data)) => {
-                    active_text_idx = None;
-                    active_thinking_idx = None;
-                    blocks.push(ContentBlock::Thinking {
-                        thinking: data,
-                        signature: None,
-                        redacted: true,
-                        duration_ms: None,
-                    });
-                }
-                Ok(LlmStreamEvent::ToolCallStart { index, id, name }) => {
-                    active_text_idx = None;
-                    active_thinking_idx = None;
-                    let block_idx = blocks.len();
-                    blocks.push(ContentBlock::ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: json!({}),
-                    });
-                    tool_calls_acc.insert(index, (block_idx, id.clone(), name.clone(), String::new()));
-                    ctx.emitter.emit(
-                        SessionEventPayload::ContentDelta {
-                            entry_id: provisional_entry_id.clone(),
-                            block_index: block_idx,
-                            delta: StreamDelta::ToolCallStart { id, name },
-                        },
-                    );
-                }
-                Ok(LlmStreamEvent::ToolCallArgsDelta {
-                    index,
-                    partial_json,
-                }) => {
-                    if let Some((block_idx, _, _, buf)) = tool_calls_acc.get_mut(&index) {
-                        buf.push_str(&partial_json);
-                        ctx.emitter.emit(
-                            SessionEventPayload::ContentDelta {
-                                entry_id: provisional_entry_id.clone(),
-                                block_index: *block_idx,
-                                delta: StreamDelta::ToolCallArgs { partial_json },
-                            },
-                        );
-                    }
-                }
-                Ok(LlmStreamEvent::Usage(u)) => {
-                    usage = u;
-                }
-                Ok(LlmStreamEvent::Done {
-                    stop_reason: sr,
-                    usage: done_usage,
-                }) => {
-                    stop_reason = sr;
-                    if done_usage.total() > 0 {
-                        usage = done_usage;
-                    }
-                    break;
                 }
                 Err(DoorError::Aborted) => {
                     stream_aborted = true;
-                    break;
                 }
                 Err(err) => {
-                    stream_error = Some(err.to_string());
-                    break;
+                    round_err = Some(err);
                 }
             }
-        }
+
+            if let Some(err) = round_err {
+                // 1. Retry transient SSE/stream errors before any content was emitted.
+                if !stream_aborted
+                    && stream_opened
+                    && blocks.is_empty()
+                    && err.is_retryable_llm()
+                    && stream_retry < MAX_EMPTY_STREAM_RETRIES
+                {
+                    stream_retry += 1;
+                    let delay = retry_sleep_duration(stream_retry);
+                    warn!(
+                        session_id = %ctx.session_id,
+                        attempt = stream_retry,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "transient LLM stream error before first token, retrying"
+                    );
+                    if sleep_or_cancel(delay, &ctx.cancel).await {
+                        stream_aborted = true;
+                        break (
+                            blocks,
+                            active_thinking_idx,
+                            thinking_started,
+                            tool_calls_acc,
+                            usage,
+                            stop_reason,
+                            stream_error,
+                            stream_aborted,
+                        );
+                    }
+                    continue;
+                }
+
+                // 2. Reactive auto-compaction on context overflow (before persisting any error).
+                if !stream_aborted
+                    && blocks.is_empty()
+                    && cfg.compaction.enabled
+                    && err.is_context_overflow()
+                    && !compacted_this_round
+                    && overflow_recoveries < MAX_OVERFLOW_RECOVERIES_PER_TURN
+                {
+                    overflow_recoveries += 1;
+                    compacted_this_round = true;
+                    warn!(
+                        session_id = %ctx.session_id,
+                        recovery = overflow_recoveries,
+                        error = %err,
+                        "context overflow detected; compacting session and retrying round"
+                    );
+                    match run_inline_compaction(
+                        &ctx,
+                        &provider,
+                        &model_id,
+                        &thinking_level,
+                        active_tool_defs.clone(),
+                        last_context_tokens,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            last_context_tokens = None;
+                            continue 'round;
+                        }
+                        Err(DoorError::Aborted) => {
+                            aborted = true;
+                            final_stop_reason = StopReason::Aborted;
+                            ctx.emitter.emit(SessionEventPayload::TurnEnded {
+                                entry_id: provisional_entry_id,
+                                stop_reason: StopReason::Aborted,
+                                usage: TokenUsage::default(),
+                                error_message: None,
+                            });
+                            break 'round;
+                        }
+                        Err(comp_err) => {
+                            stream_error = Some(format!(
+                                "{err} (auto-compaction recovery failed: {comp_err})"
+                            ));
+                            break (
+                                blocks,
+                                active_thinking_idx,
+                                thinking_started,
+                                tool_calls_acc,
+                                usage,
+                                stop_reason,
+                                stream_error,
+                                stream_aborted,
+                            );
+                        }
+                    }
+                }
+
+                stream_error = Some(err.to_string());
+            }
+            break (
+                blocks,
+                active_thinking_idx,
+                thinking_started,
+                tool_calls_acc,
+                usage,
+                stop_reason,
+                stream_error,
+                stream_aborted,
+            );
+        };
 
         // Finalize thinking duration if open.
         if let Some(idx) = active_thinking_idx
@@ -3443,10 +3798,11 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
         }
 
         let mut any_aborted = ctx.cancel.is_cancelled();
+        let mut round_tool_result_tokens = 0u64;
         for (tool_call_id, tool_name, res) in results {
             match res {
                 Ok((guarded, duration_ms, full_output_blob)) => {
-                    let _ = ctx
+                    if let Ok(Some(entry)) = ctx
                         .emitter
                         .append_and_emit(
                             &ctx.runtime,
@@ -3462,7 +3818,11 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
                                 full_output_blob,
                             },
                         )
-                        .await;
+                        .await
+                    {
+                        round_tool_result_tokens = round_tool_result_tokens
+                            .saturating_add(estimate_entry_tokens(&entry) as u64);
+                    }
                 }
                 Err(DoorError::Aborted) => {
                     any_aborted = true;
@@ -3510,6 +3870,45 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
             break;
         }
 
+        // Proactive mid-turn auto-compaction before the next LLM round so long tool loops
+        // compact while the prompt cache is warm instead of hitting context overflow.
+        let projected_tokens =
+            last_context_tokens.map(|t| t.saturating_add(round_tool_result_tokens));
+        if cfg.compaction.enabled
+            && last_context_window > 0
+            && let Some(tokens) = projected_tokens
+            && pct(tokens, last_context_window) >= cfg.compaction.auto_trigger_percent
+        {
+            match run_inline_compaction(
+                &ctx,
+                &provider,
+                &model_id,
+                &thinking_level,
+                active_tool_defs,
+                Some(tokens),
+                false,
+            )
+            .await
+            {
+                Ok(()) => {
+                    last_context_tokens = None;
+                }
+                Err(DoorError::Aborted) => {
+                    aborted = true;
+                    final_stop_reason = StopReason::Aborted;
+                    break;
+                }
+                Err(err) => {
+                    warn!(
+                        session_id = %ctx.session_id,
+                        error = %err,
+                        "mid-turn auto-compaction failed; continuing turn"
+                    );
+                }
+            }
+        }
+
+        compacted_this_round = false;
         round += 1;
     }
 

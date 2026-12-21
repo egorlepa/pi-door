@@ -4913,3 +4913,347 @@ fn test_compute_session_stats_populates_last_turn_usage() {
     assert_eq!(stats.last_turn_usage, Some(u2));
     assert_eq!(stats.tokens, total);
 }
+
+#[tokio::test]
+async fn test_sse_transient_error_before_first_token_retries_cleanly() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let llm = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            let err: DoorResult<LlmStreamEvent> = Err(DoorError::Llm {
+                provider: "mock".to_string(),
+                status: None,
+                message: "overloaded_error: busy".to_string(),
+            });
+            Ok(stream::iter(vec![err]).boxed())
+        } else {
+            Ok(stream::iter(text_response("Recovered cleanly").into_iter().map(Ok)).boxed())
+        }
+    });
+
+    let env = TestEnv::new(llm.clone(), TestEnv::default_config(), Arc::new(LuaExtCatalog::new(PathBuf::new())));
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.to_string_lossy().to_string(),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            title: None,
+            initial_message: None,
+            initial_images: vec![],
+        })
+        .await
+        .unwrap();
+
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Say hi".to_string(),
+                images: vec![],
+                files: vec![],
+                client_id: "c-retry-1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let snap = env.runtime.get_snapshot(&summary.id).await.unwrap();
+    let assistants: Vec<_> = snap
+        .entries
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EntryPayload::Assistant {
+                content,
+                error_message,
+                stop_reason,
+                ..
+            } => Some((content, error_message, stop_reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistants.len(), 1, "no error assistant should be persisted on retry");
+    assert!(assistants[0].1.is_none());
+    assert_eq!(assistants[0].2.as_ref(), Some(&StopReason::EndTurn));
+    let body: String = assistants[0]
+        .0
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(body, "Recovered cleanly");
+}
+
+#[tokio::test]
+async fn test_reactive_overflow_compaction_and_retry() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let llm = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+        match n {
+            // Round 0 attempt 1: context overflow error before any output.
+            0 => Err(DoorError::Llm {
+                provider: "mock".to_string(),
+                status: Some(400),
+                message: "invalid_request_error: prompt is too long: 210000 tokens > 200000 maximum"
+                    .to_string(),
+            }),
+            // Emergency trimmed compaction request.
+            1 => Ok(stream::iter(
+                text_response("<analysis>scratch</analysis><summary>Recovered task summary</summary>")
+                    .into_iter()
+                    .map(Ok),
+            )
+            .boxed()),
+            // Retried round 0 after compaction.
+            _ => Ok(stream::iter(
+                text_response("Done after overflow recovery")
+                    .into_iter()
+                    .map(Ok),
+            )
+            .boxed()),
+        }
+    });
+
+    let mut cfg = TestEnv::default_config();
+    cfg.compaction.enabled = true;
+    let env = TestEnv::new(llm.clone(), cfg, Arc::new(LuaExtCatalog::new(PathBuf::new())));
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.to_string_lossy().to_string(),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            title: None,
+            initial_message: None,
+            initial_images: vec![],
+        })
+        .await
+        .unwrap();
+
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Huge request that overflows".to_string(),
+                images: vec![],
+                files: vec![],
+                client_id: "c-ovf-1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    let reqs = llm.recorded();
+    assert_eq!(reqs.len(), 3, "expected overflow -> trimmed compact -> retry");
+    // Trimmed compaction call must drop tools & cache_key and wrap <conversation>.
+    assert!(reqs[1].tools.is_empty());
+    assert!(reqs[1].cache_key.is_none());
+    let compact_text = messages_to_text(&reqs[1]);
+    assert!(compact_text.contains("<conversation>"));
+    assert!(compact_text.contains("Huge request that overflows"));
+
+    // Retried round receives compaction summary without any error assistant entry.
+    let retry_text = messages_to_text(&reqs[2]);
+    assert!(retry_text.contains("<compaction_summary>\nRecovered task summary\n</compaction_summary>"));
+
+    let snap = env.runtime.get_snapshot(&summary.id).await.unwrap();
+    assert!(snap.entries.iter().any(|e| matches!(
+        &e.payload,
+        EntryPayload::Compaction {
+            summary,
+            kept_from_entry_id: None,
+            ..
+        } if summary == "Recovered task summary"
+    )));
+    let error_assistants = snap
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.payload, EntryPayload::Assistant { error_message: Some(_), .. }))
+        .count();
+    assert_eq!(error_assistants, 0);
+}
+
+#[tokio::test]
+async fn test_proactive_mid_turn_compaction_between_tool_rounds() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let llm = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+        match n {
+            // Round 0: tool call whose reported usage crosses 85% of 128_000 window.
+            0 => Ok(stream::iter(
+                vec![
+                    LlmStreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "tc_mid_1".to_string(),
+                        name: "bash".to_string(),
+                    },
+                    LlmStreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        partial_json: json!({ "command": "echo hi" }).to_string(),
+                    },
+                    LlmStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: TokenUsage {
+                            input: 112_000,
+                            output: 500,
+                            cache_read: 0,
+                            cache_write: 0,
+                        },
+                    },
+                ]
+                .into_iter()
+                .map(Ok),
+            )
+            .boxed()),
+            // Proactive in-session compaction between round 0 and round 1.
+            1 => Ok(stream::iter(
+                text_response("<summary>Mid-turn checkpoint after echo hi</summary>")
+                    .into_iter()
+                    .map(Ok),
+            )
+            .boxed()),
+            // Round 1 continues after compaction with low token usage.
+            _ => Ok(stream::iter(
+                text_response("Finished after mid-turn compaction")
+                    .into_iter()
+                    .map(Ok),
+            )
+            .boxed()),
+        }
+    });
+
+    let mut cfg = TestEnv::default_config();
+    cfg.compaction.enabled = true;
+    cfg.compaction.auto_trigger_percent = 85.0;
+    let env = TestEnv::new(llm.clone(), cfg, Arc::new(LuaExtCatalog::new(PathBuf::new())));
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.to_string_lossy().to_string(),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            title: None,
+            initial_message: None,
+            initial_images: vec![],
+        })
+        .await
+        .unwrap();
+
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Run echo hi".to_string(),
+                images: vec![],
+                files: vec![],
+                client_id: "c-mid-1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    let reqs = llm.recorded();
+    assert_eq!(reqs.len(), 3, "expected round 0 -> mid-turn compact -> round 1");
+    // Proactive mid-turn compaction preserves prompt cache (same prefix, tools, cache_key).
+    assert_eq!(reqs[1].system_prompt, reqs[0].system_prompt);
+    assert_eq!(reqs[1].tools, reqs[0].tools);
+    assert_eq!(reqs[1].cache_key, Some(summary.id.0.clone()));
+    // Round 1 sees the compaction summary.
+    assert!(messages_to_text(&reqs[2]).contains("Mid-turn checkpoint after echo hi"));
+}
+
+#[tokio::test]
+async fn test_manual_compact_falls_back_to_trimmed_on_overflow() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let llm = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+        match n {
+            // Turn 0 normal reply.
+            0 => Ok(stream::iter(text_response("Initial answer").into_iter().map(Ok)).boxed()),
+            // Manual /compact attempt 1 (full in-session) overflows.
+            1 => Err(DoorError::Llm {
+                provider: "mock".to_string(),
+                status: Some(400),
+                message: "context_length_exceeded: maximum context length reached".to_string(),
+            }),
+            // Automatic trimmed compaction fallback succeeds.
+            _ => Ok(stream::iter(
+                text_response("<summary>Fallback trimmed summary</summary>")
+                    .into_iter()
+                    .map(Ok),
+            )
+            .boxed()),
+        }
+    });
+
+    let env = TestEnv::new(llm.clone(), TestEnv::default_config(), Arc::new(LuaExtCatalog::new(PathBuf::new())));
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.to_string_lossy().to_string(),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            title: None,
+            initial_message: None,
+            initial_images: vec![],
+        })
+        .await
+        .unwrap();
+
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "First turn".to_string(),
+                images: vec![],
+                files: vec![],
+                client_id: "c-man-1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    let ack = env
+        .runtime
+        .send_action(&summary.id, SessionAction::Compact)
+        .await
+        .unwrap();
+    assert!(ack.ok);
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    let reqs = llm.recorded();
+    assert_eq!(reqs.len(), 3, "turn 0 -> full compact (overflow) -> trimmed compact");
+    assert!(reqs[2].tools.is_empty());
+    assert!(reqs[2].cache_key.is_none());
+    let snap = env.runtime.get_snapshot(&summary.id).await.unwrap();
+    assert!(snap.entries.iter().any(|e| matches!(
+        &e.payload,
+        EntryPayload::Compaction {
+            summary,
+            kept_from_entry_id: None,
+            ..
+        } if summary == "Fallback trimmed summary"
+    )));
+}

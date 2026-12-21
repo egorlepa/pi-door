@@ -1583,3 +1583,101 @@ fn test_to_draft_models_response_resolves_default_model_alias() {
     // "high" clamped to gpt-5-mini's highest supported level ("medium").
     assert_eq!(resp.default_thinking_level, "medium");
 }
+
+#[tokio::test]
+async fn test_http_transport_retries_529_and_skips_retry_on_500_context_overflow() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Request 1: 529 Overloaded -> retried.
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+            let resp = format!(
+                "HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        // Request 2: 200 SSE stream succeeds.
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let sse_body = concat!(
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK-529\"}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        // Request 3: 500 with context overflow body -> must NOT be retried.
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"prompt exceeds the available context size"}}"#;
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let transport = HttpTransport::with_config(HttpTransportConfig {
+        max_retries: 2,
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(50),
+        connect_timeout: Duration::from_secs(5),
+    });
+
+    let mut req = base_request(WireProtocol::AnthropicMessages);
+    req.base_url = format!("http://{addr}");
+    req.messages.push(LlmMessage {
+        role: LlmRole::User,
+        content: vec![ContentBlock::Text {
+            text: "ping".to_string(),
+        }],
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+    });
+
+    // 529 recovers on retry.
+    let mut stream = transport
+        .stream(req.clone(), CancellationToken::new())
+        .await
+        .expect("529 should retry and succeed");
+    let mut text = String::new();
+    while let Some(ev) = stream.next().await {
+        if let LlmStreamEvent::TextDelta(t) = ev.expect("ok event") {
+            text.push_str(&t);
+        }
+    }
+    assert_eq!(text, "OK-529");
+
+    // 500 with context overflow fails immediately without retry and preserves error code.
+    let err = transport
+        .stream(req, CancellationToken::new())
+        .await
+        .err()
+        .expect("overflow must return Err");
+    assert!(err.is_context_overflow(), "expected context overflow: {err}");
+    assert!(
+        err.to_string().contains("context_length_exceeded"),
+        "expected error code preserved: {err}"
+    );
+    server.await.unwrap();
+}

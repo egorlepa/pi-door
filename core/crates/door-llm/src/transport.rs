@@ -9,7 +9,7 @@ use door_proto::{
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 /// Configuration for `HttpTransport` timeouts and retry behavior.
@@ -25,9 +25,9 @@ impl Default for HttpTransportConfig {
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(15),
-            max_retries: 2,
-            initial_backoff: Duration::from_millis(250),
-            max_backoff: Duration::from_secs(4),
+            max_retries: 3,
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(10),
         }
     }
 }
@@ -99,31 +99,45 @@ impl HttpTransport {
                 res = req.send() => res,
             };
 
-            let (delay, status_code, transport_err) = match send_res {
+            let (delay, status_code, err_summary) = match send_res {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
                         return Ok(resp);
                     }
-                    if is_retryable_status(status) && attempt < self.config.max_retries {
-                        (retry_delay(&self.config, attempt, resp.headers()), Some(status.as_u16()), None)
+                    let resp_headers = resp.headers().clone();
+                    let body_text = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(DoorError::Aborted),
+                        text = resp.text() => text.unwrap_or_default(),
+                    };
+                    let message = extract_error_message(&body_text);
+                    let err = DoorError::Llm {
+                        provider: provider.to_string(),
+                        status: Some(status.as_u16()),
+                        message: message.clone(),
+                    };
+                    if is_retryable_status(status)
+                        && !err.is_context_overflow()
+                        && attempt < self.config.max_retries
+                    {
+                        (
+                            retry_delay(&self.config, attempt, &resp_headers),
+                            Some(status.as_u16()),
+                            message,
+                        )
                     } else {
-                        let body_text = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(DoorError::Aborted),
-                            text = resp.text() => text.unwrap_or_default(),
-                        };
-                        return Err(DoorError::Llm {
-                            provider: provider.to_string(),
-                            status: Some(status.as_u16()),
-                            message: extract_error_message(&body_text),
-                        });
+                        return Err(err);
                     }
                 }
                 Err(err) => {
                     let retryable = err.is_connect() || err.is_timeout() || err.is_request();
                     if retryable && attempt < self.config.max_retries {
-                        (retry_delay(&self.config, attempt, &HeaderMap::new()), None, Some(err))
+                        (
+                            retry_delay(&self.config, attempt, &HeaderMap::new()),
+                            None,
+                            err.to_string(),
+                        )
                     } else {
                         return Err(DoorError::Llm {
                             provider: provider.to_string(),
@@ -135,23 +149,14 @@ impl HttpTransport {
             };
 
             attempt += 1;
-            if let Some(status) = status_code {
-                tracing::warn!(
-                    provider = provider,
-                    status = status,
-                    attempt = attempt,
-                    delay_ms = delay.as_millis() as u64,
-                    "transient LLM HTTP status, retrying before stream start"
-                );
-            } else if let Some(err) = transport_err {
-                tracing::warn!(
-                    provider = provider,
-                    attempt = attempt,
-                    delay_ms = delay.as_millis() as u64,
-                    error = %err,
-                    "transient LLM HTTP transport error, retrying before stream start"
-                );
-            }
+            tracing::warn!(
+                provider = provider,
+                status = status_code,
+                attempt = attempt,
+                delay_ms = delay.as_millis() as u64,
+                error = %err_summary,
+                "transient LLM HTTP error, retrying before stream start"
+            );
             if sleep_or_cancel(delay, cancel).await {
                 return Err(DoorError::Aborted);
             }
@@ -161,13 +166,7 @@ impl HttpTransport {
 
 /// Returns true for transient HTTP status codes safe to retry before streaming starts.
 pub fn is_retryable_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT
-    )
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
 fn retry_delay(config: &HttpTransportConfig, attempt: usize, headers: &HeaderMap) -> Duration {
@@ -180,10 +179,18 @@ fn retry_delay(config: &HttpTransportConfig, attempt: usize, headers: &HeaderMap
     }
 
     let factor = 1u32.checked_shl(attempt.min(10) as u32).unwrap_or(u32::MAX);
-    config
+    let base = config
         .initial_backoff
         .saturating_mul(factor)
-        .min(config.max_backoff)
+        .min(config.max_backoff);
+    // Apply +/-20% jitter so concurrent subagents do not retry in lockstep.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let pct = 80 + (nanos % 41) as u128;
+    let jittered_ms = ((base.as_millis() * pct) / 100).max(1);
+    Duration::from_millis(jittered_ms.min(config.max_backoff.as_millis().max(1)) as u64)
 }
 
 async fn sleep_or_cancel(delay: Duration, cancel: &CancellationToken) -> bool {
