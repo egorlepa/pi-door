@@ -1091,9 +1091,9 @@ const MessageFiles = ({ files }: { files: readonly AttachedFileBlock[] }) => fil
 );
 
 function MessageItemView({
-  msg, models, onPreviewImage,
+  msg, models, onPreviewImage, turnKey,
 }: {
-  msg: AgentMessage; models: readonly PiModel[]; onPreviewImage: OpenImagePreview;
+  msg: AgentMessage; models: readonly PiModel[]; onPreviewImage: OpenImagePreview; turnKey?: string;
 }) {
   if (msg.role === "system" || msg.role === "toolResult" || msg.role === "assistant" || msg.role === "custom" || msg.role === "harnessEvent") return null;
   if (msg.role === "modelChange") {
@@ -1111,7 +1111,7 @@ function MessageItemView({
       ? { skill: msg.skill ?? null, files: msg.files ?? [], text: rawText }
       : parseUserMessage(rawText);
     return (
-      <div class="msg msg-user">
+      <div class="msg msg-user" data-turn-key={turnKey} tabIndex={-1}>
         <div class="user-bubble">
           <MessageImages images={extractImages(msg.content)} alt="attached image" onPreviewImage={onPreviewImage} />
           <MessageFiles files={parsed.files} />
@@ -1141,7 +1141,7 @@ function MessageItemView({
 }
 
 const MessageItem = memo(MessageItemView, (prev, next) => {
-  if (prev.msg !== next.msg || prev.onPreviewImage !== next.onPreviewImage) return false;
+  if (prev.msg !== next.msg || prev.onPreviewImage !== next.onPreviewImage || prev.turnKey !== next.turnKey) return false;
   if (prev.msg.role === "modelChange") return prev.models === next.models;
   return true;
 });
@@ -1188,7 +1188,7 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
       )}
       {entries.map((entry) => {
         if (entry.kind === "message") {
-          return <MessageItem key={entry.key} msg={entry.msg} models={models} onPreviewImage={onPreviewImage} />;
+          return <MessageItem key={entry.key} msg={entry.msg} models={models} onPreviewImage={onPreviewImage} turnKey={entry.msg.role === "user" ? entry.key : undefined} />;
         }
         if (entry.kind === "assistantText") {
           return <AssistantTextItem key={entry.key} text={entry.text} actionsText={entry.actionsText} />;

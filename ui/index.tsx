@@ -1,10 +1,11 @@
 import { render } from "preact";
-import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { SessionUiMessage } from "../shared/protocol";
 import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
 import { SessionClientContext, ViewActiveContext, useViewActive, type SessionClient } from "./session-client";
 import { useSessionState } from "./session-state";
 import { Transcript } from "./transcript";
+import { extractTurnAnchors, TurnNav } from "./turn-nav";
 
 export interface MountedChat {
   unmount(): void;
@@ -40,8 +41,10 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
   const listRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+  const suppressAutoStick = useRef(false);
   const lastScroll = useRef({ top: 0, height: 0, viewportHeight: 0 });
   const [showJump, setShowJump] = useState(false);
+  const turns = useMemo(() => extractTurnAnchors(state.messages), [state.messages]);
 
   const pinToBottom = useCallback(() => {
     const list = listRef.current;
@@ -70,8 +73,12 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
     const { scrollHeight, scrollTop, clientHeight } = list;
     const dist = scrollHeight - scrollTop - clientHeight;
     const layoutChanged = scrollHeight !== prev.height || clientHeight !== prev.viewportHeight;
-    if (dist <= 2) stickToBottom.current = true;
-    else if (!layoutChanged && scrollTop < prev.top - 2) stickToBottom.current = false;
+    if (dist <= 2) {
+      if (!suppressAutoStick.current) stickToBottom.current = true;
+    } else {
+      suppressAutoStick.current = false;
+      if (!layoutChanged && scrollTop < prev.top - 2) stickToBottom.current = false;
+    }
     setShowJump(!stickToBottom.current && dist > 2);
     lastScroll.current = { top: scrollTop, height: scrollHeight, viewportHeight: clientHeight };
   };
@@ -103,10 +110,28 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
 
   const detachFromBottom = useCallback(() => { stickToBottom.current = false; }, []);
   const jumpToBottom = useCallback(() => {
+    suppressAutoStick.current = false;
     stickToBottom.current = true;
     pinToBottom();
     setShowJump(false);
   }, [pinToBottom]);
+  const jumpToTurn = useCallback((target: HTMLElement) => {
+    const list = listRef.current;
+    if (!list) return;
+    const listRect = list.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const rawTop = targetRect.top - listRect.top + list.scrollTop - 16;
+    const maxScroll = Math.max(0, list.scrollHeight - list.clientHeight);
+    const clampedTop = Math.max(0, Math.min(rawTop, maxScroll));
+    const jumpingAwayFromBottom = clampedTop < maxScroll - 2;
+    if (jumpingAwayFromBottom || list.scrollHeight - list.scrollTop - list.clientHeight > 2) {
+      stickToBottom.current = false;
+    }
+    suppressAutoStick.current = jumpingAwayFromBottom && Math.abs(clampedTop - list.scrollTop) > 2;
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+    list.scrollTo({ top: clampedTop, behavior: reducedMotion ? "auto" : "smooth" });
+    list.focus({ preventScroll: true });
+  }, []);
   const handleSubmit = useCallback(() => { if (submit()) jumpToBottom(); }, [submit, jumpToBottom]);
 
   return (
@@ -115,6 +140,7 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
         <div class="messages" ref={listRef} onScroll={handleScroll} role="region" aria-label="Conversation" tabIndex={-1}>
           <Transcript state={state} innerRef={innerRef} scrollContainerRef={listRef} onBeforeProgrammaticScroll={detachFromBottom} onPreviewImage={composerProps.onPreviewImage} onDismissWarning={dismissWarning} />
         </div>
+        <TurnNav turns={turns} scrollContainerRef={listRef} innerRef={innerRef} active={active} onJumpToTurn={jumpToTurn} />
         {showJump && (
           <button
             type="button" class="jump-to-bottom" title="Jump to bottom" aria-label="Jump to bottom"
