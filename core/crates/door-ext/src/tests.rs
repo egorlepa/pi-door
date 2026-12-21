@@ -642,15 +642,22 @@ async fn default_rtk_hook_syntax_and_behavior() {
             return "ok"
         end)
         door.exec = function(cmd, args, cwd)
-            if cmd ~= "rtk" or args[1] ~= "rewrite" then
+            if cmd ~= "rtk" or args[1] ~= "rewrite" or args[2] ~= "--" then
                 return { ok = false, exit_code = 1, stdout = "", stderr = "unexpected" }
             end
+            local raw_cmd = args[3]
             if stub_mode == "rewrite" then
-                return { ok = true, exit_code = 0, stdout = "rtk " .. args[2] .. "\n", stderr = "" }
+                return { ok = true, exit_code = 0, stdout = "rtk " .. raw_cmd .. "\n", stderr = "" }
+            elseif stub_mode == "rewrite_ask" then
+                return { ok = false, exit_code = 3, stdout = "rtk " .. raw_cmd .. "\n", stderr = "" }
             elseif stub_mode == "same" then
-                return { ok = true, exit_code = 0, stdout = args[2] .. "\n", stderr = "" }
+                return { ok = true, exit_code = 0, stdout = raw_cmd .. "\n", stderr = "" }
             elseif stub_mode == "empty" then
                 return { ok = true, exit_code = 0, stdout = "   \n", stderr = "" }
+            elseif stub_mode == "deny_empty" then
+                return { ok = false, exit_code = 2, stdout = "", stderr = "" }
+            elseif stub_mode == "deny_msg" then
+                return { ok = false, exit_code = 2, stdout = "blocked by rtk rule\n", stderr = "" }
             else
                 return { ok = false, exit_code = 1, stdout = "", stderr = "not supported" }
             end
@@ -676,23 +683,49 @@ async fn default_rtk_hook_syntax_and_behavior() {
         .unwrap();
     assert_eq!(non_bash, ToolCallDecision::Allow);
 
-    // Bash call is rewritten and preserves extra args like timeout.
-    let rewritten = runtime
+    // Bash call is rewritten on both exit 0 (allow) and exit 3 (ask/no-rule) and preserves extra args.
+    for mode in ["rewrite", "rewrite_ask"] {
+        runtime
+            .run_command("set_mode", mode, "/repo", "s1")
+            .await
+            .unwrap();
+        let rewritten = runtime
+            .fire_tool_call(&ToolCallContext {
+                tool_name: "bash".into(),
+                args: json!({ "command": "git status", "timeout": 30 }),
+                cwd: "/repo".into(),
+                session_id: "s1".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rewritten,
+            ToolCallDecision::Rewrite(json!({ "command": "rtk git status", "timeout": 30 })),
+            "mode={mode}"
+        );
+    }
+
+    // Deny with message blocks the call.
+    runtime
+        .run_command("set_mode", "deny_msg", "/repo", "s1")
+        .await
+        .unwrap();
+    let blocked = runtime
         .fire_tool_call(&ToolCallContext {
             tool_name: "bash".into(),
-            args: json!({ "command": "git status", "timeout": 30 }),
+            args: json!({ "command": "rm -rf /" }),
             cwd: "/repo".into(),
             session_id: "s1".into(),
         })
         .await
         .unwrap();
     assert_eq!(
-        rewritten,
-        ToolCallDecision::Rewrite(json!({ "command": "rtk git status", "timeout": 30 }))
+        blocked,
+        ToolCallDecision::Block("blocked by rtk rule".into())
     );
 
-    // Unchanged, empty, or non-zero exit returns Allow.
-    for mode in ["same", "empty", "fail"] {
+    // Unchanged, empty, empty-deny, or exit 1 returns Allow.
+    for mode in ["same", "empty", "deny_empty", "fail"] {
         runtime
             .run_command("set_mode", mode, "/repo", "s1")
             .await

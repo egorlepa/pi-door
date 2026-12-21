@@ -1,7 +1,10 @@
 /// Built-in Lua 5.4 hook that rewrites `bash` tool commands via `rtk rewrite`.
 ///
-/// If `rtk` is unavailable, exits non-zero, or returns an empty/unchanged command,
-/// the hook leaves the tool call untouched.
+/// Handles the full `rtk rewrite` exit-code protocol:
+/// - `0` / `3`: rewrite command when stdout is non-empty and differs from input
+/// - `1`: no rewrite (pass through unchanged)
+/// - `2`: deny matched (block if stdout carries a message, else pass through)
+/// - any other exit / unavailable binary: leave the tool call untouched
 pub const DEFAULT_RTK_HOOK_LUA: &str = r#"-- Default rtk pre-bash command rewriter hook for door.
 door.on("tool_call", function(call)
     if call.tool_name ~= "bash" then
@@ -18,13 +21,30 @@ door.on("tool_call", function(call)
         return nil
     end
 
-    local res = door.exec("rtk", { "rewrite", cmd }, call.cwd)
-    if type(res) ~= "table" or res.exit_code ~= 0 or type(res.stdout) ~= "string" then
+    local res = door.exec("rtk", { "rewrite", "--", cmd }, call.cwd)
+    if type(res) ~= "table" or type(res.stdout) ~= "string" then
         return nil
     end
 
-    local rewritten = res.stdout:gsub("^%s+", ""):gsub("%s+$", "")
-    if rewritten == "" or rewritten == cmd then
+    local out = res.stdout:gsub("^%s+", ""):gsub("%s+$", "")
+
+    -- rtk rewrite exit codes:
+    -- 0: rewrite printed (allow rules matched)
+    -- 1: no rewrite (pass through unchanged)
+    -- 2: deny matched (empty stdout -> pass through; non-empty -> block)
+    -- 3: rewrite printed (ask/no-rule matched; still a valid rewrite)
+    if res.exit_code == 2 then
+        if out ~= "" then
+            return { action = "block", reason = out }
+        end
+        return nil
+    end
+
+    if res.exit_code ~= 0 and res.exit_code ~= 3 then
+        return nil
+    end
+
+    if out == "" or out == cmd then
         return nil
     end
 
@@ -32,7 +52,7 @@ door.on("tool_call", function(call)
     for k, v in pairs(args) do
         next_args[k] = v
     end
-    next_args.command = rewritten
+    next_args.command = out
 
     return { action = "rewrite", args = next_args }
 end)

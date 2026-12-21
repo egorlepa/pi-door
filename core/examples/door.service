@@ -8,8 +8,10 @@ Type=simple
 ExecStart=%h/.local/bin/door serve
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-RestartSec=3
+RestartForceExitStatus=75
+RestartSec=0.5
 Environment=DOOR_LOG_LEVEL=info
+Environment="PATH=%h/.local/bin:%h/.cargo/bin:%h/go/bin:/usr/local/sbin:/usr/local/bin:/usr/bin"
 TimeoutStopSec=15
 
 [Install]
