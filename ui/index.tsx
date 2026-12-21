@@ -50,17 +50,18 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
     lastScroll.current = { top: list.scrollTop, height: list.scrollHeight, viewportHeight: list.clientHeight };
   }, []);
 
-  const handleWheel = (ev: WheelEvent) => {
-    if (ev.deltaY >= 0 || !listRef.current?.scrollTop) return;
+  const handleWheel = useCallback((ev: WheelEvent) => {
+    const list = listRef.current;
+    if (ev.deltaY >= 0 || !list?.scrollTop) return;
     let target = ev.target instanceof Element ? ev.target : null;
-    while (target && target !== ev.currentTarget) {
+    while (target && target !== list) {
       const { overflowX, overflowY } = window.getComputedStyle(target);
       if ((target.scrollTop > 0 && (overflowY === "auto" || overflowY === "scroll")) ||
           (target.scrollWidth > target.clientWidth && (overflowX === "auto" || overflowX === "scroll"))) return;
       target = target.parentElement;
     }
     stickToBottom.current = false;
-  };
+  }, []);
 
   const handleScroll = () => {
     const list = listRef.current;
@@ -93,8 +94,12 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
     });
     observer.observe(inner);
     observer.observe(list);
-    return () => observer.disconnect();
-  }, [active]);
+    list.addEventListener("wheel", handleWheel, { passive: true });
+    return () => {
+      observer.disconnect();
+      list.removeEventListener("wheel", handleWheel);
+    };
+  }, [active, handleWheel]);
 
   const detachFromBottom = useCallback(() => { stickToBottom.current = false; }, []);
   const jumpToBottom = useCallback(() => {
@@ -107,7 +112,7 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
   return (
     <div class="shell">
       <div class="transcript-pane">
-        <div class="messages" ref={listRef} onScroll={handleScroll} onWheel={handleWheel} role="region" aria-label="Conversation" tabIndex={-1}>
+        <div class="messages" ref={listRef} onScroll={handleScroll} role="region" aria-label="Conversation" tabIndex={-1}>
           <Transcript state={state} innerRef={innerRef} scrollContainerRef={listRef} onBeforeProgrammaticScroll={detachFromBottom} onPreviewImage={composerProps.onPreviewImage} onDismissWarning={dismissWarning} />
         </div>
         {showJump && (
