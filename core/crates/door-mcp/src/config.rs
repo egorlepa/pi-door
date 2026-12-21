@@ -429,3 +429,59 @@ pub fn oauth_credential_key(
         format!("global::{server_name}::{norm_url}")
     }
 }
+
+/// Loads a single user-owned MCP config file (`.toml` or `.json`).
+/// JSON files use [`parse_trusted_mcp_json`] (`!command` and `${ENV_VAR}` resolution).
+pub fn load_trusted_mcp_file(path: &Path) -> DoorResult<McpFileConfig> {
+    let raw = std::fs::read_to_string(path)?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if ext.as_deref() == Some("json") {
+        let servers = parse_trusted_mcp_json(&raw)?;
+        Ok(McpFileConfig { servers })
+    } else {
+        toml::from_str(&raw).map_err(|err| {
+            DoorError::InvalidArgument(format!(
+                "failed to parse MCP config {}: {err}",
+                path.display()
+            ))
+        })
+    }
+}
+
+/// Loads and merges global MCP server configs from `mcp.toml` and `mcp.d/*.{toml,json}`
+/// in lexicographical filename order. Missing files/directories yield an empty map.
+pub fn load_global_mcp_configs(
+    mcp_file: &Path,
+    mcp_dir: &Path,
+) -> DoorResult<HashMap<String, McpServerConfig>> {
+    let base = if mcp_file.exists() {
+        load_trusted_mcp_file(mcp_file)?
+    } else {
+        McpFileConfig::default()
+    };
+
+    let mut extras = Vec::new();
+    if mcp_dir.is_dir() {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(mcp_dir)? {
+            let path = entry?.path();
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase);
+            if path.is_file() && matches!(ext.as_deref(), Some("toml" | "json")) {
+                files.push(path);
+            }
+        }
+        files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+        for path in files {
+            extras.push(load_trusted_mcp_file(&path)?);
+        }
+    }
+
+    Ok(merge_mcp_configs(base, extras))
+}

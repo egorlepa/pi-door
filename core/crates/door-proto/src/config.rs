@@ -363,6 +363,12 @@ impl McpServerConfig {
         }
     }
 
+    pub fn eager_tools(&self) -> &[String] {
+        match self {
+            McpServerConfig::Stdio { eager_tools, .. } => eager_tools,
+            McpServerConfig::Http { eager_tools, .. } => eager_tools,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

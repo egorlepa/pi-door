@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use door_ext::LuaExtCatalog;
 use door_llm::ModelCatalog;
-use door_mcp::{merge_mcp_configs, parse_trusted_mcp_json};
+use door_mcp::{load_global_mcp_configs, load_trusted_mcp_file};
 use door_proto::{DoorConfig, DoorPaths, McpFileConfig, McpServerConfig, ScopesConfig};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -52,12 +52,6 @@ fn load_toml_or_default<T: DeserializeOwned + Default>(
     toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
 }
 
-fn ext_lower(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-}
-
 pub fn load_door_config(path: &Path) -> Result<DoorConfig> {
     load_toml_or_default(path, "config.toml not found; using defaults")
 }
@@ -82,40 +76,18 @@ pub fn load_mcp_configs(
     mcp_file: &Path,
     mcp_dir: &Path,
 ) -> Result<HashMap<String, McpServerConfig>> {
-    let base: McpFileConfig =
-        load_toml_or_default(mcp_file, "mcp.toml not found; using empty MCP config")?;
-
-    let mut extras = Vec::new();
-    if mcp_dir.is_dir() {
-        let mut files = Vec::new();
-        for entry in fs::read_dir(mcp_dir)
-            .with_context(|| format!("failed to read directory {}", mcp_dir.display()))?
-        {
-            let path = entry?.path();
-            if path.is_file() && matches!(ext_lower(&path).as_deref(), Some("toml" | "json")) {
-                files.push(path);
-            }
-        }
-        files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-
-        for path in files {
-            extras.push(load_single_mcp_file(&path)?);
-        }
-    }
-
-    Ok(merge_mcp_configs(base, extras))
+    load_global_mcp_configs(mcp_file, mcp_dir).with_context(|| {
+        format!(
+            "failed to load MCP configs from {} and {}",
+            mcp_file.display(),
+            mcp_dir.display()
+        )
+    })
 }
 
 pub fn load_single_mcp_file(path: &Path) -> Result<McpFileConfig> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    if ext_lower(path).as_deref() == Some("json") {
-        let servers = parse_trusted_mcp_json(&raw)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
-        Ok(McpFileConfig { servers })
-    } else {
-        toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
-    }
+    load_trusted_mcp_file(path)
+        .with_context(|| format!("failed to load MCP config {}", path.display()))
 }
 
 pub fn load_scope_mcp_configs(

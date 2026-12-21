@@ -4,10 +4,12 @@ use door_proto::{ContentBlock, McpServerConfig, ToolDefinition, ToolExposure, To
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{
     CallToolResult, ClientCapabilities, ClientConfig, ContentBlock as McpContentBlock,
-    Implementation, ResourceContents, Tool as McpTool,
+    Implementation, ProtocolVersion, ResourceContents, ServerNotification, SubscriptionFilter,
+    Tool as McpTool,
 };
-use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::service::{NotificationContext, Peer, RoleClient, RunningService};
 use rmcp::transport::auth::{AuthClient, AuthError, AuthorizationManager};
+use rmcp::transport::common::client_side_sse::ExponentialBackoff;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
@@ -20,14 +22,29 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tokio::sync::{Mutex, Notify};
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tracing::{debug, info, warn};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const SSE_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
+const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
-/// Minimal rmcp client handler advertising Door identity.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct DoorMcpClientHandler;
+/// rmcp client handler advertising Door identity and relaying server notifications.
+#[derive(Clone)]
+pub(crate) struct DoorMcpClientHandler {
+    server_name: String,
+    tools_changed: Arc<Notify>,
+}
+
+impl DoorMcpClientHandler {
+    fn new(server_name: &str, tools_changed: Arc<Notify>) -> Self {
+        Self {
+            server_name: server_name.to_string(),
+            tools_changed,
+        }
+    }
+}
 
 impl ClientHandler for DoorMcpClientHandler {
     fn get_info(&self) -> ClientConfig {
@@ -36,20 +53,36 @@ impl ClientHandler for DoorMcpClientHandler {
             Implementation::new("door", env!("CARGO_PKG_VERSION")),
         )
     }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        info!(
+            server = %self.server_name,
+            "received MCP notifications/tools/list_changed"
+        );
+        self.tools_changed.notify_one();
+    }
 }
 
 /// Live connection to a single MCP server.
 pub(crate) struct McpConnection {
     peer: Peer<RoleClient>,
     service: Mutex<Option<RunningService<RoleClient, DoorMcpClientHandler>>>,
+    cancel: CancellationToken,
+    _cancel_guard: DropGuard,
 }
 
 impl McpConnection {
-    fn new(service: RunningService<RoleClient, DoorMcpClientHandler>) -> Self {
+    fn new(
+        service: RunningService<RoleClient, DoorMcpClientHandler>,
+        cancel: CancellationToken,
+    ) -> Self {
         let peer = service.peer().clone();
+        let cancel_guard = cancel.clone().drop_guard();
         Self {
             peer,
             service: Mutex::new(Some(service)),
+            cancel,
+            _cancel_guard: cancel_guard,
         }
     }
 
@@ -57,7 +90,12 @@ impl McpConnection {
         self.peer.clone()
     }
 
+    pub(crate) fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
     pub(crate) async fn close(&self) {
+        self.cancel.cancel();
         let mut guard = self.service.lock().await;
         if let Some(mut svc) = guard.take()
             && let Err(err) = svc.close_with_timeout(CLOSE_TIMEOUT).await
@@ -71,6 +109,7 @@ pub(crate) enum ConnectOutcome {
     Connected {
         connection: Arc<McpConnection>,
         tools: Vec<ToolDefinition>,
+        tools_changed: Arc<Notify>,
     },
     AuthRequired {
         challenge: Option<String>,
@@ -167,7 +206,9 @@ async fn connect_stdio(
         });
     }
 
-    let service = match serve_client(DoorMcpClientHandler, transport).await {
+    let tools_changed = Arc::new(Notify::new());
+    let handler = DoorMcpClientHandler::new(server_name, Arc::clone(&tools_changed));
+    let service = match serve_client(handler, transport).await {
         Ok(svc) => svc,
         Err(err) => {
             return ConnectOutcome::Error(format!(
@@ -176,7 +217,7 @@ async fn connect_stdio(
         }
     };
 
-    finalize_connection(server_name, service, eager_tools).await
+    finalize_connection(server_name, service, eager_tools, tools_changed).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,7 +231,10 @@ async fn connect_http(
     persistence: Arc<dyn McpPersistence>,
     refresh_lock: Arc<Mutex<()>>,
 ) -> ConnectOutcome {
+    let mut retry_policy = ExponentialBackoff::default();
+    retry_policy.max_delay = Some(SSE_RECONNECT_MAX_DELAY);
     let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(url);
+    transport_cfg.retry_config = Arc::new(retry_policy);
     let mut custom_headers = HashMap::new();
 
     for (raw_name, raw_value) in headers {
@@ -238,7 +282,13 @@ async fn connect_http(
         transport_cfg = transport_cfg.custom_headers(custom_headers);
     }
 
-    let reqwest_client = reqwest::Client::new();
+    let reqwest_client = reqwest::Client::builder()
+        .tcp_keepalive(Some(HTTP_TCP_KEEPALIVE))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let tools_changed = Arc::new(Notify::new());
+    let handler = DoorMcpClientHandler::new(server_name, Arc::clone(&tools_changed));
 
     let has_saved_oauth = !oauth
         && persistence
@@ -281,14 +331,14 @@ async fn connect_http(
 
         let auth_client = AuthClient::new(reqwest_client, auth_manager);
         let transport = StreamableHttpClientTransport::with_client(auth_client, transport_cfg);
-        serve_client(DoorMcpClientHandler, transport).await
+        serve_client(handler, transport).await
     } else {
         let transport = StreamableHttpClientTransport::with_client(reqwest_client, transport_cfg);
-        serve_client(DoorMcpClientHandler, transport).await
+        serve_client(handler, transport).await
     };
 
     match init_result {
-        Ok(service) => finalize_connection(server_name, service, eager_tools).await,
+        Ok(service) => finalize_connection(server_name, service, eager_tools, tools_changed).await,
         Err(err) if err.is_authorization_required() => ConnectOutcome::AuthRequired {
             challenge: err.auth_challenge().map(str::to_string),
             message: err.to_string(),
@@ -303,6 +353,7 @@ async fn finalize_connection(
     server_name: &str,
     mut service: RunningService<RoleClient, DoorMcpClientHandler>,
     eager_tools: &[String],
+    tools_changed: Arc<Notify>,
 ) -> ConnectOutcome {
     let raw_tools = match service.list_all_tools().await {
         Ok(tools) => tools,
@@ -322,8 +373,86 @@ async fn finalize_connection(
         }
     };
 
+    let tools = map_raw_tools(server_name, &raw_tools, eager_tools);
+    let cancel = CancellationToken::new();
+
+    // On protocol >= 2026-07-28, servers route `notifications/tools/list_changed`
+    // over explicit `subscriptions/listen` streams rather than unscoped SSE.
+    let needs_subscription = service.peer().peer_info().is_some_and(|info| {
+        info.protocol_version >= ProtocolVersion::V_2026_07_28
+            && info
+                .capabilities
+                .tools
+                .as_ref()
+                .and_then(|t| t.list_changed)
+                == Some(true)
+    });
+    if needs_subscription {
+        let peer = service.peer().clone();
+        let sub_cancel = cancel.clone();
+        let sub_notify = Arc::clone(&tools_changed);
+        let log_server = server_name.to_string();
+        tokio::spawn(async move {
+            let filter = SubscriptionFilter::builder().tools_list_changed().build();
+            let sub_res = tokio::select! {
+                biased;
+                _ = sub_cancel.cancelled() => return,
+                res = peer.listen(filter) => res,
+            };
+            let mut sub = match sub_res {
+                Ok(sub) => sub,
+                Err(err) => {
+                    debug!(
+                        server = %log_server,
+                        error = %err,
+                        "MCP tools/list_changed subscription unavailable; relying on unscoped notifications"
+                    );
+                    return;
+                }
+            };
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = sub_cancel.cancelled() => break,
+                    item = sub.next() => item,
+                };
+                match next {
+                    Ok(Some(ServerNotification::ToolListChangedNotification(_))) => {
+                        info!(
+                            server = %log_server,
+                            "received MCP notifications/tools/list_changed (subscription)"
+                        );
+                        sub_notify.notify_one();
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(err) => {
+                        debug!(
+                            server = %log_server,
+                            error = %err,
+                            "MCP tools/list_changed subscription ended"
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    ConnectOutcome::Connected {
+        connection: Arc::new(McpConnection::new(service, cancel)),
+        tools,
+        tools_changed,
+    }
+}
+
+pub(crate) fn map_raw_tools(
+    server_name: &str,
+    raw_tools: &[McpTool],
+    eager_tools: &[String],
+) -> Vec<ToolDefinition> {
     let eager_set: HashSet<&str> = eager_tools.iter().map(String::as_str).collect();
-    let tools = raw_tools
+    raw_tools
         .iter()
         .map(|tool| {
             let full_name = format_mcp_tool_name(server_name, tool.name.as_ref());
@@ -332,12 +461,7 @@ async fn finalize_connection(
                 || eager_set.contains(full_name.as_str());
             map_mcp_tool_to_definition(server_name, tool, is_eager)
         })
-        .collect();
-
-    ConnectOutcome::Connected {
-        connection: Arc::new(McpConnection::new(service)),
-        tools,
-    }
+        .collect()
 }
 
 

@@ -1,4 +1,6 @@
-use crate::client::{ConnectOutcome, McpConnection, connect_server, map_call_tool_result};
+use crate::client::{
+    ConnectOutcome, McpConnection, connect_server, map_call_tool_result, map_raw_tools,
+};
 use crate::config::{
     load_project_mcp_json, normalize_project_path, oauth_credential_key, parse_mcp_tool_name,
     transport_label,
@@ -11,13 +13,14 @@ use door_proto::{
     ToolExposure, ToolOutput,
 };
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams, ResourceContents};
+use rmcp::service::{Peer, RoleClient};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
-use tokio::sync::Mutex;
+use std::sync::{Arc, RwLock, Weak};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -242,6 +245,7 @@ struct McpManagerInner {
     scope_servers: DashMap<String, Arc<ScopeServerGroup>>,
     project_servers: DashMap<String, Arc<SlotMap>>,
     active_logins: DashMap<String, CancellationToken>,
+    changes_tx: watch::Sender<u64>,
 }
 
 /// Manages global, scope-configured, and trust-gated per-project MCP server connections.
@@ -254,6 +258,7 @@ pub struct McpManager {
 
 impl McpManager {
     pub fn new(persistence: Arc<dyn McpPersistence>) -> Self {
+        let (changes_tx, _) = watch::channel(0u64);
         Self {
             inner: Arc::new(McpManagerInner {
                 persistence,
@@ -261,12 +266,42 @@ impl McpManager {
                 scope_servers: DashMap::new(),
                 project_servers: DashMap::new(),
                 active_logins: DashMap::new(),
+                changes_tx,
             }),
         }
     }
 
     pub fn persistence(&self) -> &Arc<dyn McpPersistence> {
         &self.inner.persistence
+    }
+
+    /// Subscribes to MCP status and tool-list changes across all global, scope, and project servers.
+    ///
+    /// The returned `watch::Receiver<u64>` increments whenever any server connects, disconnects,
+    /// fails, changes configuration, or updates its tool list (e.g. `notifications/tools/list_changed`).
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.inner.changes_tx.subscribe()
+    }
+
+    /// Returns whether a scope server group is currently registered for `scope_id`.
+    pub fn has_scope(&self, scope_id: &str) -> bool {
+        self.inner.scope_servers.contains_key(scope_id)
+    }
+
+    /// Removes and disconnects any scope server groups whose ID is not in `valid_scope_ids`.
+    pub async fn retain_scopes(&self, valid_scope_ids: &HashSet<String>) {
+        let stale: Vec<String> = self
+            .inner
+            .scope_servers
+            .iter()
+            .filter(|e| !valid_scope_ids.contains(e.key()))
+            .map(|e| e.key().clone())
+            .collect();
+        for scope_id in stale {
+            if let Some((_, old_group)) = self.inner.scope_servers.remove(&scope_id) {
+                disconnect_map(&old_group.servers, "disconnected", &self.inner.changes_tx).await;
+            }
+        }
     }
 
     /// Connects all configured global MCP servers concurrently.
@@ -294,6 +329,34 @@ impl McpManager {
         roots: Vec<String>,
         configs: HashMap<String, McpServerConfig>,
     ) {
+        self.reconcile_scope_servers(
+            scope_id,
+            roots,
+            configs,
+            ReconcilePolicy::KeepLiveAndProbeToken,
+        )
+        .await;
+    }
+
+    /// Reloads MCP servers configured via `scopes.toml` (`mcp_files`) for `scope_id`,
+    /// replacing and reconnecting all non-disabled servers in that scope.
+    pub async fn reload_scope_servers(
+        &self,
+        scope_id: &str,
+        roots: Vec<String>,
+        configs: HashMap<String, McpServerConfig>,
+    ) {
+        self.reconcile_scope_servers(scope_id, roots, configs, ReconcilePolicy::ReplaceAll)
+            .await;
+    }
+
+    async fn reconcile_scope_servers(
+        &self,
+        scope_id: &str,
+        roots: Vec<String>,
+        configs: HashMap<String, McpServerConfig>,
+        policy: ReconcilePolicy,
+    ) {
         let norm_roots: Vec<String> = roots
             .into_iter()
             .map(|r| normalize_project_path(&r))
@@ -302,7 +365,7 @@ impl McpManager {
 
         if configs.is_empty() || norm_roots.is_empty() {
             if let Some((_, old_group)) = self.inner.scope_servers.remove(scope_id) {
-                disconnect_map(&old_group.servers, "disconnected").await;
+                disconnect_map(&old_group.servers, "disconnected", &self.inner.changes_tx).await;
             }
             return;
         }
@@ -316,14 +379,8 @@ impl McpManager {
             .clone();
         group.set_roots(norm_roots);
 
-        self.reconcile_slots(
-            &group.servers,
-            "scope",
-            None,
-            configs,
-            ReconcilePolicy::KeepLiveAndProbeToken,
-        )
-        .await;
+        self.reconcile_slots(&group.servers, "scope", None, configs, policy)
+            .await;
     }
 
     /// Inspects `<cwd>/.mcp.json` and enforces `project_trust`.
@@ -331,12 +388,28 @@ impl McpManager {
     /// If `<cwd>/.mcp.json` exists and the project is NOT trusted, this method NEVER
     /// spawns or connects to any server and records each entry with `status: "untrusted"`.
     pub async fn ensure_project_servers(&self, cwd: &str) -> DoorResult<Vec<McpServerStatus>> {
+        self.reconcile_project_servers(cwd, ReconcilePolicy::KeepConnected)
+            .await
+    }
+
+    /// Reloads `<cwd>/.mcp.json`, enforcing `project_trust` and reconnecting all
+    /// non-disabled servers when the project is trusted.
+    pub async fn reload_project_servers(&self, cwd: &str) -> DoorResult<Vec<McpServerStatus>> {
+        self.reconcile_project_servers(cwd, ReconcilePolicy::ReplaceAll)
+            .await
+    }
+
+    async fn reconcile_project_servers(
+        &self,
+        cwd: &str,
+        trusted_policy: ReconcilePolicy,
+    ) -> DoorResult<Vec<McpServerStatus>> {
         let norm_cwd = normalize_project_path(cwd);
         let configs = match load_project_mcp_json(Path::new(&norm_cwd))? {
             Some(cfgs) if !cfgs.is_empty() => cfgs,
             _ => {
                 if let Some((_, old_map)) = self.inner.project_servers.remove(&norm_cwd) {
-                    disconnect_map(&old_map, "disconnected").await;
+                    disconnect_map(&old_map, "disconnected", &self.inner.changes_tx).await;
                 }
                 return Ok(Vec::new());
             }
@@ -352,7 +425,7 @@ impl McpManager {
             .clone();
 
         if !trusted {
-            remove_stale_slots(&project_map, &configs).await;
+            remove_stale_slots(&project_map, &configs, &self.inner.changes_tx).await;
             for (name, cfg) in configs {
                 let status = if cfg.is_disabled() {
                     "disabled"
@@ -360,7 +433,7 @@ impl McpManager {
                     "untrusted"
                 };
                 if let Some(slot) = project_map.get(&name).map(|e| e.value().clone()) {
-                    disconnect_slot(&slot, status).await;
+                    disconnect_slot(&slot, status, &self.inner.changes_tx).await;
                     let mut st = slot.write_state();
                     st.config = cfg;
                     st.status = status.to_string();
@@ -379,13 +452,14 @@ impl McpManager {
                     );
                 }
             }
+            bump_changes(&self.inner.changes_tx);
         } else {
             self.reconcile_slots(
                 &project_map,
                 "project",
                 Some(&norm_cwd),
                 configs,
-                ReconcilePolicy::KeepConnected,
+                trusted_policy,
             )
             .await;
         }
@@ -406,7 +480,7 @@ impl McpManager {
         configs: HashMap<String, McpServerConfig>,
         policy: ReconcilePolicy,
     ) {
-        remove_stale_slots(map, &configs).await;
+        remove_stale_slots(map, &configs, &self.inner.changes_tx).await;
 
         let mut join_set = JoinSet::new();
         for (name, cfg) in configs {
@@ -419,12 +493,14 @@ impl McpManager {
                     "disabled",
                 ));
                 if let Some(old) = map.insert(name, slot) {
-                    disconnect_slot(&old, "disabled").await;
+                    disconnect_slot(&old, "disabled", &self.inner.changes_tx).await;
+                } else {
+                    bump_changes(&self.inner.changes_tx);
                 }
                 continue;
             }
 
-            let slot = match policy {
+            let (slot, old_to_disconnect) = match policy {
                 ReconcilePolicy::ReplaceAll => {
                     let slot = Arc::new(ServerSlot::new(
                         name.clone(),
@@ -433,10 +509,8 @@ impl McpManager {
                         cfg,
                         "connecting",
                     ));
-                    if let Some(old) = map.insert(name, slot.clone()) {
-                        disconnect_slot(&old, "disconnected").await;
-                    }
-                    slot
+                    let old = map.insert(name, slot.clone());
+                    (slot, old)
                 }
                 ReconcilePolicy::KeepLiveAndProbeToken | ReconcilePolicy::KeepConnected => {
                     let existing = map.get(&name).map(|e| e.value().clone());
@@ -451,7 +525,9 @@ impl McpManager {
                             )
                         };
                         let keep = match policy {
-                            ReconcilePolicy::KeepConnected => status == "connected" && has_conn,
+                            ReconcilePolicy::KeepConnected => {
+                                same_cfg && status == "connected" && has_conn
+                            }
                             ReconcilePolicy::KeepLiveAndProbeToken => {
                                 if same_cfg
                                     && ((status == "connected" && has_conn)
@@ -485,7 +561,7 @@ impl McpManager {
                             st.status = "connecting".to_string();
                             st.error = None;
                         }
-                        existing
+                        (existing, None)
                     } else {
                         let slot = Arc::new(ServerSlot::new(
                             name.clone(),
@@ -495,14 +571,18 @@ impl McpManager {
                             "connecting",
                         ));
                         map.insert(name, slot.clone());
-                        slot
+                        (slot, None)
                     }
                 }
             };
 
             let persistence = self.inner.persistence.clone();
+            let changes_tx = self.inner.changes_tx.clone();
             join_set.spawn(async move {
-                connect_slot(&slot, persistence).await;
+                if let Some(old) = old_to_disconnect {
+                    disconnect_slot(&old, "disconnected", &changes_tx).await;
+                }
+                connect_slot(slot, persistence, changes_tx).await;
             });
         }
 
@@ -618,6 +698,7 @@ impl McpManager {
         let refresh_lock = slot.oauth_refresh_lock.clone();
         let reconnect_slot = slot.clone();
         let reconnect_persistence = self.inner.persistence.clone();
+        let reconnect_changes = self.inner.changes_tx.clone();
         let logins_map = self.inner.active_logins.clone();
         let cleanup_key = key;
         let credential_key = oauth_credential_key(&scope, project_cwd.as_deref(), server_name, &url);
@@ -635,7 +716,12 @@ impl McpManager {
             cancel,
             move || async move {
                 logins_map.remove(&cleanup_key);
-                connect_slot(&reconnect_slot, reconnect_persistence).await;
+                connect_slot(
+                    reconnect_slot.clone(),
+                    reconnect_persistence,
+                    reconnect_changes,
+                )
+                .await;
                 let st = reconnect_slot.read_state();
                 if st.status == "connected" {
                     Ok(())
@@ -723,13 +809,18 @@ impl McpManager {
                     )));
                 }
 
-                disconnect_slot(&slot, "connecting").await;
-                connect_slot(&slot, self.inner.persistence.clone()).await;
+                disconnect_slot(&slot, "connecting", &self.inner.changes_tx).await;
+                connect_slot(
+                    slot,
+                    self.inner.persistence.clone(),
+                    self.inner.changes_tx.clone(),
+                )
+                .await;
                 Ok(None)
             }
             McpAction::Disconnect => {
                 let slot = self.require_server_slot(server_name, cwd)?;
-                disconnect_slot(&slot, "disconnected").await;
+                disconnect_slot(&slot, "disconnected", &self.inner.changes_tx).await;
                 Ok(None)
             }
             McpAction::Logout => {
@@ -749,9 +840,10 @@ impl McpManager {
                 } else {
                     "disconnected"
                 };
-                disconnect_slot(&slot, next_status).await;
+                disconnect_slot(&slot, next_status, &self.inner.changes_tx).await;
                 if is_oauth {
                     slot.write_state().oauth_required = true;
+                    bump_changes(&self.inner.changes_tx);
                 }
                 Ok(None)
             }
@@ -1041,8 +1133,9 @@ impl McpManager {
 
         let mut join_set = JoinSet::new();
         for slot in self.all_slots() {
+            let changes_tx = self.inner.changes_tx.clone();
             join_set.spawn(async move {
-                disconnect_slot(&slot, "disconnected").await;
+                disconnect_slot(&slot, "disconnected", &changes_tx).await;
             });
         }
         while join_set.join_next().await.is_some() {}
@@ -1191,10 +1284,19 @@ impl McpManager {
         } else {
             self.inner.global_servers.insert(name.to_string(), slot);
         }
+        bump_changes(&self.inner.changes_tx);
     }
 }
 
-async fn remove_stale_slots(map: &SlotMap, configs: &HashMap<String, McpServerConfig>) {
+fn bump_changes(changes_tx: &watch::Sender<u64>) {
+    changes_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+}
+
+async fn remove_stale_slots(
+    map: &SlotMap,
+    configs: &HashMap<String, McpServerConfig>,
+    changes_tx: &watch::Sender<u64>,
+) {
     let stale: Vec<String> = map
         .iter()
         .filter(|e| !configs.contains_key(e.key()))
@@ -1202,19 +1304,23 @@ async fn remove_stale_slots(map: &SlotMap, configs: &HashMap<String, McpServerCo
         .collect();
     for name in stale {
         if let Some((_, slot)) = map.remove(&name) {
-            disconnect_slot(&slot, "disconnected").await;
+            disconnect_slot(&slot, "disconnected", changes_tx).await;
         }
     }
 }
 
-async fn disconnect_map(map: &SlotMap, next_status: &str) {
+async fn disconnect_map(map: &SlotMap, next_status: &str, changes_tx: &watch::Sender<u64>) {
     let slots: Vec<Arc<ServerSlot>> = map.iter().map(|e| e.value().clone()).collect();
     for slot in slots {
-        disconnect_slot(&slot, next_status).await;
+        disconnect_slot(&slot, next_status, changes_tx).await;
     }
 }
 
-async fn connect_slot(slot: &ServerSlot, persistence: Arc<dyn McpPersistence>) {
+async fn connect_slot(
+    slot: Arc<ServerSlot>,
+    persistence: Arc<dyn McpPersistence>,
+    changes_tx: watch::Sender<u64>,
+) {
     let _guard = slot.lifecycle_lock.lock().await;
 
     let (name, scope, config, project_cwd, prev_conn) = {
@@ -1245,38 +1351,150 @@ async fn connect_slot(slot: &ServerSlot, persistence: Arc<dyn McpPersistence>) {
     )
     .await;
 
-    let mut st = slot.write_state();
-    match outcome {
-        ConnectOutcome::Connected { connection, tools } => {
-            info!(server = %name, tools = tools.len(), "connected MCP server");
-            st.status = "connected".to_string();
-            st.error = None;
-            st.oauth_required = false;
-            st.last_auth_challenge = None;
-            st.tools = tools;
-            st.connection = Some(connection);
+    let refresher = {
+        let mut st = slot.write_state();
+        match outcome {
+            ConnectOutcome::Connected {
+                connection,
+                tools,
+                tools_changed,
+            } => {
+                info!(server = %name, tools = tools.len(), "connected MCP server");
+                st.status = "connected".to_string();
+                st.error = None;
+                st.oauth_required = false;
+                st.last_auth_challenge = None;
+                st.tools = tools;
+                let conn_weak = Arc::downgrade(&connection);
+                let peer = connection.peer();
+                let cancel = connection.cancel_token();
+                st.connection = Some(connection);
+                Some((conn_weak, peer, cancel, tools_changed))
+            }
+            ConnectOutcome::AuthRequired { challenge, message } => {
+                warn!(server = %name, "MCP server requires OAuth login: {message}");
+                st.status = "auth_required".to_string();
+                st.error = Some(message);
+                st.oauth_required = true;
+                st.last_auth_challenge = challenge;
+                st.tools.clear();
+                st.connection = None;
+                None
+            }
+            ConnectOutcome::Error(message) => {
+                warn!(server = %name, "MCP server connection failed: {message}");
+                st.status = "error".to_string();
+                st.error = Some(message);
+                st.oauth_required = false;
+                st.tools.clear();
+                st.connection = None;
+                None
+            }
         }
-        ConnectOutcome::AuthRequired { challenge, message } => {
-            warn!(server = %name, "MCP server requires OAuth login: {message}");
-            st.status = "auth_required".to_string();
-            st.error = Some(message);
-            st.oauth_required = true;
-            st.last_auth_challenge = challenge;
-            st.tools.clear();
-            st.connection = None;
-        }
-        ConnectOutcome::Error(message) => {
-            warn!(server = %name, "MCP server connection failed: {message}");
-            st.status = "error".to_string();
-            st.error = Some(message);
-            st.oauth_required = false;
-            st.tools.clear();
-            st.connection = None;
-        }
+    };
+
+    bump_changes(&changes_tx);
+
+    if let Some((conn_weak, peer, cancel, tools_changed)) = refresher {
+        spawn_tools_refresher(
+            Arc::downgrade(&slot),
+            conn_weak,
+            peer,
+            cancel,
+            tools_changed,
+            changes_tx,
+        );
     }
 }
 
-async fn disconnect_slot(slot: &ServerSlot, next_status: &str) {
+fn spawn_tools_refresher(
+    slot: Weak<ServerSlot>,
+    conn_ref: Weak<McpConnection>,
+    peer: Peer<RoleClient>,
+    cancel: CancellationToken,
+    tools_changed: Arc<Notify>,
+    changes_tx: watch::Sender<u64>,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tools_changed.notified() => {}
+            }
+            if cancel.is_cancelled() {
+                break;
+            }
+            let Some(slot_arc) = slot.upgrade() else {
+                break;
+            };
+            let Some(conn_arc) = conn_ref.upgrade() else {
+                break;
+            };
+
+            let (server_name, eager_tools) = {
+                let st = slot_arc.read_state();
+                if !st
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &conn_arc))
+                {
+                    break;
+                }
+                (st.name.clone(), st.config.eager_tools().to_vec())
+            };
+
+            let raw_tools = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = peer.list_all_tools() => res,
+            };
+
+            match raw_tools {
+                Ok(raw_tools) => {
+                    let tools = map_raw_tools(&server_name, &raw_tools, &eager_tools);
+                    let new_count = tools.len();
+                    let updated = {
+                        let mut st = slot_arc.write_state();
+                        if st
+                            .connection
+                            .as_ref()
+                            .is_some_and(|c| Arc::ptr_eq(c, &conn_arc))
+                        {
+                            st.tools = tools;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        info!(
+                            server = %server_name,
+                            tools = new_count,
+                            "refreshed MCP server tools after notifications/tools/list_changed"
+                        );
+                        bump_changes(&changes_tx);
+                    } else {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        server = %server_name,
+                        error = %err,
+                        "failed to refresh MCP server tools after notifications/tools/list_changed"
+                    );
+                }
+            }
+        }
+    });
+}
+
+async fn disconnect_slot(
+    slot: &ServerSlot,
+    next_status: &str,
+    changes_tx: &watch::Sender<u64>,
+) {
     let _guard = slot.lifecycle_lock.lock().await;
     let prev_conn = {
         let mut st = slot.write_state();
@@ -1288,4 +1506,5 @@ async fn disconnect_slot(slot: &ServerSlot, next_status: &str) {
     if let Some(conn) = prev_conn {
         conn.close().await;
     }
+    bump_changes(changes_tx);
 }

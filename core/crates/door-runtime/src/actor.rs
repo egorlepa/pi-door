@@ -696,6 +696,24 @@ impl SessionEmitter {
         self.emit(SessionEventPayload::McpServersUpdated { servers: statuses });
     }
 
+    fn refresh_mcp_statuses_if_changed(&self, rt: &NodeRuntime, cwd: &str) {
+        let statuses = rt.mcp().list_statuses(Some(cwd));
+        let changed = match self.live.write() {
+            Ok(mut v) => {
+                if v.mcp_servers == statuses {
+                    false
+                } else {
+                    v.mcp_servers = statuses.clone();
+                    true
+                }
+            }
+            Err(_) => true,
+        };
+        if changed {
+            self.emit(SessionEventPayload::McpServersUpdated { servers: statuses });
+        }
+    }
+
     async fn recompute_stats(
         &self,
         rt: &NodeRuntime,
@@ -791,6 +809,7 @@ pub struct SessionActor {
     subagent_template_body: Option<String>,
     mcp_ready_tx: Option<watch::Sender<bool>>,
     mcp_ready_rx: watch::Receiver<bool>,
+    mcp_changes_rx: watch::Receiver<u64>,
     lua: Arc<SessionLuaRuntime>,
     skills: Arc<SkillRegistry>,
     supervisor: Arc<ProcessSupervisor>,
@@ -1002,6 +1021,7 @@ impl SessionActor {
             subagent_template_body,
             mcp_ready_tx: Some(mcp_ready_tx),
             mcp_ready_rx,
+            mcp_changes_rx: runtime.mcp().subscribe_changes(),
             lua,
             skills,
             supervisor,
@@ -1091,6 +1111,12 @@ impl SessionActor {
                 Some(ev) = self.internal_rx.recv() => {
                     if self.handle_internal(ev).await || self.should_exit {
                         break;
+                    }
+                }
+                Ok(()) = self.mcp_changes_rx.changed() => {
+                    if let Some(rt) = self.runtime.upgrade() {
+                        let cwd = self.emitter.current_cwd();
+                        self.emitter.refresh_mcp_statuses_if_changed(&rt, &cwd);
                     }
                 }
                 else => break,
@@ -2698,10 +2724,7 @@ impl SessionActor {
         let cwd = self.emitter.current_cwd();
         rt.reload_shared_configs().await;
         rt.ensure_trusted_project_hooks(&cwd).await;
-        rt.ensure_scope_mcp_files(&cwd).await;
-        if let Err(err) = rt.mcp().ensure_project_servers(&cwd).await {
-            warn!(session_id = %self.session_id, cwd = %cwd, error = %err, "failed to reload project MCP servers");
-        }
+        rt.reload_mcp(&cwd).await;
         let _ = rt.ext_catalog().reload();
         let _ = self.lua.reload(&rt.ext_catalog()).await;
         self.refresh_skills().await?;

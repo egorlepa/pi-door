@@ -4367,3 +4367,332 @@ async fn test_builtin_tool_exposure_and_feature_flags() {
     assert!(text2.contains("read_mcp_resource"));
     env_flags.runtime.shutdown().await;
 }
+
+
+#[tokio::test]
+async fn test_reload_reloads_global_scope_and_project_mcp_and_propagates_live_list_changed() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("door-rt-mcp-reload-{}", Uuid::new_v4()));
+    let cfg_dir = dir.join("config");
+    let data_dir = dir.join("data");
+    let run_dir = dir.join("run");
+    let scope_dir = dir.join("work");
+    let repo_dir = scope_dir.join("repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let script_path = dir.join("dyn_mcp.py");
+    let state_file = dir.join("scope_tools.txt");
+    std::fs::write(
+        &script_path,
+        r#"
+import json, os, sys
+
+state_file = sys.argv[1] if len(sys.argv) > 1 else None
+extra = False
+
+def tools():
+    out = [{"name": "flip", "description": "flip tool", "inputSchema": {"type": "object", "properties": {}}}]
+    if extra:
+        out.append({"name": "live_added", "description": "added live", "inputSchema": {"type": "object", "properties": {}}})
+    if state_file and os.path.exists(state_file):
+        with open(state_file, "r", encoding="utf-8") as fh:
+            for line in fh:
+                n = line.strip()
+                if n:
+                    out.append({"name": n, "description": n, "inputSchema": {"type": "object", "properties": {}}})
+    return out
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        proto = msg.get("params", {}).get("protocolVersion", "2025-11-25")
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": proto, "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "dyn", "version": "0.1"}}})
+    elif m == "notifications/initialized":
+        continue
+    elif m == "tools/list":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": tools()}})
+    elif m == "tools/call":
+        extra = not extra
+        send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "flipped"}], "isError": False}})
+        send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}})
+"#,
+    )
+    .unwrap();
+    std::fs::write(&state_file, "scope_t1\n").unwrap();
+
+    // Write initial mcp.toml, scope mcp file, scopes.toml, and trusted project .mcp.json.
+    std::fs::write(
+        cfg_dir.join("mcp.toml"),
+        format!(
+            "[servers.glob_srv]\ntransport = \"stdio\"\ncommand = \"python3\"\nargs = [\"{}\"]\n",
+            script_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        cfg_dir.join("mcp-work.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "gw": {
+                    "command": "python3",
+                    "args": [script_path.to_string_lossy().to_string(), state_file.to_string_lossy().to_string()]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cfg_dir.join("scopes.toml"),
+        format!(
+            "[[scopes]]\nid = \"work\"\nlabel = \"Work\"\nroots = [\"{}\"]\nmcp_files = [\"mcp-work.json\"]\n",
+            scope_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let paths = DoorPaths {
+        config_dir: cfg_dir.clone(),
+        data_dir: data_dir.clone(),
+        runtime_dir: run_dir,
+    };
+    let store = DoorStore::open(paths.db_path(), paths.blobs_dir()).unwrap();
+    store
+        .set_trusted_async(door_mcp::normalize_project_path(&repo_dir.to_string_lossy()), true)
+        .await
+        .unwrap();
+
+    let catalog = ModelCatalog::new(ProvidersConfig {
+        providers: HashMap::from([(
+            "mock".to_string(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:1".to_string(),
+                discover_models: false,
+                models: vec![ModelConfig {
+                    id: "mock-model".to_string(),
+                    name: Some("Mock".to_string()),
+                    protocol: Some(WireProtocol::AnthropicMessages),
+                    base_url: None,
+                    reasoning: false,
+                    thinking_levels: Some(vec!["off".to_string()]),
+                    context_window: Some(128_000),
+                    max_tokens: Some(4096),
+                    input_cost_per_million: Some(0.0),
+                    output_cost_per_million: Some(0.0),
+                    cache_read_cost_per_million: None,
+                    cache_write_cost_per_million: None,
+                }],
+                ..ProviderConfig::default()
+            },
+        )]),
+    });
+    let mock = MockLlmTransport::from_queue(vec![text_response("ok1"), text_response("ok2")]);
+    let llm: Arc<dyn LlmTransport> = mock.clone();
+    let mcp = McpManager::new(Arc::new(crate::StoreMcpPersistence::new(store.clone())));
+    let initial_global = door_mcp::load_global_mcp_configs(&paths.mcp_file(), &paths.mcp_dir()).unwrap();
+    mcp.connect_global(initial_global).await;
+
+    let scopes: ScopesConfig = toml::from_str(&std::fs::read_to_string(cfg_dir.join("scopes.toml")).unwrap()).unwrap();
+    let mut door_cfg = TestEnv::default_config();
+    door_cfg.default_provider = "mock".to_string();
+    door_cfg.default_model = "mock-model".to_string();
+    door_cfg.default_thinking_level = "off".to_string();
+    let runtime = NodeRuntime::new(
+        door_cfg,
+        paths,
+        store,
+        catalog,
+        llm,
+        mcp.clone(),
+        Arc::new(LuaExtCatalog::empty()),
+        scopes,
+    );
+
+    let sess = runtime
+        .create_session(CreateSessionRequest {
+            cwd: repo_dir.to_string_lossy().to_string(),
+            title: Some("MCP Live & Reload".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    wait_until(5000, || {
+        let rt = runtime.clone();
+        let sid = sess.id.clone();
+        async move {
+            rt.get_snapshot(&sid)
+                .await
+                .map(|s| {
+                    s.mcp_servers
+                        .iter()
+                        .any(|m| m.name == "gw" && m.status == "connected" && m.tool_count == 2)
+                })
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    let (_snap0, mut sub) = runtime.subscribe_session(&sess.id, None).await.unwrap();
+
+    // 1. Trigger live `notifications/tools/list_changed` on `gw` -> actor must push McpServersUpdated live.
+    mcp.call_tool(
+        "mcp__gw__flip",
+        serde_json::json!({}),
+        Some(&repo_dir.to_string_lossy()),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let saw_live_update = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = sub.next().await {
+            if let SessionEventPayload::McpServersUpdated { servers } = ev.payload
+                && servers.iter().any(|s| s.name == "gw" && s.tool_count == 3)
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        saw_live_update,
+        "SessionActor must emit McpServersUpdated live after notifications/tools/list_changed"
+    );
+
+    // Verify next LLM turn sees `mcp__gw__live_added` in `<deferred_tools>`.
+    runtime
+        .send_action(
+            &sess.id,
+            SessionAction::Send {
+                message: "turn 1".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "c1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_idle(&runtime, &sess.id, 5000).await;
+    let rec = mock.recorded();
+    assert!(
+        !rec.is_empty(),
+        "expected recorded LLM request, snapshot={:?}",
+        runtime.get_snapshot(&sess.id).await
+    );
+    let turn1_text = messages_to_text(&rec[0]);
+    assert!(
+        turn1_text.contains("mcp__gw__live_added"),
+        "LLM prompt should include newly added MCP tool after list_changed: {turn1_text}"
+    );
+
+    // 2. Edit global mcp.d, update scope tool state file, and add a project .mcp.json -> /reload must pick up ALL THREE.
+    std::fs::create_dir_all(cfg_dir.join("mcp.d")).unwrap();
+    std::fs::write(
+        cfg_dir.join("mcp.d").join("10-extra.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "glob_extra": {
+                    "command": "python3",
+                    "args": [script_path.to_string_lossy().to_string()]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&state_file, "scope_t1\nscope_t2\nscope_t3\n").unwrap();
+    std::fs::write(
+        repo_dir.join(".mcp.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "proj_srv": {
+                    "command": "python3",
+                    "args": [script_path.to_string_lossy().to_string()]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    runtime
+        .send_action(&sess.id, SessionAction::Reload)
+        .await
+        .unwrap();
+
+    let snap = runtime.get_snapshot(&sess.id).await.unwrap();
+    assert!(
+        snap.mcp_servers
+            .iter()
+            .any(|s| s.name == "glob_extra" && s.scope == "global" && s.status == "connected"),
+        "global mcp.d server must be loaded on /reload: {:?}",
+        snap.mcp_servers
+    );
+    assert!(
+        snap.mcp_servers
+            .iter()
+            .any(|s| s.name == "gw" && s.scope == "scope" && s.status == "connected" && s.tool_count == 4),
+        "scope server must reconnect and refresh tools on /reload: {:?}",
+        snap.mcp_servers
+    );
+    assert!(
+        snap.mcp_servers
+            .iter()
+            .any(|s| s.name == "proj_srv" && s.scope == "project" && s.status == "connected"),
+        "trusted project .mcp.json server must be loaded on /reload: {:?}",
+        snap.mcp_servers
+    );
+
+    // Next turn sees reloaded scope tools in <deferred_tools>.
+    runtime
+        .send_action(
+            &sess.id,
+            SessionAction::Send {
+                message: "turn 2".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "c2".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_idle(&runtime, &sess.id, 5000).await;
+    let turn2_text = messages_to_text(&mock.recorded()[1]);
+    assert!(
+        turn2_text.contains("mcp__gw__scope_t3"),
+        "LLM prompt should see reloaded scope tools after /reload: {turn2_text}"
+    );
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

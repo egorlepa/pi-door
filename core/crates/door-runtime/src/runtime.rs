@@ -9,12 +9,12 @@ use chrono::Utc;
 use dashmap::DashMap;
 use door_ext::LuaExtCatalog;
 use door_llm::{HttpTransport, ModelCatalog, clamp_thinking_level};
-use door_mcp::{McpManager, normalize_project_path, parse_trusted_mcp_json};
+use door_mcp::{McpManager, load_global_mcp_configs, load_trusted_mcp_file, normalize_project_path};
 use door_proto::{
     ActionAck, AgentBus, BlobHash, CreateSessionRequest, DoorConfig, DoorError,
     DoorPaths, DoorResult, DraftModelsResponse, Entry, EntryPayload, FileContentResponse,
     FileSearchResponse, FileTreeResponse, FileWatchEvent, FolderListing, FolderSearchResponse,
-    GitDiffResponse, GitStatusResponse, LlmTransport, McpFileConfig, McpServerConfig, ModelRef,
+    GitDiffResponse, GitStatusResponse, LlmTransport, McpServerConfig, ModelRef,
     NodeId, NodePort, RawFileData, RestartBlocker, RestartStatus, ScopeConfig, ScopesConfig,
     ScopesResponse, SessionAction, SessionCommand,
     SessionEvent, SessionEventPayload, SessionId, SessionLifecycle, SessionMeta, SessionSnapshot,
@@ -26,7 +26,7 @@ use door_tools::{
 };
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -565,6 +565,41 @@ impl NodeRuntime {
         }
     }
 
+    fn load_scope_mcp_map(&self, scope: &ScopeConfig) -> HashMap<String, McpServerConfig> {
+        let mut merged: HashMap<String, McpServerConfig> = HashMap::new();
+        for raw_file in &scope.mcp_files {
+            let trimmed = raw_file.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = expand_home(trimmed);
+            let path = if expanded.is_relative() {
+                self.paths.config_dir.join(expanded)
+            } else {
+                expanded
+            };
+            if !path.is_file() {
+                continue;
+            }
+            match load_trusted_mcp_file(&path) {
+                Ok(cfg) => merged.extend(cfg.servers),
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "failed to load scope mcp_file");
+                }
+            }
+        }
+        merged
+    }
+
+    fn normalized_scope_roots(scope: &ScopeConfig) -> Vec<String> {
+        scope
+            .roots
+            .iter()
+            .map(|root| normalize_project_path(&expand_home(root).to_string_lossy()))
+            .filter(|root| !root.is_empty())
+            .collect()
+    }
+
     pub(crate) async fn ensure_scope_mcp_files(&self, cwd: &str) {
         let scopes = self.scopes_snapshot();
         let cwd_expanded = expand_home(cwd);
@@ -572,12 +607,7 @@ impl NodeRuntime {
         let cwd_path = Path::new(&norm_cwd);
 
         for scope in &scopes.scopes {
-            let norm_roots: Vec<String> = scope
-                .roots
-                .iter()
-                .map(|root| normalize_project_path(&expand_home(root).to_string_lossy()))
-                .filter(|root| !root.is_empty())
-                .collect();
+            let norm_roots = Self::normalized_scope_roots(scope);
             let matches = norm_roots
                 .iter()
                 .any(|root| cwd_path.starts_with(Path::new(root)));
@@ -585,50 +615,67 @@ impl NodeRuntime {
                 continue;
             }
 
-            let mut merged: HashMap<String, McpServerConfig> = HashMap::new();
-            for raw_file in &scope.mcp_files {
-                let trimmed = raw_file.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let expanded = expand_home(trimmed);
-                let path = if expanded.is_relative() {
-                    self.paths.config_dir.join(expanded)
-                } else {
-                    expanded
-                };
-                if !path.is_file() {
-                    continue;
-                }
-                let Ok(raw) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if ext == "json" {
-                    match parse_trusted_mcp_json(&raw) {
-                        Ok(cfgs) => merged.extend(cfgs),
-                        Err(err) => {
-                            warn!(path = %path.display(), error = %err, "failed to parse scope JSON mcp_file");
-                        }
-                    }
-                } else {
-                    match toml::from_str::<McpFileConfig>(&raw) {
-                        Ok(cfg) => merged.extend(cfg.servers),
-                        Err(err) => {
-                            warn!(path = %path.display(), error = %err, "failed to parse scope TOML mcp_file");
-                        }
-                    }
-                }
-            }
-
+            let merged = self.load_scope_mcp_map(scope);
             self.mcp
                 .ensure_scope_servers(&scope.id, norm_roots, merged)
                 .await;
         }
+    }
+
+    /// Reloads global (`mcp.toml` + `mcp.d/*`), scope (`scopes.toml` `mcp_files`),
+    /// and trusted project (`<cwd>/.mcp.json`) MCP servers concurrently.
+    pub(crate) async fn reload_mcp(&self, cwd: &str) {
+        let global_fut = async {
+            match load_global_mcp_configs(&self.paths.mcp_file(), &self.paths.mcp_dir()) {
+                Ok(global_cfgs) => {
+                    self.mcp.connect_global(global_cfgs).await;
+                }
+                Err(err) => {
+                    warn!(
+                        mcp_file = %self.paths.mcp_file().display(),
+                        mcp_dir = %self.paths.mcp_dir().display(),
+                        error = %err,
+                        "failed to reload global MCP configs; keeping existing global MCP servers"
+                    );
+                }
+            }
+        };
+
+        let scope_fut = async {
+            let scopes = self.scopes_snapshot();
+            let valid_ids: HashSet<String> = scopes.scopes.iter().map(|s| s.id.clone()).collect();
+            self.mcp.retain_scopes(&valid_ids).await;
+
+            let cwd_expanded = expand_home(cwd);
+            let norm_cwd = normalize_project_path(&cwd_expanded.to_string_lossy());
+            let cwd_path = Path::new(&norm_cwd);
+
+            for scope in &scopes.scopes {
+                let norm_roots = Self::normalized_scope_roots(scope);
+                let matches = norm_roots
+                    .iter()
+                    .any(|root| cwd_path.starts_with(Path::new(root)));
+                if matches {
+                    let merged = self.load_scope_mcp_map(scope);
+                    self.mcp
+                        .reload_scope_servers(&scope.id, norm_roots, merged)
+                        .await;
+                } else if self.mcp.has_scope(&scope.id) {
+                    let merged = self.load_scope_mcp_map(scope);
+                    self.mcp
+                        .ensure_scope_servers(&scope.id, norm_roots, merged)
+                        .await;
+                }
+            }
+        };
+
+        let project_fut = async {
+            if let Err(err) = self.mcp.reload_project_servers(cwd).await {
+                warn!(cwd = %cwd, error = %err, "failed to reload project MCP servers");
+            }
+        };
+
+        tokio::join!(global_fut, scope_fut, project_fut);
     }
 
     pub(crate) fn get_live_actor(&self, session_id: &SessionId) -> Option<Arc<SessionHandle>> {

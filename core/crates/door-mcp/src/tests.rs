@@ -1153,3 +1153,625 @@ async fn scope_servers_preserve_global_and_stay_isolated_by_root() {
     manager.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+
+const MOCK_DYNAMIC_STDIO_MCP_PY: &str = r#"
+import json
+import os
+import sys
+
+state_file = sys.argv[1] if len(sys.argv) > 1 else None
+extra_enabled = False
+
+def current_tools():
+    tools = [
+        {
+            "name": "toggle",
+            "description": "Toggle dynamic tool and emit notifications/tools/list_changed",
+            "inputSchema": {"type": "object", "properties": {}},
+        }
+    ]
+    if extra_enabled:
+        tools.append({
+            "name": "dynamic_tool",
+            "description": "Dynamically added tool",
+            "inputSchema": {"type": "object", "properties": {}},
+        })
+    if state_file and os.path.exists(state_file):
+        with open(state_file, "r", encoding="utf-8") as fh:
+            for line in fh:
+                name = line.strip()
+                if name:
+                    tools.append({
+                        "name": name,
+                        "description": f"File tool {name}",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    })
+    return tools
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+
+    if method == "initialize":
+        proto = msg.get("params", {}).get("protocolVersion", "2025-11-25")
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {"listChanged": True}},
+                "serverInfo": {"name": "mock-dynamic-stdio", "version": "0.1.0"},
+            },
+        })
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": current_tools()}})
+    elif method == "tools/call":
+        name = msg.get("params", {}).get("name")
+        if name == "toggle":
+            extra_enabled = not extra_enabled
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": f"extra={extra_enabled}"}], "isError": False},
+            })
+            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        elif name == "dynamic_tool":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": "dynamic_ok"}], "isError": False},
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": f"called:{name}"}], "isError": False},
+            })
+    elif req_id is not None:
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown {method}"}})
+"#;
+
+#[tokio::test]
+async fn stdio_notifications_tools_list_changed_refreshes_tools_live() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let dir = make_temp_dir("stdio-list-changed");
+    let script_path = dir.join("mock_dynamic_mcp.py");
+    std::fs::write(&script_path, MOCK_DYNAMIC_STDIO_MCP_PY).expect("write mock_dynamic_mcp.py");
+
+    let manager = McpManager::new(Arc::new(InMemoryMcpPersistence::new()));
+    let mut changes = manager.subscribe_changes();
+
+    let mut global_cfgs = HashMap::new();
+    global_cfgs.insert(
+        "dyn".to_string(),
+        McpServerConfig::Stdio {
+            command: "python3".to_string(),
+            args: vec![script_path.to_string_lossy().to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            eager_tools: vec!["toggle".to_string()],
+            disabled: false,
+        },
+    );
+    manager.connect_global(global_cfgs).await;
+
+    assert_eq!(manager.list_statuses(None)[0].tool_count, 1);
+    let _ = changes.borrow_and_update();
+
+    // Calling toggle adds `dynamic_tool` and emits `notifications/tools/list_changed`.
+    let out = manager
+        .call_tool("mcp__dyn__toggle", json!({}), None, CancellationToken::new())
+        .await
+        .expect("call toggle");
+    assert!(!out.is_error);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if manager.list_statuses(None)[0].tool_count == 2 {
+                break;
+            }
+            changes.changed().await.expect("watch channel open");
+        }
+    })
+    .await
+    .expect("timed out waiting for live tool_count == 2");
+
+    let (_, deferred) = manager.get_tools_for_session(None, &HashSet::new());
+    assert_eq!(deferred, vec!["mcp__dyn__dynamic_tool"]);
+
+    let dyn_out = manager
+        .call_tool(
+            "mcp__dyn__dynamic_tool",
+            json!({}),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("call dynamic_tool");
+    assert_eq!(
+        dyn_out.content,
+        vec![ContentBlock::Text {
+            text: "dynamic_ok".to_string()
+        }]
+    );
+
+    // Calling toggle again removes `dynamic_tool` and emits another notification.
+    let _ = changes.borrow_and_update();
+    manager
+        .call_tool("mcp__dyn__toggle", json!({}), None, CancellationToken::new())
+        .await
+        .expect("call toggle off");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if manager.list_statuses(None)[0].tool_count == 1 {
+                break;
+            }
+            changes.changed().await.expect("watch channel open");
+        }
+    })
+    .await
+    .expect("timed out waiting for live tool_count == 1");
+
+    let (_, deferred_after) = manager.get_tools_for_session(None, &HashSet::new());
+    assert!(deferred_after.is_empty());
+
+    manager.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn http_sse_notifications_tools_list_changed_refreshes_tools_live() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Notify, RwLock as TokioRwLock};
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local tcp");
+    let addr = listener.local_addr().expect("local addr");
+    let url = format!("http://{addr}/mcp");
+
+    let tool_names = Arc::new(TokioRwLock::new(vec!["alpha".to_string()]));
+    let sse_connected = Arc::new(Notify::new());
+    let push_list_changed = Arc::new(Notify::new());
+    let shutdown = CancellationToken::new();
+
+    let srv_tools = Arc::clone(&tool_names);
+    let srv_sse_connected = Arc::clone(&sse_connected);
+    let srv_push = Arc::clone(&push_list_changed);
+    let srv_shutdown = shutdown.clone();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = srv_shutdown.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            let tools = Arc::clone(&srv_tools);
+            let sse_connected = Arc::clone(&srv_sse_connected);
+            let push = Arc::clone(&srv_push);
+            let conn_shutdown = srv_shutdown.clone();
+
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let header_end = loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+                let method = first_line.split_whitespace().next().unwrap_or("");
+
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = &buf[header_end..header_end + content_len];
+
+                if method == "GET" {
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream\r\n",
+                        "Cache-Control: no-cache\r\n",
+                        "Connection: close\r\n",
+                        "\r\n"
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    sse_connected.notify_one();
+
+                    loop {
+                        tokio::select! {
+                            _ = conn_shutdown.cancelled() => break,
+                            _ = push.notified() => {
+                                let frame = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
+                                if stream.write_all(frame.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush().await;
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                if method == "DELETE" {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let req_json: Value = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let rpc_method = req_json.get("method").and_then(Value::as_str).unwrap_or("");
+                let req_id = req_json.get("id").cloned();
+
+                let (status, extra_headers, resp_body) = match rpc_method {
+                    "server/discover" => (
+                        "200 OK",
+                        "",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32601, "message": "Method not found"}
+                        })
+                        .to_string(),
+                    ),
+                    "initialize" => (
+                        "200 OK",
+                        "Mcp-Session-Id: test-gw-session-1\r\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": {"tools": {"listChanged": true}},
+                                "serverInfo": {"name": "mock-gateway", "version": "0.2.0"}
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    "notifications/initialized" => ("202 Accepted", "", String::new()),
+                    "tools/list" => {
+                        let list: Vec<Value> = tools
+                            .read()
+                            .await
+                            .iter()
+                            .map(|name| {
+                                json!({
+                                    "name": name,
+                                    "description": format!("Tool {name}"),
+                                    "inputSchema": {"type": "object", "properties": {}}
+                                })
+                            })
+                            .collect();
+                        (
+                            "200 OK",
+                            "",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"tools": list}
+                            })
+                            .to_string(),
+                        )
+                    }
+                    "tools/call" => {
+                        let called = req_json
+                            .pointer("/params/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        (
+                            "200 OK",
+                            "",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": format!("gw:{called}")}],
+                                    "isError": false
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                    _ => (
+                        "200 OK",
+                        "",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32601, "message": format!("unsupported {rpc_method}")}
+                        })
+                        .to_string(),
+                    ),
+                };
+
+                let resp = if resp_body.is_empty() {
+                    format!(
+                        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let manager = McpManager::new(Arc::new(InMemoryMcpPersistence::new()));
+    let mut changes = manager.subscribe_changes();
+
+    let mut cfgs = HashMap::new();
+    cfgs.insert(
+        "gw".to_string(),
+        McpServerConfig::Http {
+            url,
+            headers: HashMap::new(),
+            oauth: false,
+            oauth_redirect_port: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            eager_tools: Vec::new(),
+            disabled: false,
+        },
+    );
+    manager.connect_global(cfgs).await;
+
+    assert_eq!(manager.list_statuses(None)[0].status, "connected");
+    assert_eq!(manager.list_statuses(None)[0].tool_count, 1);
+
+    // Wait for rmcp's standalone GET SSE stream to attach.
+    tokio::time::timeout(std::time::Duration::from_secs(5), sse_connected.notified())
+        .await
+        .expect("standalone GET SSE stream should connect");
+
+    // Simulate enabling a new system on mcp-gateway and pushing notifications/tools/list_changed.
+    let _ = changes.borrow_and_update();
+    tool_names
+        .write()
+        .await
+        .push("mssql__list_targets".to_string());
+    push_list_changed.notify_one();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if manager.list_statuses(None)[0].tool_count == 2 {
+                break;
+            }
+            changes.changed().await.expect("watch channel open");
+        }
+    })
+    .await
+    .expect("timed out waiting for HTTP SSE tool refresh");
+
+    let (_, deferred) = manager.get_tools_for_session(None, &HashSet::new());
+    assert!(deferred.contains(&"mcp__gw__mssql__list_targets".to_string()));
+
+    let out = manager
+        .call_tool(
+            "mcp__gw__mssql__list_targets",
+            json!({}),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("call newly added gateway tool");
+    assert_eq!(
+        out.content,
+        vec![ContentBlock::Text {
+            text: "gw:mssql__list_targets".to_string()
+        }]
+    );
+
+    manager.shutdown_all().await;
+    shutdown.cancel();
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn reload_scope_and_project_servers_and_retain_scopes() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let dir = make_temp_dir("reload-scope-proj");
+    let script_path = dir.join("mock_dynamic_mcp.py");
+    let state_file = dir.join("tools.txt");
+    let scope_dir = dir.join("work");
+    let project_dir = scope_dir.join("repo");
+    std::fs::create_dir_all(&project_dir).expect("create project_dir");
+    std::fs::write(&script_path, MOCK_DYNAMIC_STDIO_MCP_PY).expect("write script");
+    std::fs::write(&state_file, "initial_tool\n").expect("write state_file");
+
+    let persistence = Arc::new(InMemoryMcpPersistence::new());
+    persistence
+        .set_project_trusted(&normalize_project_path(&project_dir.to_string_lossy()), true)
+        .await
+        .expect("trust project");
+    let manager = McpManager::new(persistence);
+
+    let mut scope_cfgs = HashMap::new();
+    scope_cfgs.insert(
+        "gw".to_string(),
+        McpServerConfig::Stdio {
+            command: "python3".to_string(),
+            args: vec![
+                script_path.to_string_lossy().to_string(),
+                state_file.to_string_lossy().to_string(),
+            ],
+            env: HashMap::new(),
+            cwd: None,
+            eager_tools: Vec::new(),
+            disabled: false,
+        },
+    );
+    manager
+        .ensure_scope_servers("work", vec![scope_dir.to_string_lossy().to_string()], scope_cfgs.clone())
+        .await;
+    assert_eq!(
+        manager
+            .list_statuses(Some(&project_dir.to_string_lossy()))
+            .iter()
+            .find(|s| s.name == "gw")
+            .unwrap()
+            .tool_count,
+        2
+    );
+
+    // Update backing state file: ensure_scope_servers keeps existing live connection (still 2 tools),
+    // while reload_scope_servers reconnects and discovers the newly added tool (3 tools).
+    std::fs::write(&state_file, "initial_tool\nreloaded_tool\n").expect("update state_file");
+    manager
+        .ensure_scope_servers("work", vec![scope_dir.to_string_lossy().to_string()], scope_cfgs.clone())
+        .await;
+    assert_eq!(
+        manager
+            .list_statuses(Some(&project_dir.to_string_lossy()))
+            .iter()
+            .find(|s| s.name == "gw")
+            .unwrap()
+            .tool_count,
+        2
+    );
+
+    manager
+        .reload_scope_servers("work", vec![scope_dir.to_string_lossy().to_string()], scope_cfgs)
+        .await;
+    assert_eq!(
+        manager
+            .list_statuses(Some(&project_dir.to_string_lossy()))
+            .iter()
+            .find(|s| s.name == "gw")
+            .unwrap()
+            .tool_count,
+        3
+    );
+
+    // Project .mcp.json edit is picked up by ensure_project_servers (same_cfg check) and reload_project_servers.
+    let mcp_json = project_dir.join(".mcp.json");
+    std::fs::write(
+        &mcp_json,
+        json!({
+            "mcpServers": {
+                "proj": {
+                    "command": "python3",
+                    "args": [script_path.to_string_lossy().to_string()],
+                    "eagerTools": []
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write .mcp.json");
+    manager
+        .ensure_project_servers(&project_dir.to_string_lossy())
+        .await
+        .expect("ensure project");
+    assert_eq!(
+        manager
+            .list_statuses(Some(&project_dir.to_string_lossy()))
+            .iter()
+            .find(|s| s.name == "proj")
+            .unwrap()
+            .tool_count,
+        1
+    );
+
+    // Editing .mcp.json args to pass state_file causes ensure_project_servers to reconnect.
+    std::fs::write(
+        &mcp_json,
+        json!({
+            "mcpServers": {
+                "proj": {
+                    "command": "python3",
+                    "args": [
+                        script_path.to_string_lossy().to_string(),
+                        state_file.to_string_lossy().to_string()
+                    ],
+                    "eagerTools": []
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("update .mcp.json");
+    manager
+        .ensure_project_servers(&project_dir.to_string_lossy())
+        .await
+        .expect("ensure updated project");
+    assert_eq!(
+        manager
+            .list_statuses(Some(&project_dir.to_string_lossy()))
+            .iter()
+            .find(|s| s.name == "proj")
+            .unwrap()
+            .tool_count,
+        3
+    );
+
+    // retain_scopes drops scopes removed from scopes.toml.
+    manager.retain_scopes(&HashSet::new()).await;
+    assert!(!manager.has_scope("work"));
+    assert!(
+        manager
+            .list_statuses(Some(&project_dir.to_string_lossy()))
+            .iter()
+            .all(|s| s.name != "gw")
+    );
+
+    manager.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
