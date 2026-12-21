@@ -198,7 +198,6 @@ function CodeView({
       ref={scrollerRef}
       class={`fv-code-scroll${wrap ? " is-wrapped" : ""}`}
       style={{ "--fv-ln-ch": String(gutterChars) } as Record<string, string>}
-      tabIndex={0}
       role="region"
       aria-label={`Source code of ${name}`}
     >
@@ -336,7 +335,6 @@ function DiffView({
     <div
       class={`fv-code-scroll fv-diff-scroll${wrap ? " is-wrapped" : ""}`}
       style={{ "--fv-old-ch": String(oldChars), "--fv-new-ch": String(newChars) } as Record<string, string>}
-      tabIndex={0}
       role="region"
       aria-label={`Git diff of ${name}`}
     >
@@ -777,7 +775,7 @@ export function FileViewer({
         ) : data.kind === "binary" ? (
           <StatusCard icon title={data.name} meta={`Binary file (${data.mimeType}) · ${formatFileSize(data.size)}`} action={<a class="fv-download-btn" href={fileRawUrl(data.path, { download: true })} download={data.name}>Download file</a>} />
         ) : data.kind === "text" && isMarkdown && effectiveMode === "preview" ? (
-          <div class="fv-markdown-scroll" tabIndex={0} role="region" aria-label={`Markdown preview of ${data.name}`}>
+          <div class="fv-markdown-scroll" role="region" aria-label={`Markdown preview of ${data.name}`}>
             <div class="fv-markdown-inner">
               <MarkdownBlock
                 text={data.content}

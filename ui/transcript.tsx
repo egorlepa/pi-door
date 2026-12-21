@@ -221,7 +221,7 @@ export function renderMarkdown(md: string): {
       codeBlocks.set(copyId, text);
       copyButton = `<span class="code-copy-wrap"><button type="button" class="code-copy-btn" data-pi-copy-id="${copyId}" title="Copy code" aria-label="${escapeHtml(cleanLang ? `Copy ${cleanLang} code` : "Copy code")}">${COPY_ICON_HTML}${CHECK_ICON_HTML}${ERROR_ICON_HTML}</button><span class="copy-live" role="status"></span></span>`;
     }
-    return `<div class="code-block">${copyButton}<pre tabindex="0" role="region" aria-label="${escapeHtml(cleanLang ? `${cleanLang} code block` : "Code block")}"><code${codeClass}>${highlighted}</code></pre></div>`;
+    return `<div class="code-block">${copyButton}<pre role="region" aria-label="${escapeHtml(cleanLang ? `${cleanLang} code block` : "Code block")}"><code${codeClass}>${highlighted}</code></pre></div>`;
   };
 
   try {
@@ -231,7 +231,7 @@ export function renderMarkdown(md: string): {
     };
   } catch {
     return {
-      html: `<pre tabindex="0" role="region" aria-label="Code block">${escapeHtml(md)}</pre>`,
+      html: `<pre role="region" aria-label="Code block">${escapeHtml(md)}</pre>`,
       codeBlocks: new Map(), fileLinks: new Map(), externalLinks: new Map(), pendingLanguages: [],
     };
   }
