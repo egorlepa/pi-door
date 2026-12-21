@@ -1,4 +1,5 @@
 import { mountFileWorkspace } from "../../ui/file-workspace";
+import { applyExternalUrlSchemeFromLocation } from "../../ui/browser-actions";
 import { mountChat } from "../../ui/index";
 import type {
   ActionAck,
@@ -782,6 +783,7 @@ function readBootstrap(): WebBootstrapData | undefined {
   } catch { return undefined; }
 }
 
+applyExternalUrlSchemeFromLocation();
 const bootstrap = readBootstrap();
 const initialRoute = parseRoute(location);
 try {

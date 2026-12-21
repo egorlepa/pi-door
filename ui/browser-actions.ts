@@ -1,5 +1,54 @@
 import { parseAllowedExternalUrl } from "../shared/client";
 
+export const EXTERNAL_URL_SCHEME_STORAGE_KEY = "door.externalUrlScheme";
+const VALID_CUSTOM_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*$/;
+const RESERVED_SCHEMES = new Set([
+  "http",
+  "https",
+  "mailto",
+  "javascript",
+  "data",
+  "blob",
+  "file",
+  "about",
+  "vbscript",
+]);
+
+export function parseExternalUrlScheme(raw: string | null | undefined): string | undefined {
+  const normalized = raw?.trim().replace(/:$/, "").toLowerCase();
+  if (!normalized || !VALID_CUSTOM_SCHEME_RE.test(normalized) || RESERVED_SCHEMES.has(normalized)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+export function getExternalUrlScheme(): string | undefined {
+  try {
+    return parseExternalUrlScheme(localStorage.getItem(EXTERNAL_URL_SCHEME_STORAGE_KEY));
+  } catch {
+    return undefined;
+  }
+}
+
+export function applyExternalUrlSchemeFromLocation(): void {
+  try {
+    const url = new URL(location.href);
+    if (!url.searchParams.has("external_url_scheme")) return;
+    const raw = url.searchParams.get("external_url_scheme")?.trim() ?? "";
+    const lowered = raw.toLowerCase();
+    if (!raw || lowered === "off" || lowered === "none") {
+      localStorage.removeItem(EXTERNAL_URL_SCHEME_STORAGE_KEY);
+    } else {
+      const scheme = parseExternalUrlScheme(raw);
+      if (scheme) localStorage.setItem(EXTERNAL_URL_SCHEME_STORAGE_KEY, scheme);
+    }
+    url.searchParams.delete("external_url_scheme");
+    history.replaceState(history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  } catch {
+    /* Ignore storage or history restrictions. */
+  }
+}
+
 export async function copyText(text: string): Promise<boolean> {
   if (navigator.clipboard?.writeText) {
     try {
@@ -52,7 +101,13 @@ export function openExternalUrl(href: string): void {
   if (!url) return;
   if (url.protocol === "mailto:") {
     location.assign(url.href);
-  } else {
-    window.open(url.href, "_blank", "noopener,noreferrer");
+    return;
   }
+  const customScheme = getExternalUrlScheme();
+  const isSameOrigin = typeof location !== "undefined" && url.origin === location.origin;
+  if (customScheme && !isSameOrigin && (url.protocol === "http:" || url.protocol === "https:")) {
+    location.assign(`${customScheme}:${url.href}`);
+    return;
+  }
+  window.open(url.href, "_blank", "noopener,noreferrer");
 }
