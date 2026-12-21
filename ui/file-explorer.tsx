@@ -4,7 +4,7 @@ import {
   ancestorDirsBetween, type FileSearchResponse, type FileSearchResult, type FileTreeEntry, type FileTreeResponse,
 } from "../shared/files";
 import type { GitChangedFile, GitChangeStatus, GitStatusResponse } from "../shared/git";
-import { ChevronRightIcon, CloseIcon, FileIcon, FolderIcon } from "./icons";
+import { ChevronRightIcon, CloseIcon, FileIcon, FolderIcon, Svg } from "./icons";
 
 export interface RevealRequest {
   path: string;
@@ -87,39 +87,35 @@ const FileSvg = ({ name }: { name: string }) => (
 );
 
 const HiddenSvg = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <Svg size={14}>
     <path d="M1.75 8s2.25-4 6.25-4 6.25 4 6.25 4-2.25 4-6.25 4-6.25-4-6.25-4Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
     <circle cx="8" cy="8" r="1.75" stroke="currentColor" stroke-width="1.3" />
-  </svg>
+  </Svg>
 );
-
 const CollapseSvg = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <Svg size={14}>
     <path d="M3 4.5h10M5.5 8l2.5 2.5L10.5 8M5.5 13l2.5-2.5L10.5 13" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-  </svg>
+  </Svg>
 );
-
 const SearchSvg = () => (
-  <svg class="fe-search-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <Svg size={13} class="fe-search-icon">
     <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4" />
     <path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-  </svg>
+  </Svg>
 );
-
 const GitBranchSvg = () => (
-  <svg class="fe-entry-icon fe-icon-branch" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <Svg size={14} class="fe-entry-icon fe-icon-branch">
     <circle cx="5" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.35" />
     <circle cx="5" cy="12.5" r="1.75" stroke="currentColor" stroke-width="1.35" />
     <circle cx="11.5" cy="6" r="1.75" stroke="currentColor" stroke-width="1.35" />
     <path d="M5 5.25v5.5M5 10.75c0-2.5 6.5-1.5 6.5-3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-  </svg>
+  </Svg>
 );
-
 const RefreshSvg = () => (
-  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <Svg size={13} viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
     <path d="M21 12a9 9 0 1 1-2.64-6.36" />
     <path d="M21 3v6h-6" />
-  </svg>
+  </Svg>
 );
 
 function gitStatusClass(status: GitChangeStatus): string {
@@ -224,7 +220,7 @@ export function FileExplorer({
       return next;
     });
 
-    const params = new URLSearchParams({ path: dirPath, hidden: hidden ? "1" : "0" });
+    const params = new URLSearchParams({ dir: dirPath, hidden: hidden ? "1" : "0" });
     const promise = webApi<FileTreeResponse>(`/api/files/tree?${params.toString()}`, undefined, controller.signal)
       .then((res) => {
         if (!isCurrent()) return undefined;
@@ -297,41 +293,39 @@ export function FileExplorer({
     searchInputRef.current?.select();
   }, [focusSearchSeq]);
 
+  const expandAncestors = useCallback(async (targetPath: string, targetRoot: string, isDir: boolean, isCancelled: () => boolean) => {
+    const ancestors = ancestorDirsBetween(targetPath, targetRoot, isDir);
+    if (ancestors.length === 0) return false;
+    setQuery("");
+    const cache = getRootCache(targetRoot);
+    for (const dir of ancestors) {
+      if (isCancelled()) return false;
+      if (dir !== targetRoot) cache.expanded.add(dir);
+      await fetchDir(dir);
+    }
+    if (isCancelled()) return false;
+    bumpTree();
+    return true;
+  }, [fetchDir, bumpTree]);
+
   // Handle reveal requests (from "Reveal in tree" or directory link in chat)
   const lastRevealSeq = useRef(0);
   useEffect(() => {
     if (!revealRequest || !rootPath || revealRequest.seq === lastRevealSeq.current) return;
     lastRevealSeq.current = revealRequest.seq;
-    const ancestors = ancestorDirsBetween(revealRequest.path, rootPath, Boolean(revealRequest.isDir));
-    if (ancestors.length === 0) return;
-
     let cancelled = false;
-    setQuery("");
-    const cache = getRootCache(rootPath);
-
-    void (async () => {
-      for (const dir of ancestors) {
-        if (cancelled) return;
-        if (dir !== rootPath) cache.expanded.add(dir);
-        await fetchDir(dir);
-      }
-      if (cancelled) return;
-      bumpTree();
+    void expandAncestors(revealRequest.path, rootPath, Boolean(revealRequest.isDir), () => cancelled).then((ok) => {
+      if (!ok) return;
       setFocusedPath(revealRequest.path);
       requestAnimationFrame(() => {
         if (cancelled || !treeRef.current) return;
-        const rows = treeRef.current.querySelectorAll<HTMLElement>("[data-tree-path]");
-        for (const row of rows) {
-          if (row.dataset.treePath === revealRequest.path) {
-            row.scrollIntoView({ block: "nearest" });
-            break;
-          }
+        for (const row of treeRef.current.querySelectorAll<HTMLElement>("[data-tree-path]")) {
+          if (row.dataset.treePath === revealRequest.path) { row.scrollIntoView({ block: "nearest" }); break; }
         }
       });
-    })();
-
+    });
     return () => { cancelled = true; };
-  }, [revealRequest, rootPath, fetchDir, bumpTree]);
+  }, [revealRequest, rootPath, expandAncestors]);
 
   // Debounced workspace file search
   useEffect(() => {
@@ -503,20 +497,10 @@ export function FileExplorer({
     }
     if (!rootPath) return;
     const targetRoot = rootPath;
-    const cache = getRootCache(targetRoot);
-    const ancestors = ancestorDirsBetween(item.path, targetRoot, true);
-    setQuery("");
-    void (async () => {
-      for (const dir of ancestors) {
-        if (rootRef.current !== targetRoot) return;
-        if (dir !== targetRoot) cache.expanded.add(dir);
-        await fetchDir(dir);
-      }
-      if (rootRef.current !== targetRoot) return;
-      bumpTree();
-      focusTreeRow(item.path);
-    })();
-  }, [onOpenFile, rootPath, fetchDir, bumpTree, focusTreeRow]);
+    void expandAncestors(item.path, targetRoot, true, () => rootRef.current !== targetRoot).then((ok) => {
+      if (ok) focusTreeRow(item.path);
+    });
+  }, [onOpenFile, rootPath, expandAncestors, focusTreeRow]);
 
   const handleSearchKeyDown = (ev: KeyboardEvent) => {
     if (ev.key === "Escape") {

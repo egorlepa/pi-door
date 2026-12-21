@@ -71,7 +71,7 @@ export type FileContentResponse =
     mimeType: string;
   };
 
-export interface ParsedFileRef {
+interface ParsedFileRef {
   path: string;
   lineStart?: number;
   lineEnd?: number;

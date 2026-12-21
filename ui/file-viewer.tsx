@@ -13,8 +13,8 @@ import {
   ensureLanguage, escapeHtml, highlightCached, isLanguageLoaded, resolveLanguage, splitHighlightedLines,
   subscribeLanguage,
 } from "./highlight";
-import { CheckIcon, CloseIcon, CopyIcon, FileIcon, RevealIcon } from "./icons";
-import { MarkdownBlock } from "./transcript";
+import { CheckIcon, CloseIcon, CopyIcon, FileIcon, RevealIcon, Svg } from "./icons";
+import { MarkdownBlock, useCopyTimers } from "./transcript";
 
 export type FileViewMode = "preview" | "raw" | "diff";
 
@@ -67,25 +67,26 @@ function countContentLines(content: string): number {
 }
 
 const DownloadSvg = () => (
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path d="M8 2.5v7.25m0 0-2.75-2.75M8 9.75l2.75-2.75M2.75 12.25v.5a.75.75 0 0 0 .75.75h9a.75.75 0 0 0 .75-.75v-.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-  </svg>
+  <Svg size={13}><path d="M8 2.5v7.25m0 0-2.75-2.75M8 9.75l2.75-2.75M2.75 12.25v.5a.75.75 0 0 0 .75.75h9a.75.75 0 0 0 .75-.75v-.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /></Svg>
 );
-
 const ExpandSvg = ({ expanded }: { expanded: boolean }) => (
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    {expanded ? (
-      <path d="M6 2.5v3.5H2.5M10 13.5V10h3.5M10 2.5v3.5h3.5M6 13.5V10H2.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-    ) : (
-      <path d="M2.5 6V2.5H6M13.5 10v3.5H10M13.5 6V2.5H10M2.5 10v3.5H6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-    )}
-  </svg>
+  <Svg size={13}>
+    <path d={expanded ? "M6 2.5v3.5H2.5M10 13.5V10h3.5M10 2.5v3.5h3.5M6 13.5V10H2.5" : "M2.5 6V2.5H6M13.5 10v3.5H10M13.5 6V2.5H10M2.5 10v3.5H6"} stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+  </Svg>
+);
+const WrapSvg = () => (
+  <Svg size={13}><path d="M2.5 4h11M2.5 8h8a2 2 0 1 1 0 4H8.5m0 0 1.75-1.75M8.5 12l1.75 1.75M2.5 12h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></Svg>
 );
 
-const WrapSvg = () => (
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path d="M2.5 4h11M2.5 8h8a2 2 0 1 1 0 4H8.5m0 0 1.75-1.75M8.5 12l1.75 1.75M2.5 12h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
-  </svg>
+const StatusCard = ({ title, meta, error, icon, action }: {
+  title: string; meta: string; error?: boolean; icon?: boolean; action?: import("preact").ComponentChildren;
+}) => (
+  <div class={error ? "fv-card fv-error-card" : "fv-card"}>
+    {icon && <FileIcon size={30} />}
+    <p class="fv-card-title">{title}</p>
+    <p class="fv-card-meta">{meta}</p>
+    {action}
+  </div>
 );
 
 function CodeView({
@@ -341,23 +342,13 @@ function DiffView({
     >
       <div class="fv-code-lines fv-diff-lines">
         {renderedLines.map((line, idx) => {
-          if (line.kind === "hunk") {
+          if (line.kind === "hunk" || line.kind === "meta") {
             return (
-              <div key={idx} class="fv-line fv-diff-row fv-diff-hunk">
+              <div key={idx} class={`fv-line fv-diff-row fv-diff-${line.kind}`}>
                 <span class="fv-diff-ln fv-diff-ln-old" aria-hidden="true"></span>
                 <span class="fv-diff-ln fv-diff-ln-new" aria-hidden="true"></span>
                 <span class="fv-diff-sign" aria-hidden="true"></span>
-                <span class="fv-code fv-diff-hunk-text">{line.text}</span>
-              </div>
-            );
-          }
-          if (line.kind === "meta") {
-            return (
-              <div key={idx} class="fv-line fv-diff-row fv-diff-meta">
-                <span class="fv-diff-ln fv-diff-ln-old" aria-hidden="true"></span>
-                <span class="fv-diff-ln fv-diff-ln-new" aria-hidden="true"></span>
-                <span class="fv-diff-sign" aria-hidden="true"></span>
-                <span class="fv-code fv-diff-meta-text">{line.text}</span>
+                <span class={`fv-code fv-diff-${line.kind}-text`}>{line.text}</span>
               </div>
             );
           }
@@ -763,32 +754,11 @@ export function FileViewer({
           activeTab.diffLoading && !diffData ? (
             <div class="fv-status">Loading diff for {activeTab.name}…</div>
           ) : activeTab.diffError ? (
-            <div class="fv-card fv-error-card">
-              <p class="fv-card-title">{activeTab.name}</p>
-              <p class="fv-card-meta">{activeTab.diffError}</p>
-              <button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path, "diff")}>Retry</button>
-            </div>
+            <StatusCard error title={activeTab.name} meta={activeTab.diffError} action={<button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path, "diff")}>Retry</button>} />
           ) : !diffData ? null : diffData.binary ? (
-            <div class="fv-card">
-              <FileIcon size={30} />
-              <p class="fv-card-title">{activeTab.name}</p>
-              <p class="fv-card-meta">Binary file changed - text diff unavailable.</p>
-              {!isDeleted && (
-                <button type="button" class="fv-retry-btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>
-                  View file
-                </button>
-              )}
-            </div>
+            <StatusCard icon title={activeTab.name} meta="Binary file changed - text diff unavailable." action={!isDeleted && <button type="button" class="fv-retry-btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>View file</button>} />
           ) : diffData.empty ? (
-            <div class="fv-card">
-              <p class="fv-card-title">{activeTab.name}</p>
-              <p class="fv-card-meta">No textual changes against HEAD.</p>
-              {!isDeleted && (
-                <button type="button" class="fv-retry-btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>
-                  View file
-                </button>
-              )}
-            </div>
+            <StatusCard title={activeTab.name} meta="No textual changes against HEAD." action={!isDeleted && <button type="button" class="fv-retry-btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>View file</button>} />
           ) : (
             <DiffView
               name={activeTab.name}
@@ -801,20 +771,11 @@ export function FileViewer({
         ) : activeTab.loading && !data ? (
           <div class="fv-status">Loading {activeTab.name}…</div>
         ) : activeTab.error ? (
-          <div class="fv-card fv-error-card">
-            <p class="fv-card-title">{activeTab.name}</p>
-            <p class="fv-card-meta">{activeTab.error}</p>
-            <button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path, "file")}>Retry</button>
-          </div>
+          <StatusCard error title={activeTab.name} meta={activeTab.error} action={<button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path, "file")}>Retry</button>} />
         ) : !data ? null : data.kind === "image" || (data.kind === "svg" && effectiveMode === "preview") ? (
           <ImageView path={data.path} name={data.name} size={data.size} mtimeMs={data.mtimeMs} mimeType={data.mimeType} />
         ) : data.kind === "binary" ? (
-          <div class="fv-card">
-            <FileIcon size={30} />
-            <p class="fv-card-title">{data.name}</p>
-            <p class="fv-card-meta">Binary file ({data.mimeType}) · {formatFileSize(data.size)}</p>
-            <a class="fv-download-btn" href={fileRawUrl(data.path, { download: true })} download={data.name}>Download file</a>
-          </div>
+          <StatusCard icon title={data.name} meta={`Binary file (${data.mimeType}) · ${formatFileSize(data.size)}`} action={<a class="fv-download-btn" href={fileRawUrl(data.path, { download: true })} download={data.name}>Download file</a>} />
         ) : data.kind === "text" && isMarkdown && effectiveMode === "preview" ? (
           <div class="fv-markdown-scroll" tabIndex={0} role="region" aria-label={`Markdown preview of ${data.name}`}>
             <div class="fv-markdown-inner">

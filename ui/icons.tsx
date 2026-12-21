@@ -15,8 +15,12 @@ export const COPY_ICON_HTML = iconHtml("code-copy-icon-copy", COPY_SVG);
 export const CHECK_ICON_HTML = iconHtml("code-copy-icon-check", CHECK_SVG);
 export const ERROR_ICON_HTML = iconHtml("code-copy-icon-error", CLOSE_SVG);
 
-const Svg = ({ size, class: className, children }: { size: number; class?: string; children: ComponentChildren }) => (
-  <svg class={className} width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">{children}</svg>
+export const Svg = ({
+  size, viewBox = "0 0 16 16", class: className, stroke, strokeWidth, strokeLinecap, strokeLinejoin, children,
+}: {
+  size: number; viewBox?: string; class?: string; stroke?: string; strokeWidth?: number; strokeLinecap?: "round"; strokeLinejoin?: "round"; children: ComponentChildren;
+}) => (
+  <svg class={className} width={size} height={size} viewBox={viewBox} fill="none" stroke={stroke} stroke-width={strokeWidth} stroke-linecap={strokeLinecap} stroke-linejoin={strokeLinejoin} aria-hidden="true">{children}</svg>
 );
 
 const FOLDER_CLOSED_PATH =

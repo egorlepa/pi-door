@@ -112,7 +112,7 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
       const next = reduceSessionMessage(current.current, msg);
       if (next === current.current) return;
       current.current = next;
-      if (msg.type === "rpc_event" && msg.event.type === "message_update" && typeof requestAnimationFrame === "function") {
+      if (msg.type === "wire_event" && msg.event.payload.type === "content_delta" && typeof requestAnimationFrame === "function") {
         frameRef.current ??= requestAnimationFrame(() => {
           frameRef.current = null;
           setState(current.current);

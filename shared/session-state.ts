@@ -1,18 +1,210 @@
 import type {
   AgentListPeer, AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock,
-  BackgroundTaskItem, ExtensionUiStatus, ExtensionUiWidget, ImageContent, McpServerItem,
-  ModelChangeAgentMessage, PiModel, QueuedPromptItem, RpcSessionState, ServerEvent, SessionLifecycle,
-  SessionStats, SkillItem, SubagentItem, SubagentViewMeta, TextContent, ToolExecutionState, ToolResultAgentMessage,
+  BackgroundTaskItem, BackgroundTaskSummary, ExtensionUiStatus, ExtensionUiWidget, ImageContent,
+  McpServerItem, McpServerStatus, ModelChangeAgentMessage, PiModel, QueuedPromptItem,
+  SessionAction, SessionEvent, SessionLifecycle, SessionSnapshot, SessionStats, SkillItem,
+  SkillSummary, SnapshotViewOptions, StopReason, SubagentItem, SubagentViewMeta, TextContent,
+  ToolExecutionState, ToolResultAgentMessage, UiSessionState, WireContentBlock, WireEntry,
+  WireExtensionUiWidget, WireSessionStats,
 } from "./protocol";
 import { parseAttachedFiles } from "./attached-files";
 import { randomClientId } from "./client-id";
 
 export type ToolRuns = ReadonlyMap<string, ToolExecutionState>;
-export interface ModelRef { provider?: string; modelId: string; }
+interface ModelIdRef { provider?: string; modelId: string; }
 export interface PendingImage extends ImageContent { id: string; name: string; }
 export interface PendingFile { id: string; name: string; content: string; size: number; }
 interface Draft { text: string; images: PendingImage[]; files: PendingFile[]; decodingCount: number; generation: number; }
 interface SubmittedDraft { clientId: string; text: string; images: PendingImage[]; files: PendingFile[]; }
+
+const MAX_TRACKED_FINALIZED_ENTRIES = 256;
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+export const blobUrl = (hash: string): string => `/api/blobs/${encodeURIComponent(hash)}`;
+
+export function adaptStopReason(stopReason: StopReason | undefined): string | undefined {
+  switch (stopReason) {
+    case "tool_use": return "toolUse";
+    case "end_turn": return "stop";
+    case "max_tokens": return "length";
+    case "stop_sequence": return "stopSequence";
+    case "aborted": return "aborted";
+    case "error": return "error";
+    default: return undefined;
+  }
+}
+
+function adaptImageBlock(block: Extract<WireContentBlock, { type: "image" }>): ImageContent {
+  const url = block.url ?? (block.blobHash ? blobUrl(block.blobHash) : undefined);
+  return {
+    type: "image",
+    data: block.data ?? "",
+    mimeType: block.mimeType,
+    ...(url !== undefined ? { url } : {}),
+  };
+}
+
+function adaptTextOrImageBlocks(blocks: readonly WireContentBlock[]): (TextContent | ImageContent)[] {
+  const out: (TextContent | ImageContent)[] = [];
+  for (const b of blocks) {
+    if (b.type === "text") out.push({ type: "text", text: b.text });
+    else if (b.type === "image") out.push(adaptImageBlock(b));
+  }
+  return out;
+}
+
+function adaptAssistantBlocks(blocks: readonly WireContentBlock[]): AssistantBlock[] {
+  const out: AssistantBlock[] = [];
+  for (const b of blocks) {
+    if (b.type === "text") {
+      out.push({ type: "text", text: b.text });
+    } else if (b.type === "thinking") {
+      out.push({
+        type: "thinking",
+        thinking: b.thinking,
+        ...(b.redacted ? { redacted: true } : {}),
+        ...(b.durationMs !== undefined ? { durationMs: b.durationMs } : {}),
+        streaming: false,
+      });
+    } else if (b.type === "toolCall") {
+      out.push({ type: "toolCall", id: b.id, name: b.name, arguments: isRecord(b.arguments) ? b.arguments : {} });
+    }
+  }
+  return out;
+}
+
+export function entryToMessages(entry: WireEntry): AgentMessage[] {
+  const ts = entry.createdAt;
+  const p = entry.payload;
+  switch (p.kind) {
+    case "user":
+      return [{ role: "user", content: adaptTextOrImageBlocks(p.content), timestamp: ts }];
+    case "assistant": {
+      const stopReason = adaptStopReason(p.stopReason);
+      return [{
+        role: "assistant",
+        content: adaptAssistantBlocks(p.content),
+        ...(p.model !== undefined ? { model: p.model } : {}),
+        ...(p.provider !== undefined ? { provider: p.provider } : {}),
+        ...(stopReason !== undefined ? { stopReason } : {}),
+        ...(p.errorMessage !== undefined ? { errorMessage: p.errorMessage } : {}),
+        timestamp: ts,
+      }];
+    }
+    case "tool_result":
+      return [{
+        role: "toolResult",
+        toolCallId: p.toolCallId,
+        toolName: p.toolName,
+        content: adaptTextOrImageBlocks(p.content),
+        ...(isRecord(p.details) ? { details: p.details } : {}),
+        isError: p.isError,
+        ...(p.durationMs !== undefined ? { durationMs: p.durationMs } : {}),
+        timestamp: ts,
+      }];
+    case "compaction":
+      return [{ role: "compactionSummary", summary: p.summary, tokensBefore: p.tokensBefore, timestamp: ts }];
+    case "branch_summary":
+      return [{ role: "branchSummary", summary: p.summary, timestamp: ts }];
+    case "model_change":
+      return [{
+        role: "modelChange",
+        provider: p.provider,
+        modelId: p.modelId,
+        ...(p.modelName !== undefined ? { modelName: p.modelName } : {}),
+        ...(p.previousProvider !== undefined ? { previousProvider: p.previousProvider } : {}),
+        ...(p.previousModelId !== undefined ? { previousModelId: p.previousModelId } : {}),
+        timestamp: ts,
+      }];
+    case "custom":
+      return [{
+        role: "custom",
+        customType: p.customType,
+        content: adaptTextOrImageBlocks(p.content),
+        display: p.display ?? false,
+        ...(isRecord(p.details) ? { details: p.details } : {}),
+        timestamp: ts,
+      }];
+    case "system_update":
+      return [{ role: "system", content: p.content, timestamp: ts }];
+  }
+}
+
+export function adaptStats(stats: WireSessionStats): SessionStats {
+  const { input, output, cacheRead, cacheWrite } = stats.tokens;
+  return {
+    ...stats,
+    tokens: { input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite },
+  };
+}
+
+export function adaptSkill(skill: SkillSummary): SkillItem {
+  const isBuiltin = !skill.path && (skill.name === "reload" || skill.name === "archive");
+  const command = isBuiltin || skill.name.startsWith("skill:") ? skill.name : `skill:${skill.name}`;
+  return { name: skill.name, command, ...(skill.description ? { description: skill.description } : {}) };
+}
+
+export function adaptMcpServer(server: McpServerStatus): McpServerItem {
+  const s = server.status.toLowerCase();
+  const state: McpServerItem["state"] =
+    s === "connected" ? "connected"
+      : s === "needs-auth" || s === "needs_auth" || s === "auth_required" || server.oauthRequired ? "needs-auth"
+        : s === "failed" || s === "error" ? "failed"
+          : s === "disabled" ? "disabled"
+            : s === "starting" || s === "connecting" ? "starting"
+              : "disconnected";
+  return { name: server.name, state, toolCount: server.toolCount, ...(server.error !== undefined ? { error: server.error } : {}) };
+}
+
+export function adaptWidget(widget: WireExtensionUiWidget): ExtensionUiWidget {
+  const placement: ExtensionUiWidget["placement"] =
+    widget.placement === "aboveEditor" || widget.placement === "above_editor" ? "aboveEditor"
+      : widget.placement === "belowEditor" || widget.placement === "below_editor" ? "belowEditor"
+        : undefined;
+  return { key: widget.key, lines: widget.lines, ...(placement ? { placement } : {}) };
+}
+
+export const adaptBackgroundTasks = (tasks: readonly BackgroundTaskSummary[]): BackgroundTaskItem[] =>
+  tasks.filter((t) => t.running).map((t) => ({ id: t.id, startedAt: t.startedAt }));
+
+export function synthesizeSubagentViewMeta(
+  snapshot: SessionSnapshot,
+  options?: { parentTitle?: string; summary?: SubagentItem },
+): SubagentViewMeta | undefined {
+  const parentId = snapshot.meta.parentSessionId;
+  if (!parentId) return undefined;
+  const sub = options?.summary;
+  const status: SubagentViewMeta["status"] = sub?.status ?? (
+    snapshot.isStreaming || snapshot.status === "running" ? "running"
+      : snapshot.status === "idle" ? "idle" : "stopped"
+  );
+  const { input, output, cacheRead, cacheWrite } = snapshot.stats.tokens;
+  return {
+    parentId,
+    ...(options?.parentTitle ? { parentTitle: options.parentTitle } : {}),
+    id: snapshot.meta.id,
+    ref: sub?.ref ?? snapshot.meta.id.slice(0, 8),
+    name: sub?.name?.trim() || snapshot.meta.title.trim() || "Subagent",
+    ...(sub?.type ? { type: sub.type } : {}),
+    cwd: sub?.cwd ?? snapshot.meta.cwd,
+    model: sub?.model ?? snapshot.model.id,
+    thinking: sub?.thinking ?? snapshot.thinkingLevel,
+    status,
+    ...(sub?.currentTool ? { currentTool: sub.currentTool } : {}),
+    turns: sub?.turns ?? snapshot.stats.assistantMessages,
+    tokens: sub?.tokens ?? (input + output + cacheRead + cacheWrite),
+    startedAt: sub?.startedAt ?? snapshot.entries[0]?.createdAt ?? Date.now(),
+    activeMs: sub?.activeMs ?? 0,
+    ...(sub?.runStartedAt !== undefined ? { runStartedAt: sub.runStartedAt } : {}),
+  };
+}
+
+export function normalizeSendAction(action: SessionAction): SessionAction {
+  if (action.type === "send" && (!action.images || action.images.length === 0) && action.message.trim() === "/reload") {
+    return { type: "reload" };
+  }
+  return action;
+}
 
 export function extractTextOnly(content: string | (TextContent | ImageContent)[] | undefined): string {
   if (!content) return "";
@@ -66,13 +258,13 @@ export const formatModelDisplayName = (
 ): string => resolveModelName(model, models) || shortModelName(model.modelId);
 
 export const isVisibleTranscriptMessage = (msg: AgentMessage): boolean =>
-  msg.role !== "system" && msg.role !== "toolResult" && msg.role !== "modelChange" && msg.role !== "compactionPoint"
+  msg.role !== "system" && msg.role !== "toolResult" && msg.role !== "modelChange"
   && !(msg.role === "custom" && msg.display === false);
 
-const modelRefOf = (model: { provider?: string; id: string }): ModelRef =>
+const modelRefOf = (model: { provider?: string; id: string }): ModelIdRef =>
   ({ provider: model.provider, modelId: model.id });
 
-function lastEstablishedModel(messages: readonly AgentMessage[]): ModelRef | undefined {
+function lastEstablishedModel(messages: readonly AgentMessage[]): ModelIdRef | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.role === "modelChange") return { provider: msg.provider, modelId: msg.modelId };
@@ -85,7 +277,7 @@ function makeModelChangeMessage(
   model: { provider?: string; modelId: string; modelName?: string },
   timestamp: number,
   models: readonly PiModel[] = [],
-  previous?: ModelRef,
+  previous?: ModelIdRef,
 ): ModelChangeAgentMessage {
   const modelName = resolveModelName(model, models);
   return {
@@ -103,99 +295,22 @@ const modelChangeOf = (
   model: { provider?: string; id: string; name?: string },
   timestamp: number,
   models: readonly PiModel[],
-  previous?: ModelRef,
+  previous?: ModelIdRef,
 ): ModelChangeAgentMessage =>
   makeModelChangeMessage({ provider: model.provider, modelId: model.id, modelName: model.name }, timestamp, models, previous);
 
 function applyTrailingModelChange(
   messages: AgentMessage[],
-  nextChange: ModelChangeAgentMessage,
-  fallbackModel?: PiModel,
-  models: readonly PiModel[] = [],
+  pending: ModelChangeAgentMessage,
+  fallbackPrevious: PiModel | undefined,
+  models: readonly PiModel[],
 ): AgentMessage[] {
-  let end = messages.length;
-  let firstStripped: ModelChangeAgentMessage | undefined;
-  while (end > 0 && messages[end - 1].role === "modelChange") {
-    firstStripped = messages[--end] as ModelChangeAgentMessage;
-  }
-  const base = end === messages.length ? messages : messages.slice(0, end);
-  const established: ModelRef | undefined =
-    lastEstablishedModel(base)
-    ?? (firstStripped?.previousModelId ? { provider: firstStripped.previousProvider, modelId: firstStripped.previousModelId } : undefined)
-    ?? (fallbackModel?.id ? modelRefOf(fallbackModel) : undefined);
-
-  return established && sameModelRef(established, nextChange)
-    ? base
-    : [...base, makeModelChangeMessage(nextChange, nextChange.timestamp, models, established)];
-}
-
-export function normalizeModelChangeMessages(
-  messages: readonly AgentMessage[],
-  options?: { initialModel?: ModelRef; currentModel?: PiModel; models?: readonly PiModel[] },
-): AgentMessage[] {
-  const models = options?.models ?? [];
-  const out: AgentMessage[] = [];
-  let hasVisible = false;
-  let lastModel: ModelRef | undefined = options?.initialModel;
-  let pending: ModelChangeAgentMessage | undefined;
-
-  const flushPending = () => {
-    if (!pending) return;
-    if (!hasVisible || !lastModel || !sameModelRef(lastModel, pending)) {
-      if (hasVisible) out.push(makeModelChangeMessage(pending, pending.timestamp, models, lastModel));
-      lastModel = { provider: pending.provider, modelId: pending.modelId };
-    }
-    pending = undefined;
-  };
-
-  for (const msg of messages) {
-    if (msg.role === "modelChange") {
-      if (!hasVisible) {
-        lastModel = { provider: msg.provider, modelId: msg.modelId };
-        pending = undefined;
-      } else {
-        pending = msg;
-      }
-      continue;
-    }
-    if (msg.role === "compactionPoint") {
-      flushPending();
-      out.push(msg);
-      continue;
-    }
-    if (!isVisibleTranscriptMessage(msg)) {
-      out.push(msg);
-      continue;
-    }
-    if (msg.role === "assistant") {
-      const msgModel = msg.model ? { provider: msg.provider, modelId: msg.model } : undefined;
-      if (pending && msgModel && lastModel && sameModelRef(lastModel, msgModel) && !sameModelRef(pending, msgModel)) {
-        // Model switch happened while this assistant turn was still streaming on the previous model.
-        out.push(msg);
-        hasVisible = true;
-        continue;
-      }
-      flushPending();
-      if (msgModel) {
-        if (hasVisible && lastModel && !sameModelRef(lastModel, msgModel)) {
-          out.push(makeModelChangeMessage(msgModel, msg.timestamp, models, lastModel));
-        }
-        lastModel = msgModel;
-      }
-      out.push(msg);
-      hasVisible = true;
-      continue;
-    }
-    flushPending();
-    out.push(msg);
-    hasVisible = true;
-  }
-
-  if (!pending && options?.currentModel && hasVisible && lastModel && !sameModelRef(lastModel, modelRefOf(options.currentModel))) {
-    pending = modelChangeOf(options.currentModel, Date.now(), models, lastModel);
-  }
-  flushPending();
-  return out;
+  const next = [...messages];
+  while (next.length > 0 && next.at(-1)?.role === "modelChange") next.pop();
+  const previous = lastEstablishedModel(next) ?? (fallbackPrevious ? modelRefOf(fallbackPrevious) : undefined);
+  if (!previous || sameModelRef(previous, pending)) return next;
+  next.push(makeModelChangeMessage(pending, pending.timestamp, models, previous));
+  return next;
 }
 
 export const getContextTone = (percent: number | null | undefined): "ok" | "warn" | "crit" =>
@@ -205,7 +320,6 @@ export const formatCost = (cost: number): string =>
   "$" + cost.toFixed(cost >= 0.01 ? 2 : 4);
 
 const clipText = (text: string): string => text.length <= 240 ? text : `${text.slice(0, 237)}...`;
-
 const XML_ENTITIES: Record<string, string> = { quot: '"', apos: "'", lt: "<", gt: ">", amp: "&" };
 
 export function summarizeCustomEvent(
@@ -259,63 +373,107 @@ export function summarizeToolArgs(name: string, args: Record<string, unknown> | 
     mono = true;
   } else if (name === "web_search") {
     raw = pick("query");
+  } else if (name === "agent_send") {
+    raw = pick("to");
+    mono = true;
+  } else if (name === "agent_stop" || name === "bg_stop") {
+    raw = pick("ref") || pick("id");
+    mono = true;
+  } else if (name === "agent_list") {
+    raw = "";
   } else {
-    raw = Object.values(args).find((v): v is string => typeof v === "string" && Boolean(v.trim())) ?? "";
+    raw = pick("path") || pick("query") || pick("command") || pick("description") || pick("url") || pick("name");
   }
-
-  const singleLine = raw.replace(/\s+/g, " ").trim();
-  return { text: singleLine ? clipText(singleLine) : "", mono };
+  const single = raw.replace(/\s+/g, " ").trim();
+  return { text: single.length > 96 ? `${single.slice(0, 93)}...` : single, mono };
 }
 
-function applyAssistantDelta(current: AssistantAgentMessage, ev: Record<string, unknown>): AssistantAgentMessage {
-  const blocks: AssistantBlock[] = [...current.content];
-  const idx = typeof ev.contentIndex === "number" ? ev.contentIndex : blocks.length;
-  const existing = blocks[idx];
-  const delta = typeof ev.delta === "string" ? ev.delta : "";
-  const content = typeof ev.content === "string" ? ev.content : "";
-
-  switch (ev.type) {
-    case "text_start": blocks[idx] = { type: "text", text: "" }; break;
-    case "text_delta": blocks[idx] = { type: "text", text: (existing?.type === "text" ? existing.text : "") + delta }; break;
-    case "text_end": blocks[idx] = { type: "text", text: content }; break;
-    case "thinking_start": blocks[idx] = { type: "thinking", thinking: "", startedAt: Date.now(), streaming: true }; break;
-    case "thinking_delta": {
-      const prev = existing?.type === "thinking" ? existing : undefined;
-      blocks[idx] = { type: "thinking", thinking: (prev?.thinking ?? "") + delta, startedAt: prev?.startedAt ?? Date.now(), streaming: true };
-      break;
-    }
-    case "thinking_end": {
-      const prev = existing?.type === "thinking" ? existing : undefined;
-      const durationMs = prev?.durationMs ?? (prev?.startedAt ? Date.now() - prev.startedAt : undefined);
-      blocks[idx] = { type: "thinking", thinking: content, startedAt: prev?.startedAt, durationMs, streaming: false };
-      break;
-    }
-    case "toolcall_start":
-      blocks[idx] = {
-        type: "toolCall",
-        id: typeof ev.id === "string" ? ev.id : `call-${idx}`,
-        name: typeof ev.toolName === "string" ? ev.toolName : "tool",
-        arguments: {},
-        partialJson: "",
-      };
-      break;
-    case "toolcall_delta":
-      if (existing?.type === "toolCall") blocks[idx] = { ...existing, partialJson: (existing.partialJson ?? "") + delta };
-      break;
-    case "toolcall_end": {
-      const tc = ev.toolCall as Record<string, unknown> | undefined;
-      if (!tc) break;
-      blocks[idx] = {
-        type: "toolCall",
-        id: typeof tc.id === "string" ? tc.id : `call-${idx}`,
-        name: typeof tc.name === "string" ? tc.name : "tool",
-        arguments: (tc.arguments && typeof tc.arguments === "object" ? tc.arguments : {}) as Record<string, unknown>,
-      };
-      break;
-    }
-    default: return current;
+export function summarizeToolMeta(name: string, args: Record<string, unknown> | undefined, run: ToolExecutionState | undefined): string {
+  if (run?.status === "error") return "error";
+  if (run?.status === "stopped") return "stopped";
+  if (run?.status === "running") return "running";
+  if (run?.agentList) {
+    const { peers, olderDormant } = run.agentList;
+    const base = `${peers.length} ${peers.length === 1 ? "agent" : "agents"}`;
+    return olderDormant ? `${base} (+${olderDormant} older)` : base;
   }
-  return { ...current, content: blocks };
+  if (run?.agentSend) {
+    const base = run.agentSend.delivered === "triggered" ? "sent" : `queued (${run.agentSend.mode})`;
+    return run.agentSend.revived ? `${base} · revived` : base;
+  }
+  if (run?.backgroundTaskId) return "bg";
+  if (name === "agent_spawn" && run?.spawnedSubagentRef) return run.spawnedSubagentRef;
+  if (run?.durationMs !== undefined) return formatDuration(run.durationMs);
+  if (name === "read" && args && typeof args.offset === "number") return `:${args.offset}`;
+  return "";
+}
+
+function safeParseJsonObject(raw: string): Record<string, unknown> {
+  if (!raw.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isRecord(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+
+function recordFinalized(prev: readonly string[], entryId: string): readonly string[] {
+  if (prev.includes(entryId)) return prev;
+  const next = prev.length >= MAX_TRACKED_FINALIZED_ENTRIES ? prev.slice(prev.length - MAX_TRACKED_FINALIZED_ENTRIES + 1) : prev;
+  return [...next, entryId];
+}
+
+function seedFinalized(entries: readonly WireEntry[]): string[] {
+  const ids: string[] = [];
+  for (const entry of entries.slice(-MAX_TRACKED_FINALIZED_ENTRIES)) {
+    if (entry.payload.kind === "assistant" && !ids.includes(entry.id)) ids.push(entry.id);
+  }
+  return ids;
+}
+
+function closeOtherThinkingBlocks(blocks: AssistantBlock[], activeIdx: number, ts: number): void {
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (i !== activeIdx && b?.type === "thinking" && b.streaming !== false) {
+      blocks[i] = {
+        ...b,
+        durationMs: b.durationMs ?? (b.startedAt === undefined ? undefined : Math.max(0, ts - b.startedAt)),
+        streaming: false,
+      };
+    }
+  }
+}
+
+function finalizeStreamingBlocks(msg: AssistantAgentMessage, ts: number): AssistantAgentMessage {
+  return {
+    ...msg,
+    content: msg.content.map((b) => {
+      if (b?.type === "thinking") {
+        return {
+          ...b,
+          durationMs: b.durationMs ?? (b.startedAt === undefined ? undefined : Math.max(0, ts - b.startedAt)),
+          streaming: false,
+        };
+      }
+      if (b?.type === "toolCall" && b.partialJson !== undefined) {
+        return { type: "toolCall", id: b.id, name: b.name, arguments: safeParseJsonObject(b.partialJson) };
+      }
+      return b;
+    }),
+  };
+}
+
+function finishAssistantMessage(message: AssistantAgentMessage, streaming: AssistantAgentMessage): AssistantAgentMessage {
+  const now = Date.now();
+  return {
+    ...message,
+    content: message.content.map((block, index) => {
+      if (block?.type !== "thinking") return block;
+      const previous = streaming.content[index];
+      if (previous?.type !== "thinking") return block;
+      const durationMs = previous.durationMs ?? (previous.startedAt === undefined ? block.durationMs : now - previous.startedAt);
+      return { ...block, durationMs, streaming: false };
+    }),
+  };
 }
 
 function isAgentListPeer(value: unknown): value is AgentListPeer {
@@ -391,41 +549,6 @@ export function buildToolRunsFromMessages(messages: AgentMessage[], markTrailing
   return runs;
 }
 
-function reduceToolExecution(toolRuns: ToolRuns, ev: Record<string, unknown>): ToolRuns {
-  if (typeof ev.toolCallId !== "string" || !ev.toolCallId) return toolRuns;
-  const id = ev.toolCallId;
-  const previous = toolRuns.get(id);
-  const toolName = previous?.toolName ?? (typeof ev.toolName === "string" ? ev.toolName : "tool");
-  const args = ev.args && typeof ev.args === "object" ? ev.args as Record<string, unknown> : {};
-  const ended = ev.type === "tool_execution_end";
-  const result = (ended ? ev.result : ev.partialResult) as Partial<Pick<ToolResultAgentMessage, "content" | "details">> | undefined;
-  const images = extractImages(result?.content);
-  return new Map(toolRuns).set(id, {
-    toolCallId: id,
-    toolName,
-    args: previous?.args ?? args,
-    status: ended ? (ev.isError === true ? "error" : "done") : "running",
-    output: extractTextOnly(result?.content),
-    ...(ended ? extractToolDetails(toolName, result?.details) : { outputMimeType: result?.details?.outputMimeType }),
-    images: images.length > 0 ? images : previous?.images,
-    durationMs: typeof ev.durationMs === "number" ? ev.durationMs : previous?.durationMs,
-  });
-}
-
-function finishAssistantMessage(message: AssistantAgentMessage, streaming: AssistantAgentMessage): AssistantAgentMessage {
-  const now = Date.now();
-  return {
-    ...message,
-    content: message.content.map((block, index) => {
-      if (block?.type !== "thinking") return block;
-      const previous = streaming.content[index];
-      if (previous?.type !== "thinking") return block;
-      const durationMs = previous.durationMs ?? (previous.startedAt === undefined ? block.durationMs : now - previous.startedAt);
-      return { ...block, durationMs, streaming: false };
-    }),
-  };
-}
-
 function finishRun(state: SessionState, aborted = false): SessionState {
   const { streamingMsg, toolRuns } = state;
   const status: ToolExecutionState["status"] = aborted ? "stopped" : "error";
@@ -449,8 +572,8 @@ function finishRun(state: SessionState, aborted = false): SessionState {
     messages = applyTrailingModelChange(messages, state.pendingModelChange, state.currentModel, state.models);
   }
   return {
-    ...state, isStreaming: false, turnFinished: false, streamingMsg: null, pendingModelChange: null,
-    toolRuns: running ?? toolRuns, messages,
+    ...state, isStreaming: false, turnFinished: false, streamingMsg: null, activeTurnEntryId: null,
+    pendingModelChange: null, toolRuns: running ?? toolRuns, messages,
   };
 }
 
@@ -461,6 +584,9 @@ const resetLiveWork = (state: SessionState): SessionState => ({
 
 export interface SessionState {
   loaded: boolean;
+  lastSeq: number;
+  activeTurnEntryId: string | null;
+  finalizedEntryIds: readonly string[];
   messages: AgentMessage[];
   streamingMsg: AssistantAgentMessage | null;
   pendingModelChange: ModelChangeAgentMessage | null;
@@ -495,7 +621,8 @@ export interface SessionState {
 }
 
 export const initialSessionState: SessionState = {
-  loaded: false, messages: [], streamingMsg: null, pendingModelChange: null, toolRuns: new Map(),
+  loaded: false, lastSeq: 0, activeTurnEntryId: null, finalizedEntryIds: [],
+  messages: [], streamingMsg: null, pendingModelChange: null, toolRuns: new Map(),
   isStreaming: false, isCompacting: false, turnFinished: false, runStartedAt: null,
   queuedPrompts: [], models: [], thinkingLevels: [], thinkingLevel: "",
   statuses: [], widgets: [], subagents: [], backgroundTasks: [], skills: [], mcpServers: [], mcpBusy: new Set(),
@@ -504,7 +631,7 @@ export const initialSessionState: SessionState = {
   draft: { text: "", images: [], files: [], decodingCount: 0, generation: 0 }, pendingSend: null, editorFocusRequest: 0,
 };
 
-const applySessionSnapshot = (state: SessionState, snapshot: RpcSessionState, thinkingLevels = state.thinkingLevels) => ({
+const applySessionSnapshotState = (state: SessionState, snapshot: UiSessionState, thinkingLevels = state.thinkingLevels) => ({
   ...state,
   currentModel: snapshot.model,
   thinkingLevel: snapshot.thinkingLevel ?? "",
@@ -512,6 +639,329 @@ const applySessionSnapshot = (state: SessionState, snapshot: RpcSessionState, th
   isCompacting: Boolean(snapshot.isCompacting),
   thinkingLevels,
 });
+
+function applyModelUpdate(state: SessionState, nextModel: PiModel | undefined, thinkingLevels: string[], thinkingLevel: string, isStreaming: boolean, isCompacting: boolean): SessionState {
+  const next = { ...state, currentModel: nextModel, thinkingLevel, isStreaming, isCompacting, thinkingLevels };
+  if (!state.loaded || !nextModel) return next;
+  const prevRef = state.currentModel ? modelRefOf(state.currentModel) : undefined;
+  if (sameModelRef(prevRef, modelRefOf(nextModel))) return next;
+  if (!state.messages.some(isVisibleTranscriptMessage) && state.streamingMsg === null) return { ...next, pendingModelChange: null };
+  const change = modelChangeOf(nextModel, Date.now(), state.models, prevRef);
+  return state.streamingMsg
+    ? { ...next, pendingModelChange: change }
+    : { ...next, messages: applyTrailingModelChange(state.messages, change, state.currentModel, state.models), pendingModelChange: null };
+}
+
+function appendCommittedMessage(state: SessionState, message: AgentMessage): SessionState {
+  if (message.role !== "assistant") {
+    const toolRuns = message.role === "toolResult"
+      ? new Map(state.toolRuns).set(message.toolCallId, toolRunFromResult(message, state.toolRuns.get(message.toolCallId)))
+      : state.toolRuns;
+    return { ...state, messages: [...state.messages, message], toolRuns };
+  }
+  const finalized = state.streamingMsg && Array.isArray(message.content)
+    ? finishAssistantMessage(message, state.streamingMsg)
+    : message;
+  let toolRuns = state.toolRuns;
+  if (finalized.stopReason === "aborted") {
+    let updated: Map<string, ToolExecutionState> | undefined;
+    for (const b of finalized.content) {
+      if (b?.type !== "toolCall") continue;
+      const prev = toolRuns.get(b.id);
+      if (!prev || prev.status === "running") {
+        updated ??= new Map(toolRuns);
+        updated.set(b.id, {
+          toolCallId: b.id, toolName: prev?.toolName ?? b.name, args: prev?.args ?? b.arguments ?? {},
+          status: "stopped", output: prev?.output ?? "", outputMimeType: prev?.outputMimeType,
+          images: prev?.images, durationMs: prev?.durationMs,
+        });
+      }
+    }
+    if (updated) toolRuns = updated;
+  }
+  let messages = state.messages;
+  const previousModel = lastEstablishedModel(messages);
+  const finalizedModel = finalized.model ? { provider: finalized.provider, modelId: finalized.model } : undefined;
+  if (finalizedModel && previousModel && messages.some(isVisibleTranscriptMessage) && !sameModelRef(previousModel, finalizedModel)) {
+    messages = [...messages, makeModelChangeMessage(finalizedModel, finalized.timestamp, state.models, previousModel)];
+  }
+  messages = [...messages, finalized];
+  if (state.pendingModelChange) {
+    const fallback = finalizedModel ? { provider: finalizedModel.provider ?? "", id: finalizedModel.modelId } : state.currentModel;
+    messages = applyTrailingModelChange(messages, state.pendingModelChange, fallback, state.models);
+  } else if (
+    state.currentModel && finalizedModel && !sameModelRef(finalizedModel, modelRefOf(state.currentModel))
+    && (!previousModel || sameModelRef(previousModel, finalizedModel))
+  ) {
+    messages = applyTrailingModelChange(messages, modelChangeOf(state.currentModel, Date.now(), state.models, finalizedModel), undefined, state.models);
+  }
+  return {
+    ...state, messages, streamingMsg: null, activeTurnEntryId: null, pendingModelChange: null, toolRuns,
+    turnFinished: state.turnFinished || Boolean(message.stopReason && message.stopReason !== "toolUse"),
+  };
+}
+
+function applyMessagesReplaced(state: SessionState, messages: AgentMessage[], extra?: Partial<SessionState>): SessionState {
+  const subagentActive = state.subagentView !== null && (state.subagentView.status === "starting" || state.subagentView.status === "running");
+  const rebuilt = buildToolRunsFromMessages(messages, subagentActive) as Map<string, ToolExecutionState>;
+  if (!state.subagentView) {
+    for (const [id, run] of state.toolRuns) {
+      if (run.status === "running" && !rebuilt.has(id)) rebuilt.set(id, run);
+    }
+  }
+  return { ...state, messages, pendingModelChange: null, toolRuns: rebuilt, ...extra };
+}
+
+function applyNotice(state: SessionState, level: string, message: string): SessionState {
+  const text = message.trim();
+  if (!text) return state;
+  const rawLevel = level.toLowerCase();
+  if (rawLevel === "error") return { ...state, errorMsg: text };
+  if (rawLevel !== "warning" && rawLevel !== "warn") return state;
+  if (state.warnings.includes(text)) return state;
+  return { ...state, warnings: state.warnings.length >= 5 ? [...state.warnings.slice(-4), text] : [...state.warnings, text] };
+}
+
+export function reduceWireSnapshot(state: SessionState, snapshot: SessionSnapshot, options?: SnapshotViewOptions): SessionState {
+  const messages = snapshot.entries.flatMap(entryToMessages);
+  const subagentView = options?.readOnlySubagent
+    ? (synthesizeSubagentViewMeta(snapshot, { parentTitle: options.parentTitle, summary: options.subagentSummary }) ?? null)
+    : null;
+  const subagentActive = subagentView !== null && (subagentView.status === "starting" || subagentView.status === "running");
+  const stats = adaptStats(snapshot.stats);
+  return {
+    ...state,
+    loaded: true,
+    lastSeq: snapshot.lastSeq,
+    activeTurnEntryId: null,
+    finalizedEntryIds: seedFinalized(snapshot.entries),
+    currentModel: snapshot.model,
+    thinkingLevel: snapshot.thinkingLevel,
+    thinkingLevels: snapshot.thinkingLevels,
+    isStreaming: subagentView ? subagentActive : snapshot.isStreaming,
+    isCompacting: subagentView ? false : snapshot.isCompacting,
+    messages,
+    streamingMsg: null,
+    pendingModelChange: null,
+    warnings: [],
+    errorMsg: null,
+    exited: null,
+    lifecycle: snapshot.meta.lifecycle,
+    archiveReason: snapshot.meta.archiveReason,
+    subagentView,
+    runStartedAt: subagentView ? (subagentActive ? (subagentView.runStartedAt ?? subagentView.startedAt) : null) : state.runStartedAt,
+    toolRuns: buildToolRunsFromMessages(messages, subagentActive),
+    models: snapshot.models,
+    statuses: snapshot.statuses,
+    widgets: snapshot.widgets.map(adaptWidget),
+    subagents: snapshot.subagents,
+    backgroundTasks: adaptBackgroundTasks(snapshot.backgroundTasks),
+    skills: snapshot.skills.map(adaptSkill),
+    mcpServers: snapshot.mcpServers.map(adaptMcpServer),
+    queuedPrompts: snapshot.queue.map((q) => ({ id: q.id, text: q.text })),
+    stats,
+    postCompactTokens: stats.contextUsage?.tokens != null ? null : state.postCompactTokens,
+    editorFocusRequest: state.loaded || subagentView ? state.editorFocusRequest : state.editorFocusRequest + 1,
+  };
+}
+
+function emptyAssistantMsg(state: SessionState, ts: number): AssistantAgentMessage {
+  return {
+    role: "assistant",
+    content: [],
+    ...(state.currentModel?.id ? { model: state.currentModel.id } : {}),
+    ...(state.currentModel?.provider ? { provider: state.currentModel.provider } : {}),
+    timestamp: ts,
+  };
+}
+
+export function reduceWireEvent(state: SessionState, ev: SessionEvent): SessionState {
+  const p = ev.payload;
+  switch (p.type) {
+    case "turn_started":
+      return {
+        ...state,
+        activeTurnEntryId: p.entryId,
+        isStreaming: true,
+        turnFinished: false,
+        errorMsg: null,
+        streamingMsg: emptyAssistantMsg(state, ev.ts),
+      };
+
+    case "content_delta": {
+      const starting = state.activeTurnEntryId !== p.entryId || !state.streamingMsg;
+      const current = starting ? emptyAssistantMsg(state, ev.ts) : state.streamingMsg!;
+      const blocks = [...current.content];
+      const idx = p.blockIndex;
+      const existing = blocks[idx];
+      closeOtherThinkingBlocks(blocks, idx, ev.ts);
+      const d = p.delta;
+      if (d.deltaType === "text") {
+        blocks[idx] = existing?.type === "text" ? { type: "text", text: existing.text + d.text } : { type: "text", text: d.text };
+      } else if (d.deltaType === "thinking") {
+        blocks[idx] = existing?.type === "thinking"
+          ? { ...existing, thinking: existing.thinking + d.thinking }
+          : { type: "thinking", thinking: d.thinking, startedAt: ev.ts, streaming: true };
+      } else if (d.deltaType === "tool_call_start") {
+        blocks[idx] = { type: "toolCall", id: d.id, name: d.name, arguments: {}, partialJson: "" };
+      } else if (d.deltaType === "tool_call_args" && existing?.type === "toolCall") {
+        blocks[idx] = { ...existing, partialJson: (existing.partialJson ?? "") + d.partialJson };
+      }
+      return {
+        ...state,
+        activeTurnEntryId: p.entryId,
+        isStreaming: true,
+        turnFinished: starting ? false : state.turnFinished,
+        errorMsg: starting ? null : state.errorMsg,
+        streamingMsg: { ...current, content: blocks },
+      };
+    }
+
+    case "turn_ended": {
+      const active = state.activeTurnEntryId === p.entryId ? state.streamingMsg : null;
+      let next: SessionState = { ...state, activeTurnEntryId: null };
+      if (!next.finalizedEntryIds.includes(p.entryId)) {
+        next = { ...next, finalizedEntryIds: recordFinalized(next.finalizedEntryIds, p.entryId) };
+        const stopReason = adaptStopReason(p.stopReason);
+        if (active) {
+          const finalized: AssistantAgentMessage = {
+            ...finalizeStreamingBlocks(active, ev.ts),
+            ...(stopReason !== undefined ? { stopReason } : {}),
+            ...(p.errorMessage !== undefined ? { errorMessage: p.errorMessage } : {}),
+            timestamp: ev.ts,
+          };
+          next = appendCommittedMessage(next, finalized);
+        } else if (p.errorMessage) {
+          next = appendCommittedMessage(next, {
+            ...emptyAssistantMsg(next, ev.ts),
+            ...(stopReason !== undefined ? { stopReason } : {}),
+            errorMessage: p.errorMessage,
+          });
+        }
+      }
+      return p.stopReason !== "tool_use" ? finishRun({ ...next, streamingMsg: null }, p.stopReason === "aborted") : { ...next, streamingMsg: null };
+    }
+
+    case "entry_appended": {
+      const entry = p.entry;
+      // P0 invariant: deduplicate persisted entries strictly by entry.seq <= lastSeq.
+      // Never compare ephemeral event seq against lastSeq.
+      const persistedSeq = typeof entry.seq === "number" ? entry.seq : ev.seq;
+      if (persistedSeq <= state.lastSeq) return state;
+      const lastSeq = Math.max(state.lastSeq, persistedSeq, typeof ev.seq === "number" ? ev.seq : 0);
+      let next: SessionState = { ...state, lastSeq };
+      if (entry.payload.kind === "assistant") {
+        if (next.finalizedEntryIds.includes(entry.id)) return next;
+        next = {
+          ...next,
+          finalizedEntryIds: recordFinalized(next.finalizedEntryIds, entry.id),
+          ...(next.activeTurnEntryId === entry.id ? { activeTurnEntryId: null, streamingMsg: null } : {}),
+        };
+      }
+      for (const msg of entryToMessages(entry)) next = appendCommittedMessage(next, msg);
+      return next;
+    }
+
+    case "entries_replaced": {
+      const lastSeq = p.entries.length > 0
+        ? p.entries.reduce((max, entry) => (typeof entry.seq === "number" && entry.seq > max ? entry.seq : max), 0)
+        : (typeof ev.seq === "number" ? ev.seq : state.lastSeq);
+      return applyMessagesReplaced(state, p.entries.flatMap(entryToMessages), {
+        activeTurnEntryId: null,
+        streamingMsg: null,
+        finalizedEntryIds: seedFinalized(p.entries),
+        lastSeq,
+      });
+    }
+
+    case "tool_started":
+      return {
+        ...state,
+        toolRuns: new Map(state.toolRuns).set(p.toolCallId, {
+          toolCallId: p.toolCallId,
+          toolName: p.toolName,
+          args: isRecord(p.args) ? p.args : {},
+          status: "running",
+          output: "",
+        }),
+      };
+
+    case "tool_output_delta": {
+      const prev = state.toolRuns.get(p.toolCallId);
+      return {
+        ...state,
+        toolRuns: new Map(state.toolRuns).set(p.toolCallId, {
+          toolCallId: p.toolCallId,
+          toolName: prev?.toolName ?? "tool",
+          args: prev?.args ?? {},
+          status: "running",
+          output: (prev?.output ?? "") + p.chunk,
+          images: prev?.images,
+          durationMs: prev?.durationMs,
+        }),
+      };
+    }
+
+    case "tool_finished": {
+      const prev = state.toolRuns.get(p.toolCallId);
+      const details = isRecord(p.details) ? p.details as ToolResultAgentMessage["details"] : undefined;
+      return {
+        ...state,
+        toolRuns: new Map(state.toolRuns).set(p.toolCallId, {
+          toolCallId: p.toolCallId,
+          toolName: prev?.toolName ?? p.toolName,
+          args: prev?.args ?? {},
+          status: p.isError ? "error" : "done",
+          output: prev?.output ?? "",
+          ...extractToolDetails(prev?.toolName ?? p.toolName, details),
+          images: prev?.images,
+          durationMs: p.durationMs,
+        }),
+      };
+    }
+
+    case "queue_updated":
+      return { ...state, queuedPrompts: p.items.map((q) => ({ id: q.id, text: q.text })) };
+
+    case "compaction_state": {
+      if (p.active) return { ...state, isCompacting: true, errorMsg: null };
+      const error = typeof p.error === "string" && p.error.length > 0 ? p.error : null;
+      const stats = !error && state.stats?.contextUsage
+        ? { ...state.stats, contextUsage: { ...state.stats.contextUsage, tokens: null, percent: null } }
+        : state.stats;
+      return { ...state, isCompacting: false, stats, errorMsg: error ?? null };
+    }
+
+    case "subagents_updated":
+      return { ...state, subagents: p.agents };
+    case "background_tasks_updated":
+      return { ...state, backgroundTasks: adaptBackgroundTasks(p.tasks) };
+    case "mcp_servers_updated":
+      return { ...state, mcpServers: p.servers.map(adaptMcpServer) };
+    case "statuses_updated":
+      return { ...state, statuses: p.statuses };
+    case "widgets_updated":
+      return { ...state, widgets: p.widgets.map(adaptWidget) };
+    case "stats_updated": {
+      const stats = adaptStats(p.stats);
+      return { ...state, stats, postCompactTokens: stats.contextUsage?.tokens != null ? null : state.postCompactTokens };
+    }
+    case "session_meta_updated": {
+      let next = applyModelUpdate(state, p.model, p.thinkingLevels, p.thinkingLevel, p.status === "running", state.isCompacting);
+      if (p.meta.lifecycle !== state.lifecycle) {
+        next = p.meta.lifecycle === "archived"
+          ? { ...resetLiveWork(next), subagents: [], exited: null, lifecycle: "archived", archiveReason: p.meta.archiveReason }
+          : { ...next, exited: null, lifecycle: "active", archiveReason: undefined };
+      }
+      return next;
+    }
+    case "notice":
+      return applyNotice(state, p.level, p.message);
+    case "dialog_requested":
+    case "dialog_closed":
+      return state;
+  }
+}
 
 function mergeDraft(draft: Draft, text: string, images: PendingImage[], files: PendingFile[]): Draft {
   return {
@@ -525,220 +975,82 @@ function mergeDraft(draft: Draft, text: string, images: PendingImage[], files: P
 const restoreSubmittedDraft = (state: SessionState): Draft =>
   state.pendingSend ? mergeDraft(state.draft, state.pendingSend.text, state.pendingSend.images, state.pendingSend.files) : state.draft;
 
-function reduceRpcEvent(state: SessionState, ev: Record<string, unknown>): SessionState {
-  switch (ev.type) {
-    case "agent_start": return { ...state, isStreaming: true, turnFinished: false, errorMsg: null };
-    case "turn_start": return { ...state, turnFinished: false };
-    case "agent_settled": return finishRun(state, ev.aborted === true);
-    case "message_start": {
-      const message = ev.message as AgentMessage | undefined;
-      if (message?.role !== "assistant") return state;
-      return { ...state, streamingMsg: { ...message, content: Array.isArray(message.content) ? message.content : [] } };
-    }
-    case "message_update": {
-      const event = ev.assistantMessageEvent as Record<string, unknown> | undefined;
-      if (!event) return state;
-      return { ...state, streamingMsg: applyAssistantDelta(state.streamingMsg ?? { role: "assistant", content: [], timestamp: Date.now() }, event) };
-    }
-    case "message_end": {
-      const message = ev.message as AgentMessage | undefined;
-      if (!message) return state;
-      if (message.role !== "assistant") {
-        const toolRuns = message.role === "toolResult"
-          ? new Map(state.toolRuns).set(message.toolCallId, toolRunFromResult(message, state.toolRuns.get(message.toolCallId)))
-          : state.toolRuns;
-        return { ...state, messages: [...state.messages, message], toolRuns };
+export function reduceSessionMessage(state: SessionState, msg: import("./protocol").SessionUiMessage): SessionState {
+  const next: SessionState = (() => {
+    switch (msg.type) {
+      case "wire_snapshot": return reduceWireSnapshot(state, msg.snapshot, msg.options);
+      case "wire_event": return reduceWireEvent(state, msg.event);
+      case "init": {
+        const subagentView = msg.subagent ?? null;
+        const subagentActive = subagentView !== null && (subagentView.status === "starting" || subagentView.status === "running");
+        const nextSnapshot = subagentView ? { ...msg.state, isStreaming: subagentActive, isCompacting: false } : msg.state;
+        return {
+          ...applySessionSnapshotState(state, nextSnapshot, msg.thinkingLevels),
+          messages: msg.messages, streamingMsg: null, activeTurnEntryId: null, pendingModelChange: null,
+          warnings: [], errorMsg: null, exited: null,
+          lifecycle: msg.lifecycle ?? "active", archiveReason: msg.archiveReason, subagentView,
+          runStartedAt: subagentView ? (subagentActive ? (subagentView.runStartedAt ?? subagentView.startedAt) : null) : state.runStartedAt,
+          toolRuns: buildToolRunsFromMessages(msg.messages, subagentActive), models: msg.models,
+          statuses: msg.statuses, widgets: msg.widgets, subagents: msg.subagents ?? [],
+          backgroundTasks: msg.backgroundTasks ?? [], skills: msg.skills, stats: msg.stats ?? null,
+          postCompactTokens: msg.stats?.contextUsage?.tokens != null ? null : state.postCompactTokens,
+          loaded: true,
+          editorFocusRequest: state.loaded || subagentView ? state.editorFocusRequest : state.editorFocusRequest + 1,
+        };
       }
-      const finalized = state.streamingMsg && Array.isArray(message.content)
-        ? finishAssistantMessage(message, state.streamingMsg)
-        : message;
-      let toolRuns = state.toolRuns;
-      if (finalized.stopReason === "aborted") {
-        let updated: Map<string, ToolExecutionState> | undefined;
-        for (const b of finalized.content) {
-          if (b?.type !== "toolCall") continue;
-          const prev = toolRuns.get(b.id);
-          if (!prev || prev.status === "running") {
-            updated ??= new Map(toolRuns);
-            updated.set(b.id, {
-              toolCallId: b.id, toolName: prev?.toolName ?? b.name, args: prev?.args ?? b.arguments ?? {},
-              status: "stopped", output: prev?.output ?? "", outputMimeType: prev?.outputMimeType,
-              images: prev?.images, durationMs: prev?.durationMs,
-            });
-          }
-        }
-        if (updated) toolRuns = updated;
+      case "messages_replaced": return applyMessagesReplaced(state, msg.messages);
+      case "state_update":
+        return applyModelUpdate(
+          state, msg.state.model, msg.thinkingLevels ?? state.thinkingLevels,
+          msg.state.thinkingLevel ?? "", Boolean(msg.state.isStreaming), Boolean(msg.state.isCompacting),
+        );
+      case "statuses": return { ...state, statuses: msg.statuses };
+      case "widgets": return { ...state, widgets: msg.widgets };
+      case "subagents": return { ...state, subagents: msg.agents ?? [] };
+      case "subagent_view_update": {
+        const subagent = msg.subagent;
+        const isStreaming = subagent.status === "starting" || subagent.status === "running";
+        const runStartedAt = isStreaming ? (subagent.runStartedAt ?? state.runStartedAt ?? subagent.startedAt) : null;
+        const toolRuns = isStreaming === state.isStreaming ? state.toolRuns : buildToolRunsFromMessages(state.messages, isStreaming);
+        return { ...state, subagentView: subagent, isStreaming, turnFinished: false, runStartedAt, toolRuns };
       }
-      let messages = state.messages;
-      const previousModel = lastEstablishedModel(messages);
-      const finalizedModel = finalized.model ? { provider: finalized.provider, modelId: finalized.model } : undefined;
-      if (finalizedModel && previousModel && messages.some(isVisibleTranscriptMessage) && !sameModelRef(previousModel, finalizedModel)) {
-        messages = [...messages, makeModelChangeMessage(finalizedModel, finalized.timestamp, state.models, previousModel)];
+      case "background_tasks": return { ...state, backgroundTasks: msg.tasks ?? [] };
+      case "mcp_servers": return { ...state, mcpServers: msg.servers };
+      case "mcp_action_result": {
+        const mcpBusy = new Set(state.mcpBusy);
+        mcpBusy.delete(msg.serverName);
+        return { ...state, mcpBusy };
       }
-      messages = [...messages, finalized];
-      if (state.pendingModelChange) {
-        const fallback = finalizedModel ? { provider: finalizedModel.provider ?? "", id: finalizedModel.modelId } : state.currentModel;
-        messages = applyTrailingModelChange(messages, state.pendingModelChange, fallback, state.models);
-      } else if (
-        state.currentModel && finalizedModel && !sameModelRef(finalizedModel, modelRefOf(state.currentModel))
-        && (!previousModel || sameModelRef(previousModel, finalizedModel))
-      ) {
-        messages = applyTrailingModelChange(messages, modelChangeOf(state.currentModel, Date.now(), state.models, finalizedModel), undefined, state.models);
+      case "stats_update":
+        return { ...state, stats: msg.stats, postCompactTokens: msg.stats.contextUsage?.tokens != null ? null : state.postCompactTokens };
+      case "restore_draft": {
+        const parsed = parseAttachedFiles(msg.text);
+        const restoredImages: PendingImage[] = (msg.images ?? []).map((img) => ({
+          id: randomClientId(), type: "image", data: img.data, mimeType: img.mimeType, name: "Restored image",
+        }));
+        const restoredFiles: PendingFile[] = parsed.files.map((file) => ({
+          id: randomClientId(), name: file.name, content: file.content, size: new TextEncoder().encode(file.content).byteLength,
+        }));
+        return {
+          ...state,
+          draft: mergeDraft(state.draft, parsed.text, restoredImages, restoredFiles),
+          editorFocusRequest: state.editorFocusRequest + 1,
+        };
       }
-      return {
-        ...state, messages, streamingMsg: null, pendingModelChange: null, toolRuns,
-        turnFinished: state.turnFinished || Boolean(message.stopReason && message.stopReason !== "toolUse" && state.queuedPrompts.length === 0),
-      };
+      case "queue_state": return { ...state, queuedPrompts: msg.items };
+      case "send_result":
+        if (state.pendingSend?.clientId !== msg.clientId) return state;
+        return msg.ok
+          ? { ...state, pendingSend: null }
+          : { ...state, pendingSend: null, draft: restoreSubmittedDraft(state), errorMsg: msg.error || "Failed to send message." };
+      case "error": return { ...state, errorMsg: msg.message };
+      case "ui_notice": return applyNotice(state, msg.level, msg.message);
+      case "session_lifecycle":
+        return msg.lifecycle === "archived"
+          ? { ...resetLiveWork(state), subagents: [], exited: null, lifecycle: "archived" as const, archiveReason: msg.reason }
+          : { ...state, exited: null, lifecycle: "active" as const, archiveReason: undefined };
     }
-    case "tool_execution_start":
-    case "tool_execution_update":
-    case "tool_execution_end":
-      return { ...state, toolRuns: reduceToolExecution(state.toolRuns, ev) };
-    case "thinking_level_changed":
-      return typeof ev.level === "string" ? { ...state, thinkingLevel: ev.level } : state;
-    case "compaction_start":
-      return { ...state, isCompacting: true, errorMsg: null };
-    case "compaction_end": {
-      const result = ev.result as { summary?: string; tokensBefore?: number; estimatedTokensAfter?: number } | undefined;
-      const error = typeof ev.errorMessage === "string" && ev.errorMessage.length > 0 ? ev.errorMessage : null;
-      const est = result?.estimatedTokensAfter;
-      const ok = !ev.aborted && !ev.errorMessage;
-      const stats = ok && state.stats?.contextUsage
-        ? { ...state.stats, contextUsage: { ...state.stats.contextUsage, tokens: null, percent: null } }
-        : state.stats;
-      const entry = ok && result?.summary
-        ? state.messages.some(isVisibleTranscriptMessage)
-          ? { role: "compactionPoint" as const, tokensBefore: result.tokensBefore ?? 0, timestamp: Date.now() }
-          : { role: "compactionSummary" as const, summary: result.summary, tokensBefore: result.tokensBefore ?? 0, timestamp: Date.now() }
-        : null;
-      return {
-        ...state, isCompacting: false, stats,
-        postCompactTokens: ok && typeof est === "number" && est > 0 ? est : null,
-        errorMsg: ok ? null : (error ?? state.errorMsg),
-        messages: entry ? [...state.messages, entry] : state.messages,
-      };
-    }
-    default: return state;
-  }
-}
-
-function reduceSessionState(state: SessionState, msg: ServerEvent): SessionState {
-  if (state.exited && msg.type !== "restore_draft" && msg.type !== "init" && msg.type !== "session_lifecycle") return state;
-  switch (msg.type) {
-    case "init": {
-      const subagentView = msg.subagent ?? null;
-      const subagentActive = subagentView !== null && (subagentView.status === "starting" || subagentView.status === "running");
-      const nextSnapshot = subagentView ? { ...msg.state, isStreaming: subagentActive, isCompacting: false } : msg.state;
-      return {
-        ...applySessionSnapshot(state, nextSnapshot, msg.thinkingLevels),
-        messages: msg.messages, streamingMsg: null, pendingModelChange: null, warnings: [], errorMsg: null, exited: null,
-        lifecycle: msg.lifecycle ?? "active", archiveReason: msg.archiveReason, subagentView,
-        runStartedAt: subagentView ? (subagentActive ? (subagentView.runStartedAt ?? subagentView.startedAt) : null) : state.runStartedAt,
-        toolRuns: buildToolRunsFromMessages(msg.messages, subagentActive), models: msg.models,
-        statuses: msg.statuses, widgets: msg.widgets, subagents: msg.subagents ?? [],
-        backgroundTasks: msg.backgroundTasks ?? [], skills: msg.skills, stats: msg.stats ?? null,
-        postCompactTokens: msg.stats?.contextUsage?.tokens != null ? null : state.postCompactTokens,
-        loaded: true,
-        editorFocusRequest: state.loaded || subagentView ? state.editorFocusRequest : state.editorFocusRequest + 1,
-      };
-    }
-    case "messages_replaced": {
-      const subagentActive = state.subagentView !== null && (state.subagentView.status === "starting" || state.subagentView.status === "running");
-      const rebuilt = buildToolRunsFromMessages(msg.messages, subagentActive) as Map<string, ToolExecutionState>;
-      if (!state.subagentView) {
-        for (const [id, run] of state.toolRuns) {
-          if (run.status === "running" && !rebuilt.has(id)) rebuilt.set(id, run);
-        }
-      }
-      return { ...state, messages: msg.messages, pendingModelChange: null, toolRuns: rebuilt };
-    }
-    case "state_update": {
-      const next = applySessionSnapshot(state, msg.state, msg.thinkingLevels);
-      const nextModel = msg.state.model;
-      if (!state.loaded || !nextModel) return next;
-      const prevRef = state.currentModel ? modelRefOf(state.currentModel) : undefined;
-      if (sameModelRef(prevRef, modelRefOf(nextModel))) return next;
-      if (!state.messages.some(isVisibleTranscriptMessage) && state.streamingMsg === null) return { ...next, pendingModelChange: null };
-      const change = modelChangeOf(nextModel, Date.now(), state.models, prevRef);
-      return state.streamingMsg
-        ? { ...next, pendingModelChange: change }
-        : { ...next, messages: applyTrailingModelChange(state.messages, change, state.currentModel, state.models), pendingModelChange: null };
-    }
-    case "statuses": return { ...state, statuses: msg.statuses };
-    case "widgets": return { ...state, widgets: msg.widgets };
-    case "subagents": return { ...state, subagents: msg.agents ?? [] };
-    case "subagent_view_update": {
-      const subagent = msg.subagent;
-      const isStreaming = subagent.status === "starting" || subagent.status === "running";
-      const runStartedAt = isStreaming ? (subagent.runStartedAt ?? state.runStartedAt ?? subagent.startedAt) : null;
-      const toolRuns = isStreaming === state.isStreaming ? state.toolRuns : buildToolRunsFromMessages(state.messages, isStreaming);
-      return { ...state, subagentView: subagent, isStreaming, turnFinished: false, runStartedAt, toolRuns };
-    }
-    case "background_tasks": return { ...state, backgroundTasks: msg.tasks ?? [] };
-    case "mcp_servers": return { ...state, mcpServers: msg.servers };
-    case "mcp_action_result": {
-      const mcpBusy = new Set(state.mcpBusy);
-      mcpBusy.delete(msg.serverName);
-      return { ...state, mcpBusy };
-    }
-    case "stats_update":
-      return { ...state, stats: msg.stats, postCompactTokens: msg.stats.contextUsage?.tokens != null ? null : state.postCompactTokens };
-    case "set_editor_text":
-      return { ...state, draft: { ...state.draft, text: msg.text }, editorFocusRequest: state.editorFocusRequest + 1 };
-    case "restore_draft": {
-      const parsed = parseAttachedFiles(msg.text);
-      const restoredImages: PendingImage[] = (msg.images ?? []).map((img) => ({
-        id: randomClientId(), type: "image", data: img.data, mimeType: img.mimeType, name: "Restored image",
-      }));
-      const restoredFiles: PendingFile[] = parsed.files.map((file) => ({
-        id: randomClientId(), name: file.name, content: file.content, size: new TextEncoder().encode(file.content).byteLength,
-      }));
-      return {
-        ...state,
-        draft: mergeDraft(state.draft, parsed.text, restoredImages, restoredFiles),
-        editorFocusRequest: state.editorFocusRequest + 1,
-      };
-    }
-    case "queue_state": return { ...state, queuedPrompts: msg.items };
-    case "send_result":
-      if (state.pendingSend?.clientId !== msg.clientId) return state;
-      return msg.ok
-        ? { ...state, pendingSend: null }
-        : { ...state, pendingSend: null, draft: restoreSubmittedDraft(state), errorMsg: msg.error || "Failed to send message." };
-    case "error": return { ...state, errorMsg: msg.message };
-    case "ui_notice": {
-      const text = msg.message.trim();
-      if (!text) return state;
-      if (msg.level === "error") return { ...state, errorMsg: text };
-      if (msg.level !== "warning") return state;
-      if (state.warnings.includes(text)) return state;
-      const warnings = state.warnings.length >= 5 ? [...state.warnings.slice(-4), text] : [...state.warnings, text];
-      return { ...state, warnings };
-    }
-    case "session_lifecycle":
-      return msg.lifecycle === "archived"
-        ? { ...resetLiveWork(state), subagents: [], exited: null, lifecycle: "archived", archiveReason: msg.reason }
-        : { ...state, exited: null, lifecycle: "active", archiveReason: undefined };
-    case "process_exit": {
-      const now = Date.now();
-      return {
-        ...resetLiveWork(state),
-        subagents: state.subagents.map((a) => a.status === "stopped" ? a : {
-          ...a, status: "stopped", currentTool: undefined,
-          activeMs: a.activeMs + (a.runStartedAt === undefined ? 0 : Math.max(0, now - a.runStartedAt)),
-          runStartedAt: undefined,
-        }),
-        exited: `pi process exited (code=${msg.code ?? "null"}${msg.signal ? `, signal=${msg.signal}` : ""})`,
-        draft: restoreSubmittedDraft(state),
-      };
-    }
-    case "rpc_event": return reduceRpcEvent(state, msg.event);
-    default: return state;
-  }
-}
-
-export function reduceSessionMessage(state: SessionState, msg: ServerEvent): SessionState {
-  const next = reduceSessionState(state, msg);
+  })();
   const runStartedAt = next.isStreaming || next.isCompacting ? next.runStartedAt ?? Date.now() : null;
   return runStartedAt === next.runStartedAt ? next : { ...next, runStartedAt };
 }

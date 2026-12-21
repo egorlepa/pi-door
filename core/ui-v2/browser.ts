@@ -1,10 +1,12 @@
 import { mountFileWorkspace } from "../../ui/file-workspace";
 import { mountChat } from "../../ui/index";
 import type {
-  ImageContent,
-  ServerEvent,
+  ActionAck,
   SessionAction,
+  SessionEvent,
   SessionLifecycle,
+  SessionMeta,
+  SessionSnapshot,
   SessionUiMessage,
   SubagentItem,
   SubagentViewMeta,
@@ -17,6 +19,8 @@ import {
   type SessionSummary,
   type WebBootstrapData,
 } from "../../shared/client";
+import { normalizeSendAction, synthesizeSubagentViewMeta } from "../../shared/session-state";
+import { byId, errMsg } from "./dom";
 import {
   mountProjects,
   type AppRoute,
@@ -26,40 +30,7 @@ import {
 } from "./projects";
 import { browserDialogs } from "./dialogs";
 import { initPushNotifications } from "./push-client";
-import {
-  openResilientEventSource,
-  type EventSourceLike,
-  type ResilientEventSource,
-} from "./sse";
-import {
-  adaptActionToV2,
-  adaptSnapshotToEvents,
-  adaptSummary,
-  V2EventTranslator,
-} from "./v2-adapter";
-import type {
-  V2ActionAck,
-  V2ContentBlock,
-  V2CreateSessionRequest,
-  V2FileWatchEvent,
-  V2SessionEvent,
-  V2SessionResponse,
-  V2SessionSnapshot,
-  V2SessionsResponse,
-  V2SessionSummary,
-} from "./v2-types";
-
-function element<T extends HTMLElement>(id: string): T {
-  const node = document.getElementById(id);
-  if (!node) throw new Error(`Missing element: ${id}`);
-  return node as T;
-}
-
-const describe = (error: unknown): string => error instanceof Error ? error.message : String(error);
-
-const isSessionUiMessage = (event: ServerEvent): event is SessionUiMessage =>
-  event.type !== "session_meta" && event.type !== "ui_dialog"
-  && event.type !== "ui_dialog_closed" && event.type !== "ui_notice";
+import { openResilientEventSource, type ResilientEventSource } from "./sse";
 
 const isWarmableSession = (summary: SessionSummary | undefined): boolean =>
   Boolean(summary && summary.lifecycle !== "archived" && (summary.status === "idle" || summary.status === "running"));
@@ -81,44 +52,28 @@ function safeSameOriginPath(raw: string): string | undefined {
   } catch { return undefined; }
 }
 
-/**
- * Normalizes both v1 (/sessions/{id}, /sessions/{parent}/subagents/{sub})
- * and v2 (/s/{id}) URLs into canonical v2 /s/{id} SPA routes supported by door-server.
- */
-function normalizeV2NavPath(path: string): string {
-  const url = new URL(path, location.origin);
-  const parts = url.pathname.split("/");
-  const isPrefix = parts[1] === "sessions" || parts[1] === "s";
-  if (isPrefix && (parts.length === 5 || (parts.length === 6 && parts[5] === "")) && parts[3] === "subagents") {
-    const subagentId = parts[4];
-    if (isSessionId(subagentId)) {
-      return `/s/${encodeURIComponent(subagentId)}${url.search}${url.hash}`;
-    }
-  }
-  if (parts[1] === "sessions" && (parts.length === 3 || (parts.length === 4 && parts[3] === ""))) {
-    const sid = parts[2];
-    if (isSessionId(sid)) {
-      return `/s/${encodeURIComponent(sid)}${url.search}${url.hash}`;
-    }
-  }
-  return path;
-}
-
 interface V2Route extends AppRoute {
-  /** Session ID to open directly on /api/sessions/{targetSessionId}. */
   targetSessionId?: string;
+  canonicalPath: string;
 }
 
 function parseRoute(input: string | URL | Location): V2Route {
   const url = input instanceof URL ? input : new URL(typeof input === "string" ? input : input.href, location.origin);
   const parts = url.pathname.split("/");
   const isSessionPrefix = parts[1] === "s" || parts[1] === "sessions";
+  const tail = `${url.search}${url.hash}`;
 
   if (isSessionPrefix && (parts.length === 5 || (parts.length === 6 && parts[5] === "")) && parts[3] === "subagents") {
     const parentId = parts[2];
     const subagentId = parts[4];
     if (isSessionId(parentId) && isSessionId(subagentId)) {
-      return { sessionId: parentId, subagentId, targetSessionId: subagentId, newDraft: false };
+      return {
+        sessionId: parentId,
+        subagentId,
+        targetSessionId: subagentId,
+        newDraft: false,
+        canonicalPath: `/s/${encodeURIComponent(subagentId)}${tail}`,
+      };
     }
   }
 
@@ -126,51 +81,30 @@ function parseRoute(input: string | URL | Location): V2Route {
     ? parts[2]
     : undefined;
   if (isSessionId(routeId)) {
-    return { sessionId: routeId, targetSessionId: routeId, newDraft: false };
+    return {
+      sessionId: routeId,
+      targetSessionId: routeId,
+      newDraft: false,
+      canonicalPath: `/s/${encodeURIComponent(routeId)}${tail}`,
+    };
   }
 
   const folder = url.searchParams.get("folder")?.trim() || undefined;
-  return { sessionId: undefined, targetSessionId: undefined, newDraft: url.searchParams.get("new") === "1" || Boolean(folder), folder };
-}
-
-/**
- * Wraps browser EventSource so openResilientEventSource receives named SSE events
- * (such as "catalog", "snapshot", "session") and recomputes dynamic URLs (e.g. fromSeq)
- * on every reconnect.
- */
-function createNamedEventSource(getUrl: () => string, eventNames: readonly string[]): EventSourceLike {
-  const raw = new EventSource(getUrl());
-  let onmessageHandler: ((event: MessageEvent) => unknown) | null = null;
-  const forward = (event: Event) => {
-    onmessageHandler?.(event as MessageEvent);
-  };
-  for (const name of eventNames) {
-    raw.addEventListener(name, forward);
-  }
   return {
-    get readyState() { return raw.readyState; },
-    get onopen() { return raw.onopen; },
-    set onopen(fn) { raw.onopen = fn; },
-    get onmessage() { return onmessageHandler; },
-    set onmessage(fn) {
-      onmessageHandler = fn;
-      raw.onmessage = fn;
-    },
-    get onerror() { return raw.onerror; },
-    set onerror(fn) { raw.onerror = fn; },
-    addEventListener(type, listener) { raw.addEventListener(type, listener); },
-    close() { raw.close(); },
+    sessionId: undefined,
+    targetSessionId: undefined,
+    newDraft: url.searchParams.get("new") === "1" || Boolean(folder),
+    folder,
+    canonicalPath: url.pathname + tail,
   };
 }
 
-// Tracks raw v2 session summaries (including subagent entries and parent titles) from catalog/list calls.
-const v2CatalogIndex = new Map<string, V2SessionSummary>();
+// Tracks raw session summaries (including subagents and parent titles) from catalog calls/SSE.
+const catalogIndex = new Map<string, SessionSummary>();
 
-function updateV2CatalogIndex(list: readonly V2SessionSummary[]): void {
-  v2CatalogIndex.clear();
-  for (const item of list) {
-    v2CatalogIndex.set(item.id, item);
-  }
+function updateCatalogIndex(list: readonly SessionSummary[]): void {
+  catalogIndex.clear();
+  for (const item of list) catalogIndex.set(item.id, item);
 }
 
 function findParentContextForSubagent(sessionId: string, parentSessionId?: string): {
@@ -179,199 +113,17 @@ function findParentContextForSubagent(sessionId: string, parentSessionId?: strin
   subagentSummary?: SubagentItem;
 } {
   if (parentSessionId) {
-    const parent = v2CatalogIndex.get(parentSessionId);
+    const parent = catalogIndex.get(parentSessionId);
     const matched = parent?.subagents?.find((s) => s.id === sessionId);
-    return {
-      parentId: parentSessionId,
-      parentTitle: parent?.title,
-      subagentSummary: matched ? adaptSummary({ ...parent!, subagents: [matched] }).subagents?.[0] : undefined,
-    };
+    return { parentId: parentSessionId, parentTitle: parent?.title, subagentSummary: matched };
   }
-  const own = v2CatalogIndex.get(sessionId);
-  if (own?.parentSessionId) {
-    return findParentContextForSubagent(sessionId, own.parentSessionId);
-  }
-  for (const item of v2CatalogIndex.values()) {
+  const own = catalogIndex.get(sessionId);
+  if (own?.parentSessionId) return findParentContextForSubagent(sessionId, own.parentSessionId);
+  for (const item of catalogIndex.values()) {
     const matched = item.subagents?.find((s) => s.id === sessionId);
-    if (matched) {
-      return {
-        parentId: item.id,
-        parentTitle: item.title,
-        subagentSummary: adaptSummary({ ...item, subagents: [matched] }).subagents?.[0],
-      };
-    }
+    if (matched) return { parentId: item.id, parentTitle: item.title, subagentSummary: matched };
   }
   return {};
-}
-
-function jsonResponse(data: unknown, source: Response): Response {
-  const headers = new Headers(source.headers);
-  headers.set("Content-Type", "application/json; charset=utf-8");
-  headers.delete("Content-Length");
-  return new Response(JSON.stringify(data), {
-    status: source.status,
-    statusText: source.statusText,
-    headers,
-  });
-}
-
-function translateV1CreateSessionBody(raw: Record<string, unknown>): V2CreateSessionRequest {
-  const req: V2CreateSessionRequest = {
-    cwd: typeof raw.cwd === "string" ? raw.cwd : "",
-  };
-  if (typeof raw.title === "string") req.title = raw.title;
-  if (typeof raw.provider === "string") req.provider = raw.provider;
-  if (typeof raw.modelId === "string") req.modelId = raw.modelId;
-  if (raw.model && typeof raw.model === "object" && !Array.isArray(raw.model)) {
-    const model = raw.model as Record<string, unknown>;
-    if (!req.provider && typeof model.provider === "string") req.provider = model.provider;
-    if (!req.modelId && typeof model.modelId === "string") req.modelId = model.modelId;
-  }
-  if (typeof raw.thinkingLevel === "string") req.thinkingLevel = raw.thinkingLevel;
-  if (typeof raw.initialMessage === "string") req.initialMessage = raw.initialMessage;
-  else if (typeof raw.prompt === "string") req.initialMessage = raw.prompt;
-
-  if (Array.isArray(raw.initialImages)) {
-    req.initialImages = raw.initialImages as V2ContentBlock[];
-  } else if (Array.isArray(raw.images)) {
-    req.initialImages = (raw.images as ImageContent[]).map((img) => ({
-      type: "image",
-      data: img.data,
-      mimeType: img.mimeType,
-      ...(img.url ? { url: img.url } : {}),
-    }));
-  }
-  return req;
-}
-
-/**
- * Installs a narrow v2 API compatibility bridge so unmodified web/projects.ts,
- * web/folder-picker.ts, ui/file-workspace.tsx, and ui/file-explorer.tsx work
- * seamlessly against door-server v2 routes and named SSE events.
- */
-function installV2CompatibilityBridge(): void {
-  const NativeEventSource = window.EventSource;
-  if (typeof NativeEventSource === "function") {
-    class V2CompatEventSource extends NativeEventSource {
-      constructor(url: string | URL, init?: EventSourceInit) {
-        super(url, init);
-        try {
-          const parsed = new URL(String(url), location.origin);
-          if (parsed.origin === location.origin && parsed.pathname === "/api/sessions/events") {
-            this.addEventListener("catalog", (ev) => {
-              const msg = ev as MessageEvent;
-              try {
-                const payload = JSON.parse(String(msg.data)) as V2SessionsResponse;
-                if (Array.isArray(payload?.sessions)) {
-                  updateV2CatalogIndex(payload.sessions);
-                }
-              } catch { /* Ignore malformed catalog payload. */ }
-              this.onmessage?.(msg);
-            });
-          }
-        } catch { /* Ignore non-standard EventSource URLs. */ }
-      }
-    }
-    window.EventSource = V2CompatEventSource as typeof EventSource;
-  }
-
-  const nativeFetch = window.fetch.bind(window);
-  const compatFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const rawUrl = typeof input === "string"
-      ? input
-      : input instanceof URL
-        ? input.href
-        : input.url;
-    let url: URL;
-    try {
-      url = new URL(rawUrl, location.origin);
-    } catch {
-      return nativeFetch(input, init);
-    }
-    if (url.origin !== location.origin || !url.pathname.startsWith("/api/")) {
-      return nativeFetch(input, init);
-    }
-
-    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-
-    // GET /api/sessions -> adapt V2SessionSummary[] (attention: "none" -> undefined, hide child rows)
-    if (url.pathname === "/api/sessions" && method === "GET") {
-      const res = await nativeFetch(input, init);
-      if (!res.ok) return res;
-      const body = await res.json() as V2SessionsResponse;
-      const rawList = Array.isArray(body?.sessions) ? body.sessions : [];
-      updateV2CatalogIndex(rawList);
-      const adapted = rawList
-        .filter((item) => !item.parentSessionId)
-        .map(adaptSummary);
-      return jsonResponse({ sessions: adapted }, res);
-    }
-
-    // POST /api/sessions -> map v1 CreateSession body to V2CreateSessionRequest and unwrap { session }
-    if (url.pathname === "/api/sessions" && method === "POST") {
-      let nextInit = init;
-      if (typeof init?.body === "string") {
-        try {
-          const parsed: unknown = JSON.parse(init.body);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            const v2Req = translateV1CreateSessionBody(parsed as Record<string, unknown>);
-            nextInit = { ...init, body: JSON.stringify(v2Req) };
-          }
-        } catch { /* Forward body as-is if not JSON. */ }
-      }
-      const res = await nativeFetch(url.toString(), nextInit);
-      if (!res.ok) return res;
-      const body = await res.json() as V2SessionResponse | V2SessionSummary;
-      const v2Summary = "session" in body && body.session ? body.session : body as V2SessionSummary;
-      v2CatalogIndex.set(v2Summary.id, v2Summary);
-      return jsonResponse(adaptSummary(v2Summary), res);
-    }
-
-    // Query parameter translations for v1 UI callers against door-server v2 query structs.
-    let rewritten = false;
-    if (url.pathname === "/api/folders" && url.searchParams.has("search") && !url.searchParams.has("query")) {
-      url.searchParams.set("query", url.searchParams.get("search") ?? "");
-      url.searchParams.delete("search");
-      rewritten = true;
-    } else if (url.pathname === "/api/files/tree" && url.searchParams.has("path") && !url.searchParams.has("dir")) {
-      url.searchParams.set("dir", url.searchParams.get("path") ?? "");
-      url.searchParams.delete("path");
-      rewritten = true;
-    } else if (url.pathname === "/api/git/status" && url.searchParams.has("path") && !url.searchParams.has("dir")) {
-      url.searchParams.set("dir", url.searchParams.get("path") ?? "");
-      url.searchParams.delete("path");
-      rewritten = true;
-    } else if (url.pathname === "/api/git/diff" && url.searchParams.has("root") && !url.searchParams.has("dir")) {
-      url.searchParams.set("dir", url.searchParams.get("root") ?? "");
-      url.searchParams.delete("root");
-      rewritten = true;
-    } else if (url.pathname === "/api/files/content" && url.searchParams.has("base") && !url.searchParams.has("baseDir")) {
-      url.searchParams.set("baseDir", url.searchParams.get("base") ?? "");
-      url.searchParams.delete("base");
-      rewritten = true;
-    }
-
-    if (rewritten) {
-      return nativeFetch(url.pathname + url.search, init);
-    }
-    return nativeFetch(input, init);
-  };
-  window.fetch = Object.assign(compatFetch, window.fetch) as typeof fetch;
-}
-
-function adaptV2WatchPayload(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as Partial<V2FileWatchEvent> & { dirs?: string[]; files?: string[] };
-    if (Array.isArray(parsed.dirs) || Array.isArray(parsed.files)) return raw;
-    if (typeof parsed.dir === "string" && parsed.dir) {
-      const dir = parsed.dir;
-      const files = typeof parsed.filename === "string" && parsed.filename
-        ? [`${dir.replace(/\/+$/, "")}/${parsed.filename.replace(/^\/+/, "")}`]
-        : [];
-      return JSON.stringify({ dirs: [dir], files });
-    }
-  } catch { /* Forward raw payload if not JSON. */ }
-  return raw;
 }
 
 type SessionMetaSummary = Pick<SessionSummary, "title" | "cwd" | "scopeLabel" | "scopeRoot"> & {
@@ -391,11 +143,11 @@ interface OpenChatOptions {
 }
 
 interface SessionView {
-  readonly key: string;
-  readonly id: string;
+  key: string;
+  id: string;
+  container: HTMLDivElement;
   readonly cwd: string | undefined;
   readonly parentSessionId: string | undefined;
-  readonly container: HTMLDivElement;
   readonly disposed: boolean;
   canKeepWarm(summary: SessionSummary | undefined): boolean;
   canPreserveDraft(): boolean;
@@ -405,12 +157,12 @@ interface SessionView {
   dispose(): void;
 }
 
-const appRoot = element("app");
-const cacheRoot = element("chat-cache");
-const conversation = element("conversation");
-const connection = element("connection");
-const titleEl = element("session-title");
+const appRoot = byId("app");
+const cacheRoot = byId("chat-cache");
+const conversation = byId("conversation");
+const titleEl = byId("session-title");
 const scopeEl = document.getElementById("session-scope");
+const connection = byId("connection-status");
 const mobileQuery = window.matchMedia("(max-width: 900px)");
 
 function createSessionView(id: string, options: OpenChatOptions): SessionView {
@@ -418,10 +170,10 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   const container = document.createElement("div");
   container.className = "chat-view";
 
-  const translator = new V2EventTranslator();
   let parentSessionId: string | undefined = findParentContextForSubagent(id).parentId;
   let cachedMeta: SessionMetaSummary | undefined = options.summary;
   let lastLifecycle: SessionLifecycle | undefined = options.summary?.lifecycle;
+  let lastSeq = 0;
   let hasLoadedData = false;
   let active = true;
   let disposed = false;
@@ -440,7 +192,6 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     if (!disposed) for (const listener of listeners) listener(message);
   };
   const abortSnapshot = () => { snapshotController?.abort(); snapshotController = undefined; };
-
   const isSubagentView = () => Boolean(parentSessionId || cachedMeta?.subagent);
 
   const renderHeaderMeta = (meta: SessionMetaSummary | undefined) => {
@@ -465,13 +216,20 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     if (document.title !== docTitle) document.title = docTitle;
   };
 
-  const applySessionMeta = (meta: SessionMetaSummary) => {
-    cachedMeta = meta;
+  const applySessionMeta = (meta: SessionMeta, subagent?: SubagentViewMeta) => {
+    cachedMeta = {
+      title: meta.title,
+      cwd: meta.cwd,
+      scopeLabel: meta.scopeLabel,
+      scopeRoot: meta.scopeRoot,
+      parentSessionId: meta.parentSessionId ?? parentSessionId,
+      subagent: subagent ?? cachedMeta?.subagent,
+    };
     if (meta.parentSessionId) {
       parentSessionId = meta.parentSessionId;
       options.onParentResolved?.(id, meta.parentSessionId);
     }
-    renderHeaderMeta(meta);
+    renderHeaderMeta(cachedMeta);
     options.onCwdChange(id, meta.cwd);
   };
 
@@ -513,16 +271,12 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
 
   const dialogs = browserDialogs((dialogId, response) => {
     if (disposed) return;
-    const dialogKind = translator.getDialogKind(dialogId);
-    const v2Action = adaptActionToV2({ type: "respond_dialog", id: dialogId, response }, dialogKind);
-    return webApi<V2ActionAck>(`${base}/action`, v2Action).then(
+    return webApi<ActionAck>(`${base}/action`, { type: "respond_dialog", id: dialogId, response }).then(
       (ack) => {
-        if (!disposed && !ack.ok) {
-          respond({ type: "error", message: ack.error || "Dialog response failed." });
-        }
+        if (!disposed && !ack.ok) respond({ type: "error", message: ack.error || "Dialog response failed." });
       },
       (error) => {
-        if (!disposed) respond({ type: "error", message: describe(error) });
+        if (!disposed) respond({ type: "error", message: errMsg(error) });
         throw error;
       },
     );
@@ -561,83 +315,88 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     if (wasActive) options.onNavigate("/", { replace: true });
   };
 
-  const dispatchServerEvents = (serverEvents: readonly ServerEvent[]) => {
-    for (const message of serverEvents) {
-      if (disposed) return;
-      if (message.type === "session_meta") {
-        applySessionMeta({
-          ...message.session,
-          ...(parentSessionId ? { parentSessionId } : {}),
-        });
-        continue;
-      }
-      if (message.type === "ui_dialog") {
-        dialogs.open(message.dialog);
-        continue;
-      }
-      if (message.type === "ui_dialog_closed") {
-        dialogs.close(message.id);
-        continue;
-      }
-      if (message.type === "ui_notice") {
-        if (message.level === "info") connection.textContent = message.message;
-        else if (message.level === "warning") respond(message);
-        else respond({ type: "error", message: message.message });
-        continue;
-      }
-      if (message.type === "init") {
-        dialogs.reset();
-        hasLoadedData = true;
-        notFound = false;
-        const wasOpeningFromCache = openingFromCache;
-        openingFromCache = false;
-        const nextLifecycle: SessionLifecycle = message.lifecycle ?? "active";
-        if (lastLifecycle === "active" && nextLifecycle === "archived" && !wasOpeningFromCache) {
-          closeSession();
-          return;
-        }
-        lastLifecycle = nextLifecycle;
-        connection.textContent = connectionStatus();
-        if (nextLifecycle !== "archived") markSeen();
-      } else if (message.type === "session_lifecycle") {
-        dialogs.reset();
-        openingFromCache = false;
-        lastLifecycle = message.lifecycle;
-        if (message.lifecycle === "archived") {
-          closeSession();
-          return;
-        }
-        connection.textContent = connectionStatus();
-        markSeen();
-      } else if (message.type === "rpc_event") {
-        if (message.event.type === "agent_settled") {
-          if (message.event.aborted !== true) markSeen();
-          options.onAgentActivity?.();
-        } else if (message.event.type === "tool_execution_end") {
-          options.onAgentActivity?.();
-        }
-      }
-      if (isSessionUiMessage(message)) {
-        respond(message);
-      }
+  const handleLifecycleChange = (nextLifecycle: SessionLifecycle, fromInit: boolean): boolean => {
+    const wasOpeningFromCache = openingFromCache;
+    openingFromCache = false;
+    if (fromInit) {
+      hasLoadedData = true;
+      notFound = false;
     }
+    if (lastLifecycle === "active" && nextLifecycle === "archived" && (!fromInit || !wasOpeningFromCache)) {
+      lastLifecycle = nextLifecycle;
+      closeSession();
+      return false;
+    }
+    lastLifecycle = nextLifecycle;
+    connection.textContent = connectionStatus();
+    if (nextLifecycle !== "archived") markSeen();
+    return true;
   };
 
-  const applyV2Snapshot = (snapshot: V2SessionSnapshot) => {
+  const applySnapshot = (snapshot: SessionSnapshot) => {
     if (disposed || !active) return;
-    if (snapshot.meta.parentSessionId) {
-      parentSessionId = snapshot.meta.parentSessionId;
-      options.onParentResolved?.(id, snapshot.meta.parentSessionId);
-    }
-    translator.syncFromSnapshot(snapshot);
+    lastSeq = snapshot.lastSeq;
     const parentCtx = findParentContextForSubagent(id, snapshot.meta.parentSessionId);
     const readOnlySubagent = Boolean(snapshot.meta.parentSessionId);
-    const adaptedEvents = adaptSnapshotToEvents(snapshot, {
-      parentTitle: parentCtx.parentTitle,
-      subagentSummary: parentCtx.subagentSummary,
-      readOnlySubagent,
+    const subagent = readOnlySubagent
+      ? synthesizeSubagentViewMeta(snapshot, { parentTitle: parentCtx.parentTitle, summary: parentCtx.subagentSummary })
+      : undefined;
+    dialogs.reset();
+    applySessionMeta(snapshot.meta, subagent);
+    if (!handleLifecycleChange(snapshot.meta.lifecycle, true)) return;
+    respond({
+      type: "wire_snapshot",
+      snapshot,
+      options: {
+        parentTitle: parentCtx.parentTitle,
+        subagentSummary: parentCtx.subagentSummary,
+        readOnlySubagent,
+      },
     });
-    dispatchServerEvents(adaptedEvents);
+    if (snapshot.activeDialog) dialogs.open(snapshot.activeDialog);
+  };
+
+  const handleWireEvent = (ev: SessionEvent) => {
+    if (disposed) return;
+    const p = ev.payload;
+    if (p.type === "entry_appended") {
+      const persistedSeq = typeof p.entry.seq === "number" ? p.entry.seq : ev.seq;
+      if (persistedSeq <= lastSeq) return;
+      lastSeq = Math.max(lastSeq, persistedSeq, typeof ev.seq === "number" ? ev.seq : 0);
+    } else if (p.type === "entries_replaced") {
+      lastSeq = p.entries.length > 0
+        ? p.entries.reduce((max, entry) => (typeof entry.seq === "number" && entry.seq > max ? entry.seq : max), 0)
+        : (typeof ev.seq === "number" ? ev.seq : lastSeq);
+    }
+
+    if (p.type === "dialog_requested") {
+      dialogs.open(p.dialog);
+      return;
+    }
+    if (p.type === "dialog_closed") {
+      dialogs.close(p.id);
+      return;
+    }
+    if (p.type === "notice") {
+      const raw = p.level.toLowerCase();
+      if (raw === "info") connection.textContent = p.message;
+      else respond({ type: "ui_notice", level: raw === "error" ? "error" : "warning", message: p.message });
+      return;
+    }
+    if (p.type === "session_meta_updated") {
+      const prevLifecycle = lastLifecycle;
+      applySessionMeta(p.meta);
+      if (p.meta.lifecycle !== prevLifecycle) {
+        dialogs.reset();
+        if (!handleLifecycleChange(p.meta.lifecycle, false)) return;
+      }
+    } else if (p.type === "turn_ended" && p.stopReason !== "tool_use") {
+      if (p.stopReason !== "aborted") markSeen();
+      options.onAgentActivity?.();
+    } else if (p.type === "tool_finished") {
+      options.onAgentActivity?.();
+    }
+    respond({ type: "wire_event", event: ev });
   };
 
   const requestSnapshot = () => {
@@ -648,9 +407,9 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
         if (disposed || !active || receivedLiveEvent) return;
         if (res.status === 404) { markNotFound(); return; }
         if (!res.ok) return;
-        const snapshot = await res.json() as V2SessionSnapshot;
+        const snapshot = await res.json() as SessionSnapshot;
         if (disposed || !active || receivedLiveEvent) return;
-        applyV2Snapshot(snapshot);
+        applySnapshot(snapshot);
       })
       .catch(() => {});
   };
@@ -659,22 +418,18 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     if (hasLoadedData || disposed || !active || receivedLiveEvent) return;
     const isCold = isSubagentView() || !summary
       || (summary.lifecycle !== "archived" && (summary.status === "saved" || summary.status === "stopped"));
-    if (!isCold) return;
-    requestSnapshot();
+    if (isCold) requestSnapshot();
   };
 
-  const eventsUrl = () => {
-    const seq = translator.getLastSeq();
-    return seq > 0 ? `${base}/events?fromSeq=${encodeURIComponent(String(seq))}` : `${base}/events`;
-  };
+  const eventsUrl = () => (lastSeq > 0 ? `${base}/events?fromSeq=${encodeURIComponent(String(lastSeq))}` : `${base}/events`);
 
   const connect = (summary?: SessionSummary) => {
     if (events || disposed || !active) return;
     receivedLiveEvent = false;
     fetchColdSnapshot(summary);
     events = openResilientEventSource({
-      url: eventsUrl(),
-      createEventSource: () => createNamedEventSource(eventsUrl, ["snapshot", "session"]),
+      url: eventsUrl,
+      eventNames: ["snapshot", "session"],
       onReconnect() {
         if (!disposed && active) connection.textContent = "Reconnecting…";
       },
@@ -692,26 +447,15 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       onMessage(event) {
         if (disposed || !active) return;
         let parsed: unknown;
-        try {
-          parsed = JSON.parse(String(event.data));
-        } catch {
-          return;
-        }
+        try { parsed = JSON.parse(String(event.data)); } catch { return; }
         if (!parsed || typeof parsed !== "object") return;
         if (!receivedLiveEvent) {
           receivedLiveEvent = true;
           abortSnapshot();
         }
-
-        if (event.type === "snapshot") {
-          applyV2Snapshot(parsed as V2SessionSnapshot);
-          return;
-        }
-
-        if (event.type === "session" || "payload" in (parsed as Record<string, unknown>)) {
-          const v2Event = parsed as V2SessionEvent;
-          const translated = translator.translate(v2Event);
-          dispatchServerEvents(translated);
+        if (event.type === "snapshot") applySnapshot(parsed as SessionSnapshot);
+        else if (event.type === "session" || "payload" in (parsed as Record<string, unknown>)) {
+          handleWireEvent(parsed as SessionEvent);
         }
       },
     });
@@ -719,9 +463,9 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
 
   async function sendAction(action: SessionAction): Promise<void> {
     if (disposed) return;
-    const v2Action = adaptActionToV2(action);
+    const wireAction = normalizeSendAction(action);
     try {
-      const ack = await webApi<V2ActionAck>(`${base}/action`, v2Action);
+      const ack = await webApi<ActionAck>(`${base}/action`, wireAction);
       if (disposed) return;
       if (action.type === "send") {
         respond({
@@ -739,12 +483,10 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     } catch (error) {
       if (disposed) return;
       if (action.type === "send") {
-        respond({ type: "send_result", clientId: action.clientId, ok: false, error: describe(error) });
+        respond({ type: "send_result", clientId: action.clientId, ok: false, error: errMsg(error) });
       } else {
-        if (action.type === "mcp_action") {
-          respond({ type: "mcp_action_result", serverName: action.serverName });
-        }
-        respond({ type: "error", message: describe(error) });
+        if (action.type === "mcp_action") respond({ type: "mcp_action_result", serverName: action.serverName });
+        respond({ type: "error", message: errMsg(error) });
       }
     }
   }
@@ -758,34 +500,23 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       });
       closeSession();
     } catch (error) {
-      respond({ type: "error", message: describe(error) });
+      respond({ type: "error", message: errMsg(error) });
     }
   }
 
   async function reopen(): Promise<void> {
     if (disposed) return;
-    try {
-      await webApi(`${base}/reopen`, {});
-    } catch (error) {
-      respond({ type: "error", message: describe(error) });
-    }
+    try { await webApi(`${base}/reopen`, {}); }
+    catch (error) { respond({ type: "error", message: errMsg(error) }); }
   }
 
   const mountedApp = mountChat(container, {
     sendAction: (action) => { void sendAction(action); },
     archive: (opts) => { void archive(opts); },
     reopen: () => { void reopen(); },
-    openSubagent: (sid) => {
-      if (!disposed) options.onNavigate(`/s/${encodeURIComponent(sid)}`);
-    },
-    openParent: () => {
-      if (!disposed && parentSessionId) {
-        options.onNavigate(`/s/${encodeURIComponent(parentSessionId)}`);
-      }
-    },
-    openFile: (href) => {
-      if (!disposed) options.onOpenFile(href, cachedMeta?.cwd);
-    },
+    openSubagent: (sid) => { if (!disposed) options.onNavigate(`/s/${encodeURIComponent(sid)}`); },
+    openParent: () => { if (!disposed && parentSessionId) options.onNavigate(`/s/${encodeURIComponent(parentSessionId)}`); },
+    openFile: (href) => { if (!disposed) options.onOpenFile(href, cachedMeta?.cwd); },
     onMessage(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -855,8 +586,6 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   return view;
 }
 
-installV2CompatibilityBridge();
-
 const viewport = window.visualViewport;
 if (viewport) {
   const resize = () => document.documentElement.style.setProperty("--chat-viewport-height", `${viewport.height}px`);
@@ -873,19 +602,19 @@ let activeChat: SessionView | undefined;
 let projects: ProjectsController | undefined;
 
 const fileWorkspace = mountFileWorkspace({
-  workspace: element("workspace"),
-  conversationBody: element("conversation-body"),
-  explorerPanel: element("explorer-panel"),
-  explorerResizer: element("explorer-resizer"),
-  viewerPanel: element("file-viewer-panel"),
-  paneResizer: element("pane-resizer"),
-  toggleExplorerBtn: element<HTMLButtonElement>("toggle-explorer"),
+  workspace: byId("workspace"),
+  conversationBody: byId("conversation-body"),
+  explorerPanel: byId("explorer-panel"),
+  explorerResizer: byId("explorer-resizer"),
+  viewerPanel: byId("file-viewer-panel"),
+  paneResizer: byId("pane-resizer"),
+  toggleExplorerBtn: byId<HTMLButtonElement>("toggle-explorer"),
   gitBtn: document.getElementById("session-git") as HTMLButtonElement | null ?? undefined,
   gitBranchEl: document.getElementById("session-git-branch") ?? undefined,
   gitCountEl: document.getElementById("session-git-count") ?? undefined,
   openWatch: (url, handlers) => openResilientEventSource({
     url,
-    onMessage: (ev) => handlers.onMessage(adaptV2WatchPayload(String(ev.data))),
+    onMessage: (ev) => handlers.onMessage(String(ev.data)),
     onReconnect: () => handlers.onReconnect(),
   }),
 });
@@ -924,7 +653,7 @@ function evictCachedChat(id: string): void {
   fileWorkspace.dropSession(id);
 }
 
-element<HTMLButtonElement>("reconnect-session").addEventListener("click", () => activeChat?.reconnect());
+byId<HTMLButtonElement>("reconnect-session").addEventListener("click", () => activeChat?.reconnect());
 
 function releaseActiveChat(): void {
   const current = activeChat;
@@ -938,12 +667,13 @@ function releaseActiveChat(): void {
   }
 }
 
-function syncChatCache(sessions: readonly SessionSummary[]): void {
-  const byId = new Map(sessions.map((item) => [item.id, item]));
+function syncChatCache(sessions: readonly SessionSummary[], raw?: readonly SessionSummary[]): void {
+  if (raw) updateCatalogIndex(raw);
+  const map = new Map(sessions.map((item) => [item.id, item]));
   const liveIds = new Set<string>();
   for (const item of sessions) if (isWarmableSession(item)) liveIds.add(item.id);
   for (const [id, chat] of chatCache) {
-    const summary = byId.get(id);
+    const summary = map.get(id);
     if (!summary && !chat.disposed && (chat === activeChat || chat.canPreserveDraft())) {
       liveIds.add(id);
       continue;
@@ -1022,11 +752,14 @@ function applyRoute(route: V2Route, options?: { isInitial?: boolean }): void {
 function navigate(to: string, options?: NavigateOptions): void {
   const safePath = safeSameOriginPath(to);
   if (!safePath) return;
-  const nextUrl = normalizeV2NavPath(safePath);
+  const route = parseRoute(safePath);
   const currentUrl = location.pathname + location.search + location.hash;
-  if (nextUrl !== currentUrl) history[options?.replace ? "replaceState" : "pushState"](options?.state ?? null, "", nextUrl);
-  else if (options?.replace && options.state !== undefined) history.replaceState(options.state, "", nextUrl);
-  applyRoute(parseRoute(nextUrl));
+  if (route.canonicalPath !== currentUrl) {
+    history[options?.replace ? "replaceState" : "pushState"](options?.state ?? null, "", route.canonicalPath);
+  } else if (options?.replace && options.state !== undefined) {
+    history.replaceState(options.state, "", route.canonicalPath);
+  }
+  applyRoute(route);
 }
 
 window.addEventListener("popstate", () => applyRoute(parseRoute(location)));

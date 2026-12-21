@@ -1,7 +1,7 @@
 import { render } from "preact";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import {
-  sessionDisplayTitle, sessionScopeDisplay, sortInboxSessions, sortSubagents, subagentTreeView, type SessionSummary, type SubagentFold,
+  sessionAttention, sessionDisplayTitle, sessionScopeDisplay, sortInboxSessions, sortSubagents, subagentTreeView, type SessionSummary, type SubagentFold,
 } from "../shared/client";
 import type { SubagentItem } from "../shared/protocol";
 import { formatTokens, shortModelName } from "../shared/session-state";
@@ -111,7 +111,7 @@ interface RowContext extends TreeState {
 function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
   const { selectedId, selectedSubagentId, open, openSubagent, archive } = ctx;
   const status = archived ? "archived" : (item.status === "idle" ? "open" : item.status);
-  const attention = archived ? undefined : item.attention;
+  const attention = archived ? undefined : sessionAttention(item);
   const isUntitled = !item.title.trim();
   const displayTitle = sessionDisplayTitle(item.title);
   const titleParts = [displayTitle, item.cwd];

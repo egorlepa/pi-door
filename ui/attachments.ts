@@ -56,7 +56,7 @@ function fileExtension(name: string): string {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
-export function isRejectedBinaryType(file: Pick<File, "name" | "type">): boolean {
+function isRejectedBinaryType(file: Pick<File, "name" | "type">): boolean {
   const mime = file.type.toLowerCase();
   if (mime === "application/pdf" || mime.startsWith("audio/") || mime.startsWith("video/") || mime.startsWith("font/")) {
     return true;

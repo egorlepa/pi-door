@@ -163,6 +163,15 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
   let gitReqSeq = 0;
   let gitRefreshTimer: number | undefined;
 
+  const startTabReq = (map: WeakMap<OpenFileTab, AbortController>, tab: OpenFileTab): AbortController => {
+    map.get(tab)?.abort();
+    const controller = new AbortController();
+    map.set(tab, controller);
+    return controller;
+  };
+  const isTabReqCurrent = (map: WeakMap<OpenFileTab, AbortController>, sessionId: string, state: SessionFileState, tab: OpenFileTab, controller: AbortController): boolean =>
+    map.get(tab) === controller && !controller.signal.aborted && sessionStates.get(sessionId) === state && state.tabs.includes(tab);
+
   function abortTabRequests(tab: OpenFileTab): void {
     fileControllers.get(tab)?.abort();
     fileControllers.delete(tab);
@@ -261,7 +270,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       if (currentCwd === cwd) syncLayout();
     }
     try {
-      const res = await webApi<GitStatusResponse>(`/api/git/status?${new URLSearchParams({ path: cwd }).toString()}`);
+      const res = await webApi<GitStatusResponse>(`/api/git/status?${new URLSearchParams({ dir: cwd }).toString()}`);
       if (reqId !== gitReqSeq || currentCwd !== cwd) return;
       gitCache.set(cwd, res);
       gitLoading = false;
@@ -314,9 +323,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       defaults: { viewMode: "diff", loading: false, diffLoading: true },
     });
 
-    diffControllers.get(tab)?.abort();
-    const controller = new AbortController();
-    diffControllers.set(tab, controller);
+    const controller = startTabReq(diffControllers, tab);
 
     if (opts?.gitStatus) tab.gitStatus = opts.gitStatus;
     if (opts?.oldPath !== undefined) tab.gitOldPath = opts.oldPath;
@@ -330,12 +337,12 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       if (currentSessionId === sessionId) syncLayout();
     }
 
-    const params = new URLSearchParams({ root: repoRoot, path: tab.path });
+    const params = new URLSearchParams({ dir: repoRoot, path: tab.path });
     if (tab.gitOldPath) params.set("oldPath", tab.gitOldPath);
 
     try {
       const res = await webApi<GitDiffResponse>(`/api/git/diff?${params.toString()}`, undefined, controller.signal);
-      if (diffControllers.get(tab) !== controller || controller.signal.aborted || sessionStates.get(sessionId) !== state || !state.tabs.includes(tab)) {
+      if (!isTabReqCurrent(diffControllers, sessionId, state, tab, controller)) {
         return;
       }
       diffControllers.delete(tab);
@@ -355,7 +362,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       tab.diffError = undefined;
       if (currentSessionId === sessionId) syncLayout();
     } catch (err) {
-      if (diffControllers.get(tab) !== controller || controller.signal.aborted || sessionStates.get(sessionId) !== state || !state.tabs.includes(tab)) {
+      if (!isTabReqCurrent(diffControllers, sessionId, state, tab, controller)) {
         return;
       }
       diffControllers.delete(tab);
@@ -388,16 +395,14 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       }
       if (!tab.data || sessionStates.get(sessionId) !== state || !state.tabs.includes(tab)) return;
     }
-    fileControllers.get(tab)?.abort();
-    const controller = new AbortController();
-    fileControllers.set(tab, controller);
+    const controller = startTabReq(fileControllers, tab);
     try {
       const res = await webApi<FileContentResponse>(
         `/api/files/content?${new URLSearchParams({ path: tab.path }).toString()}`,
         undefined,
         controller.signal,
       );
-      if (fileControllers.get(tab) !== controller || controller.signal.aborted || sessionStates.get(sessionId) !== state || !state.tabs.includes(tab)) {
+      if (!isTabReqCurrent(fileControllers, sessionId, state, tab, controller)) {
         return;
       }
       fileControllers.delete(tab);
@@ -415,7 +420,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       tab.loading = false;
       if (currentSessionId === sessionId) syncLayout();
     } catch (err) {
-      if (fileControllers.get(tab) !== controller || controller.signal.aborted || sessionStates.get(sessionId) !== state || !state.tabs.includes(tab)) {
+      if (!isTabReqCurrent(fileControllers, sessionId, state, tab, controller)) {
         return;
       }
       fileControllers.delete(tab);
@@ -799,9 +804,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       defaults: { loading: true },
     });
 
-    fileControllers.get(tab)?.abort();
-    const controller = new AbortController();
-    fileControllers.set(tab, controller);
+    const controller = startTabReq(fileControllers, tab);
 
     if (opts?.lineStart !== undefined) {
       tab.lineStart = opts.lineStart;
@@ -821,11 +824,11 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     if (currentSessionId === sessionId) syncLayout();
 
     const params = new URLSearchParams({ path: requestedPath });
-    if (opts?.baseDir) params.set("base", opts.baseDir);
+    if (opts?.baseDir) params.set("baseDir", opts.baseDir);
 
     try {
       const res = await webApi<FileContentResponse>(`/api/files/content?${params.toString()}`, undefined, controller.signal);
-      if (fileControllers.get(tab) !== controller || controller.signal.aborted || sessionStates.get(sessionId) !== state || !state.tabs.includes(tab)) {
+      if (!isTabReqCurrent(fileControllers, sessionId, state, tab, controller)) {
         return;
       }
       fileControllers.delete(tab);
@@ -875,7 +878,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       persistStates();
       if (currentSessionId === sessionId) syncLayout();
     } catch (err) {
-      if (fileControllers.get(tab) !== controller || controller.signal.aborted || sessionStates.get(sessionId) !== state || !state.tabs.includes(tab)) {
+      if (!isTabReqCurrent(fileControllers, sessionId, state, tab, controller)) {
         return;
       }
       fileControllers.delete(tab);
@@ -897,7 +900,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     const resolvedBase = baseDir ?? currentCwd;
     if (parsed.trailingSlash) {
       const params = new URLSearchParams({ path: parsed.path });
-      if (resolvedBase) params.set("base", resolvedBase);
+      if (resolvedBase) params.set("baseDir", resolvedBase);
       void webApi<FileContentResponse>(`/api/files/content?${params.toString()}`)
         .then((res) => {
           if (res.kind === "dir") revealInTree(res.path, true);

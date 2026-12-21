@@ -3,6 +3,7 @@ import {
   type FolderEntry, type FolderListing, type ScopePreset,
 } from "../../shared/client";
 import { attachLightDismissFallback } from "../../ui/dialog";
+import { createEl as el, createSvg } from "./dom";
 
 export const folderName = (path: string): string => pathBasename(path);
 
@@ -13,23 +14,6 @@ export interface FolderPickerOpenOptions {
   home?: string;
 }
 
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-function createSvg(paths: string[], size: number, strokeWidth = "1.35"): SVGSVGElement {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  for (const [k, v] of [["width", String(size)], ["height", String(size)], ["viewBox", "0 0 16 16"], ["fill", "none"], ["aria-hidden", "true"]] as const) {
-    svg.setAttribute(k, v);
-  }
-  for (const d of paths) {
-    const p = document.createElementNS(SVG_NS, "path");
-    for (const [k, v] of [["d", d], ["stroke", "currentColor"], ["stroke-width", strokeWidth], ["stroke-linecap", "round"], ["stroke-linejoin", "round"]] as const) {
-      p.setAttribute(k, v);
-    }
-    svg.append(p);
-  }
-  return svg;
-}
-
 const ICON_CHEVRON = createSvg(["M6 4l4 4-4 4"], 12, "1.65");
 const ICON_FOLDER_CLOSED = createSvg(["M2 4.25A1.25 1.25 0 0 1 3.25 3h3.1l1.3 1.4h5.1A1.25 1.25 0 0 1 14 5.65v6.1A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z"], 15);
 const ICON_FOLDER_OPEN = createSvg([
@@ -38,13 +22,6 @@ const ICON_FOLDER_OPEN = createSvg([
 ], 15);
 const ICON_HOME = createSvg(["M2.5 7.5 8 3l5.5 4.5", "M4 6.5V13h3v-3.5h2V13h3V6.5"], 14);
 const cloneIcon = (icon: SVGSVGElement): SVGSVGElement => icon.cloneNode(true) as SVGSVGElement;
-
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
 
 function branchNote(text: string, depth: number, isError = false): HTMLDivElement {
   const note = el("div", isError ? "tree-branch-note tree-branch-error" : "tree-branch-note", text);

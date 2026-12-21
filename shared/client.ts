@@ -1,22 +1,19 @@
-import type { PiModel, ServerEvent, SessionLifecycle, SubagentItem } from "./protocol";
-
-export interface SessionRecord {
-  id: string;
-  cwd: string;
-  createdAt: number;
-  updatedAt?: number;
-  sessionFile?: string;
-}
+import type { PiModel, SessionAttention, SessionLifecycle, SessionStatus, SubagentItem } from "./protocol";
 
 export const isSessionId = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 
-export type SessionAttention = "dialog" | "error" | "done";
-
-export interface SessionSummary extends SessionRecord {
-  title: string;
+export interface SessionSummary {
+  id: string;
+  nodeId?: string;
+  parentSessionId?: string;
+  parentNodeId?: string;
+  cwd: string;
+  createdAt: number;
   updatedAt: number;
-  status: "saved" | "idle" | "running" | "stopped";
+  sessionFile?: string;
+  title: string;
+  status: SessionStatus;
   lifecycle?: SessionLifecycle;
   archiveReason?: string;
   attention?: SessionAttention;
@@ -24,8 +21,15 @@ export interface SessionSummary extends SessionRecord {
   activeWork?: boolean;
   scopeLabel?: string;
   scopeRoot?: string;
+  model?: PiModel;
+  thinkingLevel?: string;
+  lastSeq?: number;
+  lastSeenSeq?: number;
   subagents?: SubagentItem[];
 }
+
+export const sessionAttention = (item: Pick<SessionSummary, "attention">): Exclude<SessionAttention, "none"> | undefined =>
+  item.attention && item.attention !== "none" ? item.attention : undefined;
 
 export interface ScopePreset {
   id: string;
@@ -57,7 +61,6 @@ export interface WebBootstrapData {
   sessionsRevision?: number;
   models?: DraftModelsResponse;
   queryFolder?: string;
-  sessionEvents?: ServerEvent[];
 }
 
 export interface FolderEntry {
@@ -98,7 +101,7 @@ function sessionAttentionRank(item: SessionSummary): number {
 }
 
 const sessionSortTime = (item: SessionSummary) =>
-  item.attention && item.attentionAt ? Math.max(item.updatedAt, item.attentionAt) : item.updatedAt;
+  sessionAttention(item) && item.attentionAt ? Math.max(item.updatedAt, item.attentionAt) : item.updatedAt;
 
 export function sortInboxSessions(items: readonly SessionSummary[]): SessionSummary[] {
   return items.toSorted((a, b) =>
@@ -119,7 +122,7 @@ export function sortSubagents<T extends Pick<SubagentItem, "status" | "startedAt
 }
 
 /** Newest stopped subagents kept visible when a session has no live ones. */
-export const SUBAGENT_STOPPED_PREVIEW = 5;
+const SUBAGENT_STOPPED_PREVIEW = 5;
 
 export interface SubagentFold {
   /** "stopped": tail behind live subagents; "older": stopped beyond the newest preview. */
@@ -128,7 +131,7 @@ export interface SubagentFold {
   open: boolean;
 }
 
-export interface SubagentTreeView<T> {
+interface SubagentTreeView<T> {
   visible: T[];
   /** Absent when nothing is folded or a selected subagent forces the tail open. */
   fold?: SubagentFold;

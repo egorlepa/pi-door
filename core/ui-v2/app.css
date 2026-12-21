@@ -76,14 +76,11 @@ html, body {
 
 /* Shared truncation & surface helpers */
 #draft-scope-label, #session-title, .top-bar-scope, .session-list-scope, .session-list-title, .session-subagent-name,
-.compaction-point-label, .model-change-label, .user-skill-path, .user-file-name,
+.model-change-label, .user-skill-path, .user-file-name,
 .attachment-file-name, .archived-banner-reason, .pill-main, .popover-label,
 .autocomplete-description, .agent-name, .agent-meta, .scope-menu-label, .scope-menu-detail,
-.shortcut-label, .tree-name, .folder-selected-preview {
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-
-.tool-value-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shortcut-label, .tree-name, .folder-selected-preview, .tool-value-preview,
+.tool-value-preview { min-width: 0; }
 
 .code-copy-icon-check, .code-copy-icon-error, .copy-live:empty, .draft-error:empty,
 #connection:empty, #folder-status:empty, .top-bar.draft-mobile-bar,
@@ -641,25 +638,15 @@ html, body {
   &:hover { background: var(--pi-list-hover-bg); color: var(--pi-link-active-fg); }
 }
 
-.compaction-divider { scroll-margin-top: 16px; &.is-highlighted > .compaction-summary { animation: compaction-summary-highlight 1.2s ease-out; } }
+.compaction-divider { scroll-margin-top: 16px; }
 .compaction-body { margin: 6px 0 0 5px; padding: 4px 0 4px 12px; border-left: 2px solid var(--pi-border); color: var(--pi-fg-muted); }
-.compaction-point-divider, .model-change-divider {
+.model-change-divider {
   display: flex; align-items: center; gap: 12px; width: 100%;
   color: var(--pi-fg-muted); font-size: 0.85em; line-height: 1.4; user-select: none;
-  &::before, &::after { content: ""; flex: 1 1 0; min-width: 16px; }
-}
-.compaction-point-divider::before, .compaction-point-divider::after { height: 0; border-top: 1px dashed var(--pi-border); opacity: 0.85; }
-.model-change-divider::before, .model-change-divider::after { height: 1px; background: var(--pi-border); opacity: 0.75; }
-.compaction-point-link {
-  display: inline-flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; padding: 2px 8px;
-  border: 0; border-radius: 6px; background: transparent; color: inherit; text-decoration: none; cursor: pointer;
-  transition: background-color 0.1s ease, color 0.1s ease;
-  &:hover { background: var(--pi-list-hover-bg); color: var(--pi-fg); }
-  &:focus-visible { outline: 2px solid var(--pi-focus-border); outline-offset: 2px; }
+  &::before, &::after { content: ""; flex: 1 1 0; min-width: 16px; height: 1px; background: var(--pi-border); opacity: 0.75; }
 }
 .compaction-summary:focus-visible { outline: 2px solid var(--pi-focus-border); outline-offset: 2px; }
-.compaction-point-label, .model-change-label { flex: 0 1 auto; min-width: 0; }
-.compaction-point-jump { flex: 0 0 auto; color: var(--pi-link-fg); white-space: nowrap; }
+.model-change-label { flex: 0 1 auto; min-width: 0; }
 
 .activity-slot { min-height: 26px; display: flex; align-items: center; }
 .activity-row {
@@ -1197,10 +1184,6 @@ dialog.lightbox {
 /* === Keyframes === */
 @keyframes pi-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.2; } }
 @keyframes session-list-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
-@keyframes compaction-summary-highlight {
-  0%, 20% { background: color-mix(in srgb, var(--pi-link-fg) 18%, transparent); color: var(--pi-fg); }
-  100% { background: transparent; }
-}
 
 /* === Input Capabilities, Contrast, Motion & Forced Colors === */
 @media (hover: none) {
@@ -1249,8 +1232,7 @@ dialog.lightbox {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .compaction-point-link, .user-skill-chip { transition: none; }
-  .compaction-divider.is-highlighted > .compaction-summary { animation: none; }
+  .user-skill-chip { transition: none; }
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -1331,8 +1313,7 @@ dialog.lightbox {
   flex: none; padding: 0 5px; border-radius: 999px; border: 1px solid var(--pi-border);
   font-family: var(--pi-font-mono); font-size: 0.8em; font-weight: 500; color: var(--pi-fg-muted);
 }
-.fe-changes-list { list-style: none; margin: 0; padding: 2px 4px; }
-.fe-change-item {
+.fe-changes-list, .fe-change-item {
   display: flex; align-items: center; gap: 7px; inline-size: 100%; padding: 5px 8px;
   border: 0; border-radius: 5px; background: transparent; color: var(--pi-fg-ui);
   font-size: 1em; line-height: 1.35; text-align: start; cursor: pointer;
@@ -1397,7 +1378,7 @@ dialog.lightbox {
   }
   .context-progress { border: 1px solid CanvasText; &::-webkit-progress-value, &::-moz-progress-bar { background: Highlight; } }
   :where(a:any-link, button, summary, input, select, textarea, [tabindex="0"]):focus-visible,
-  .compaction-point-link:focus-visible, .compaction-summary:focus-visible, .user-skill-chip:focus-visible { outline: 2px solid Highlight; }
+  .compaction-summary:focus-visible, .user-skill-chip:focus-visible { outline: 2px solid Highlight; }
   .session-list-row[aria-current="page"], .session-subagent-row[aria-current="page"] { outline: 1px solid Highlight; outline-offset: -1px; }
   .session-list-row:focus-visible, .session-subagent-row:focus-visible, .session-list-expand-btn:focus-visible, .session-subagent-fold:focus-visible, .session-archive-summary:focus-visible, .session-list-archive-btn:focus-visible, .tree-row:focus-visible {
     outline-color: Highlight;

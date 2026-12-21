@@ -10,7 +10,8 @@ export interface EventSourceLike {
 }
 
 export interface ResilientEventSourceOptions {
-  url: string;
+  url: string | (() => string);
+  eventNames?: readonly string[];
   onMessage: (event: MessageEvent) => void;
   onError?: (source: EventSourceLike) => void;
   onReconnect?: (reason: ReconnectReason) => void;
@@ -37,6 +38,7 @@ const CLOSED_READY_STATE = 2;
 export function openResilientEventSource(options: ResilientEventSourceOptions): ResilientEventSource {
   const {
     url,
+    eventNames,
     onMessage,
     onError,
     onReconnect,
@@ -68,19 +70,26 @@ export function openResilientEventSource(options: ResilientEventSourceOptions): 
     const timestamp = now();
     connectedAt = timestamp;
     lastActivity = timestamp;
-    const current = createEventSource(url);
+    const targetUrl = typeof url === "function" ? url() : url;
+    const current = createEventSource(targetUrl);
     source = current;
     const isCurrent = () => source === current && !closed && !paused;
     const markAlive = () => {
       if (isCurrent()) lastActivity = now();
     };
-    current.onopen = markAlive;
-    current.addEventListener("ping", markAlive);
-    current.onmessage = (event) => {
+    const handleMessage = (event: MessageEvent) => {
       if (!isCurrent()) return;
       lastActivity = now();
       onMessage(event);
     };
+    current.onopen = markAlive;
+    current.addEventListener("ping", markAlive);
+    current.onmessage = handleMessage;
+    if (eventNames) {
+      for (const name of eventNames) {
+        current.addEventListener(name, (event) => handleMessage(event as MessageEvent));
+      }
+    }
     current.onerror = () => {
       if (!isCurrent()) return;
       onError?.(current);

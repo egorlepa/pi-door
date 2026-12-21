@@ -1,60 +1,19 @@
 import { mountDraftComposer } from "../../ui/index";
 import { mountSessionList } from "../../ui/session-list";
-import type { ImageContent, SessionUiMessage } from "../../shared/protocol";
+import type { CreateSessionRequest, ImageContent, SessionUiMessage, WireContentBlock } from "../../shared/protocol";
 import {
   clampThinkingLevel, isAbsoluteFolderInput, normalizeComparePath, scoreScopeMatch,
-  sessionDisplayTitle, sessionScopeDisplay, shortenPath, WebApiError, webApi,
+  sessionAttention, sessionDisplayTitle, sessionScopeDisplay, shortenPath, WebApiError, webApi,
   type DraftModelOption, type DraftModelsResponse, type FolderEntry, type FolderListing,
   type FolderSearchResponse, type ScopePreset, type ScopesResponse, type SessionSummary,
   type WebBootstrapData,
 } from "../../shared/client";
 import { createFolderPicker, folderName } from "./folder-picker";
+import { byId, createCheckIcon, createEl, errMsg, readStoredList, readStoredString, writeStorage } from "./dom";
 import { openResilientEventSource } from "./sse";
 
 const RECENT_KEY = "pi-door.recent-projects";
 const LAST_SCOPE_KEY = "pi-door.last-scope";
-const errMsg = (err: unknown): string => err instanceof Error ? err.message : String(err);
-
-function readStoredList(key: string): string[] {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
-  } catch { return []; }
-}
-
-function readStoredString(key: string): string | undefined {
-  try { return localStorage.getItem(key)?.trim() || undefined; }
-  catch { return undefined; }
-}
-
-function writeStorage(key: string, value: string): void {
-  try { localStorage.setItem(key, value); } catch { /* Storage can be blocked. */ }
-}
-
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-function createEl<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-function createCheckIcon(className: string): SVGSVGElement {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  for (const [k, v] of [["class", className], ["width", "13"], ["height", "13"], ["viewBox", "0 0 16 16"], ["fill", "none"], ["aria-hidden", "true"]] as const) {
-    svg.setAttribute(k, v);
-  }
-  const path = document.createElementNS(SVG_NS, "path");
-  for (const [k, v] of [["d", "M3.5 8.5L6.5 11.5L12.5 4.5"], ["stroke", "currentColor"], ["stroke-width", "1.7"], ["stroke-linecap", "round"], ["stroke-linejoin", "round"]] as const) {
-    path.setAttribute(k, v);
-  }
-  svg.append(path);
-  return svg;
-}
-
-const byId = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
-
 function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
   return new Promise((resolve) => {
     const dialog = createEl("dialog", "confirm-dialog");
@@ -97,7 +56,7 @@ export function mountProjects(
   initialRoute: AppRoute,
   bootstrap: WebBootstrapData | undefined,
   navigate: NavigateFn,
-  onSessionsUpdated?: (sessions: readonly SessionSummary[]) => void,
+  onSessionsUpdated?: (sessions: readonly SessionSummary[], raw?: readonly SessionSummary[]) => void,
   onEvictSession?: (id: string) => void,
 ): ProjectsController {
   const mobileQuery = window.matchMedia("(max-width: 900px)");
@@ -479,7 +438,7 @@ export function mountProjects(
         scopeRemoteEntries = listing.directories;
         scopeRemoteExactPath = listing.path;
       } else {
-        const params = new URLSearchParams({ search: query });
+        const params = new URLSearchParams({ query });
         for (const root of collectSearchRoots()) params.append("root", root);
         const result = await webApi<FolderSearchResponse>(`/api/folders?${params}`, undefined, controller.signal);
         if (controller.signal.aborted || scopeQuery.trim() !== query) return;
@@ -566,7 +525,7 @@ export function mountProjects(
       document.title = `${displayTitle} - Pi Door`;
     }
 
-    const attentionCount = sessions.filter((item) => item.lifecycle !== "archived" && Boolean(item.attention)).length;
+    const attentionCount = sessions.filter((item) => item.lifecycle !== "archived" && Boolean(sessionAttention(item))).length;
     attentionBadge.hidden = attentionCount === 0;
     if (attentionCount > 0) {
       attentionBadge.textContent = String(attentionCount);
@@ -633,13 +592,20 @@ export function mountProjects(
       renderDraftControls();
     };
     try {
-      const payload: Record<string, unknown> = { cwd };
-      if (selectedModel) payload.model = { provider: selectedModel.provider, modelId: selectedModel.id };
+      const payload: CreateSessionRequest = { cwd };
+      if (selectedModel) { payload.provider = selectedModel.provider; payload.modelId = selectedModel.id; }
       if (selectedThinkingLevel) payload.thinkingLevel = selectedThinkingLevel;
-      if (options.prompt !== undefined) payload.prompt = options.prompt;
-      if (options.images?.length) payload.images = options.images;
-      if (options.clientId) payload.clientId = options.clientId;
-      const session = await webApi<SessionSummary>("/api/sessions", payload);
+      if (options.prompt !== undefined) payload.initialMessage = options.prompt;
+      if (options.images?.length) {
+        payload.initialImages = options.images.map<WireContentBlock>((img) => ({
+          type: "image",
+          data: img.data,
+          mimeType: img.mimeType,
+          ...(img.url ? { url: img.url } : {}),
+        }));
+      }
+      const created = await webApi<{ session: SessionSummary } | SessionSummary>("/api/sessions", payload);
+      const session = "session" in created && created.session ? created.session : created as SessionSummary;
       remember(session.cwd);
       if (options.clientId) emitDraft({ type: "send_result", clientId: options.clientId, ok: true });
       const fromNewDraft = !sessionId && new URLSearchParams(location.search).get("new") === "1";
@@ -793,13 +759,13 @@ export function mountProjects(
     try {
       const response = await webApi<{ sessions: SessionSummary[] }>("/api/sessions");
       if (request !== requestId) return;
-      sessions = response.sessions;
+      const raw = Array.isArray(response.sessions) ? response.sessions : [];
+      sessions = raw.filter((item) => !item.parentSessionId);
       error = undefined;
       loaded = true;
-      onSessionsUpdated?.(sessions);
+      onSessionsUpdated?.(sessions, raw);
     } catch (cause) {
       if (request !== requestId) return;
-      lastCatalogRevision = undefined;
       error = errMsg(cause);
     }
     render();
@@ -841,14 +807,21 @@ export function mountProjects(
 
   openResilientEventSource({
     url: "/api/sessions/events",
+    eventNames: ["catalog"],
     onMessage: (event) => {
-      let revision: number | undefined;
       try {
-        const payload = JSON.parse(event.data) as { revision?: unknown };
-        if (typeof payload?.revision === "number") revision = payload.revision;
-      } catch { /* Non-JSON or malformed payload still triggers a refresh. */ }
-      if (revision !== undefined && revision === lastCatalogRevision) return;
-      lastCatalogRevision = revision;
+        const payload = JSON.parse(String(event.data)) as { sessions?: SessionSummary[] };
+        if (Array.isArray(payload?.sessions)) {
+          requestId++;
+          const raw = payload.sessions;
+          sessions = raw.filter((item) => !item.parentSessionId);
+          error = undefined;
+          loaded = true;
+          onSessionsUpdated?.(sessions, raw);
+          render();
+          return;
+        }
+      } catch { /* Non-JSON or malformed payload falls back to refresh. */ }
       void refresh();
     },
     onError: () => { if (!loaded) void refresh(); },

@@ -451,48 +451,48 @@ mountChat(document.getElementById("root")!, {
 
     // Start streaming thinking (ThinkingCard active=true) then transition to text (active=false)
     await tab.evaluate(`(() => {
-      window.__emit({ type: "rpc_event", event: { type: "agent_start" } });
-      window.__emit({ type: "rpc_event", event: { type: "message_start", message: { role: "assistant", content: [], timestamp: 100 } } });
-      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } } });
-      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "thought 1" } } });
+      window.__emit({ type: "wire_event", event: { sessionId: "s1", seq: 1, ts: 100, payload: { type: "turn_started", entryId: "e-1" } } });
+      window.__emit({ type: "wire_event", event: { sessionId: "s1", seq: 2, ts: 110, payload: { type: "content_delta", entryId: "e-1", blockIndex: 0, delta: { deltaType: "thinking", thinking: "thought 1" } } } });
     })()`);
     await Bun.sleep(60);
 
     await tab.evaluate(`(() => {
-      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "thought 1" } } });
-      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 1 } } });
-      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "Part 1 " } } });
+      window.__emit({ type: "wire_event", event: { sessionId: "s1", seq: 3, ts: 150, payload: { type: "content_delta", entryId: "e-1", blockIndex: 1, delta: { deltaType: "text", text: "Part 1 " } } } });
     })()`);
     await Bun.sleep(60);
 
-    // Re-render ThinkingCard with updated props and commit final text via message_end
+    // Re-render ThinkingCard with updated props and commit final text via entry_appended + turn_ended
     await tab.evaluate(`(() => {
-      window.__emit({ type: "rpc_event", event: { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "Part 2" } } });
-      window.__emit({ type: "rpc_event", event: { type: "message_end", message: {
-        role: "assistant",
-        content: [
-          { type: "thinking", thinking: "thought 1", durationMs: 120, streaming: false },
-          { type: "text", text: "Part 1 Part 2 Final" },
-        ],
-        stopReason: "stop",
-        timestamp: 100,
-      } } });
-      window.__emit({ type: "rpc_event", event: { type: "agent_settled", aborted: false } });
+      window.__emit({ type: "wire_event", event: { sessionId: "s1", seq: 4, ts: 180, payload: { type: "content_delta", entryId: "e-1", blockIndex: 1, delta: { deltaType: "text", text: "Part 2" } } } });
+      window.__emit({ type: "wire_event", event: { sessionId: "s1", seq: 5, ts: 220, payload: { type: "entry_appended", entry: {
+        id: "e-1", sessionId: "s1", seq: 5, createdAt: 100,
+        payload: {
+          kind: "assistant",
+          content: [
+            { type: "thinking", thinking: "thought 1", durationMs: 120 },
+            { type: "text", text: "Part 1 Part 2 Final" },
+          ],
+          stopReason: "end_turn",
+        },
+      } } } });
+      window.__emit({ type: "wire_event", event: { sessionId: "s1", seq: 6, ts: 220, payload: { type: "turn_ended", entryId: "e-1", stopReason: "end_turn", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } } });
     })()`);
 
     // Toggle ToolCallCard live background task timer false -> true -> false on the same mounted card
     await tab.evaluate(`(() => {
-      window.__emit({ type: "rpc_event", event: { type: "message_end", message: {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "tc-bg", name: "bash", arguments: { command: "sleep 1" } }],
-        stopReason: "toolUse",
-        timestamp: 200,
+      window.__emit({ type: "wire_event", event: { sessionId: "s1", seq: 7, ts: 250, payload: { type: "entry_appended", entry: {
+        id: "e-2", sessionId: "s1", seq: 7, createdAt: 200,
+        payload: {
+          kind: "assistant",
+          content: [{ type: "toolCall", id: "tc-bg", name: "bash", arguments: { command: "sleep 1" } }],
+          stopReason: "tool_use",
+        },
+      } } } });
+      window.__emit({ type: "wire_event", event: { sessionId: "s1", seq: 8, ts: 260, payload: {
+        type: "tool_finished", toolCallId: "tc-bg", toolName: "bash", isError: false, durationMs: 10,
+        details: { kind: "bash", backgrounded: true, id: "bg-1" },
       } } });
-      window.__emit({ type: "rpc_event", event: {
-        type: "tool_execution_end", toolCallId: "tc-bg", toolName: "bash", isError: false, durationMs: 10,
-        result: { content: [{ type: "text", text: "started" }], details: { kind: "bash", backgrounded: true, id: "bg-1" } },
-      } });
-      window.__emit({ type: "background_tasks", tasks: [{ id: "bg-1", kind: "bash", command: "sleep 1", startedAt: Date.now(), running: true }] });
+      window.__emit({ type: "background_tasks", tasks: [{ id: "bg-1", startedAt: Date.now() }] });
     })()`);
     await Bun.sleep(60);
     await tab.evaluate(`window.__emit({ type: "background_tasks", tasks: [] })`);

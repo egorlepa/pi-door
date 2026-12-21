@@ -11,28 +11,20 @@ import { formatFileSize } from "./attachments";
 import { findSkillTrigger } from "./autocomplete";
 import { AutocompletePopup, useComposerAutocomplete } from "./composer-autocomplete";
 import { attachLightDismissFallback } from "./dialog";
-import { ArchiveIcon, ChevronRightIcon, CloseIcon, FileIcon } from "./icons";
+import { ArchiveIcon, ChevronRightIcon, CloseIcon, FileIcon, Svg } from "./icons";
 import { useSessionClient, useViewActive } from "./session-client";
 
 const SendIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path d="M8 13V3M8 3L3.75 7.25M8 3L12.25 7.25" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-  </svg>
+  <Svg size={15}><path d="M8 13V3M8 3L3.75 7.25M8 3L12.25 7.25" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></Svg>
 );
 const SteerIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path d="M4 13V9C4 6.8 5.8 5 8 5H12.5M12.5 5L9.5 2M12.5 5L9.5 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-  </svg>
+  <Svg size={15}><path d="M4 13V9C4 6.8 5.8 5 8 5H12.5M12.5 5L9.5 2M12.5 5L9.5 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></Svg>
 );
 const StopIcon = () => (
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <rect x="3.5" y="3.5" width="9" height="9" rx="1.8" fill="currentColor" />
-  </svg>
+  <Svg size={13}><rect x="3.5" y="3.5" width="9" height="9" rx="1.8" fill="currentColor" /></Svg>
 );
 const PlusIcon = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-  </svg>
+  <Svg size={14}><path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /></Svg>
 );
 
 function ContextRingIcon({ percent }: { percent: number | null | undefined }) {
@@ -302,20 +294,17 @@ function McpPopover({ binding, servers, summary, busy, onRefresh, onAction, onCl
         title="MCP" sub={<span class="agents-header-sub">{summary}</span>} onClose={onClose}
         actions={
           <button type="button" class="agents-close" title="Refresh" aria-label="Refresh MCP servers" onClick={onRefresh}>
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M13.5 2.5v4h-4M13.3 6.5a5.5 5.5 0 1 0 0 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
+            <Svg size={12}><path d="M13.5 2.5v4h-4M13.3 6.5a5.5 5.5 0 1 0 0 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></Svg>
           </button>
         }
       />
       <div class="agents-list">
-        {servers.map(({ name, state, exposure, toolCount, error }) => {
+        {servers.map(({ name, state, toolCount, error }) => {
           const action: McpAction = state === "needs-auth" ? "login" : "reconnect";
           const actionLabel = action === "login" ? "Login" : "Reconnect";
           const isBusy = busy.has(name);
           const meta = [MCP_STATE_LABELS[state]];
           if (state === "connected" && toolCount !== undefined) meta.push(`${toolCount} ${toolCount === 1 ? "tool" : "tools"}`);
-          meta.push(exposure);
           return (
             <div class="agent-row" key={name}>
               <span class={`tool-dot ${MCP_STATE_DOTS[state]}`} aria-hidden="true" />

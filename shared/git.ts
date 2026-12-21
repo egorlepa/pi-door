@@ -44,155 +44,19 @@ export interface GitDiffResponse {
   deletions: number;
 }
 
-export type DiffLineKind = "hunk" | "add" | "del" | "context" | "meta";
+type DiffLineKind = "hunk" | "add" | "del" | "context" | "meta";
 
-export interface ParsedDiffLine {
+interface ParsedDiffLine {
   kind: DiffLineKind;
   text: string;
   oldLine?: number;
   newLine?: number;
 }
 
-export interface ParsedUnifiedDiff {
+interface ParsedUnifiedDiff {
   lines: ParsedDiffLine[];
   additions: number;
   deletions: number;
-}
-
-const UNMERGED_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
-
-function normalizeGitStatus(x: string, y: string): GitChangeStatus {
-  const xy = `${x}${y}`;
-  if (xy === "??") return "?";
-  if (UNMERGED_CODES.has(xy) || x === "U" || y === "U") return "U";
-  if (x === "R" || y === "R") return "R";
-  if (x === "C" || y === "C") return "C";
-  if (x === "D" || y === "D") return "D";
-  if (x === "A" || y === "A") return "A";
-  return "M";
-}
-
-function joinRepoPath(repoRoot: string, relPath: string): string {
-  const cleanRoot = repoRoot === "/" ? "" : repoRoot.replace(/\/+$/, "");
-  return `${cleanRoot}/${relPath.replace(/^\/+/, "")}`;
-}
-
-export interface ParsedBranchHeader {
-  branch?: string;
-  detached?: boolean;
-  ahead?: number;
-  behind?: number;
-}
-
-export function parseGitBranchHeader(header: string): ParsedBranchHeader {
-  const body = header.startsWith("## ") ? header.slice(3).trim() : header.trim();
-  if (!body) return {};
-
-  if (body.startsWith("HEAD (no branch)")) {
-    return { detached: true };
-  }
-
-  const unbornPrefix = "No commits yet on ";
-  const initialPrefix = "Initial commit on ";
-  if (body.startsWith(unbornPrefix)) {
-    return { branch: body.slice(unbornPrefix.length).trim() };
-  }
-  if (body.startsWith(initialPrefix)) {
-    return { branch: body.slice(initialPrefix.length).trim() };
-  }
-
-  let ahead: number | undefined;
-  let behind: number | undefined;
-  let headPart = body;
-
-  const bracketMatch = /\s+\[([^\]]+)\]$/.exec(body);
-  if (bracketMatch) {
-    headPart = body.slice(0, bracketMatch.index);
-    const tracking = bracketMatch[1]!;
-    const aheadMatch = /\bahead\s+(\d+)\b/.exec(tracking);
-    const behindMatch = /\bbehind\s+(\d+)\b/.exec(tracking);
-    if (aheadMatch) ahead = Number(aheadMatch[1]);
-    if (behindMatch) behind = Number(behindMatch[1]);
-  }
-
-  const dotsIdx = headPart.indexOf("...");
-  const branch = (dotsIdx >= 0 ? headPart.slice(0, dotsIdx) : headPart).trim();
-  return {
-    ...(branch ? { branch } : {}),
-    ...(ahead !== undefined && ahead > 0 ? { ahead } : {}),
-    ...(behind !== undefined && behind > 0 ? { behind } : {}),
-  };
-}
-
-export function parseGitPorcelain(
-  raw: string,
-  repoRoot: string,
-  maxFiles = 500,
-): {
-  branch?: string;
-  detached?: boolean;
-  ahead?: number;
-  behind?: number;
-  files: GitChangedFile[];
-  truncated: boolean;
-  totalCount: number;
-} {
-  const records = raw.split("\0");
-  let idx = 0;
-  let branchInfo: ParsedBranchHeader = {};
-
-  if (records.length > 0 && records[0]!.startsWith("## ")) {
-    branchInfo = parseGitBranchHeader(records[0]!);
-    idx = 1;
-  }
-
-  const files: GitChangedFile[] = [];
-  let totalCount = 0;
-
-  while (idx < records.length) {
-    const rec = records[idx++]!;
-    if (rec.length < 4 || rec[2] !== " ") continue;
-    const x = rec[0]!;
-    const y = rec[1]!;
-    const xy = `${x}${y}`;
-    if (xy === "!!") continue;
-
-    const relPath = rec.slice(3);
-    let oldPath: string | undefined;
-    if (x === "R" || x === "C" || y === "R" || y === "C") {
-      const nextRec = records[idx++];
-      if (nextRec !== undefined && nextRec.length > 0) oldPath = nextRec;
-    }
-
-    if (!relPath) continue;
-    totalCount++;
-    if (files.length >= maxFiles) continue;
-
-    const untracked = xy === "??";
-    const staged = !untracked && x !== " " && x !== "?";
-    const unstaged = !untracked && y !== " " && y !== "?";
-    const status = normalizeGitStatus(x, y);
-
-    files.push({
-      path: relPath,
-      absPath: joinRepoPath(repoRoot, relPath),
-      status,
-      xy,
-      ...(oldPath ? { oldPath } : {}),
-      staged,
-      unstaged,
-      untracked,
-    });
-  }
-
-  files.sort((a, b) => a.path.localeCompare(b.path));
-
-  return {
-    ...branchInfo,
-    files,
-    truncated: totalCount > files.length,
-    totalCount,
-  };
 }
 
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
