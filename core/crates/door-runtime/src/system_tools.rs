@@ -35,7 +35,7 @@ impl PendingArchiveSlot {
     }
 }
 
-/// Deferred built-in tool allowing the agent to archive the current session at turn end.
+/// Built-in tool allowing the agent to archive the current session at turn end.
 pub struct SessionArchiveTool {
     runtime: Weak<NodeRuntime>,
     supervisor: Arc<ProcessSupervisor>,
@@ -76,7 +76,7 @@ impl Tool for SessionArchiveTool {
                 },
                 "additionalProperties": false
             }),
-            exposure: ToolExposure::Deferred,
+            exposure: ToolExposure::Eager,
             source: "builtin".to_string(),
         }
     }
@@ -113,7 +113,7 @@ impl Tool for SessionArchiveTool {
     }
 }
 
-/// Deferred built-in tool for running a stateless web search LLM call when enabled.
+/// Built-in tool for running a stateless web search LLM call when enabled.
 pub struct WebSearchTool {
     runtime: Weak<NodeRuntime>,
 }
@@ -141,7 +141,7 @@ impl Tool for WebSearchTool {
                 "required": ["query"],
                 "additionalProperties": false
             }),
-            exposure: ToolExposure::Deferred,
+            exposure: ToolExposure::Eager,
             source: "builtin".to_string(),
         }
     }

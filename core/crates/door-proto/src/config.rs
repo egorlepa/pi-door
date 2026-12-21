@@ -30,6 +30,7 @@ pub struct DoorConfig {
     pub subagent: SubagentConfig,
     pub background: BackgroundConfig,
     pub hooks: HooksConfig,
+    pub mcp: McpConfig,
 }
 
 impl Default for DoorConfig {
@@ -51,6 +52,7 @@ impl Default for DoorConfig {
             subagent: SubagentConfig::default(),
             background: BackgroundConfig::default(),
             hooks: HooksConfig::default(),
+            mcp: McpConfig::default(),
         }
     }
 }
@@ -218,6 +220,14 @@ impl Default for HooksConfig {
             timeout_ms: 5000,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Expose deferred MCP resource tools (`list_mcp_resources`,
+    /// `list_mcp_resource_templates`, `read_mcp_resource`) to sessions.
+    pub expose_resources: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

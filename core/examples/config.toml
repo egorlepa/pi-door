@@ -67,3 +67,7 @@ monitor_max_events_per_min = 30
 [hooks]
 enabled = true
 timeout_ms = 5000
+
+[mcp]
+# Expose deferred MCP resource tools (list_mcp_resources, list_mcp_resource_templates, read_mcp_resource):
+expose_resources = false

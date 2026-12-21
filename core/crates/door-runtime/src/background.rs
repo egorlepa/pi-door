@@ -687,7 +687,7 @@ impl BackgroundHandoff for ProcessSupervisor {
     }
 }
 
-/// Deferred built-in tool for streaming shell stdout/stderr bursts as session events.
+/// Built-in tool for streaming shell stdout/stderr bursts as session events.
 pub struct MonitorTool {
     supervisor: Arc<ProcessSupervisor>,
 }
@@ -727,7 +727,7 @@ impl Tool for MonitorTool {
                 "required": ["command"],
                 "additionalProperties": false
             }),
-            exposure: ToolExposure::Deferred,
+            exposure: ToolExposure::Eager,
             source: "builtin".to_string(),
         }
     }
@@ -760,7 +760,7 @@ impl Tool for MonitorTool {
     }
 }
 
-/// Deferred built-in tool for stopping one or all background/monitor tasks.
+/// Built-in tool for stopping one or all background/monitor tasks.
 pub struct BgStopTool {
     supervisor: Arc<ProcessSupervisor>,
 }
@@ -791,7 +791,7 @@ impl Tool for BgStopTool {
                 },
                 "additionalProperties": false
             }),
-            exposure: ToolExposure::Deferred,
+            exposure: ToolExposure::Eager,
             source: "builtin".to_string(),
         }
     }

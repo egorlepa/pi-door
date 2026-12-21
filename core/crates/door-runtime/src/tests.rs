@@ -353,22 +353,24 @@ async fn test_prompt_cache_invariant_and_tail_system_updates() {
     let mock = MockLlmTransport::from_fn(move |_req, _cancel| {
         let n = tc.fetch_add(1, Ordering::SeqCst);
         let events = match n {
-            // Turn 1 round 1: load deferred tool `bg_stop` via tool_search -> changes <deferred_tools>
+            // Turn 1 round 1: load deferred tool `list_mcp_resources` via tool_search -> changes <deferred_tools>
             0 => tool_call_response(vec![(
                 "ts1",
                 "tool_search",
-                json!({ "names": ["bg_stop"] }),
+                json!({ "names": ["list_mcp_resources"] }),
             )]),
-            1 => text_response("Loaded bg_stop."),
+            1 => text_response("Loaded list_mcp_resources."),
             // Turn 2: no dynamic sections change -> no new SystemUpdate should be emitted!
             _ => text_response("Second turn done."),
         };
         Ok(stream::iter(events.into_iter().map(Ok)).boxed())
     });
 
+    let mut cfg = TestEnv::default_config();
+    cfg.mcp.expose_resources = true;
     let env = TestEnv::new(
         mock.clone(),
-        TestEnv::default_config(),
+        cfg,
         Arc::new(LuaExtCatalog::empty()),
     );
     let summary = env
@@ -424,8 +426,8 @@ async fn test_prompt_cache_invariant_and_tail_system_updates() {
     assert_eq!(reqs[0].system_prompt, reqs[1].system_prompt);
     assert_eq!(reqs[1].system_prompt, reqs[2].system_prompt);
 
-    // Call 0: bg_stop is NOT in active tools yet; dynamic updates are LlmRole::System in tail.
-    assert!(!reqs[0].tools.iter().any(|t| t.name == "bg_stop"));
+    // Call 0: list_mcp_resources is NOT in active tools yet; dynamic updates are LlmRole::System in tail.
+    assert!(!reqs[0].tools.iter().any(|t| t.name == "list_mcp_resources"));
     let sys_count_0 = reqs[0]
         .messages
         .iter()
@@ -433,8 +435,8 @@ async fn test_prompt_cache_invariant_and_tail_system_updates() {
         .count();
     assert!(sys_count_0 >= 1, "expected initial tail SystemUpdate messages");
 
-    // Call 1 (after tool_search): bg_stop IS now in active tools, and <deferred_tools> delta was appended in tail.
-    assert!(reqs[1].tools.iter().any(|t| t.name == "bg_stop"));
+    // Call 1 (after tool_search): list_mcp_resources IS now in active tools, and <deferred_tools> delta was appended in tail.
+    assert!(reqs[1].tools.iter().any(|t| t.name == "list_mcp_resources"));
     let sys_count_1 = reqs[1]
         .messages
         .iter()
@@ -3040,20 +3042,22 @@ async fn test_session_respawn_preserves_prefix_and_deferred_tools_and_updates_pr
     let mock = MockLlmTransport::from_fn(move |_req, _cancel| {
         let n = tc.fetch_add(1, Ordering::SeqCst);
         let events = match n {
-            // Turn 1 round 1: load deferred tool `bg_stop` via tool_search
+            // Turn 1 round 1: load deferred tool `list_mcp_resources` via tool_search
             0 => tool_call_response(vec![(
                 "ts1",
                 "tool_search",
-                json!({ "names": ["bg_stop"] }),
+                json!({ "names": ["list_mcp_resources"] }),
             )]),
             _ => text_response(&format!("Response {n}")),
         };
         Ok(stream::iter(events.into_iter().map(Ok)).boxed())
     });
 
+    let mut cfg = TestEnv::default_config();
+    cfg.mcp.expose_resources = true;
     let env = TestEnv::new(
         mock.clone(),
-        TestEnv::default_config(),
+        cfg,
         Arc::new(LuaExtCatalog::empty()),
     );
     let system_md = env.dir.join("config").join("SYSTEM.md");
@@ -3161,11 +3165,11 @@ async fn test_session_respawn_preserves_prefix_and_deferred_tools_and_updates_pr
         assert_eq!(req.system_prompt, "System v1.");
     }
 
-    // 2. Loaded deferred tool `bg_stop` survives actor respawn verbatim without re-running tool_search!
-    assert!(!reqs[0].tools.iter().any(|t| t.name == "bg_stop"));
-    assert!(reqs[1].tools.iter().any(|t| t.name == "bg_stop"));
-    assert!(reqs[2].tools.iter().any(|t| t.name == "bg_stop"));
-    assert!(reqs[3].tools.iter().any(|t| t.name == "bg_stop"));
+    // 2. Loaded deferred tool `list_mcp_resources` survives actor respawn verbatim without re-running tool_search!
+    assert!(!reqs[0].tools.iter().any(|t| t.name == "list_mcp_resources"));
+    assert!(reqs[1].tools.iter().any(|t| t.name == "list_mcp_resources"));
+    assert!(reqs[2].tools.iter().any(|t| t.name == "list_mcp_resources"));
+    assert!(reqs[3].tools.iter().any(|t| t.name == "list_mcp_resources"));
     assert_eq!(reqs[2].tools, reqs[3].tools);
 
     // 3. Live edit did not spam SystemUpdate; respawn emitted exactly 1 SystemUpdate for project_context; /reload emitted 1 more.
@@ -3211,14 +3215,14 @@ async fn test_compaction_filters_old_system_updates_and_refreshes_context() {
         let events = match n {
             // Turn 1: old message
             0 => text_response("Turn 1 reply."),
-            // Turn 2 (kept inside keep_recent_tokens): load deferred tool `bg_stop`,
+            // Turn 2 (kept inside keep_recent_tokens): load deferred tool `list_mcp_resources`,
             // which emits a pre-compaction SystemUpdate inside the kept slice!
             1 => tool_call_response(vec![(
                 "ts_keep",
                 "tool_search",
-                json!({ "names": ["bg_stop"] }),
+                json!({ "names": ["list_mcp_resources"] }),
             )]),
-            2 => text_response("Turn 2 loaded bg_stop."),
+            2 => text_response("Turn 2 loaded list_mcp_resources."),
             _ => text_response("Post-compaction reply."),
         };
         Ok(stream::iter(events.into_iter().map(Ok)).boxed())
@@ -3226,6 +3230,7 @@ async fn test_compaction_filters_old_system_updates_and_refreshes_context() {
 
     let mut cfg = TestEnv::default_config();
     cfg.compaction.keep_recent_tokens = 250;
+    cfg.mcp.expose_resources = true;
 
     let env = TestEnv::new(mock.clone(), cfg, Arc::new(LuaExtCatalog::empty()));
     let system_md = env.dir.join("config").join("SYSTEM.md");
@@ -3330,7 +3335,7 @@ async fn test_compaction_filters_old_system_updates_and_refreshes_context() {
     // Post-compaction turn refreshes SYSTEM.md and AGENTS.md, preserves loaded_deferred,
     // and drops pre-compaction SystemUpdate entries from the kept suffix.
     assert_eq!(after_compact_req.system_prompt, "System v2 after compact.");
-    assert!(after_compact_req.tools.iter().any(|t| t.name == "bg_stop"));
+    assert!(after_compact_req.tools.iter().any(|t| t.name == "list_mcp_resources"));
 
     let after_text = messages_to_text(after_compact_req);
     assert!(after_text.contains("CLEAN_COMPACT_SUMMARY"));
@@ -3364,7 +3369,7 @@ async fn test_compaction_filters_old_system_updates_and_refreshes_context() {
         stored.system_prompt.as_deref(),
         Some("System v2 after compact.")
     );
-    assert_eq!(stored.loaded_deferred, vec!["bg_stop".to_string()]);
+    assert_eq!(stored.loaded_deferred, vec!["list_mcp_resources".to_string()]);
 
     env.runtime.shutdown().await;
 }
@@ -3814,11 +3819,11 @@ async fn test_restart_drain_round_barrier_checkpoint_and_resume_across_runtime()
     std::fs::create_dir_all(dir.join("config")).unwrap();
     std::fs::write(dir.join("config/SYSTEM.md"), "Checkpoint system v1.\n").unwrap();
 
-    // Runtime 1: Round 0 calls tool_search("bg_stop") + slow bash tool.
+    // Runtime 1: Round 0 calls tool_search("list_mcp_resources") + slow bash tool.
     let mock1 = MockLlmTransport::from_fn(|_req, _cancel| {
         Ok(stream::iter(
             tool_call_response(vec![
-                ("ts_cp", "tool_search", json!({ "names": ["bg_stop"] })),
+                ("ts_cp", "tool_search", json!({ "names": ["list_mcp_resources"] })),
                 (
                     "sh_cp",
                     "bash",
@@ -3831,7 +3836,9 @@ async fn test_restart_drain_round_barrier_checkpoint_and_resume_across_runtime()
         .boxed())
     });
 
-    let (rt1, store1) = build_runtime_on_dir(&dir, mock1.clone(), TestEnv::default_config());
+    let mut cfg1 = TestEnv::default_config();
+    cfg1.mcp.expose_resources = true;
+    let (rt1, store1) = build_runtime_on_dir(&dir, mock1.clone(), cfg1);
     let restart_cancel = CancellationToken::new();
     rt1.set_restart_cancel(restart_cancel.clone());
 
@@ -3924,7 +3931,9 @@ async fn test_restart_drain_round_barrier_checkpoint_and_resume_across_runtime()
         Ok(stream::iter(text_response(text).into_iter().map(Ok)).boxed())
     });
 
-    let (rt2, store2) = build_runtime_on_dir(&dir, mock2.clone(), TestEnv::default_config());
+    let mut cfg2 = TestEnv::default_config();
+    cfg2.mcp.expose_resources = true;
+    let (rt2, store2) = build_runtime_on_dir(&dir, mock2.clone(), cfg2);
     let resumed_count = rt2.resume_from_restart_checkpoint().await.unwrap();
     assert_eq!(resumed_count, 1);
 
@@ -3938,7 +3947,7 @@ async fn test_restart_drain_round_barrier_checkpoint_and_resume_across_runtime()
     assert_eq!(reqs2.len(), 2);
     assert_eq!(reqs2[0].system_prompt, prefix_before);
     assert!(
-        reqs2[0].tools.iter().any(|t| t.name == "bg_stop"),
+        reqs2[0].tools.iter().any(|t| t.name == "list_mcp_resources"),
         "loaded_deferred tool must survive checkpointed restart"
     );
     assert!(
@@ -4230,4 +4239,131 @@ async fn test_restart_cancel_resumes_paused_session_and_kill_bg_unblocks_monitor
 
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_builtin_tool_exposure_and_feature_flags() {
+    // 1. Default config: integral harness tools are Eager; web_search and MCP resource tools are omitted.
+    let mock_default = MockLlmTransport::from_queue(vec![text_response("ok")]);
+    let env_default = TestEnv::new(
+        mock_default.clone(),
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let s1 = env_default
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env_default.workspace.display().to_string(),
+            title: Some("Default Exposure".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    env_default
+        .runtime
+        .send_action(
+            &s1.id,
+            SessionAction::Send {
+                message: "hello".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "exp1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_idle(&env_default.runtime, &s1.id, 5000).await;
+
+    let req1 = &mock_default.recorded()[0];
+    let active1: std::collections::HashSet<&str> = req1.tools.iter().map(|t| t.name.as_str()).collect();
+    for expected in [
+        "bash",
+        "read",
+        "skill",
+        "tool_search",
+        "agent_spawn",
+        "agent_send",
+        "agent_list",
+        "agent_stop",
+        "monitor",
+        "bg_stop",
+        "session_archive",
+    ] {
+        assert!(active1.contains(expected), "expected eager builtin tool {expected}");
+    }
+    for omitted in [
+        "web_search",
+        "list_mcp_resources",
+        "list_mcp_resource_templates",
+        "read_mcp_resource",
+    ] {
+        assert!(!active1.contains(omitted), "unexpected active tool {omitted}");
+    }
+    let text1 = messages_to_text(req1);
+    assert!(
+        !text1.contains("<deferred_tools>"),
+        "default config without MCP/Lua deferred tools should omit <deferred_tools>: {text1}"
+    );
+    env_default.runtime.shutdown().await;
+
+    // 2. Enabled flags: web_search becomes Eager; MCP resource tools appear as Deferred.
+    let mock_flags = MockLlmTransport::from_queue(vec![text_response("ok")]);
+    let mut cfg_flags = TestEnv::default_config();
+    cfg_flags.web_search.enabled = true;
+    cfg_flags.mcp.expose_resources = true;
+    let env_flags = TestEnv::new(
+        mock_flags.clone(),
+        cfg_flags,
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let s2 = env_flags
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env_flags.workspace.display().to_string(),
+            title: Some("Flagged Exposure".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    env_flags
+        .runtime
+        .send_action(
+            &s2.id,
+            SessionAction::Send {
+                message: "hello".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "exp2".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_idle(&env_flags.runtime, &s2.id, 5000).await;
+
+    let req2 = &mock_flags.recorded()[0];
+    let active2: std::collections::HashSet<&str> = req2.tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(active2.contains("web_search"), "web_search must be Eager when enabled");
+    for res_tool in [
+        "list_mcp_resources",
+        "list_mcp_resource_templates",
+        "read_mcp_resource",
+    ] {
+        assert!(!active2.contains(res_tool), "{res_tool} should remain Deferred");
+    }
+    let text2 = messages_to_text(req2);
+    assert!(text2.contains("<deferred_tools>"));
+    assert!(text2.contains("list_mcp_resources"));
+    assert!(text2.contains("list_mcp_resource_templates"));
+    assert!(text2.contains("read_mcp_resource"));
+    env_flags.runtime.shutdown().await;
 }

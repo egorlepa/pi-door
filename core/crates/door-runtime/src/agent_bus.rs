@@ -625,7 +625,7 @@ impl Tool for AgentSpawnTool {
     }
 }
 
-/// Deferred built-in tool for sending follow-up or steer messages to another agent/session.
+/// Built-in tool for sending follow-up or steer messages to another agent/session.
 pub struct AgentSendTool {
     bus: Arc<dyn AgentBus>,
 }
@@ -662,7 +662,7 @@ impl Tool for AgentSendTool {
                 "required": ["to", "message"],
                 "additionalProperties": false
             }),
-            exposure: ToolExposure::Deferred,
+            exposure: ToolExposure::Eager,
             source: "builtin".to_string(),
         }
     }
@@ -711,7 +711,7 @@ impl Tool for AgentSendTool {
     }
 }
 
-/// Deferred built-in tool for listing live sessions and resumable subagents.
+/// Built-in tool for listing live sessions and resumable subagents.
 pub struct AgentListTool {
     bus: Arc<dyn AgentBus>,
 }
@@ -734,7 +734,7 @@ impl Tool for AgentListTool {
                 "properties": {},
                 "additionalProperties": false
             }),
-            exposure: ToolExposure::Deferred,
+            exposure: ToolExposure::Eager,
             source: "builtin".to_string(),
         }
     }
@@ -761,7 +761,7 @@ impl Tool for AgentListTool {
     }
 }
 
-/// Deferred built-in tool for stopping one or all live subagents spawned by caller.
+/// Built-in tool for stopping one or all live subagents spawned by caller.
 pub struct AgentStopTool {
     bus: Arc<dyn AgentBus>,
 }
@@ -788,7 +788,7 @@ impl Tool for AgentStopTool {
                 },
                 "additionalProperties": false
             }),
-            exposure: ToolExposure::Deferred,
+            exposure: ToolExposure::Eager,
             source: "builtin".to_string(),
         }
     }

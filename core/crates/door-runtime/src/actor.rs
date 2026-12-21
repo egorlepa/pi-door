@@ -3731,31 +3731,34 @@ fn build_round_tools(
         Arc::clone(supervisor),
         pending_archive.clone(),
     ));
-    let web_search_tool: Arc<dyn Tool> = Arc::new(WebSearchTool::new(Arc::downgrade(runtime)));
-
     let mcp = runtime.mcp();
-    let list_mcp_resources: Arc<dyn Tool> = Arc::new(ListMcpResourcesTool::new(mcp.clone()));
-    let list_mcp_templates: Arc<dyn Tool> =
-        Arc::new(ListMcpResourceTemplatesTool::new(mcp.clone()));
-    let read_mcp_resource: Arc<dyn Tool> = Arc::new(ReadMcpResourceTool::new(mcp.clone()));
 
-    let deferred_builtin_tools: Vec<Arc<dyn Tool>> = vec![
+    let mut all_builtins: Vec<Arc<dyn Tool>> = vec![
+        read_tool,
+        bash_tool,
+        skill_tool,
+        agent_spawn,
         agent_send,
         agent_list,
         agent_stop,
         monitor_tool,
         bg_stop_tool,
         archive_tool,
-        web_search_tool,
-        list_mcp_resources,
-        list_mcp_templates,
-        read_mcp_resource,
     ];
+    if cfg.web_search.enabled {
+        all_builtins.push(Arc::new(WebSearchTool::new(Arc::downgrade(runtime))));
+    }
+    if cfg.mcp.expose_resources {
+        all_builtins.push(Arc::new(ListMcpResourcesTool::new(mcp.clone())));
+        all_builtins.push(Arc::new(ListMcpResourceTemplatesTool::new(mcp.clone())));
+        all_builtins.push(Arc::new(ReadMcpResourceTool::new(mcp.clone())));
+    }
 
     let lua_tools = lua.registered_tools();
-    let mut extra_deferred_defs: Vec<ToolDefinition> = deferred_builtin_tools
+    let mut extra_deferred_defs: Vec<ToolDefinition> = all_builtins
         .iter()
         .map(|t| t.definition())
+        .filter(|d| d.exposure == ToolExposure::Deferred)
         .collect();
     for lt in &lua_tools {
         if lt.exposure == ToolExposure::Deferred {
@@ -3767,15 +3770,7 @@ fn build_round_tools(
         ToolSearchTool::new(mcp.clone(), Arc::clone(loaded_deferred_lock))
             .with_extra_deferred(extra_deferred_defs),
     );
-
-    let mut all_builtins: Vec<Arc<dyn Tool>> = vec![
-        read_tool,
-        bash_tool,
-        skill_tool,
-        agent_spawn,
-        tool_search,
-    ];
-    all_builtins.extend(deferred_builtin_tools);
+    all_builtins.push(tool_search);
 
     let mut tool_map: HashMap<String, Arc<dyn Tool>> = HashMap::new();
     let mut active_defs: Vec<ToolDefinition> = Vec::new();
