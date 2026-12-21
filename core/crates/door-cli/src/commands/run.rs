@@ -381,9 +381,15 @@ pub(crate) async fn run_against_daemon<W: Write>(
                     break;
                 }
             }
-            SessionEventPayload::SessionMetaUpdated { status, .. } => match status {
+            SessionEventPayload::SessionMetaUpdated {
+                status,
+                paused_for_restart,
+                ..
+            } => match status {
                 SessionStatus::Running => saw_running = true,
-                SessionStatus::Idle | SessionStatus::Stopped if saw_running && !compacting => {
+                SessionStatus::Idle | SessionStatus::Stopped
+                    if saw_running && !compacting && !*paused_for_restart =>
+                {
                     break;
                 }
                 _ => {}

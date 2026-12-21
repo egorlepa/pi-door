@@ -295,6 +295,7 @@ impl SessionHandle {
         };
         v.is_streaming
             || v.is_compacting
+            || v.paused_for_restart
             || v.background_tasks.iter().any(|t| t.running)
             || v.subagents
                 .iter()
@@ -472,6 +473,7 @@ impl SessionHandle {
             thinking_levels: view.thinking_levels,
             is_streaming: view.is_streaming,
             is_compacting: view.is_compacting,
+            paused_for_restart: view.paused_for_restart,
             last_seq,
             entries,
             models,
@@ -681,6 +683,7 @@ impl SessionEmitter {
                 thinking_level: v.thinking_level,
                 thinking_levels: v.thinking_levels,
                 status: v.status,
+                paused_for_restart: v.paused_for_restart,
             });
         }
     }
@@ -2375,6 +2378,7 @@ impl SessionActor {
                     v.paused_for_restart = false;
                 }
                 if was_paused {
+                    self.emitter.emit_meta_updated();
                     self.emitter.emit_notice(
                         "info",
                         "Scheduled restart cancelled; resuming session.",
@@ -2383,7 +2387,10 @@ impl SessionActor {
                         && self.active_compaction.is_none()
                         && let Some(rt) = self.runtime.upgrade()
                     {
+                        rt.notify_catalog_changed();
                         let _ = self.start_agent_turn(&rt, None).await;
+                    } else if let Some(rt) = self.runtime.upgrade() {
+                        rt.notify_catalog_changed();
                     }
                 } else if self.active_turn.is_none()
                     && self.active_compaction.is_none()

@@ -639,7 +639,7 @@ function finishRun(state: SessionState, aborted = false): SessionState {
 }
 
 const resetLiveWork = (state: SessionState): SessionState => ({
-  ...finishRun(state), isCompacting: false, queuedPrompts: [], backgroundTasks: [],
+  ...finishRun(state), isCompacting: false, pausedForRestart: false, queuedPrompts: [], backgroundTasks: [],
   mcpServers: [], mcpBusy: new Set(), pendingSend: null,
 });
 
@@ -654,6 +654,7 @@ export interface SessionState {
   toolRuns: ToolRuns;
   isStreaming: boolean;
   isCompacting: boolean;
+  pausedForRestart: boolean;
   runStartedAt: number | null;
   turnFinished: boolean;
   queuedPrompts: QueuedPromptItem[];
@@ -684,7 +685,7 @@ export interface SessionState {
 export const initialSessionState: SessionState = {
   loaded: false, lastSeq: 0, activeTurnEntryId: null, finalizedEntryIds: [],
   messages: [], streamingMsg: null, pendingModelChange: null, toolRuns: new Map(),
-  isStreaming: false, isCompacting: false, turnFinished: false, runStartedAt: null,
+  isStreaming: false, isCompacting: false, pausedForRestart: false, turnFinished: false, runStartedAt: null,
   queuedPrompts: [], models: [], thinkingLevels: [], thinkingLevel: "",
   statuses: [], widgets: [], subagents: [], backgroundTasks: [], skills: [], mcpServers: [], mcpBusy: new Set(),
   stats: null, postCompactTokens: null, warnings: [], errorMsg: null, exited: null, lifecycle: "active", archiveReason: undefined,
@@ -801,6 +802,7 @@ export function reduceWireSnapshot(state: SessionState, snapshot: SessionSnapsho
     thinkingLevels: snapshot.thinkingLevels,
     isStreaming: subagentView ? subagentActive : snapshot.isStreaming,
     isCompacting: subagentView ? false : snapshot.isCompacting,
+    pausedForRestart: Boolean(snapshot.pausedForRestart),
     messages,
     streamingMsg: null,
     pendingModelChange: null,
@@ -844,6 +846,7 @@ export function reduceWireEvent(state: SessionState, ev: SessionEvent): SessionS
         ...state,
         activeTurnEntryId: p.entryId,
         isStreaming: true,
+        pausedForRestart: false,
         turnFinished: false,
         errorMsg: null,
         streamingMsg: emptyAssistantMsg(state, ev.ts),
@@ -1010,7 +1013,10 @@ export function reduceWireEvent(state: SessionState, ev: SessionEvent): SessionS
       return { ...state, stats, postCompactTokens: stats.contextUsage?.tokens != null ? null : state.postCompactTokens };
     }
     case "session_meta_updated": {
-      let next = applyModelUpdate(state, p.model, p.thinkingLevels, p.thinkingLevel, p.status === "running", state.isCompacting);
+      let next = {
+        ...applyModelUpdate(state, p.model, p.thinkingLevels, p.thinkingLevel, p.status === "running", state.isCompacting),
+        pausedForRestart: Boolean(p.pausedForRestart),
+      };
       if (p.meta.lifecycle !== state.lifecycle) {
         next = p.meta.lifecycle === "archived"
           ? { ...resetLiveWork(next), subagents: [], exited: null, lifecycle: "archived", archiveReason: p.meta.archiveReason }
@@ -1114,12 +1120,13 @@ export function reduceSessionMessage(state: SessionState, msg: import("./protoco
           : { ...state, exited: null, lifecycle: "active" as const, archiveReason: undefined };
     }
   })();
-  const runStartedAt = next.isStreaming || next.isCompacting ? next.runStartedAt ?? Date.now() : null;
+  const runStartedAt = next.isStreaming || next.isCompacting || next.pausedForRestart ? next.runStartedAt ?? Date.now() : null;
   return runStartedAt === next.runStartedAt ? next : { ...next, runStartedAt };
 }
 
 export function getActivityLabel(state: SessionState): string | null {
   if (state.isCompacting) return "Compacting...";
+  if (state.pausedForRestart) return "Paused for restart...";
   if (!state.isStreaming || state.turnFinished) return null;
   if (state.subagentView) {
     if (state.subagentView.currentTool) return `Running ${state.subagentView.currentTool}...`;

@@ -19,6 +19,7 @@ export interface SessionSummary {
   attention?: SessionAttention;
   attentionAt?: number;
   activeWork?: boolean;
+  pausedForRestart?: boolean;
   scopeLabel?: string;
   scopeRoot?: string;
   model?: PiModel;
@@ -97,7 +98,7 @@ function sessionAttentionRank(item: SessionSummary): number {
   if (item.attention === "dialog") return 0;
   if (item.attention === "error") return 1;
   if (item.attention === "done") return 2;
-  return item.status === "running" || item.activeWork ? 3 : 4;
+  return item.status === "running" || item.activeWork || item.pausedForRestart ? 3 : 4;
 }
 
 const sessionSortTime = (item: SessionSummary) =>

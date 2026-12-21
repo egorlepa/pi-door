@@ -4116,11 +4116,51 @@ async fn test_restart_cancel_resumes_paused_session_and_kill_bg_unblocks_monitor
     assert!(!restart_cancel.is_cancelled());
     assert_eq!(s1_calls.load(Ordering::SeqCst), 1);
 
+    // Verify paused_for_restart is surfaced in SSE meta event, snapshot, and session summary.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = stream1.next().await {
+            if matches!(
+                ev.payload,
+                SessionEventPayload::SessionMetaUpdated {
+                    status: SessionStatus::Idle,
+                    paused_for_restart: true,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("paused_for_restart meta event should be emitted");
+    let paused_snap = rt.get_snapshot(&s1.id).await.unwrap();
+    assert!(paused_snap.paused_for_restart);
+    assert!(!paused_snap.is_streaming);
+    let paused_summary = rt
+        .list_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == s1.id)
+        .unwrap();
+    assert!(paused_summary.paused_for_restart);
+    assert!(paused_summary.active_work);
+
     // Cancel restart: s1 immediately resumes in-place and completes round 1!
     let cancelled = rt.cancel_restart().await.unwrap();
     assert!(!cancelled.draining);
     wait_until(5000, || async { s1_calls.load(Ordering::SeqCst) >= 2 }).await;
     wait_for_idle(&rt, &s1.id, 5000).await;
+    let resumed_snap = rt.get_snapshot(&s1.id).await.unwrap();
+    assert!(!resumed_snap.paused_for_restart);
+    let resumed_summary = rt
+        .list_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == s1.id)
+        .unwrap();
+    assert!(!resumed_summary.paused_for_restart);
 
     // Now request restart with kill_bg=true -> stops s2's monitor and clears the barrier!
     rt.request_restart(true).await.unwrap();

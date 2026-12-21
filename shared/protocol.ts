@@ -458,6 +458,7 @@ export interface SessionSnapshot {
   thinkingLevels: string[];
   isStreaming: boolean;
   isCompacting: boolean;
+  pausedForRestart?: boolean;
   lastSeq: number;
   entries: WireEntry[];
   models: PiModel[];
@@ -511,6 +512,7 @@ export type SessionEventPayload =
       thinkingLevel: string;
       thinkingLevels: string[];
       status: SessionStatus;
+      pausedForRestart?: boolean;
     }
   | { type: "dialog_requested"; dialog: SessionDialog }
   | { type: "dialog_closed"; id: string }

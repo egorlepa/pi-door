@@ -393,7 +393,7 @@ export interface ComposerProps {
 }
 
 const COMPOSER_STATE_KEYS = [
-  "loaded", "isStreaming", "isCompacting", "models", "thinkingLevels", "currentModel",
+  "loaded", "isStreaming", "isCompacting", "pausedForRestart", "models", "thinkingLevels", "currentModel",
   "thinkingLevel", "statuses", "widgets", "subagents", "backgroundTasks", "mcpServers",
   "mcpBusy", "skills", "stats", "postCompactTokens", "exited", "errorMsg", "lifecycle",
   "archiveReason", "subagentView", "editorFocusRequest", "draft", "pendingSend",
@@ -420,7 +420,7 @@ export const Composer = memo(function Composer({
 }: ComposerProps) {
   const client = useSessionClient();
   const {
-    loaded, isStreaming, isCompacting, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
+    loaded, isStreaming, isCompacting, pausedForRestart, queuedPrompts, models, thinkingLevels, currentModel, thinkingLevel,
     statuses, widgets, subagents, backgroundTasks, mcpServers, mcpBusy, skills, stats, postCompactTokens,
     exited, errorMsg, lifecycle, archiveReason, subagentView, editorFocusRequest,
     draft: { text: input, images: pendingImages, files: pendingFiles },
@@ -675,8 +675,10 @@ export const Composer = memo(function Composer({
     ? (shortPlaceholder ? "Steer the current reply…" : "Type to steer (Enter) or Esc to stop...")
     : isCompacting
       ? (shortPlaceholder ? "Queue a message…" : "Compacting... Type to queue (Enter) or Esc to stop...")
-      : (shortPlaceholder ? "Message pi…" : "Message pi... (Enter to send, Shift+Enter for newline)");
-  const hasActiveWork = isStreaming || isCompacting || backgroundTasks.length > 0 || agentsInfo.hasRunning;
+      : pausedForRestart
+        ? (shortPlaceholder ? "Queue a message…" : "Paused for restart... Type to queue (Enter)")
+        : (shortPlaceholder ? "Message pi…" : "Message pi... (Enter to send, Shift+Enter for newline)");
+  const hasActiveWork = isStreaming || isCompacting || pausedForRestart || backgroundTasks.length > 0 || agentsInfo.hasRunning;
 
   const handleFormSubmit = (ev: Event) => {
     ev.preventDefault();
@@ -928,7 +930,7 @@ export const Composer = memo(function Composer({
                 ) : (
                   <button
                     type="submit" class={`action-btn ${busySend ? "action-steer" : "action-send"}`}
-                    title={isStreaming ? (touch ? "Steer" : "Steer (Enter)") : isCompacting ? (touch ? "Queue" : "Queue (Enter)") : (touch ? "Send" : "Send (Enter)")}
+                    title={isStreaming ? (touch ? "Steer" : "Steer (Enter)") : (isCompacting || pausedForRestart) ? (touch ? "Queue" : "Queue (Enter)") : (touch ? "Send" : "Send (Enter)")}
                     aria-label={busySend ? "Send steering message" : "Send"} disabled={!submitEnabled}
                   >
                     {busySend ? <SteerIcon /> : <SendIcon />}

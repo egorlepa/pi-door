@@ -256,6 +256,8 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attention_at: Option<i64>,
     pub active_work: bool,
+    #[serde(default)]
+    pub paused_for_restart: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -298,6 +300,8 @@ pub struct SessionSnapshot {
     pub thinking_levels: Vec<String>,
     pub is_streaming: bool,
     pub is_compacting: bool,
+    #[serde(default)]
+    pub paused_for_restart: bool,
     pub last_seq: u64,
     pub entries: Vec<Entry>,
     pub models: Vec<ModelRef>,
@@ -419,6 +423,8 @@ pub enum SessionEventPayload {
         #[serde(rename = "thinkingLevels")]
         thinking_levels: Vec<String>,
         status: SessionStatus,
+        #[serde(rename = "pausedForRestart", default)]
+        paused_for_restart: bool,
     },
     DialogRequested {
         dialog: SessionDialog,

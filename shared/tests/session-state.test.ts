@@ -455,3 +455,62 @@ test("computeCacheHit computes percentages and tones while avoiding false alarms
     tone: "ok",
   });
 });
+
+test("pausedForRestart keeps activity timer alive and clears when turn resumes", () => {
+  const meta = { id: "s1", nodeId: "local", cwd: "/repo", title: "Session", lifecycle: "active" as const };
+  const model = { provider: "anthropic", id: "claude-sonnet-4-5" };
+  let state = reduceSessionMessage(initialSessionState, {
+    type: "wire_snapshot",
+    snapshot: {
+      meta, status: "running", model, thinkingLevel: "high", thinkingLevels: ["high"],
+      isStreaming: true, isCompacting: false, pausedForRestart: false,
+      lastSeq: 1, entries: [], models: [model], queue: [], statuses: [], widgets: [],
+      subagents: [], backgroundTasks: [], skills: [], mcpServers: [],
+      stats: { userMessages: 0, assistantMessages: 0, toolCalls: 0, toolResults: 0, totalMessages: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0 },
+    },
+  });
+  const initialStartedAt = state.runStartedAt;
+  expect(initialStartedAt).not.toBeNull();
+  expect(getActivityLabel(state)).toBe("Working...");
+
+  state = reduceSessionMessage(state, {
+    type: "wire_event",
+    event: wireEv(2, {
+      type: "session_meta_updated",
+      meta, model, thinkingLevel: "high", thinkingLevels: ["high"],
+      status: "idle", pausedForRestart: true,
+    }),
+  });
+  expect(state.isStreaming).toBe(false);
+  expect(state.pausedForRestart).toBe(true);
+  expect(state.runStartedAt).toBe(initialStartedAt);
+  expect(getActivityLabel(state)).toBe("Paused for restart...");
+
+  // Reconnecting with a paused snapshot also preserves the indicator and starts a live timer.
+  const reconnected = reduceSessionMessage(initialSessionState, {
+    type: "wire_snapshot",
+    snapshot: {
+      meta, status: "idle", model, thinkingLevel: "high", thinkingLevels: ["high"],
+      isStreaming: false, isCompacting: false, pausedForRestart: true,
+      lastSeq: 2, entries: [], models: [model], queue: [], statuses: [], widgets: [],
+      subagents: [], backgroundTasks: [], skills: [], mcpServers: [],
+      stats: { userMessages: 0, assistantMessages: 0, toolCalls: 0, toolResults: 0, totalMessages: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0 },
+    },
+  });
+  expect(reconnected.pausedForRestart).toBe(true);
+  expect(reconnected.runStartedAt).not.toBeNull();
+  expect(getActivityLabel(reconnected)).toBe("Paused for restart...");
+
+  // Resuming clears pausedForRestart.
+  state = reduceSessionMessage(state, {
+    type: "wire_event",
+    event: wireEv(3, {
+      type: "session_meta_updated",
+      meta, model, thinkingLevel: "high", thinkingLevels: ["high"],
+      status: "running", pausedForRestart: false,
+    }),
+  });
+  expect(state.pausedForRestart).toBe(false);
+  expect(state.isStreaming).toBe(true);
+  expect(getActivityLabel(state)).toBe("Working...");
+});

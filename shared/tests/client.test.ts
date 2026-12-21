@@ -177,3 +177,12 @@ test("sessionDisplayTitle falls back cleanly for empty or whitespace-only titles
   expect(sessionDisplayTitle("", "Subagent")).toBe("Subagent");
   expect(sessionDisplayTitle("  Fix auth  ")).toBe("Fix auth");
 });
+
+test("sortInboxSessions ranks pausedForRestart sessions alongside active work above idle", () => {
+  const items: SessionSummary[] = [
+    makeSession({ id: "idle-new", updatedAt: 9000, status: "idle" }),
+    makeSession({ id: "paused", updatedAt: 4000, status: "idle", pausedForRestart: true }),
+    makeSession({ id: "done", updatedAt: 1000, status: "idle", attention: "done", attentionAt: 1500 }),
+  ];
+  expect(sortInboxSessions(items).map((s) => s.id)).toEqual(["done", "paused", "idle-new"]);
+});

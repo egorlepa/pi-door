@@ -342,9 +342,9 @@ function useLiveElapsed(active: boolean, startedAt: number | undefined): number 
   return startedAt === undefined ? 0 : Math.max(0, now - startedAt);
 }
 
-const ActivityRow = ({ label, startedAt }: { label: string; startedAt: number }) => (
+const ActivityRow = ({ label, startedAt, dotClass = "dot-running" }: { label: string; startedAt: number; dotClass?: string }) => (
   <div class="activity-row">
-    <span class="tool-dot dot-running" aria-hidden="true" />
+    <span class={`tool-dot ${dotClass}`} aria-hidden="true" />
     <span class="activity-text">{label}</span>
     <span class="activity-time">{formatElapsed(useLiveElapsed(true, startedAt))}</span>
   </div>
@@ -1169,7 +1169,7 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
   onDismissWarning?: (index: number) => void;
 }) {
   const client = useSessionClient();
-  const { loaded, messages, models, streamingMsg, toolRuns, subagents, backgroundTasks, runStartedAt, isCompacting, queuedPrompts, pendingSend, warnings, errorMsg, exited } = state;
+  const { loaded, messages, models, streamingMsg, toolRuns, subagents, backgroundTasks, runStartedAt, isCompacting, pausedForRestart, queuedPrompts, pendingSend, warnings, errorMsg, exited } = state;
   const activeBackgroundTasks = useMemo(() => new Map(backgroundTasks.map((t) => [t.id, t])), [backgroundTasks]);
   const subagentsByRef = useMemo(() => new Map(subagents.map((a) => [a.ref, a])), [subagents]);
   const entries = useMemo(() => buildTranscriptEntries(messages, streamingMsg), [messages, streamingMsg]);
@@ -1207,7 +1207,7 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
       })}
       <div class="activity-slot">
         {activityLabel && runStartedAt !== null
-          ? <ActivityRow label={activityLabel} startedAt={runStartedAt} />
+          ? <ActivityRow label={activityLabel} startedAt={runStartedAt} dotClass={pausedForRestart && !isCompacting ? "dot-paused" : "dot-running"} />
           : idleAsync && <ActivityRow label={idleAsync.label} startedAt={idleAsync.startedAt} />}
       </div>
       {queuedPrompts.length > 0 && (
@@ -1230,7 +1230,7 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
               </div>
             );
           })}
-          {!isCompacting && (
+          {!isCompacting && !pausedForRestart && (
             <div class="queued-actions">
               <button type="button" class="queued-send-now" title="Interrupt current run and send queued messages now"
                 aria-label="Send now" onClick={() => client.sendAction({ type: "send_steer_now" })}>

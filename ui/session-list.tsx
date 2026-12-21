@@ -48,6 +48,7 @@ function describeRowState(
   if (item.attention === "dialog") return { dotClass: "session-list-dot-dialog", text: "action", tone: "dialog" };
   if (item.attention === "error") return { dotClass: "session-list-dot-error", text: "error", tone: "error" };
   if (item.attention === "done") return { dotClass: "session-list-dot-unread", text: "ready", tone: "done" };
+  if (item.pausedForRestart) return { dotClass: "session-list-dot-paused", text: "paused", tone: "paused" };
   if (item.status === "running" || item.activeWork) return { dotClass: "session-list-dot-running", text: "running", tone: "running" };
   const dotClass = item.status === "idle" ? "session-list-dot-open" : "session-list-dot-unloaded";
   return { dotClass, text: formatRelativeTime(item.updatedAt) };
