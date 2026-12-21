@@ -32,19 +32,20 @@ Answer the search query with concise, accurate, up-to-date facts and cite source
 /// Metadata needed to build the immutable session prefix once at session start.
 #[derive(Debug, Clone, Default)]
 pub struct PrefixInputs {
-    pub cwd: String,
-    pub scope_system_hint: Option<String>,
     pub subagent_ref: Option<String>,
     pub subagent_template_body: Option<String>,
 }
 
 /// Builds the fixed, immutable session system prompt prefix once.
 ///
+/// Persisted verbatim in `sessions.system_prompt` and refreshed only after compaction.
+/// Project-level instructions (`AGENTS.md` and scope `system_hint`) are emitted separately
+/// via `build_project_context` into tail `EntryPayload::SystemUpdate` so edits never break
+/// the cached session prefix.
+///
 /// Order:
 /// 1. `SYSTEM.md` from `paths.config_dir` (or clean minimal fallback)
-/// 2. Discovered `AGENTS.md` files from `config_dir` and ancestor dirs up to `cwd`
-/// 3. Optional scope `system_hint`
-/// 4. Optional subagent template instructions and subagent identity note
+/// 2. Optional subagent template instructions and subagent identity note
 pub fn build_fixed_prefix(paths: &DoorPaths, inputs: &PrefixInputs) -> String {
     let mut parts: Vec<String> = Vec::new();
 
@@ -55,21 +56,6 @@ pub fn build_fixed_prefix(paths: &DoorPaths, inputs: &PrefixInputs) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
     parts.push(base);
-
-    for (path, content) in discover_agents_md(&inputs.cwd, &paths.config_dir) {
-        parts.push(format!(
-            "Instructions from: {}\n{}",
-            path.display(),
-            content.trim()
-        ));
-    }
-
-    if let Some(ref hint) = inputs.scope_system_hint {
-        let trimmed = hint.trim();
-        if !trimmed.is_empty() {
-            parts.push(format!("<scope_instructions>\n{trimmed}\n</scope_instructions>"));
-        }
-    }
 
     if let Some(ref template_body) = inputs.subagent_template_body {
         let trimmed = template_body.trim();
@@ -91,16 +77,47 @@ pub fn build_fixed_prefix(paths: &DoorPaths, inputs: &PrefixInputs) -> String {
     parts.join("\n\n")
 }
 
-/// Builds `PrefixInputs` from resolved session metadata and optional scope/template.
-pub fn prefix_inputs_for_session(
+/// Builds the project context section (`AGENTS.md` hierarchy + optional scope `system_hint`).
+///
+/// Read once per `SessionActor` spawn (and refreshed on `/reload` or post-compaction), then
+/// delivered through `DynamicSections` as `EntryPayload::SystemUpdate { section: "project_context" }`
+/// only when its content differs from the last emitted update in the active compiled window.
+pub fn build_project_context(
+    paths: &DoorPaths,
     cwd: &str,
     scope: Option<&ScopeConfig>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+
+    for (path, content) in discover_agents_md(cwd, &paths.config_dir) {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            parts.push(format!("Instructions from: {}\n{}", path.display(), trimmed));
+        }
+    }
+
+    if let Some(hint) = scope.and_then(|s| s.system_hint.as_deref()) {
+        let trimmed = hint.trim();
+        if !trimmed.is_empty() {
+            parts.push(format!(
+                "<scope_instructions>\n{trimmed}\n</scope_instructions>"
+            ));
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+/// Builds `PrefixInputs` from resolved session metadata and optional subagent template.
+pub fn prefix_inputs_for_session(
     subagent_ref: Option<&str>,
     subagent_template_body: Option<String>,
 ) -> PrefixInputs {
     PrefixInputs {
-        cwd: cwd.to_string(),
-        scope_system_hint: scope.and_then(|s| s.system_hint.clone()),
         subagent_ref: subagent_ref.map(ToOwned::to_owned),
         subagent_template_body,
     }
@@ -128,6 +145,7 @@ pub fn render_deferred_tools_section(deferred_names: &[String]) -> Option<String
 /// Dynamic tail sections computed right before each LLM turn.
 #[derive(Debug, Clone, Default)]
 pub struct DynamicSections {
+    pub project_context: Option<String>,
     pub environment: String,
     pub skills: Option<String>,
     pub mcp_servers: Option<String>,
@@ -151,6 +169,11 @@ pub fn diff_tail_sections(
     }
 
     let mut desired: Vec<(String, String)> = Vec::new();
+    if let Some(ref project_ctx) = sections.project_context
+        && !project_ctx.trim().is_empty()
+    {
+        desired.push(("project_context".to_string(), project_ctx.clone()));
+    }
     if !sections.environment.trim().is_empty() {
         desired.push(("environment".to_string(), sections.environment.clone()));
     }
@@ -335,7 +358,11 @@ fn active_compiled_entries(entries: &[Entry]) -> Vec<&Entry> {
         && let Some(kept_idx) = entries[..comp_idx].iter().position(|e| &e.id == kept_id)
     {
         for e in &entries[kept_idx..comp_idx] {
-            out.push(e);
+            // Drop pre-compaction SystemUpdate entries from the kept suffix so the
+            // post-compaction window receives one clean, fresh set of tail sections.
+            if !matches!(e.payload, EntryPayload::SystemUpdate { .. }) {
+                out.push(e);
+            }
         }
     }
 

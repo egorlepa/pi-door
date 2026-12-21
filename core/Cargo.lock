@@ -839,6 +839,7 @@ dependencies = [
  "door-store",
  "door-tools",
  "futures",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

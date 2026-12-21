@@ -2,7 +2,7 @@ use crate::{DoorStore, now_ms, sql_err};
 use door_proto::{
     BackgroundTaskSummary, DoorResult, PushSubscription, PushSubscriptionKeys, SessionId,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 impl DoorStore {
     fn get_string_by_key(&self, sql: &str, key: &str) -> DoorResult<Option<String>> {
@@ -204,6 +204,32 @@ impl DoorStore {
         .map_err(sql_err)?;
         Ok(())
     }
+
+    pub fn delete_kv(&self, key: &str) -> DoorResult<bool> {
+        self.delete_by_key("DELETE FROM kv_state WHERE key = ?1", key)
+    }
+
+    /// Atomically reads and deletes a `kv_state` entry in a single `BEGIN IMMEDIATE` transaction.
+    pub fn take_kv(&self, key: &str) -> DoorResult<Option<String>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let value: Option<String> = tx
+            .query_row(
+                "SELECT value FROM kv_state WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if value.is_some() {
+            tx.execute("DELETE FROM kv_state WHERE key = ?1", params![key])
+                .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(value)
+    }
 }
 
 async_store! {
@@ -227,4 +253,12 @@ async_store! {
         |s| s.upsert_push_subscription(&sub);
     delete_push_subscription_async(endpoint: String) -> bool =>
         |s| s.delete_push_subscription(&endpoint);
+    get_kv_async(key: String) -> Option<String> =>
+        |s| s.get_kv(&key);
+    set_kv_async(key: String, value: String) -> () =>
+        |s| s.set_kv(&key, &value);
+    delete_kv_async(key: String) -> bool =>
+        |s| s.delete_kv(&key);
+    take_kv_async(key: String) -> Option<String> =>
+        |s| s.take_kv(&key);
 }

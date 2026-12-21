@@ -67,6 +67,20 @@ Flags:
 
 Sending `SIGHUP` to `door serve` reloads static UI assets from `ui_dist_dir` in memory without dropping active sessions.
 
+### Checkpointed graceful restart (`door restart`)
+
+`door restart` schedules a round-barrier drain on the local loopback server (`http://<host>:<port>/api/system/restart`): running turns pause cleanly after the current tool round, running background tasks finish and queue their completion events, state is checkpointed to `kv_state["restart_checkpoint"]`, and `door serve` exits with code `75` so a supervisor restarts it and automatically resumes paused/queued sessions.
+
+```bash
+door restart           # schedule drain and return immediately (safe inside agent bash)
+door restart --status  # inspect drain state and active blockers
+door restart --cancel  # cancel drain and resume paused sessions in-place
+door restart --kill-bg # stop running background/monitor tasks blocking the barrier
+door restart --wait    # wait until a new daemon PID responds (interactive terminal)
+```
+
+For systemd user units, configure `RestartForceExitStatus=75` (and e.g. `RestartSec=0.5`).
+
 ### 3. Run a headless turn (`door run`)
 
 ```bash

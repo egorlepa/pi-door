@@ -5,7 +5,7 @@ use crate::agent_bus::{
 };
 use crate::background::{BgStopTool, MonitorTool, ProcessSupervisor, truncate_utf8};
 use crate::prompt::{
-    DynamicSections, build_fixed_prefix, compile_messages, diff_tail_sections,
+    DynamicSections, build_fixed_prefix, build_project_context, compile_messages, diff_tail_sections,
     extract_compaction_summary, find_compaction_keep_from, latest_compaction_index,
     load_auto_title_prompt, load_compaction_prompt, prefix_inputs_for_session,
     render_deferred_tools_section, strip_xml_blocks_ci,
@@ -26,7 +26,7 @@ use door_proto::{
     ActionAck, AgentSendMode, AttachedFile, BackgroundTaskSummary, ContentBlock, ContextUsage,
     DialogResponse, DoorConfig, DoorError, DoorResult, Entry, EntryId, EntryPayload,
     ExtensionUiStatus, ExtensionUiWidget, HarnessEvent, LlmMessage, LlmRole, LlmStreamEvent,
-    McpAction, McpServerStatus, ModelRef, MsgId, QueuedPromptItem, SessionAction,
+    McpAction, McpServerStatus, ModelRef, MsgId, QueuedPromptItem, RestartBlocker, SessionAction,
     SessionAttention, SessionCommand, SessionDialog, UserSkill,
     SessionEvent, SessionEventPayload, SessionId, SessionLifecycle, SessionMeta, SessionSnapshot,
     SessionStats, SessionStatus, SkillSummary, StopReason, StreamDelta, SubagentStatus,
@@ -40,6 +40,7 @@ use door_tools::{
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,13 +55,17 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const EVENT_BROADCAST_CAPACITY: usize = 512;
+const MCP_INIT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone)]
-enum QueuedPayload {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum QueuedPayload {
     User {
         text: String,
+        #[serde(default)]
         images: Vec<ContentBlock>,
+        #[serde(default)]
         skill: Option<UserSkill>,
+        #[serde(default)]
         files: Vec<AttachedFile>,
     },
     HarnessEvent {
@@ -68,13 +73,28 @@ enum QueuedPayload {
     },
 }
 
-#[derive(Debug, Clone)]
-struct QueuedEntry {
-    id: String,
-    mode: String,
-    payload: QueuedPayload,
-    msg_id: Option<MsgId>,
-    created_at: i64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct QueuedEntry {
+    pub(crate) id: String,
+    pub(crate) mode: String,
+    pub(crate) payload: QueuedPayload,
+    #[serde(default)]
+    pub(crate) msg_id: Option<MsgId>,
+    pub(crate) created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SessionCheckpoint {
+    pub(crate) session_id: SessionId,
+    pub(crate) resume_turn: bool,
+    #[serde(default)]
+    pub(crate) pending_queue: Vec<QueuedEntry>,
+}
+
+pub(crate) enum CaptureCheckpointOutcome {
+    Busy,
+    Idle,
+    Checkpoint(SessionCheckpoint),
 }
 
 impl QueuedEntry {
@@ -135,6 +155,7 @@ pub(crate) struct SessionLiveView {
     pub subagent_ref: Option<String>,
     pub subagent_name: Option<String>,
     pub subagent_type: Option<String>,
+    pub paused_for_restart: bool,
     pub pending_notices: Vec<SessionEvent>,
 }
 
@@ -144,6 +165,7 @@ enum InternalEvent {
         final_text: String,
         is_error: bool,
         aborted: bool,
+        paused_for_restart: bool,
         elapsed_ms: u64,
         last_context_tokens: Option<u64>,
         context_window: usize,
@@ -166,6 +188,13 @@ enum InternalEvent {
         server_name: String,
         error: Option<String>,
     },
+    CaptureCheckpoint(oneshot::Sender<CaptureCheckpointOutcome>),
+    ResumeAfterDrainCancel,
+    ResumeFromCheckpoint {
+        resume_turn: bool,
+        pending_queue: Vec<QueuedEntry>,
+    },
+    StopAllBg(oneshot::Sender<usize>),
 }
 
 type ActionEnvelope = (SessionAction, oneshot::Sender<DoorResult<ActionAck>>);
@@ -246,6 +275,7 @@ impl SessionHandle {
         };
         if v.is_streaming
             || v.is_compacting
+            || v.paused_for_restart
             || v.active_dialog.is_some()
             || !v.queue.is_empty()
             || v.background_tasks.iter().any(|t| t.running)
@@ -274,6 +304,89 @@ impl SessionHandle {
         self.live
             .read()
             .map(|v| v.background_tasks.iter().filter(|t| t.running).count())
+            .unwrap_or(0)
+    }
+
+    pub fn is_paused_for_restart(&self) -> bool {
+        self.live
+            .read()
+            .map(|v| v.paused_for_restart)
+            .unwrap_or(false)
+    }
+
+    pub fn restart_blocker(&self) -> Option<RestartBlocker> {
+        let Ok(v) = self.live.read() else {
+            return None;
+        };
+        let mut reasons = Vec::new();
+        if v.is_streaming {
+            if let Some(ref tool) = v.current_tool {
+                reasons.push(format!("round (tool: {tool})"));
+            } else {
+                reasons.push("round".to_string());
+            }
+        }
+        if v.is_compacting {
+            reasons.push("compaction".to_string());
+        }
+        for task in v.background_tasks.iter().filter(|t| t.running) {
+            let cmd: String = task.command.chars().take(48).collect();
+            reasons.push(format!("{}:{cmd}", task.kind));
+        }
+        if v.active_dialog.is_some() {
+            reasons.push("dialog".to_string());
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(RestartBlocker {
+                session_id: self.session_id.clone(),
+                title: v.meta.title.clone(),
+                reasons,
+            })
+        }
+    }
+
+    pub(crate) async fn capture_checkpoint(&self) -> CaptureCheckpointOutcome {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .internal_tx
+            .send(InternalEvent::CaptureCheckpoint(tx))
+            .is_err()
+        {
+            return CaptureCheckpointOutcome::Idle;
+        }
+        tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(CaptureCheckpointOutcome::Busy)
+    }
+
+    pub(crate) fn resume_after_drain_cancel(&self) {
+        let _ = self.internal_tx.send(InternalEvent::ResumeAfterDrainCancel);
+    }
+
+    pub(crate) fn resume_from_checkpoint(
+        &self,
+        resume_turn: bool,
+        pending_queue: Vec<QueuedEntry>,
+    ) {
+        let _ = self.internal_tx.send(InternalEvent::ResumeFromCheckpoint {
+            resume_turn,
+            pending_queue,
+        });
+    }
+
+    pub(crate) async fn stop_all_bg(&self) -> usize {
+        let (tx, rx) = oneshot::channel();
+        if self.internal_tx.send(InternalEvent::StopAllBg(tx)).is_err() {
+            return 0;
+        }
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
             .unwrap_or(0)
     }
 
@@ -638,6 +751,28 @@ struct ActiveTurn {
     _handle: JoinHandle<()>,
 }
 
+pub(crate) fn skills_with_builtins(skills: &SkillRegistry) -> Vec<SkillSummary> {
+    let mut out = skills.summaries();
+    let builtins = [
+        (
+            "reload",
+            "Reload configs, Lua hooks, skills, project context, and MCP",
+        ),
+        ("compact", "Compact conversation history"),
+        ("archive", "Archive this session"),
+    ];
+    for (name, description) in builtins {
+        if !out.iter().any(|s| s.path.is_none() && s.name == name) {
+            out.push(SkillSummary {
+                name: name.to_string(),
+                description: description.to_string(),
+                path: None,
+            });
+        }
+    }
+    out
+}
+
 /// Live in-process actor owning one session's mailbox, turn execution, Lua VM,
 /// background process supervisor, and prompt-cache prefix.
 pub struct SessionActor {
@@ -652,6 +787,10 @@ pub struct SessionActor {
     buffered_bg_events: Vec<HarnessEvent>,
     loaded_deferred: Arc<RwLock<HashSet<String>>>,
     fixed_system_prefix: String,
+    project_context: Option<String>,
+    subagent_template_body: Option<String>,
+    mcp_ready_tx: Option<watch::Sender<bool>>,
+    mcp_ready_rx: watch::Receiver<bool>,
     lua: Arc<SessionLuaRuntime>,
     skills: Arc<SkillRegistry>,
     supervisor: Arc<ProcessSupervisor>,
@@ -661,6 +800,8 @@ pub struct SessionActor {
     pending_dialog_tx: Option<(String, oneshot::Sender<DialogResponse>)>,
     auto_title_triggered: bool,
     suppress_parent_notify_on_abort: bool,
+    drain_after_abort: bool,
+    paused_for_restart: bool,
     should_exit: bool,
     shutdown_tx: watch::Sender<bool>,
     last_context_tokens: Option<u64>,
@@ -714,13 +855,29 @@ impl SessionActor {
             .await
             .unwrap_or_default();
 
-        let prefix_inputs = prefix_inputs_for_session(
-            &stored.cwd,
-            scope,
-            stored.subagent_ref.as_deref(),
-            subagent_template_body,
-        );
-        let fixed_system_prefix = build_fixed_prefix(runtime.paths(), &prefix_inputs);
+        let project_context = build_project_context(runtime.paths(), &stored.cwd, scope);
+        let fixed_system_prefix = match stored
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(saved) => saved.to_string(),
+            None => {
+                let prefix_inputs = prefix_inputs_for_session(
+                    stored.subagent_ref.as_deref(),
+                    subagent_template_body.clone(),
+                );
+                let built = build_fixed_prefix(runtime.paths(), &prefix_inputs);
+                if let Err(err) = store
+                    .update_session_system_prompt_async(session_id.clone(), built.clone())
+                    .await
+                {
+                    warn!(session_id = %session_id, error = %err, "failed to persist initial system_prompt");
+                }
+                built
+            }
+        };
 
         runtime.ensure_trusted_project_hooks(&stored.cwd).await;
         let lua = match SessionLuaRuntime::new(&runtime.ext_catalog(), cfg.hooks.clone()).await {
@@ -736,6 +893,7 @@ impl SessionActor {
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (mcp_ready_tx, mcp_ready_rx) = watch::channel(false);
 
         let seq = Arc::new(AtomicU64::new(stored.last_seq));
         let now = Utc::now().timestamp_millis();
@@ -766,7 +924,7 @@ impl SessionActor {
             widgets: Vec::new(),
             subagents,
             background_tasks: bg_tasks,
-            skills: skills.summaries(),
+            skills: skills_with_builtins(&skills),
             mcp_servers,
             stats,
             active_dialog: None,
@@ -783,6 +941,7 @@ impl SessionActor {
             subagent_ref: stored.subagent_ref.clone(),
             subagent_name: stored.subagent_name.clone(),
             subagent_type: stored.subagent_type.clone(),
+            paused_for_restart: false,
             pending_notices: Vec::new(),
         };
 
@@ -835,8 +994,14 @@ impl SessionActor {
             emitter,
             pending_queue: Arc::new(Mutex::new(VecDeque::new())),
             buffered_bg_events: Vec::new(),
-            loaded_deferred: Arc::new(RwLock::new(HashSet::new())),
+            loaded_deferred: Arc::new(RwLock::new(
+                stored.loaded_deferred.into_iter().collect(),
+            )),
             fixed_system_prefix,
+            project_context,
+            subagent_template_body,
+            mcp_ready_tx: Some(mcp_ready_tx),
+            mcp_ready_rx,
             lua,
             skills,
             supervisor,
@@ -846,6 +1011,8 @@ impl SessionActor {
             pending_dialog_tx: None,
             auto_title_triggered,
             suppress_parent_notify_on_abort: false,
+            drain_after_abort: false,
+            paused_for_restart: false,
             should_exit: false,
             shutdown_tx,
             last_context_tokens,
@@ -882,7 +1049,9 @@ impl SessionActor {
             }
         }
 
-        // Kick off scope MCP files and project MCP server discovery (non-blocking).
+        // Kick off scope MCP files and project MCP server discovery (non-blocking for
+        // actor creation, awaited before the first LLM round starts).
+        let mcp_ready_tx = self.mcp_ready_tx.take();
         let init_cwd = self.emitter.live.read().ok().map(|v| v.meta.cwd.clone());
         if let Some(rt) = self.runtime.upgrade()
             && let Some(cwd) = init_cwd
@@ -895,7 +1064,12 @@ impl SessionActor {
                     warn!(session_id = %emitter.session_id, cwd = %cwd, error = %err, "failed to load project MCP servers");
                 }
                 emitter.refresh_mcp_statuses(&rt_clone, &cwd);
+                if let Some(tx) = mcp_ready_tx {
+                    let _ = tx.send(true);
+                }
             });
+        } else if let Some(tx) = mcp_ready_tx {
+            let _ = tx.send(true);
         }
 
         loop {
@@ -981,12 +1155,55 @@ impl SessionActor {
         self.emitter.emit(SessionEventPayload::DialogClosed {
             id: expected_id.to_string(),
         });
+        if let Some(rt) = self.runtime.upgrade() {
+            rt.notify_barrier();
+        }
         Some(matched)
     }
 
+    fn is_draining(&self) -> bool {
+        self.runtime
+            .upgrade()
+            .is_some_and(|rt| rt.is_draining())
+    }
+
+    fn has_queued_steer(&self) -> bool {
+        self.pending_queue
+            .lock()
+            .map(|q| q.iter().any(|e| e.mode == "steer"))
+            .unwrap_or(false)
+    }
+
+    fn take_queued_batch(&self) -> Vec<QueuedEntry> {
+        let Ok(mut q) = self.pending_queue.lock() else {
+            return Vec::new();
+        };
+        if q.iter().any(|e| e.mode == "steer") {
+            let mut taken = Vec::new();
+            let mut kept = VecDeque::new();
+            while let Some(item) = q.pop_front() {
+                if item.mode == "steer" {
+                    taken.push(item);
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            *q = kept;
+            taken
+        } else {
+            q.pop_front().into_iter().collect()
+        }
+    }
+
     async fn drain_next_queued(&mut self) {
-        if let Some(item) = self.pop_next_queued() {
-            self.emitter.sync_queue(&self.pending_queue);
+        let batch = self.take_queued_batch();
+        if batch.is_empty() {
+            return;
+        }
+        self.emitter.sync_queue(&self.pending_queue);
+
+        if batch.len() == 1 {
+            let item = batch.into_iter().next().unwrap();
             match item.payload {
                 QueuedPayload::User {
                     text,
@@ -1012,6 +1229,55 @@ impl SessionActor {
                         .await;
                 }
             }
+            return;
+        }
+
+        let Ok(rt) = self.upgrade_runtime() else {
+            return;
+        };
+        let mut persisted_any = false;
+        let mut last_prompt_text: Option<String> = None;
+        for item in batch {
+            match item.payload {
+                QueuedPayload::User {
+                    text,
+                    images,
+                    skill,
+                    files,
+                } => {
+                    if let Ok(Some(_)) = persist_user_entry(
+                        &rt,
+                        &self.emitter,
+                        text.clone(),
+                        images,
+                        skill,
+                        files,
+                        item.msg_id,
+                        Some("user".to_string()),
+                    )
+                    .await
+                    {
+                        persisted_any = true;
+                        last_prompt_text = Some(text);
+                    }
+                }
+                QueuedPayload::HarnessEvent { event } => {
+                    if let Ok(Some(_)) = self
+                        .emitter
+                        .append_and_emit(
+                            &rt,
+                            item.msg_id,
+                            EntryPayload::HarnessEvent { event },
+                        )
+                        .await
+                    {
+                        persisted_any = true;
+                    }
+                }
+            }
+        }
+        if persisted_any {
+            let _ = self.start_agent_turn(&rt, last_prompt_text).await;
         }
     }
 
@@ -1162,6 +1428,7 @@ impl SessionActor {
                 Ok(ActionAck::ok(cid))
             }
             SessionAction::Abort => {
+                self.drain_after_abort = false;
                 if let Some(turn) = &self.active_turn {
                     turn.cancel.cancel();
                 }
@@ -1260,14 +1527,24 @@ impl SessionActor {
                 Ok(ActionAck::ok(None))
             }
             SessionAction::SendSteerNow => {
+                let mut has_user_queued = false;
                 if let Ok(mut q) = self.pending_queue.lock() {
                     for item in q.iter_mut() {
                         if item.is_user() {
                             item.mode = "steer".to_string();
+                            has_user_queued = true;
                         }
                     }
                 }
                 self.emitter.sync_queue(&self.pending_queue);
+                if has_user_queued && !self.is_draining() {
+                    if let Some(ref turn) = self.active_turn {
+                        self.drain_after_abort = true;
+                        turn.cancel.cancel();
+                    } else if self.active_compaction.is_none() {
+                        self.drain_next_queued().await;
+                    }
+                }
                 Ok(ActionAck::ok(None))
             }
             SessionAction::Compact => {
@@ -1377,7 +1654,11 @@ impl SessionActor {
                 Ok(ActionAck::ok(None))
             }
             SessionAction::Fork { entry_id } => {
-                if self.active_turn.is_some() || self.active_compaction.is_some() {
+                if self.active_turn.is_some()
+            || self.active_compaction.is_some()
+            || self.paused_for_restart
+            || self.is_draining()
+        {
                     return Err(DoorError::Conflict(
                         "cannot fork while session is streaming or compacting".to_string(),
                     ));
@@ -1422,7 +1703,6 @@ impl SessionActor {
             match cmd_name {
                 "reload" => {
                     self.perform_reload().await?;
-                    self.emitter.emit_notice("info", "Reloaded Lua extensions, skills, scopes, and models.");
                     return Ok(());
                 }
                 "compact" => {
@@ -1438,51 +1718,6 @@ impl SessionActor {
                         Some(rest.to_string())
                     };
                     self.perform_archive(reason, force).await?;
-                    return Ok(());
-                }
-                "bg" => {
-                    let tasks = self.supervisor.list_tasks();
-                    let text = if tasks.is_empty() {
-                        "No background tasks in this session.".to_string()
-                    } else {
-                        tasks
-                            .iter()
-                            .map(|t| {
-                                let st = if t.running {
-                                    "running".to_string()
-                                } else {
-                                    format!(
-                                        "exited({})",
-                                        t.exit_code
-                                            .map(|c| c.to_string())
-                                            .unwrap_or_else(|| "signal".to_string())
-                                    )
-                                };
-                                format!("- {} [{}] {}: {}", t.id, t.kind, st, t.command)
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    };
-                    self.emitter.emit_notice("info", text);
-                    return Ok(());
-                }
-                "subagents" | "agents" => {
-                    self.refresh_subagents_now().await;
-                    let subs = self
-                        .emitter
-                        .live
-                        .read()
-                        .map(|v| v.subagents.clone())
-                        .unwrap_or_default();
-                    let text = if subs.is_empty() {
-                        "No subagents spawned by this session.".to_string()
-                    } else {
-                        subs.iter()
-                            .map(|s| format!("- {} ({}) [{:?}]", s.r#ref, s.name, s.status))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    };
-                    self.emitter.emit_notice("info", text);
                     return Ok(());
                 }
                 other => {
@@ -1520,14 +1755,26 @@ impl SessionActor {
             }
         }
 
-        if self.active_turn.is_some() || self.active_compaction.is_some() {
+        let draining = self.is_draining();
+        if self.active_turn.is_some()
+            || self.active_compaction.is_some()
+            || self.paused_for_restart
+            || draining
+        {
+            let effective_mode = mode.unwrap_or_else(|| {
+                if self.active_turn.is_some() && self.active_compaction.is_none() {
+                    "steer".to_string()
+                } else {
+                    "followUp".to_string()
+                }
+            });
             self.enqueue_prompt(QueuedEntry {
                 id: if client_id.is_empty() {
                     Uuid::new_v4().to_string()
                 } else {
                     client_id
                 },
-                mode: mode.unwrap_or_else(|| "followUp".to_string()),
+                mode: effective_mode,
                 payload: QueuedPayload::User {
                     text: effective_message,
                     images,
@@ -1537,6 +1784,12 @@ impl SessionActor {
                 msg_id: None,
                 created_at: Utc::now().timestamp_millis(),
             });
+            if draining && self.active_turn.is_none() && self.active_compaction.is_none() {
+                self.emitter.emit_notice(
+                    "info",
+                    "Restart scheduled; message queued to run after restart.",
+                );
+            }
             return Ok(());
         }
 
@@ -1558,7 +1811,11 @@ impl SessionActor {
         event: HarnessEvent,
         mode: String,
     ) {
-        if self.active_turn.is_some() || self.active_compaction.is_some() {
+        if self.active_turn.is_some()
+            || self.active_compaction.is_some()
+            || self.paused_for_restart
+            || self.is_draining()
+        {
             if let Some(ref mid) = msg_id {
                 let already_queued = self
                     .pending_queue
@@ -1853,9 +2110,11 @@ impl SessionActor {
     ) -> DoorResult<()> {
         let started_at_ms = Utc::now().timestamp_millis();
         self.suppress_parent_notify_on_abort = false;
+        self.paused_for_restart = false;
 
         if let Ok(mut v) = self.emitter.live.write() {
             v.is_streaming = true;
+            v.paused_for_restart = false;
             v.status = SessionStatus::Running;
             v.run_started_at = Some(started_at_ms);
             v.attention = SessionAttention::None;
@@ -1877,6 +2136,8 @@ impl SessionActor {
             session_id: self.session_id.clone(),
             runtime: Arc::clone(rt),
             fixed_system_prefix: self.fixed_system_prefix.clone(),
+            project_context: self.project_context.clone(),
+            mcp_ready_rx: self.mcp_ready_rx.clone(),
             lua: Arc::clone(&self.lua),
             skills: Arc::clone(&self.skills),
             supervisor: Arc::clone(&self.supervisor),
@@ -1908,6 +2169,7 @@ impl SessionActor {
                 final_text,
                 is_error,
                 aborted,
+                paused_for_restart,
                 elapsed_ms,
                 last_context_tokens,
                 context_window,
@@ -1918,7 +2180,39 @@ impl SessionActor {
                     self.last_context_tokens = Some(tok);
                 }
 
-                let attention = if is_error {
+                let drain_after_abort = std::mem::take(&mut self.drain_after_abort);
+
+                if paused_for_restart {
+                    self.paused_for_restart = true;
+                    if let Ok(mut v) = self.emitter.live.write() {
+                        v.is_streaming = false;
+                        v.paused_for_restart = true;
+                        v.status = SessionStatus::Idle;
+                        v.current_tool = None;
+                        v.active_ms = v.active_ms.saturating_add(elapsed_ms);
+                        v.run_started_at = None;
+                        v.last_activity_at = Utc::now().timestamp_millis();
+                    }
+                    self.emitter.emit_meta_updated();
+                    self.emitter.emit_notice(
+                        "info",
+                        "Paused for scheduled restart; will resume automatically.",
+                    );
+                    if let Some(rt) = self.runtime.upgrade() {
+                        rt.notify_catalog_changed();
+                        rt.notify_barrier();
+                    }
+                    return false;
+                }
+
+                let resuming_steered = aborted
+                    && drain_after_abort
+                    && !self.is_draining()
+                    && self.has_queued_steer();
+
+                let attention = if resuming_steered {
+                    SessionAttention::None
+                } else if is_error {
                     SessionAttention::Error
                 } else {
                     SessionAttention::Done
@@ -1932,11 +2226,20 @@ impl SessionActor {
                     v.active_ms = v.active_ms.saturating_add(elapsed_ms);
                     v.run_started_at = None;
                     v.attention = attention;
-                    v.attention_at = Some(Utc::now().timestamp_millis());
+                    v.attention_at = if matches!(attention, SessionAttention::None) {
+                        None
+                    } else {
+                        Some(Utc::now().timestamp_millis())
+                    };
                     v.last_activity_at = Utc::now().timestamp_millis();
                 }
 
                 if let Some(rt) = self.runtime.upgrade() {
+                    if resuming_steered {
+                        self.drain_next_queued().await;
+                        return false;
+                    }
+
                     let _ = rt
                         .store()
                         .update_session_attention_async(self.session_id.clone(), attention)
@@ -2018,6 +2321,11 @@ impl SessionActor {
                         return true;
                     }
 
+                    if rt.is_draining() {
+                        rt.notify_barrier();
+                        return false;
+                    }
+
                     // Check auto-compaction threshold.
                     let cfg = rt.config_snapshot();
                     if cfg.compaction.enabled
@@ -2044,6 +2352,7 @@ impl SessionActor {
                 self.active_compaction = None;
                 if error.is_none() {
                     self.last_context_tokens = None;
+                    self.refresh_context_after_compaction().await;
                 }
                 if let Ok(mut v) = self.emitter.live.write() {
                     v.is_compacting = false;
@@ -2067,9 +2376,12 @@ impl SessionActor {
                         .await;
                 }
 
-                // If idle and prompts are queued, prioritize steer over followUp.
-                if self.active_turn.is_none() {
+                // If idle and prompts are queued, prioritize steer over followUp (unless draining).
+                if self.active_turn.is_none() && !self.is_draining() {
                     self.drain_next_queued().await;
+                }
+                if let Some(rt) = self.runtime.upgrade() {
+                    rt.notify_barrier();
                 }
                 false
             }
@@ -2108,6 +2420,7 @@ impl SessionActor {
                     .emit(SessionEventPayload::BackgroundTasksUpdated { tasks });
                 if let Some(rt) = self.runtime.upgrade() {
                     rt.notify_catalog_changed();
+                    rt.notify_barrier();
                 }
                 false
             }
@@ -2130,6 +2443,103 @@ impl SessionActor {
                 }
                 false
             }
+            InternalEvent::CaptureCheckpoint(reply_tx) => {
+                let has_dialog = self
+                    .emitter
+                    .live
+                    .read()
+                    .ok()
+                    .is_some_and(|v| v.active_dialog.is_some());
+                let outcome = if self.active_turn.is_some()
+                    || self.active_compaction.is_some()
+                    || self.supervisor.running_count() > 0
+                    || has_dialog
+                {
+                    CaptureCheckpointOutcome::Busy
+                } else {
+                    let pending_queue: Vec<QueuedEntry> = self
+                        .pending_queue
+                        .lock()
+                        .map(|q| q.iter().cloned().collect())
+                        .unwrap_or_default();
+                    if self.paused_for_restart || !pending_queue.is_empty() {
+                        CaptureCheckpointOutcome::Checkpoint(SessionCheckpoint {
+                            session_id: self.session_id.clone(),
+                            resume_turn: self.paused_for_restart,
+                            pending_queue,
+                        })
+                    } else {
+                        CaptureCheckpointOutcome::Idle
+                    }
+                };
+                let _ = reply_tx.send(outcome);
+                false
+            }
+            InternalEvent::ResumeAfterDrainCancel => {
+                let was_paused = std::mem::take(&mut self.paused_for_restart);
+                if let Ok(mut v) = self.emitter.live.write() {
+                    v.paused_for_restart = false;
+                }
+                if was_paused {
+                    self.emitter.emit_notice(
+                        "info",
+                        "Scheduled restart cancelled; resuming session.",
+                    );
+                    if self.active_turn.is_none()
+                        && self.active_compaction.is_none()
+                        && let Some(rt) = self.runtime.upgrade()
+                    {
+                        let _ = self.start_agent_turn(&rt, None).await;
+                    }
+                } else if self.active_turn.is_none()
+                    && self.active_compaction.is_none()
+                    && self
+                        .pending_queue
+                        .lock()
+                        .map(|q| !q.is_empty())
+                        .unwrap_or(false)
+                {
+                    self.emitter.emit_notice(
+                        "info",
+                        "Scheduled restart cancelled; resuming queued work.",
+                    );
+                    self.drain_next_queued().await;
+                }
+                false
+            }
+            InternalEvent::ResumeFromCheckpoint {
+                resume_turn,
+                pending_queue,
+            } => {
+                if !pending_queue.is_empty() {
+                    if let Ok(mut q) = self.pending_queue.lock() {
+                        for item in pending_queue {
+                            q.push_back(item);
+                        }
+                    }
+                    self.emitter.sync_queue(&self.pending_queue);
+                }
+                self.emitter.emit_notice("info", "Resumed after restart.");
+                if resume_turn {
+                    if self.active_turn.is_none()
+                        && self.active_compaction.is_none()
+                        && let Some(rt) = self.runtime.upgrade()
+                    {
+                        let _ = self.start_agent_turn(&rt, None).await;
+                    }
+                } else if self.active_turn.is_none() && self.active_compaction.is_none() {
+                    self.drain_next_queued().await;
+                }
+                false
+            }
+            InternalEvent::StopAllBg(reply_tx) => {
+                let stopped = self.supervisor.stop_all().await;
+                if let Some(rt) = self.runtime.upgrade() {
+                    rt.notify_barrier();
+                }
+                let _ = reply_tx.send(stopped);
+                false
+            }
         }
     }
 
@@ -2145,16 +2555,6 @@ impl SessionActor {
         }
     }
 
-    fn pop_next_queued(&self) -> Option<QueuedEntry> {
-        self.pending_queue.lock().ok().and_then(|mut q| {
-            if let Some(pos) = q.iter().position(|e| e.mode == "steer") {
-                q.remove(pos)
-            } else {
-                q.pop_front()
-            }
-        })
-    }
-
     async fn start_compaction(&mut self, custom_instructions: Option<String>) -> DoorResult<()> {
         if self.active_turn.is_some() {
             return Err(DoorError::Conflict(
@@ -2164,6 +2564,11 @@ impl SessionActor {
         if self.active_compaction.is_some() {
             return Err(DoorError::Conflict(
                 "compaction is already in progress".to_string(),
+            ));
+        }
+        if self.is_draining() {
+            return Err(DoorError::Conflict(
+                "cannot compact while restart is scheduled".to_string(),
             ));
         }
 
@@ -2310,12 +2715,16 @@ impl SessionActor {
         rt.reload_shared_configs().await;
         rt.ensure_trusted_project_hooks(&cwd).await;
         rt.ensure_scope_mcp_files(&cwd).await;
+        if let Err(err) = rt.mcp().ensure_project_servers(&cwd).await {
+            warn!(session_id = %self.session_id, cwd = %cwd, error = %err, "failed to reload project MCP servers");
+        }
         let _ = rt.ext_catalog().reload();
         let _ = self.lua.reload(&rt.ext_catalog()).await;
         self.refresh_skills().await?;
 
         let scopes = rt.scopes_snapshot();
         let scope = resolve_scope(&scopes, &cwd);
+        self.project_context = build_project_context(rt.paths(), &cwd, scope);
         let catalog = rt.catalog_snapshot();
 
         if let Ok(mut v) = self.emitter.live.write() {
@@ -2329,6 +2738,10 @@ impl SessionActor {
         }
         self.emitter.refresh_mcp_statuses(&rt, &cwd);
         self.emitter.emit_meta_updated();
+        self.emitter.emit_notice(
+            "info",
+            "Reloaded configs, Lua hooks, skills, project context, and MCP.",
+        );
         Ok(())
     }
 
@@ -2338,10 +2751,46 @@ impl SessionActor {
         let scopes = rt.scopes_snapshot();
         let scope = resolve_scope(&scopes, &cwd);
         self.skills = Arc::new(rt.scan_skills(&cwd, scope).await);
+        let updated_skills = skills_with_builtins(&self.skills);
         if let Ok(mut v) = self.emitter.live.write() {
-            v.skills = self.skills.summaries();
+            v.skills = updated_skills.clone();
         }
+        self.emitter.emit(SessionEventPayload::SkillsUpdated {
+            skills: updated_skills,
+        });
         Ok(())
+    }
+
+    async fn refresh_context_after_compaction(&mut self) {
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        let cwd = self.emitter.current_cwd();
+        let scopes = rt.scopes_snapshot();
+        let scope = resolve_scope(&scopes, &cwd);
+        let subagent_ref = self
+            .emitter
+            .live
+            .read()
+            .ok()
+            .and_then(|v| v.subagent_ref.clone());
+        let prefix_inputs = prefix_inputs_for_session(
+            subagent_ref.as_deref(),
+            self.subagent_template_body.clone(),
+        );
+        let new_prefix = build_fixed_prefix(rt.paths(), &prefix_inputs);
+        if new_prefix != self.fixed_system_prefix {
+            self.fixed_system_prefix = new_prefix.clone();
+            if let Err(err) = rt
+                .store()
+                .update_session_system_prompt_async(self.session_id.clone(), new_prefix)
+                .await
+            {
+                warn!(session_id = %self.session_id, error = %err, "failed to persist refreshed system_prompt after compaction");
+            }
+        }
+        self.project_context = build_project_context(rt.paths(), &cwd, scope);
+        let _ = self.refresh_skills().await;
     }
 
     async fn perform_archive(&mut self, reason: Option<String>, force: bool) -> DoorResult<()> {
@@ -2403,6 +2852,8 @@ struct TurnRunContext {
     session_id: SessionId,
     runtime: Arc<NodeRuntime>,
     fixed_system_prefix: String,
+    project_context: Option<String>,
+    mcp_ready_rx: watch::Receiver<bool>,
     lua: Arc<SessionLuaRuntime>,
     skills: Arc<SkillRegistry>,
     supervisor: Arc<ProcessSupervisor>,
@@ -2447,10 +2898,35 @@ async fn persist_user_entry(
         .await
 }
 
-async fn run_agent_turn_loop(ctx: TurnRunContext) {
+pub(crate) async fn wait_for_mcp_ready(rx: &mut watch::Receiver<bool>, cancel: &CancellationToken) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = tokio::time::timeout(MCP_INIT_WAIT_TIMEOUT, async {
+        loop {
+            if *rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
+async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
     let started = Instant::now();
     let cfg = ctx.runtime.config_snapshot();
     let cwd = ctx.emitter.current_cwd();
+
+    // Wait for initial scope/project MCP discovery before building round 0 tools and prompt tail.
+    wait_for_mcp_ready(&mut ctx.mcp_ready_rx, &ctx.cancel).await;
 
     let blob_sink = Arc::new(StoreBlobSink::new(
         ctx.runtime.store().clone(),
@@ -2462,6 +2938,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
     let mut final_stop_reason;
     let mut is_error = false;
     let mut aborted = false;
+    let mut paused_for_restart = false;
     let mut last_context_tokens = None;
     let mut last_context_window = 200_000usize;
     let mut round = 0u64;
@@ -2471,6 +2948,14 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
             aborted = true;
             final_stop_reason = StopReason::Aborted;
             break;
+        }
+        if ctx.runtime.is_draining() {
+            paused_for_restart = true;
+            final_stop_reason = StopReason::EndTurn;
+            break;
+        }
+        if round == 0 {
+            drain_queued_steer_into_entries(&ctx).await;
         }
 
         // Build current tool registry for this round (reflecting newly loaded deferred tools).
@@ -2519,6 +3004,7 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
 
         let mcp_section = ctx.runtime.mcp().render_mcp_prompt_section(Some(&cwd));
         let dynamic = DynamicSections {
+            project_context: ctx.project_context.clone(),
             environment: collect_environment_section(&cwd),
             skills: ctx.skills.render_system_section(),
             mcp_servers: (!mcp_section.is_empty()).then_some(mcp_section),
@@ -3098,6 +3584,27 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
             }
         }
 
+        // Persist newly loaded deferred tools so session respawn preserves `tools` verbatim.
+        let updated_deferred: Option<Vec<String>> = ctx
+            .loaded_deferred
+            .read()
+            .ok()
+            .filter(|current| **current != loaded_set)
+            .map(|current| {
+                let mut list: Vec<String> = current.iter().cloned().collect();
+                list.sort();
+                list
+            });
+        if let Some(list) = updated_deferred
+            && let Err(err) = ctx
+                .runtime
+                .store()
+                .update_session_loaded_deferred_async(ctx.session_id.clone(), list)
+                .await
+        {
+            warn!(session_id = %ctx.session_id, error = %err, "failed to persist loaded_deferred");
+        }
+
         if any_aborted {
             aborted = true;
             final_stop_reason = StopReason::Aborted;
@@ -3105,58 +3612,12 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
         }
 
         // Drain any `steer` messages queued while tools were executing before next LLM round.
-        let steered: Vec<QueuedEntry> = ctx
-            .pending_queue
-            .lock()
-            .map(|mut q| {
-                let mut taken = Vec::new();
-                let mut kept = VecDeque::new();
-                while let Some(item) = q.pop_front() {
-                    if item.mode == "steer" {
-                        taken.push(item);
-                    } else {
-                        kept.push_back(item);
-                    }
-                }
-                *q = kept;
-                taken
-            })
-            .unwrap_or_default();
+        drain_queued_steer_into_entries(&ctx).await;
 
-        if !steered.is_empty() {
-            ctx.emitter.sync_queue(&ctx.pending_queue);
-            for item in steered {
-                match item.payload {
-                    QueuedPayload::User {
-                        text,
-                        images,
-                        skill,
-                        files,
-                    } => {
-                        let _ = persist_user_entry(
-                            &ctx.runtime,
-                            &ctx.emitter,
-                            text,
-                            images,
-                            skill,
-                            files,
-                            item.msg_id,
-                            Some("user".to_string()),
-                        )
-                        .await;
-                    }
-                    QueuedPayload::HarnessEvent { event } => {
-                        let _ = ctx
-                            .emitter
-                            .append_and_emit(
-                                &ctx.runtime,
-                                item.msg_id,
-                                EntryPayload::HarnessEvent { event },
-                            )
-                            .await;
-                    }
-                }
-            }
+        // Round barrier: pause cleanly between rounds when a scheduled restart is draining.
+        if ctx.runtime.is_draining() {
+            paused_for_restart = true;
+            break;
         }
 
         round += 1;
@@ -3167,10 +3628,69 @@ async fn run_agent_turn_loop(ctx: TurnRunContext) {
         final_text,
         is_error,
         aborted,
+        paused_for_restart,
         elapsed_ms: started.elapsed().as_millis() as u64,
         last_context_tokens,
         context_window: last_context_window,
     });
+}
+
+async fn drain_queued_steer_into_entries(ctx: &TurnRunContext) {
+    let steered: Vec<QueuedEntry> = ctx
+        .pending_queue
+        .lock()
+        .map(|mut q| {
+            let mut taken = Vec::new();
+            let mut kept = VecDeque::new();
+            while let Some(item) = q.pop_front() {
+                if item.mode == "steer" {
+                    taken.push(item);
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            *q = kept;
+            taken
+        })
+        .unwrap_or_default();
+
+    if steered.is_empty() {
+        return;
+    }
+
+    ctx.emitter.sync_queue(&ctx.pending_queue);
+    for item in steered {
+        match item.payload {
+            QueuedPayload::User {
+                text,
+                images,
+                skill,
+                files,
+            } => {
+                let _ = persist_user_entry(
+                    &ctx.runtime,
+                    &ctx.emitter,
+                    text,
+                    images,
+                    skill,
+                    files,
+                    item.msg_id,
+                    Some("user".to_string()),
+                )
+                .await;
+            }
+            QueuedPayload::HarnessEvent { event } => {
+                let _ = ctx
+                    .emitter
+                    .append_and_emit(
+                        &ctx.runtime,
+                        item.msg_id,
+                        EntryPayload::HarnessEvent { event },
+                    )
+                    .await;
+            }
+        }
+    }
 }
 
 type RoundTools = (HashMap<String, Arc<dyn Tool>>, Vec<ToolDefinition>, Vec<String>);

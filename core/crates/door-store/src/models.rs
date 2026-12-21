@@ -68,6 +68,8 @@ pub struct StoredSession {
     pub cost_usd: f64,
     pub created_at: i64,
     pub updated_at: i64,
+    pub system_prompt: Option<String>,
+    pub loaded_deferred: Vec<String>,
 }
 
 impl StoredSession {

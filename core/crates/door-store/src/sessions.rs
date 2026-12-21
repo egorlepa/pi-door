@@ -12,7 +12,7 @@ const SESSION_COLUMNS: &str = "\
     cwd, scope_id, title, lifecycle, archive_reason, model_provider, model_id, thinking_level, \
     head_entry_id, last_seq, last_seen_seq, attention, attention_at, \
     tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, cost_usd, \
-    created_at, updated_at";
+    created_at, updated_at, system_prompt, loaded_deferred_json";
 
 fn row_to_session(row: &Row<'_>) -> rusqlite::Result<StoredSession> {
     let lifecycle_str: String = row.get(10)?;
@@ -47,6 +47,11 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<StoredSession> {
         cost_usd: row.get(24)?,
         created_at: row.get(25)?,
         updated_at: row.get(26)?,
+        system_prompt: row.get(27)?,
+        loaded_deferred: row
+            .get::<_, Option<String>>(28)?
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -66,10 +71,12 @@ fn exec_insert_session(
     s: &StoredSession,
     ints: [i64; 6],
 ) -> rusqlite::Result<usize> {
+    let loaded_deferred_json =
+        serde_json::to_string(&s.loaded_deferred).unwrap_or_else(|_| "[]".to_string());
     let sql = format!(
         "INSERT INTO sessions ({SESSION_COLUMNS}) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-            ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
+            ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
         )"
     );
     conn.execute(
@@ -102,6 +109,8 @@ fn exec_insert_session(
             s.cost_usd,
             s.created_at,
             s.updated_at,
+            s.system_prompt.as_deref(),
+            loaded_deferred_json,
         ],
     )
 }
@@ -155,6 +164,8 @@ impl DoorStore {
             cost_usd: 0.0,
             created_at: now,
             updated_at: now,
+            system_prompt: None,
+            loaded_deferred: Vec::new(),
         };
         let conn = self.lock_conn()?;
         match exec_insert_session(&conn, &session, [0; 6]) {
@@ -230,6 +241,41 @@ impl DoorStore {
             .execute(
                 "UPDATE sessions SET thinking_level = ?1, updated_at = ?2 WHERE id = ?3",
                 params![thinking_level, now_ms(), session_id.as_str()],
+            )
+            .map_err(sql_err)?;
+        ensure_updated(changed, session_id)
+    }
+
+    pub fn update_session_system_prompt(
+        &self,
+        session_id: &SessionId,
+        system_prompt: &str,
+    ) -> DoorResult<()> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET system_prompt = ?1 WHERE id = ?2",
+                params![system_prompt, session_id.as_str()],
+            )
+            .map_err(sql_err)?;
+        ensure_updated(changed, session_id)
+    }
+
+    pub fn update_session_loaded_deferred(
+        &self,
+        session_id: &SessionId,
+        loaded_deferred: &[String],
+    ) -> DoorResult<()> {
+        let mut normalized: Vec<String> = loaded_deferred.to_vec();
+        normalized.sort();
+        normalized.dedup();
+        let json = serde_json::to_string(&normalized)
+            .map_err(|e| DoorError::Storage(format!("failed to encode loaded_deferred: {e}")))?;
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET loaded_deferred_json = ?1 WHERE id = ?2",
+                params![json, session_id.as_str()],
             )
             .map_err(sql_err)?;
         ensure_updated(changed, session_id)
@@ -401,6 +447,8 @@ impl DoorStore {
             cost_usd: data.cost_usd,
             created_at: data.created_at,
             updated_at: data.updated_at,
+            system_prompt: None,
+            loaded_deferred: Vec::new(),
         };
         let ints = session_i64_fields(&session)?;
         exec_insert_session(&tx, &session, ints).map_err(sql_err)?;
@@ -451,4 +499,8 @@ async_store! {
         |s| s.mark_session_seen(&session_id);
     add_session_usage_async(session_id: SessionId, usage: TokenUsage, cost_usd: f64) -> () =>
         |s| s.add_session_usage(&session_id, &usage, cost_usd);
+    update_session_system_prompt_async(session_id: SessionId, system_prompt: String) -> () =>
+        |s| s.update_session_system_prompt(&session_id, &system_prompt);
+    update_session_loaded_deferred_async(session_id: SessionId, loaded_deferred: Vec<String>) -> () =>
+        |s| s.update_session_loaded_deferred(&session_id, &loaded_deferred);
 }

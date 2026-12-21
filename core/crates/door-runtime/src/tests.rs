@@ -2732,7 +2732,7 @@ async fn test_session_startup_and_refresh_mcp_preserve_global_and_scope_servers(
 }
 
 #[test]
-fn build_fixed_prefix_uses_instructions_from_headers() {
+fn build_fixed_prefix_and_project_context_separation() {
     let dir = std::env::temp_dir().join(format!("door-fixed-prefix-{}", Uuid::new_v4()));
     let cfg_dir = dir.join("config");
     let proj_dir = dir.join("work/repo");
@@ -2750,22 +2750,24 @@ fn build_fixed_prefix_uses_instructions_from_headers() {
         data_dir: dir.join("data"),
         runtime_dir: dir.join("runtime"),
     };
-    let inputs = crate::PrefixInputs {
-        cwd: proj_dir.display().to_string(),
-        ..Default::default()
-    };
+    let inputs = crate::PrefixInputs::default();
 
     let prefix = crate::build_fixed_prefix(&paths, &inputs);
-    assert!(prefix.starts_with("Base prompt body.\n\nInstructions from: "));
-    assert!(prefix.contains(&format!(
+    assert_eq!(prefix, "Base prompt body.");
+    assert!(!prefix.contains("Global rules."));
+    assert!(!prefix.contains("Repo rules."));
+
+    let proj_ctx = crate::build_project_context(&paths, &proj_dir.display().to_string(), None)
+        .expect("expected project context");
+    assert!(proj_ctx.contains(&format!(
         "Instructions from: {}\nGlobal rules.",
         global_agents.display()
     )));
-    assert!(prefix.contains(&format!(
+    assert!(proj_ctx.contains(&format!(
         "Instructions from: {}\nRepo rules.",
         proj_agents.display()
     )));
-    assert!(!prefix.contains("<project_context>"));
+    assert!(!proj_ctx.contains("<project_context>"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3028,4 +3030,1204 @@ async fn typed_harness_events_and_tool_display_end_to_end() {
     assert_eq!(bg_ev.2, Some(0));
 
     env.runtime.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn test_session_respawn_preserves_prefix_and_deferred_tools_and_updates_project_context_in_tail() {
+    let turn_counter = Arc::new(AtomicUsize::new(0));
+    let tc = Arc::clone(&turn_counter);
+    let mock = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = tc.fetch_add(1, Ordering::SeqCst);
+        let events = match n {
+            // Turn 1 round 1: load deferred tool `bg_stop` via tool_search
+            0 => tool_call_response(vec![(
+                "ts1",
+                "tool_search",
+                json!({ "names": ["bg_stop"] }),
+            )]),
+            _ => text_response(&format!("Response {n}")),
+        };
+        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
+    });
+
+    let env = TestEnv::new(
+        mock.clone(),
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let system_md = env.dir.join("config").join("SYSTEM.md");
+    let agents_md = env.workspace.join("AGENTS.md");
+    std::fs::write(&system_md, "System v1.\n").unwrap();
+    std::fs::write(&agents_md, "Repo rules v1.\n").unwrap();
+
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.display().to_string(),
+            title: Some("Respawn Cache Test".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // Turn 1: loads `bg_stop` via tool_search (2 LLM calls: idx 0, 1).
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Turn 1".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "r1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(5000, || async { mock.recorded().len() >= 2 }).await;
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    // Live edit AGENTS.md while actor is still alive: Turn 2 (idx 2) must NOT emit duplicate project_context!
+    std::fs::write(&agents_md, "Repo rules v2 live edit.\n").unwrap();
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Turn 2".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "r2".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(5000, || async { mock.recorded().len() >= 3 }).await;
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    // Evict actor, edit BOTH SYSTEM.md and AGENTS.md on disk, then wake session on Turn 3 (idx 3).
+    assert!(env.runtime.stop_actor(&summary.id, false).await);
+    std::fs::write(&system_md, "System v2 on disk.\n").unwrap();
+    std::fs::write(&agents_md, "Repo rules v3 after respawn.\n").unwrap();
+
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Turn 3".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "r3".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(5000, || async { mock.recorded().len() >= 4 }).await;
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    // Edit AGENTS.md again and explicitly trigger /reload, then Turn 4 (idx 4).
+    std::fs::write(&agents_md, "Repo rules v4 after reload.\n").unwrap();
+    env.runtime
+        .send_action(&summary.id, SessionAction::Reload)
+        .await
+        .unwrap();
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Turn 4".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "r4".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(5000, || async { mock.recorded().len() >= 5 }).await;
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    let reqs = mock.recorded();
+    assert_eq!(reqs.len(), 5);
+
+    // 1. Verbatim system_prompt across live turns, respawn, AND /reload despite SYSTEM.md edits!
+    for req in &reqs {
+        assert_eq!(req.system_prompt, "System v1.");
+    }
+
+    // 2. Loaded deferred tool `bg_stop` survives actor respawn verbatim without re-running tool_search!
+    assert!(!reqs[0].tools.iter().any(|t| t.name == "bg_stop"));
+    assert!(reqs[1].tools.iter().any(|t| t.name == "bg_stop"));
+    assert!(reqs[2].tools.iter().any(|t| t.name == "bg_stop"));
+    assert!(reqs[3].tools.iter().any(|t| t.name == "bg_stop"));
+    assert_eq!(reqs[2].tools, reqs[3].tools);
+
+    // 3. Live edit did not spam SystemUpdate; respawn emitted exactly 1 SystemUpdate for project_context; /reload emitted 1 more.
+    let sys_count = |idx: usize| -> usize {
+        reqs[idx]
+            .messages
+            .iter()
+            .filter(|m| m.role == LlmRole::System)
+            .count()
+    };
+    assert_eq!(sys_count(2), sys_count(1), "live AGENTS.md edit must not emit duplicate SystemUpdate");
+    assert_eq!(sys_count(3), sys_count(2) + 1, "respawn should emit exactly one project_context SystemUpdate");
+    assert_eq!(sys_count(4), sys_count(3) + 1, "/reload should emit updated project_context SystemUpdate");
+
+    let t2_text = messages_to_text(&reqs[2]);
+    assert!(t2_text.contains("Repo rules v1."));
+    assert!(!t2_text.contains("Repo rules v2 live edit."));
+
+    let t3_text = messages_to_text(&reqs[3]);
+    assert!(t3_text.contains("Repo rules v3 after respawn."));
+
+    let t4_text = messages_to_text(&reqs[4]);
+    assert!(t4_text.contains("Repo rules v4 after reload."));
+
+    env.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_compaction_filters_old_system_updates_and_refreshes_context() {
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&call_counter);
+    let mock = MockLlmTransport::from_fn(move |req, _cancel| {
+        let n = cc.fetch_add(1, Ordering::SeqCst);
+        let text = messages_to_text(&req);
+        if text.contains("Summarize the conversation") {
+            return Ok(stream::iter(
+                text_response("<summary>CLEAN_COMPACT_SUMMARY</summary>")
+                    .into_iter()
+                    .map(Ok),
+            )
+            .boxed());
+        }
+        let events = match n {
+            // Turn 1: old message
+            0 => text_response("Turn 1 reply."),
+            // Turn 2 (kept inside keep_recent_tokens): load deferred tool `bg_stop`,
+            // which emits a pre-compaction SystemUpdate inside the kept slice!
+            1 => tool_call_response(vec![(
+                "ts_keep",
+                "tool_search",
+                json!({ "names": ["bg_stop"] }),
+            )]),
+            2 => text_response("Turn 2 loaded bg_stop."),
+            _ => text_response("Post-compaction reply."),
+        };
+        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
+    });
+
+    let mut cfg = TestEnv::default_config();
+    cfg.compaction.keep_recent_tokens = 250;
+
+    let env = TestEnv::new(mock.clone(), cfg, Arc::new(LuaExtCatalog::empty()));
+    let system_md = env.dir.join("config").join("SYSTEM.md");
+    let agents_md = env.workspace.join("AGENTS.md");
+    std::fs::write(&system_md, "System v1 before compact.\n").unwrap();
+    std::fs::write(&agents_md, "AGENTS_V1_MARKER\n").unwrap();
+
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.display().to_string(),
+            title: Some("Compaction Refresh Test".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // Turn 1 (older than keep_recent_tokens)
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: format!("OLDER_TURN {}", "z".repeat(1200)),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "cr1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(5000, || async { !mock.recorded().is_empty() }).await;
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    // Turn 2 (recent kept turn with tool_search -> adds pre-compaction SystemUpdate inside kept slice)
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "KEPT_TURN_WITH_TOOL_SEARCH".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "cr2".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(5000, || async { mock.recorded().len() >= 3 }).await;
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    // Edit SYSTEM.md and AGENTS.md before triggering compaction.
+    std::fs::write(&system_md, "System v2 after compact.\n").unwrap();
+    std::fs::write(&agents_md, "AGENTS_V2_MARKER\n").unwrap();
+
+    let (_snap, mut stream) = env.runtime.subscribe_session(&summary.id, None).await.unwrap();
+    env.runtime
+        .send_action(&summary.id, SessionAction::Compact)
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = stream.next().await {
+            if let SessionEventPayload::CompactionState { active: false, error } = ev.payload {
+                assert!(error.is_none());
+                break;
+            }
+        }
+    })
+    .await;
+
+    // Turn 3 after compaction.
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Post-compact question".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "cr3".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(5000, || async { mock.recorded().len() >= 5 }).await;
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    let reqs = mock.recorded();
+    assert_eq!(reqs.len(), 5);
+    let before_compact_req = &reqs[2];
+    let compact_req = &reqs[3];
+    let after_compact_req = &reqs[4];
+
+    // Compaction request itself keeps warm pre-compaction prefix and tools.
+    assert_eq!(compact_req.system_prompt, "System v1 before compact.");
+    assert_eq!(compact_req.tools, before_compact_req.tools);
+
+    // Post-compaction turn refreshes SYSTEM.md and AGENTS.md, preserves loaded_deferred,
+    // and drops pre-compaction SystemUpdate entries from the kept suffix.
+    assert_eq!(after_compact_req.system_prompt, "System v2 after compact.");
+    assert!(after_compact_req.tools.iter().any(|t| t.name == "bg_stop"));
+
+    let after_text = messages_to_text(after_compact_req);
+    assert!(after_text.contains("CLEAN_COMPACT_SUMMARY"));
+    assert!(after_text.contains("KEPT_TURN_WITH_TOOL_SEARCH"));
+    assert!(after_text.contains("AGENTS_V2_MARKER"));
+    assert!(
+        !after_text.contains("AGENTS_V1_MARKER"),
+        "stale pre-compaction project_context must not leak into post-compaction window"
+    );
+
+    // Also verify no duplicate deferred_tools SystemUpdate leaked from kept slice.
+    let deferred_sys_count = after_compact_req
+        .messages
+        .iter()
+        .filter(|m| m.role == LlmRole::System)
+        .filter(|m| {
+            m.content.iter().any(|b| match b {
+                ContentBlock::Text { text } => text.contains("<deferred_tools>"),
+                _ => false,
+            })
+        })
+        .count();
+    assert_eq!(
+        deferred_sys_count, 1,
+        "post-compaction window should contain exactly one fresh <deferred_tools> SystemUpdate"
+    );
+
+    // Verify updated system_prompt was persisted to SQLite.
+    let stored = env.store.get_session(&summary.id).unwrap().unwrap();
+    assert_eq!(
+        stored.system_prompt.as_deref(),
+        Some("System v2 after compact.")
+    );
+    assert_eq!(stored.loaded_deferred, vec!["bg_stop".to_string()]);
+
+    env.runtime.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn test_wait_for_mcp_ready_waits_for_signal_and_respects_cancel() {
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let cancel = CancellationToken::new();
+
+    // Unblocks as soon as background init signals readiness.
+    let signal_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = tx.send(true);
+    });
+    crate::actor::wait_for_mcp_ready(&mut rx, &cancel).await;
+    assert!(*rx.borrow());
+    signal_task.await.unwrap();
+
+    // Respects turn cancellation if MCP init has not finished yet.
+    let (_tx2, mut rx2) = tokio::sync::watch::channel(false);
+    let cancel2 = CancellationToken::new();
+    let c2 = cancel2.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        c2.cancel();
+    });
+    let started = std::time::Instant::now();
+    crate::actor::wait_for_mcp_ready(&mut rx2, &cancel2).await;
+    assert!(cancel2.is_cancelled());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+
+#[tokio::test]
+async fn test_reload_emits_notice_and_skills_updated_with_builtins_and_removed_slash_cmds() {
+    let mock = MockLlmTransport::from_fn(|_req, _cancel| {
+        Ok(stream::iter(text_response("ok").into_iter().map(Ok)).boxed())
+    });
+
+    let env = TestEnv::new(
+        mock.clone(),
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.display().to_string(),
+            title: Some("Reload Skills Test".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // 1. Live snapshot includes built-in slash commands reload/compact/archive without path.
+    let (live_snap, mut stream) = env
+        .runtime
+        .subscribe_session(&summary.id, None)
+        .await
+        .unwrap();
+    for builtin in ["reload", "compact", "archive"] {
+        assert!(
+            live_snap
+                .skills
+                .iter()
+                .any(|s| s.name == builtin && s.path.is_none()),
+            "live snapshot missing builtin /{builtin}: {:?}",
+            live_snap.skills
+        );
+    }
+
+    // 2. Add a new skill on disk and send SessionAction::Reload (the path used by UI /reload).
+    let extra_skill_dir = env.dir.join("config").join("skills").join("extra");
+    std::fs::create_dir_all(&extra_skill_dir).unwrap();
+    std::fs::write(
+        extra_skill_dir.join("SKILL.md"),
+        "---\nname: extra\ndescription: Extra reloaded skill\n---\nBody.\n",
+    )
+    .unwrap();
+
+    env.runtime
+        .send_action(&summary.id, SessionAction::Reload)
+        .await
+        .unwrap();
+
+    let mut saw_skills_updated = false;
+    let mut saw_reload_notice = false;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = stream.next().await {
+            match ev.payload {
+                SessionEventPayload::SkillsUpdated { skills } => {
+                    assert!(skills.iter().any(|s| s.name == "extra" && s.path.is_some()));
+                    for builtin in ["reload", "compact", "archive"] {
+                        assert!(skills.iter().any(|s| s.name == builtin && s.path.is_none()));
+                    }
+                    saw_skills_updated = true;
+                }
+                SessionEventPayload::Notice { level, message } => {
+                    assert_eq!(level, "info");
+                    assert!(message.to_lowercase().contains("reloaded"), "unexpected notice: {message}");
+                    saw_reload_notice = true;
+                }
+                _ => {}
+            }
+            if saw_skills_updated && saw_reload_notice {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(saw_skills_updated, "expected SkillsUpdated event after Reload");
+    assert!(saw_reload_notice, "expected info Notice event after Reload");
+
+    // 3. Removed slash commands (/bg, /subagents, /agents) are NOT intercepted as builtins.
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "/bg".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "bg1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(4000, || async { !mock.recorded().is_empty() }).await;
+    wait_for_idle(&env.runtime, &summary.id, 4000).await;
+    assert!(messages_to_text(&mock.recorded()[0]).contains("/bg"));
+
+    // 4. Dormant snapshot (after actor eviction) also includes builtins + disk skills.
+    assert!(env.runtime.stop_actor(&summary.id, false).await);
+    let dormant_snap = env.runtime.get_snapshot(&summary.id).await.unwrap();
+    assert!(dormant_snap.skills.iter().any(|s| s.name == "extra"));
+    for builtin in ["reload", "compact", "archive"] {
+        assert!(
+            dormant_snap
+                .skills
+                .iter()
+                .any(|s| s.name == builtin && s.path.is_none()),
+            "dormant snapshot missing builtin /{builtin}"
+        );
+    }
+
+    env.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_default_steer_and_send_steer_now_interrupts_active_turn() {
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&call_counter);
+    let mock = MockLlmTransport::from_fn(move |_req, cancel| {
+        let n = cc.fetch_add(1, Ordering::SeqCst);
+        match n {
+            // Call 0: slow bash tool; user sends with mode: None -> must default to steer
+            // and be injected before Call 1 (not delayed until turn end).
+            0 => Ok(stream::iter(
+                tool_call_response(vec![(
+                    "sl_def",
+                    "bash",
+                    json!({ "command": "sleep 0.25 && echo done" }),
+                )])
+                .into_iter()
+                .map(Ok),
+            )
+            .boxed()),
+            // Call 1: completes Turn 1 after receiving default-steered message.
+            1 => Ok(stream::iter(text_response("Turn 1 steered.").into_iter().map(Ok)).boxed()),
+            // Call 2: long streaming response (no tool calls) to test SendSteerNow interruption.
+            2 => Ok(async_stream_abort(cancel)),
+            // Call 3: new turn started immediately after SendSteerNow with both queued messages.
+            3 => Ok(stream::iter(text_response("Interrupted and steered.").into_iter().map(Ok)).boxed()),
+            // Call 4: long streaming response to verify explicit Abort does NOT auto-drain queue.
+            _ => Ok(async_stream_abort(cancel)),
+        }
+    });
+
+    let env = TestEnv::new(
+        mock.clone(),
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.display().to_string(),
+            title: Some("Steer Now Test".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let (_snap, mut stream) = env
+        .runtime
+        .subscribe_session(&summary.id, None)
+        .await
+        .unwrap();
+
+    // Part A: mode: None during active turn defaults to "steer".
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Start tool".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "s0".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = stream.next().await {
+            if matches!(ev.payload, SessionEventPayload::ToolStarted { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "DEFAULT_STEER_MSG".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "s1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_until(5000, || async { mock.recorded().len() >= 2 }).await;
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+    assert_eq!(mock.recorded().len(), 2, "default steer must run inside Turn 1, not as a separate turn");
+    assert!(messages_to_text(&mock.recorded()[1]).contains("DEFAULT_STEER_MSG"));
+
+    // Part B: SendSteerNow interrupts a streaming text turn and immediately sends queued messages.
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Long stream turn".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "s2".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = stream.next().await {
+            if matches!(ev.payload, SessionEventPayload::ContentDelta { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "SEND_NOW_ONE".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "sn1".to_string(),
+                mode: Some("followUp".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "SEND_NOW_TWO".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "sn2".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    env.runtime
+        .send_action(&summary.id, SessionAction::SendSteerNow)
+        .await
+        .unwrap();
+
+    wait_until(5000, || async { mock.recorded().len() >= 4 }).await;
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+
+    let req3_text = messages_to_text(&mock.recorded()[3]);
+    assert!(req3_text.contains("SEND_NOW_ONE"), "expected first queued message in interrupted turn: {req3_text}");
+    assert!(req3_text.contains("SEND_NOW_TWO"), "expected second queued message in interrupted turn: {req3_text}");
+    let snap_after = env.runtime.get_snapshot(&summary.id).await.unwrap();
+    assert!(snap_after.queue.is_empty(), "queue must be empty after SendSteerNow");
+
+    // Part C: Explicit Abort must NOT auto-drain queued messages.
+    let (_snap_c, mut stream_c) = env
+        .runtime
+        .subscribe_session(&summary.id, None)
+        .await
+        .unwrap();
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Another long stream".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "s3".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = stream_c.next().await {
+            if matches!(ev.payload, SessionEventPayload::ContentDelta { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "SHOULD_STAY_QUEUED".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "q_stay".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    env.runtime
+        .send_action(&summary.id, SessionAction::Abort)
+        .await
+        .unwrap();
+    wait_until(5000, || async {
+        env.runtime
+            .get_snapshot(&summary.id)
+            .await
+            .map(|snap| !snap.is_streaming && !snap.is_compacting)
+            .unwrap_or(false)
+    })
+    .await;
+
+    assert_eq!(mock.recorded().len(), 5, "explicit Abort must not start a new turn for queued items");
+    let snap_aborted = env.runtime.get_snapshot(&summary.id).await.unwrap();
+    assert_eq!(snap_aborted.queue.len(), 1);
+    assert_eq!(snap_aborted.queue[0].text, "SHOULD_STAY_QUEUED");
+
+    env.runtime.shutdown().await;
+}
+
+
+fn build_runtime_on_dir(
+    dir: &std::path::Path,
+    llm: Arc<dyn LlmTransport>,
+    mut config: DoorConfig,
+) -> (Arc<NodeRuntime>, DoorStore) {
+    let config_dir = dir.join("config");
+    let data_dir = dir.join("data");
+    let runtime_dir = dir.join("runtime");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let paths = DoorPaths::from_dirs(config_dir, data_dir.clone(), runtime_dir);
+    let store = DoorStore::open(paths.db_path(), paths.blobs_dir()).unwrap();
+    let mut providers = HashMap::new();
+    providers.insert(
+        "mock".to_string(),
+        ProviderConfig {
+            base_url: "http://127.0.0.1:1".to_string(),
+            default_protocol: WireProtocol::AnthropicMessages,
+            supports_mid_convo_system_messages: true,
+            discover_models: false,
+            models: vec![ModelConfig {
+                id: "test-model".to_string(),
+                name: Some("Test Model".to_string()),
+                protocol: Some(WireProtocol::AnthropicMessages),
+                base_url: None,
+                reasoning: true,
+                thinking_levels: Some(vec![
+                    "off".to_string(),
+                    "low".to_string(),
+                    "high".to_string(),
+                ]),
+                context_window: Some(100_000),
+                max_tokens: Some(4096),
+                input_cost_per_million: Some(1.0),
+                output_cost_per_million: Some(2.0),
+                cache_read_cost_per_million: Some(0.1),
+                cache_write_cost_per_million: Some(1.25),
+            }],
+            ..ProviderConfig::default()
+        },
+    );
+    let catalog = ModelCatalog::new(ProvidersConfig { providers });
+    config.default_provider = "mock".to_string();
+    config.default_model = "test-model".to_string();
+    config.default_thinking_level = "low".to_string();
+    config.session_eviction_secs = 0;
+
+    let mcp = McpManager::new(Arc::new(crate::StoreMcpPersistence::new(store.clone())));
+    let runtime = NodeRuntime::new(
+        config,
+        paths,
+        store.clone(),
+        catalog,
+        llm,
+        mcp,
+        Arc::new(LuaExtCatalog::empty()),
+        ScopesConfig::default(),
+    );
+    (runtime, store)
+}
+
+#[tokio::test]
+async fn test_restart_drain_round_barrier_checkpoint_and_resume_across_runtime() {
+    let dir = std::env::temp_dir().join(format!("door-restart-e2e-{}", Uuid::new_v4()));
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(dir.join("config/SYSTEM.md"), "Checkpoint system v1.\n").unwrap();
+
+    // Runtime 1: Round 0 calls tool_search("bg_stop") + slow bash tool.
+    let mock1 = MockLlmTransport::from_fn(|_req, _cancel| {
+        Ok(stream::iter(
+            tool_call_response(vec![
+                ("ts_cp", "tool_search", json!({ "names": ["bg_stop"] })),
+                (
+                    "sh_cp",
+                    "bash",
+                    json!({ "command": "sleep 0.25 && echo TOOL_DONE_BEFORE_RESTART" }),
+                ),
+            ])
+            .into_iter()
+            .map(Ok),
+        )
+        .boxed())
+    });
+
+    let (rt1, store1) = build_runtime_on_dir(&dir, mock1.clone(), TestEnv::default_config());
+    let restart_cancel = CancellationToken::new();
+    rt1.set_restart_cancel(restart_cancel.clone());
+
+    let summary = rt1
+        .create_session(CreateSessionRequest {
+            cwd: workspace.display().to_string(),
+            title: Some("Checkpointed Session".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let (_snap, mut stream) = rt1.subscribe_session(&summary.id, None).await.unwrap();
+    rt1.send_action(
+        &summary.id,
+        SessionAction::Send {
+            message: "Start multi-round work".to_string(),
+            images: Vec::new(),
+            files: Vec::new(),
+            client_id: "cp0".to_string(),
+            mode: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = stream.next().await {
+            if matches!(ev.payload, SessionEventPayload::ToolStarted { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Queue a followUp message while round 0 tools are running, then schedule restart.
+    rt1.send_action(
+        &summary.id,
+        SessionAction::Send {
+            message: "FOLLOWUP_AFTER_RESTART".to_string(),
+            images: Vec::new(),
+            files: Vec::new(),
+            client_id: "cp_follow".to_string(),
+            mode: Some("followUp".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let status = rt1.request_restart(false).await.unwrap();
+    assert!(status.draining);
+    assert_eq!(status.blockers.len(), 1);
+    assert_eq!(status.blockers[0].session_id, summary.id);
+
+    // Wait for barrier to finish tools, persist checkpoint, and trigger shutdown cancel.
+    tokio::time::timeout(Duration::from_secs(5), restart_cancel.cancelled())
+        .await
+        .expect("restart barrier should complete once round 0 finishes");
+
+    assert!(rt1.should_restart_exit());
+    assert_eq!(
+        mock1.recorded().len(),
+        1,
+        "round 1 must NOT run before restart"
+    );
+    let prefix_before = mock1.recorded()[0].system_prompt.clone();
+
+    rt1.shutdown().await;
+    drop(rt1);
+    drop(store1);
+
+    // Edit SYSTEM.md on disk before "new process" starts; persisted verbatim system_prompt must win.
+    std::fs::write(dir.join("config/SYSTEM.md"), "Checkpoint system v2 on disk.\n").unwrap();
+
+    // Runtime 2 on the same SQLite DB: resumes paused turn (call 0) and then runs queued followUp (call 1).
+    let c2 = Arc::new(AtomicUsize::new(0));
+    let c2_ref = Arc::clone(&c2);
+    let mock2 = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = c2_ref.fetch_add(1, Ordering::SeqCst);
+        let text = if n == 0 {
+            "Resumed round 1 complete."
+        } else {
+            "Follow-up after restart complete."
+        };
+        Ok(stream::iter(text_response(text).into_iter().map(Ok)).boxed())
+    });
+
+    let (rt2, store2) = build_runtime_on_dir(&dir, mock2.clone(), TestEnv::default_config());
+    let resumed_count = rt2.resume_from_restart_checkpoint().await.unwrap();
+    assert_eq!(resumed_count, 1);
+
+    // Checkpoint was atomically consumed (crash-loop safety).
+    assert_eq!(store2.get_kv(crate::runtime::KV_RESTART_CHECKPOINT).unwrap(), None);
+
+    wait_until(5000, || async { mock2.recorded().len() >= 2 }).await;
+    wait_for_idle(&rt2, &summary.id, 5000).await;
+
+    let reqs2 = mock2.recorded();
+    assert_eq!(reqs2.len(), 2);
+    assert_eq!(reqs2[0].system_prompt, prefix_before);
+    assert!(
+        reqs2[0].tools.iter().any(|t| t.name == "bg_stop"),
+        "loaded_deferred tool must survive checkpointed restart"
+    );
+    assert!(
+        messages_to_text(&reqs2[0]).contains("TOOL_DONE_BEFORE_RESTART"),
+        "resumed round must see persisted ToolResult from before restart"
+    );
+    assert!(
+        messages_to_text(&reqs2[1]).contains("FOLLOWUP_AFTER_RESTART"),
+        "queued followUp must execute automatically after resumed turn finishes"
+    );
+
+    rt2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_restart_barrier_waits_for_bg_task_and_delivers_result_after_resume() {
+    let dir = std::env::temp_dir().join(format!("door-restart-bg-{}", Uuid::new_v4()));
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let c1 = Arc::new(AtomicUsize::new(0));
+    let c1_ref = Arc::clone(&c1);
+    let mock1 = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = c1_ref.fetch_add(1, Ordering::SeqCst);
+        let events = match n {
+            0 => tool_call_response(vec![(
+                "bg_call",
+                "bash",
+                json!({
+                    "command": "sleep 0.35 && echo BG_FINISHED_ON_BARRIER",
+                    "run_in_background": true,
+                    "description": "Short bg job"
+                }),
+            )]),
+            _ => text_response("Started background job."),
+        };
+        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
+    });
+
+    let (rt1, store1) = build_runtime_on_dir(&dir, mock1.clone(), TestEnv::default_config());
+    let restart_cancel = CancellationToken::new();
+    rt1.set_restart_cancel(restart_cancel.clone());
+
+    let summary = rt1
+        .create_session(CreateSessionRequest {
+            cwd: workspace.display().to_string(),
+            title: Some("BG Barrier Session".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    rt1.send_action(
+        &summary.id,
+        SessionAction::Send {
+            message: "Launch short bg task".to_string(),
+            images: Vec::new(),
+            files: Vec::new(),
+            client_id: "bg0".to_string(),
+            mode: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    wait_until(5000, || async { mock1.recorded().len() >= 2 }).await;
+    // Wait until turn is idle while bg task is still running.
+    wait_until(5000, || async {
+        rt1.get_snapshot(&summary.id)
+            .await
+            .map(|s| !s.is_streaming && s.background_tasks.iter().any(|t| t.running))
+            .unwrap_or(false)
+    })
+    .await;
+
+    let status = rt1.request_restart(false).await.unwrap();
+    assert!(status.draining);
+    assert_eq!(status.blockers.len(), 1);
+    assert!(
+        status.blockers[0]
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("bash:")),
+        "expected bash bg blocker, got {:?}",
+        status.blockers[0].reasons
+    );
+    assert!(!restart_cancel.is_cancelled());
+
+    // Once the short bg job completes, its event is queued and the barrier triggers restart.
+    tokio::time::timeout(Duration::from_secs(5), restart_cancel.cancelled())
+        .await
+        .expect("barrier should clear after bg task exits");
+
+    assert_eq!(
+        mock1.recorded().len(),
+        2,
+        "bg exit must NOT start a new LLM turn during drain"
+    );
+    let pre_restart_entries = store1.get_active_branch(&summary.id).unwrap();
+    assert!(
+        !pre_restart_entries
+            .iter()
+            .any(|e| matches!(e.payload, EntryPayload::HarnessEvent { .. })),
+        "bg exit event must stay queued in restart_checkpoint during drain, not append before restart"
+    );
+    let cp_raw = store1
+        .get_kv(crate::runtime::KV_RESTART_CHECKPOINT)
+        .unwrap()
+        .expect("restart_checkpoint must be persisted");
+    assert!(
+        cp_raw.contains("BG_FINISHED_ON_BARRIER"),
+        "restart_checkpoint must contain queued bg event: {cp_raw}"
+    );
+    rt1.shutdown().await;
+    drop(rt1);
+    drop(store1);
+
+    // Runtime 2 resumes and processes the queued BackgroundTask event!
+    let mock2 = MockLlmTransport::from_fn(|_req, _cancel| {
+        Ok(stream::iter(text_response("Processed bg exit after restart.").into_iter().map(Ok)).boxed())
+    });
+    let (rt2, _store2) = build_runtime_on_dir(&dir, mock2.clone(), TestEnv::default_config());
+    let resumed = rt2.resume_from_restart_checkpoint().await.unwrap();
+    assert_eq!(resumed, 1);
+
+    wait_until(5000, || async { !mock2.recorded().is_empty() }).await;
+    wait_for_idle(&rt2, &summary.id, 5000).await;
+
+    assert!(
+        messages_to_text(&mock2.recorded()[0]).contains("BG_FINISHED_ON_BARRIER"),
+        "expected bg task output delivered after restart"
+    );
+
+    rt2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_restart_cancel_resumes_paused_session_and_kill_bg_unblocks_monitor() {
+    let dir = std::env::temp_dir().join(format!("door-restart-cancel-{}", Uuid::new_v4()));
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let s1_calls = Arc::new(AtomicUsize::new(0));
+    let s1_ref = Arc::clone(&s1_calls);
+    let mock = MockLlmTransport::from_fn(move |req, _cancel| {
+        let text = messages_to_text(&req);
+        if text.contains("START_MONITOR_SESSION") {
+            if !text.contains("monitor") || !text.contains("mon-") {
+                if !req.tools.iter().any(|t| t.name == "monitor") {
+                    return Ok(stream::iter(
+                        tool_call_response(vec![(
+                            "ts_mon",
+                            "tool_search",
+                            json!({ "names": ["monitor"] }),
+                        )])
+                        .into_iter()
+                        .map(Ok),
+                    )
+                    .boxed());
+                }
+                return Ok(stream::iter(
+                    tool_call_response(vec![(
+                        "call_mon",
+                        "monitor",
+                        json!({ "command": "sleep 30", "description": "Long monitor" }),
+                    )])
+                    .into_iter()
+                    .map(Ok),
+                )
+                .boxed());
+            }
+            return Ok(stream::iter(text_response("Monitor running.").into_iter().map(Ok)).boxed());
+        }
+        let n = s1_ref.fetch_add(1, Ordering::SeqCst);
+        let events = match n {
+            0 => tool_call_response(vec![(
+                "s1_tool",
+                "bash",
+                json!({ "command": "sleep 0.2 && echo S1_TOOL_OK" }),
+            )]),
+            _ => text_response("S1 resumed in place after cancel."),
+        };
+        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
+    });
+
+    let (rt, _store) = build_runtime_on_dir(&dir, mock.clone(), TestEnv::default_config());
+    let restart_cancel = CancellationToken::new();
+    rt.set_restart_cancel(restart_cancel.clone());
+
+    // Session 2: start a long-running monitor that holds the barrier.
+    let s2 = rt
+        .create_session(CreateSessionRequest {
+            cwd: workspace.display().to_string(),
+            title: Some("Monitor Session".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    rt.send_action(
+        &s2.id,
+        SessionAction::Send {
+            message: "START_MONITOR_SESSION".to_string(),
+            images: Vec::new(),
+            files: Vec::new(),
+            client_id: "m0".to_string(),
+            mode: None,
+        },
+    )
+    .await
+    .unwrap();
+    wait_until(5000, || async {
+        rt.get_snapshot(&s2.id)
+            .await
+            .map(|s| !s.is_streaming && s.background_tasks.iter().any(|t| t.running))
+            .unwrap_or(false)
+    })
+    .await;
+
+    // Session 1: start a multi-round turn that will pause on the barrier.
+    let s1 = rt
+        .create_session(CreateSessionRequest {
+            cwd: workspace.display().to_string(),
+            title: Some("Paused Session".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let (_snap1, mut stream1) = rt.subscribe_session(&s1.id, None).await.unwrap();
+    rt.send_action(
+        &s1.id,
+        SessionAction::Send {
+            message: "Run s1 tool".to_string(),
+            images: Vec::new(),
+            files: Vec::new(),
+            client_id: "p0".to_string(),
+            mode: None,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = stream1.next().await {
+            if matches!(ev.payload, SessionEventPayload::ToolStarted { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Schedule restart: s1 pauses at barrier while s2 monitor holds barrier.
+    rt.request_restart(false).await.unwrap();
+    wait_until(5000, || async {
+        rt.restart_status()
+            .await
+            .map(|st| st.paused_sessions == 1 && st.blockers.len() == 1 && st.blockers[0].session_id == s2.id)
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(!restart_cancel.is_cancelled());
+    assert_eq!(s1_calls.load(Ordering::SeqCst), 1);
+
+    // Cancel restart: s1 immediately resumes in-place and completes round 1!
+    let cancelled = rt.cancel_restart().await.unwrap();
+    assert!(!cancelled.draining);
+    wait_until(5000, || async { s1_calls.load(Ordering::SeqCst) >= 2 }).await;
+    wait_for_idle(&rt, &s1.id, 5000).await;
+
+    // Now request restart with kill_bg=true -> stops s2's monitor and clears the barrier!
+    rt.request_restart(true).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), restart_cancel.cancelled())
+        .await
+        .expect("kill_bg should stop monitor and complete restart drain");
+    assert!(rt.should_restart_exit());
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

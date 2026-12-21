@@ -226,6 +226,7 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
         message,
         images: images.length > 0 ? images : undefined,
         files: files.length > 0 ? files : undefined,
+        ...(state.isStreaming && !state.isCompacting ? { mode: "steer" } : {}),
       });
     } catch (error) {
       updateState((prev) => reduceSessionMessage(prev, {

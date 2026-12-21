@@ -9,7 +9,7 @@ use door_server::DoorServerState;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<()> {
+pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<bool> {
     let mut loaded = config::load_all(paths)?;
 
     if let Some(host) = args.host {
@@ -52,6 +52,14 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<()> {
         .context("failed to initialize door-server state")?;
 
     let cancel = CancellationToken::new();
+    bundle.runtime.set_restart_cancel(cancel.clone());
+
+    match bundle.runtime.resume_from_restart_checkpoint().await {
+        Ok(0) => {}
+        Ok(count) => info!(resumed = count, "resumed sessions from restart checkpoint"),
+        Err(err) => warn!(error = %err, "failed to resume sessions from restart checkpoint"),
+    }
+
     let signal_cancel = cancel.clone();
     let signal_task = tokio::spawn(async move {
         wait_for_shutdown_signal().await;
@@ -64,6 +72,7 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<()> {
     cancel.cancel();
     signal_task.abort();
 
+    let restart_requested = bundle.runtime.should_restart_exit();
     bundle.runtime.shutdown().await;
     bundle.mcp.shutdown_all().await;
 
@@ -72,5 +81,12 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<()> {
         return Err(err.into());
     }
 
-    Ok(())
+    if restart_requested {
+        info!(
+            exit_code = door_proto::RESTART_EXIT_CODE,
+            "checkpoint saved; exiting for scheduled restart"
+        );
+    }
+
+    Ok(restart_requested)
 }

@@ -2,6 +2,7 @@ pub mod export;
 pub mod import_pi;
 pub mod init;
 pub mod mcp;
+pub mod restart;
 pub mod run;
 pub mod serve;
 pub mod sessions;

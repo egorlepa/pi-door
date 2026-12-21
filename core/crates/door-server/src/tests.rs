@@ -19,7 +19,7 @@ use door_proto::{
     FileContentResponse, FileSearchResponse, FileSearchResult, FileTreeEntry, FileTreeResponse,
     FileWatchEvent, FolderEntry, FolderListing, FolderSearchResponse, GitChangedFile,
     GitDiffResponse, GitStatusResponse, ModelRef, NodeId, NodePort, PushPayload, PushSubscription,
-    PushSubscriptionKeys, RawFileData, ScopePreset, ScopesResponse, ServerConfig, SessionAction,
+    PushSubscriptionKeys, RawFileData, RestartStatus, ScopePreset, ScopesResponse, ServerConfig, SessionAction,
     SessionAttention, SessionEvent, SessionEventPayload, SessionId, SessionLifecycle, SessionMeta,
     SessionSnapshot, SessionStats, SessionStatus, SessionSummary, StreamDelta, TokenUsage,
 };
@@ -148,6 +148,7 @@ struct MockNode {
     live_session_events: Mutex<Vec<SessionEvent>>,
     file_watch_events: Mutex<Vec<FileWatchEvent>>,
     watched_dirs: Mutex<Vec<String>>,
+    draining: Mutex<(bool, bool)>,
 }
 
 impl MockNode {
@@ -172,6 +173,7 @@ impl MockNode {
             live_session_events: Mutex::new(Vec::new()),
             file_watch_events: Mutex::new(Vec::new()),
             watched_dirs: Mutex::new(Vec::new()),
+            draining: Mutex::new((false, false)),
         })
     }
 }
@@ -495,6 +497,28 @@ impl NodePort for MockNode {
             },
             created_at: 1_700_000_000_000,
         }])
+    }
+
+    async fn restart_status(&self) -> DoorResult<RestartStatus> {
+        let (draining, _) = *self.draining.lock().unwrap();
+        Ok(RestartStatus {
+            pid: std::process::id(),
+            draining,
+            ready: draining,
+            requested_at: draining.then_some(12345),
+            paused_sessions: 0,
+            blockers: Vec::new(),
+        })
+    }
+
+    async fn request_restart(&self, kill_bg: bool) -> DoorResult<RestartStatus> {
+        *self.draining.lock().unwrap() = (true, kill_bg);
+        self.restart_status().await
+    }
+
+    async fn cancel_restart(&self) -> DoorResult<RestartStatus> {
+        *self.draining.lock().unwrap() = (false, false);
+        self.restart_status().await
     }
 }
 
@@ -1878,4 +1902,74 @@ async fn folders_multi_root_files_search_hidden_and_git_diff_old_path() {
         .unwrap();
     assert_eq!(resp_diff.status(), StatusCode::OK);
     assert_eq!(read_json(resp_diff).await["path"], "src/new.rs");
+}
+
+
+#[tokio::test]
+async fn system_restart_routes_work_on_primary_and_are_hidden_on_lan() {
+    let node = MockNode::new();
+    let (state, _guard) = make_test_state(node.clone(), None);
+    let primary = build_router(state.clone());
+    let lan = crate::build_router_with_options(state, false);
+
+    // 1. Primary GET -> not draining
+    let resp = primary
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/system/restart")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["draining"], json!(false));
+
+    // 2. Primary POST with killBg -> draining
+    let resp = primary
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/system/restart")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"killBg":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["draining"], json!(true));
+    assert_eq!(*node.draining.lock().unwrap(), (true, true));
+
+    // 3. Primary DELETE -> cancelled
+    let resp = primary
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/system/restart")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["draining"], json!(false));
+
+    // 4. LAN router hides /api/system/restart (404)
+    let resp = lan
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/system/restart")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

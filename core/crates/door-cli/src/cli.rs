@@ -35,6 +35,8 @@ pub struct Cli {
 pub enum Commands {
     /// Start the Door HTTP/SSE daemon and session runtime
     Serve(ServeArgs),
+    /// Schedule, inspect, or cancel a checkpointed graceful restart of a running `door serve` daemon
+    Restart(RestartArgs),
     /// Run a single headless agent turn and stream output to stdout
     Run(RunArgs),
     /// Manage global and project MCP servers and OAuth credentials
@@ -85,6 +87,37 @@ pub struct ServeArgs {
     /// Skip connecting global MCP servers at startup
     #[arg(long)]
     pub no_mcp: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RestartArgs {
+    /// Show current restart drain status and active blockers without scheduling a restart
+    #[arg(long, conflicts_with_all = ["cancel", "kill_bg", "wait"])]
+    pub status: bool,
+
+    /// Cancel a scheduled restart drain and resume paused sessions in-place
+    #[arg(long, conflicts_with_all = ["status", "kill_bg", "wait"])]
+    pub cancel: bool,
+
+    /// Stop running background tasks and monitors so they do not hold the restart barrier
+    #[arg(long)]
+    pub kill_bg: bool,
+
+    /// Wait until the daemon restarts and responds with a new PID (for interactive terminal use)
+    #[arg(long)]
+    pub wait: bool,
+
+    /// Timeout in seconds for --wait
+    #[arg(long, default_value_t = 300)]
+    pub timeout: u64,
+
+    /// Override server host (default: server.host from config.toml)
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// Override server port (default: server.port from config.toml)
+    #[arg(long)]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Args)]

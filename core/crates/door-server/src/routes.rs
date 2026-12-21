@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use door_proto::{
     ActionAck, BlobHash, CreateSessionRequest, DoorError, DraftModelsResponse,
     FileContentResponse, FileSearchResponse, FileTreeResponse, FileWatchEvent, GitDiffResponse,
-    GitStatusResponse, PushSubscription, ScopesResponse, SessionAction, SessionId,
+    GitStatusResponse, PushSubscription, RestartStatus, ScopesResponse, SessionAction, SessionId,
     SessionSnapshot, SessionSummary,
 };
 use futures::stream::{self, BoxStream, Stream, StreamExt};
@@ -119,6 +119,41 @@ pub struct GitDiffQuery {
 
 pub async fn health(State(state): State<DoorServerState>) -> Json<Value> {
     Json(json!({ "ok": true, "nodeId": state.node.node_id() }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestRestartBody {
+    #[serde(default)]
+    pub kill_bg: bool,
+}
+
+pub async fn system_restart_status(
+    State(state): State<DoorServerState>,
+) -> Result<Json<RestartStatus>, ApiError> {
+    let status = state.node.restart_status().await?;
+    Ok(Json(status))
+}
+
+pub async fn system_restart_request(
+    State(state): State<DoorServerState>,
+    body: Bytes,
+) -> Result<Json<RestartStatus>, ApiError> {
+    let req: RequestRestartBody = if body.is_empty() {
+        RequestRestartBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("invalid restart request JSON: {e}")))?
+    };
+    let status = state.node.request_restart(req.kill_bg).await?;
+    Ok(Json(status))
+}
+
+pub async fn system_restart_cancel(
+    State(state): State<DoorServerState>,
+) -> Result<Json<RestartStatus>, ApiError> {
+    let status = state.node.cancel_restart().await?;
+    Ok(Json(status))
 }
 
 pub async fn list_sessions(

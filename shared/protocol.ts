@@ -498,6 +498,7 @@ export type SessionEventPayload =
   | { type: "compaction_state"; active: boolean; error?: string }
   | { type: "subagents_updated"; agents: SubagentSummary[] }
   | { type: "background_tasks_updated"; tasks: BackgroundTaskSummary[] }
+  | { type: "skills_updated"; skills: SkillSummary[] }
   | { type: "mcp_servers_updated"; servers: McpServerStatus[] }
   | { type: "statuses_updated"; statuses: ExtensionUiStatus[] }
   | { type: "widgets_updated"; widgets: WireExtensionUiWidget[] }

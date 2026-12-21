@@ -2,7 +2,7 @@ use crate::sql_err;
 use door_proto::DoorResult;
 use rusqlite::{Connection, params};
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -32,7 +32,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     tokens_cache_write INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL DEFAULT 0.0,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    system_prompt TEXT,
+    loaded_deferred_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_parent
@@ -123,11 +125,36 @@ pub fn configure_connection(conn: &Connection, enable_wal: bool) -> DoorResult<(
     Ok(())
 }
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> DoorResult<bool> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+    let mut rows = stmt.query([]).map_err(sql_err)?;
+    while let Some(row) = rows.next().map_err(sql_err)? {
+        let name: String = row.get(1).map_err(sql_err)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn migrate(conn: &Connection) -> DoorResult<()> {
     conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
+    if !table_has_column(conn, "sessions", "system_prompt")? {
+        conn.execute("ALTER TABLE sessions ADD COLUMN system_prompt TEXT", [])
+            .map_err(sql_err)?;
+    }
+    if !table_has_column(conn, "sessions", "loaded_deferred_json")? {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN loaded_deferred_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .map_err(sql_err)?;
+    }
     let now = crate::now_ms();
     conn.execute(
-        "INSERT OR IGNORE INTO kv_state (key, value, updated_at) VALUES (?1, ?2, ?3)",
+        "INSERT INTO kv_state (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         params!["schema_version", SCHEMA_VERSION, now],
     )
     .map_err(sql_err)?;

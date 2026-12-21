@@ -539,4 +539,23 @@ describe("typed HarnessEvent, ToolDisplay, and structured User fields", () => {
     expect(summarizeToolArgs("bg_stop", { all: true })).toEqual({ text: "all", mono: true });
     expect(summarizeToolArgs("bg_stop", { id: "bg-1234" })).toEqual({ text: "bg-1234", mono: true });
   });
+
+  test("handles skills_updated SSE events and adapts reload/compact/archive builtins", () => {
+    let state = reduceWireSnapshot(initialSessionState, makeSnapshot({ skills: [] }));
+    state = reduceWireEvent(state, makeEvent(11, {
+      type: "skills_updated",
+      skills: [
+        { name: "review", description: "Code review", path: "/skills/review/SKILL.md" },
+        { name: "reload", description: "Reload runtime" },
+        { name: "compact", description: "Compact history" },
+        { name: "archive", description: "Archive session" },
+      ],
+    }));
+    expect(state.skills).toEqual([
+      { name: "review", command: "skill:review", description: "Code review" },
+      { name: "reload", command: "reload", description: "Reload runtime" },
+      { name: "compact", command: "compact", description: "Compact history" },
+      { name: "archive", command: "archive", description: "Archive session" },
+    ]);
+  });
 });

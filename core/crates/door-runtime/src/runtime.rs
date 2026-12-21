@@ -1,6 +1,6 @@
 use crate::actor::{
-    SessionActor, SessionHandle, compute_session_stats, extract_assistant_text,
-    last_turn_context_tokens, resolve_model_display,
+    CaptureCheckpointOutcome, SessionActor, SessionCheckpoint, SessionHandle,
+    compute_session_stats, extract_assistant_text, last_turn_context_tokens, resolve_model_display,
 };
 use crate::agent_bus::{LocalAgentBus, load_agent_template};
 use serde::de::DeserializeOwned;
@@ -15,7 +15,8 @@ use door_proto::{
     DoorPaths, DoorResult, DraftModelsResponse, Entry, EntryPayload, FileContentResponse,
     FileSearchResponse, FileTreeResponse, FileWatchEvent, FolderListing, FolderSearchResponse,
     GitDiffResponse, GitStatusResponse, LlmTransport, McpFileConfig, McpServerConfig, ModelRef,
-    NodeId, NodePort, RawFileData, ScopeConfig, ScopesConfig, ScopesResponse, SessionAction, SessionCommand,
+    NodeId, NodePort, RawFileData, RestartBlocker, RestartStatus, ScopeConfig, ScopesConfig,
+    ScopesResponse, SessionAction, SessionCommand,
     SessionEvent, SessionEventPayload, SessionId, SessionLifecycle, SessionMeta, SessionSnapshot,
     SessionStatus, SessionSummary, StopReason, SubagentStatus, SubagentSummary,
 };
@@ -27,9 +28,12 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::{BroadcastStream, UnboundedReceiverStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -38,6 +42,15 @@ use uuid::Uuid;
 const CATALOG_BROADCAST_CAPACITY: usize = 64;
 const ACTOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN_FINALIZE_GRACE: Duration = Duration::from_millis(120);
+const DRAIN_POLL_FALLBACK: Duration = Duration::from_millis(500);
+pub const KV_RESTART_CHECKPOINT: &str = "restart_checkpoint";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RestartCheckpoint {
+    created_at: i64,
+    sessions: Vec<SessionCheckpoint>,
+}
 
 /// In-process execution node implementing `door_proto::NodePort`.
 /// Owns all live `SessionActor`s, `LocalAgentBus`, idle eviction, and workspace operations.
@@ -57,6 +70,13 @@ pub struct NodeRuntime {
     trusted_hook_dirs: std::sync::Mutex<Vec<PathBuf>>,
     catalog_tx: broadcast::Sender<Vec<SessionSummary>>,
     shutdown_cancel: CancellationToken,
+    draining: AtomicBool,
+    restart_requested_at: std::sync::Mutex<Option<i64>>,
+    restart_ready_exit: AtomicBool,
+    barrier_notify: Arc<Notify>,
+    drain_lock: Mutex<()>,
+    drain_task: std::sync::Mutex<Option<JoinHandle<()>>>,
+    restart_cancel_slot: std::sync::Mutex<Option<CancellationToken>>,
     self_weak: Weak<NodeRuntime>,
 }
 
@@ -116,6 +136,13 @@ impl NodeRuntime {
             trusted_hook_dirs: std::sync::Mutex::new(Vec::new()),
             catalog_tx,
             shutdown_cancel: shutdown_cancel.clone(),
+            draining: AtomicBool::new(false),
+            restart_requested_at: std::sync::Mutex::new(None),
+            restart_ready_exit: AtomicBool::new(false),
+            barrier_notify: Arc::new(Notify::new()),
+            drain_lock: Mutex::new(()),
+            drain_task: std::sync::Mutex::new(None),
+            restart_cancel_slot: std::sync::Mutex::new(None),
             self_weak: weak.clone(),
         });
 
@@ -147,6 +174,11 @@ impl NodeRuntime {
     /// Gracefully shuts down all live session actors, awaiting cleanup (with bounded timeout)
     /// so child process groups are terminated before returning, then shuts down MCP clients.
     pub async fn shutdown(&self) {
+        if let Ok(mut task) = self.drain_task.lock()
+            && let Some(handle) = task.take()
+        {
+            handle.abort();
+        }
         self.shutdown_cancel.cancel();
         let handles: Vec<Arc<SessionHandle>> =
             self.actors.iter().map(|e| Arc::clone(e.value())).collect();
@@ -164,6 +196,146 @@ impl NodeRuntime {
     /// Returns this node's identifier.
     pub fn node_id(&self) -> &NodeId {
         &self.node_id
+    }
+
+    /// Registers the server's graceful-shutdown cancellation token so a completed
+    /// restart drain stops the HTTP server cleanly before exiting with `RESTART_EXIT_CODE`.
+    pub fn set_restart_cancel(&self, cancel: CancellationToken) {
+        if let Ok(mut slot) = self.restart_cancel_slot.lock() {
+            *slot = Some(cancel);
+        }
+    }
+
+    /// Returns `true` when a scheduled restart drain has persisted its checkpoint and
+    /// requested process exit with `RESTART_EXIT_CODE`.
+    pub fn should_restart_exit(&self) -> bool {
+        self.restart_ready_exit.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn notify_barrier(&self) {
+        self.barrier_notify.notify_waiters();
+    }
+
+    fn collect_restart_blockers(&self) -> Vec<RestartBlocker> {
+        let mut blockers: Vec<RestartBlocker> = self
+            .actors
+            .iter()
+            .filter_map(|entry| entry.value().restart_blocker())
+            .collect();
+        blockers.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
+        blockers
+    }
+
+    fn build_restart_status(&self) -> RestartStatus {
+        let blockers = self.collect_restart_blockers();
+        let draining = self.is_draining();
+        let ready = draining && blockers.is_empty();
+        let requested_at = self.restart_requested_at.lock().ok().and_then(|g| *g);
+        let paused_sessions = self
+            .actors
+            .iter()
+            .filter(|entry| entry.value().is_paused_for_restart())
+            .count();
+        RestartStatus {
+            pid: std::process::id(),
+            draining,
+            ready,
+            requested_at,
+            paused_sessions,
+            blockers,
+        }
+    }
+
+    /// Reads and atomically deletes any persisted `restart_checkpoint`, reviving
+    /// paused or queued sessions on startup.
+    pub async fn resume_from_restart_checkpoint(&self) -> DoorResult<usize> {
+        let Some(raw) = self
+            .store
+            .take_kv_async(KV_RESTART_CHECKPOINT.to_string())
+            .await?
+        else {
+            return Ok(0);
+        };
+        let checkpoint: RestartCheckpoint = match serde_json::from_str(&raw) {
+            Ok(cp) => cp,
+            Err(err) => {
+                warn!(error = %err, "ignoring malformed restart_checkpoint in kv_state");
+                return Ok(0);
+            }
+        };
+
+        let mut resumed = 0usize;
+        for sc in checkpoint.sessions {
+            if !sc.resume_turn && sc.pending_queue.is_empty() {
+                continue;
+            }
+            let Some(stored) = self.store.get_session_async(sc.session_id.clone()).await? else {
+                continue;
+            };
+            if stored.lifecycle == SessionLifecycle::Archived {
+                continue;
+            }
+            match self.ensure_actor(&sc.session_id).await {
+                Ok((handle, _)) => {
+                    handle.resume_from_checkpoint(sc.resume_turn, sc.pending_queue);
+                    resumed += 1;
+                }
+                Err(err) => {
+                    warn!(
+                        session_id = %sc.session_id,
+                        error = %err,
+                        "failed to revive session from restart checkpoint"
+                    );
+                }
+            }
+        }
+        Ok(resumed)
+    }
+
+    async fn finalize_restart_checkpoint(&self) -> DoorResult<bool> {
+        let _guard = self.drain_lock.lock().await;
+        if !self.is_draining() || self.restart_ready_exit.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if !self.collect_restart_blockers().is_empty() {
+            return Ok(false);
+        }
+
+        let handles: Vec<Arc<SessionHandle>> =
+            self.actors.iter().map(|e| Arc::clone(e.value())).collect();
+        let mut sessions = Vec::new();
+        for handle in handles {
+            match handle.capture_checkpoint().await {
+                CaptureCheckpointOutcome::Busy => return Ok(false),
+                CaptureCheckpointOutcome::Idle => {}
+                CaptureCheckpointOutcome::Checkpoint(cp) => sessions.push(cp),
+            }
+        }
+
+        if !sessions.is_empty() {
+            let checkpoint = RestartCheckpoint {
+                created_at: Utc::now().timestamp_millis(),
+                sessions,
+            };
+            let encoded = serde_json::to_string(&checkpoint).map_err(|e| {
+                DoorError::Internal(format!("failed to serialize restart checkpoint: {e}"))
+            })?;
+            self.store
+                .set_kv_async(KV_RESTART_CHECKPOINT.to_string(), encoded)
+                .await?;
+        }
+
+        self.restart_ready_exit.store(true, Ordering::SeqCst);
+        if let Ok(slot) = self.restart_cancel_slot.lock()
+            && let Some(ref cancel) = *slot
+        {
+            cancel.cancel();
+        }
+        Ok(true)
     }
 
     /// Exposes the local `AgentBus` implementation.
@@ -608,6 +780,9 @@ impl NodeRuntime {
     }
 
     async fn evict_idle_sessions(&self) {
+        if self.is_draining() {
+            return;
+        }
         let eviction_secs = self.config_snapshot().session_eviction_secs;
         if eviction_secs == 0 {
             return;
@@ -768,7 +943,7 @@ impl NodeRuntime {
         let bg_tasks = self.store.list_bg_tasks_async(stored.id.clone()).await?;
         let mcp_servers = self.mcp.list_statuses(Some(&stored.cwd));
 
-        let skills = self.scan_skills(&stored.cwd, scope).await.summaries();
+        let skills = crate::actor::skills_with_builtins(&self.scan_skills(&stored.cwd, scope).await);
 
         let draft = catalog.to_draft_models_response(&cfg);
         let models: Vec<ModelRef> = draft.models.into_iter().map(|m| m.model).collect();
@@ -1102,6 +1277,94 @@ impl NodePort for NodeRuntime {
 
     async fn search_entries(&self, query: &str, limit: usize) -> DoorResult<Vec<Entry>> {
         self.store.search_entries_async(query.to_string(), limit).await
+    }
+
+    async fn restart_status(&self) -> DoorResult<RestartStatus> {
+        Ok(self.build_restart_status())
+    }
+
+    async fn request_restart(&self, kill_bg: bool) -> DoorResult<RestartStatus> {
+        let _guard = self.drain_lock.lock().await;
+        if self.restart_ready_exit.load(Ordering::SeqCst) {
+            return Ok(self.build_restart_status());
+        }
+
+        let already_draining = self.draining.swap(true, Ordering::SeqCst);
+        if !already_draining {
+            if let Ok(mut ts) = self.restart_requested_at.lock() {
+                *ts = Some(Utc::now().timestamp_millis());
+            }
+            if let Some(rt) = self.self_weak.upgrade() {
+                let handle = tokio::spawn(async move {
+                    loop {
+                        let notified = rt.barrier_notify.notified();
+                        if !rt.is_draining() {
+                            return;
+                        }
+                        if rt.collect_restart_blockers().is_empty() {
+                            tokio::time::sleep(DRAIN_FINALIZE_GRACE).await;
+                            if !rt.is_draining() {
+                                return;
+                            }
+                            match rt.finalize_restart_checkpoint().await {
+                                Ok(true) => return,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    warn!(error = %err, "failed to persist restart checkpoint");
+                                }
+                            }
+                        }
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = rt.shutdown_cancel.cancelled() => return,
+                            _ = tokio::time::sleep(DRAIN_POLL_FALLBACK) => {}
+                        }
+                    }
+                });
+                if let Ok(mut slot) = self.drain_task.lock()
+                    && let Some(prev) = slot.replace(handle)
+                {
+                    prev.abort();
+                }
+            }
+        }
+
+        if kill_bg {
+            let handles: Vec<Arc<SessionHandle>> =
+                self.actors.iter().map(|e| Arc::clone(e.value())).collect();
+            for handle in handles {
+                let _ = handle.stop_all_bg().await;
+            }
+            self.notify_barrier();
+        }
+
+        Ok(self.build_restart_status())
+    }
+
+    async fn cancel_restart(&self) -> DoorResult<RestartStatus> {
+        let _guard = self.drain_lock.lock().await;
+        if self.restart_ready_exit.load(Ordering::SeqCst) {
+            return Err(DoorError::Conflict(
+                "restart is already finalizing".to_string(),
+            ));
+        }
+        if let Ok(mut slot) = self.drain_task.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+        let was_draining = self.draining.swap(false, Ordering::SeqCst);
+        if let Ok(mut ts) = self.restart_requested_at.lock() {
+            *ts = None;
+        }
+        if was_draining {
+            let handles: Vec<Arc<SessionHandle>> =
+                self.actors.iter().map(|e| Arc::clone(e.value())).collect();
+            for handle in handles {
+                handle.resume_after_drain_cancel();
+            }
+        }
+        Ok(self.build_restart_status())
     }
 }
 

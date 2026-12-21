@@ -1275,3 +1275,30 @@ fn import_pi_full_migration_dag_blobs_subagents_idempotency_and_overwrite() {
         1
     );
 }
+
+
+#[test]
+fn clap_parses_restart_subcommand_flags() {
+    let cli = Cli::try_parse_from(["door", "restart", "--kill-bg", "--wait", "--timeout", "60"])
+        .expect("parse restart");
+    match cli.command {
+        Commands::Restart(args) => {
+            assert!(!args.status);
+            assert!(!args.cancel);
+            assert!(args.kill_bg);
+            assert!(args.wait);
+            assert_eq!(args.timeout, 60);
+        }
+        other => panic!("expected Restart, got {other:?}"),
+    }
+
+    let cli_status = Cli::try_parse_from(["door", "restart", "--status"]).expect("parse status");
+    assert!(matches!(cli_status.command, Commands::Restart(a) if a.status));
+
+    let cli_cancel = Cli::try_parse_from(["door", "restart", "--cancel"]).expect("parse cancel");
+    assert!(matches!(cli_cancel.command, Commands::Restart(a) if a.cancel));
+
+    // Conflicting flags are rejected.
+    assert!(Cli::try_parse_from(["door", "restart", "--status", "--cancel"]).is_err());
+    assert!(Cli::try_parse_from(["door", "restart", "--cancel", "--wait"]).is_err());
+}

@@ -23,6 +23,9 @@ pub const MAX_FILE_PREVIEW_BYTES: usize = 512 * 1024;
 pub const MAX_TREE_ENTRIES: usize = 1000;
 pub const MAX_GIT_STATUS_FILES: usize = 500;
 pub const MAX_GIT_DIFF_BYTES: usize = 512 * 1024;
+/// Process exit code returned by `door serve` after draining to a restart checkpoint
+/// so an external service manager (e.g. systemd `RestartForceExitStatus=75`) restarts it.
+pub const RESTART_EXIT_CODE: i32 = 75;
 
 pub fn home_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")

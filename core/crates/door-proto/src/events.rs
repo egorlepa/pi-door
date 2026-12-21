@@ -394,6 +394,9 @@ pub enum SessionEventPayload {
     BackgroundTasksUpdated {
         tasks: Vec<BackgroundTaskSummary>,
     },
+    SkillsUpdated {
+        skills: Vec<SkillSummary>,
+    },
     McpServersUpdated {
         servers: Vec<McpServerStatus>,
     },
@@ -564,4 +567,25 @@ pub struct CreateSessionRequest {
     pub initial_message: Option<String>,
     #[serde(default)]
     pub initial_images: Vec<ContentBlock>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartBlocker {
+    pub session_id: SessionId,
+    pub title: String,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartStatus {
+    pub pid: u32,
+    pub draining: bool,
+    pub ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<i64>,
+    pub paused_sessions: usize,
+    pub blockers: Vec<RestartBlocker>,
 }

@@ -1,7 +1,8 @@
 use crate::config::WireProtocol;
 use crate::error::DoorResult;
 use crate::events::{
-    ActionAck, CreateSessionRequest, SessionAction, SessionEvent, SessionSnapshot, SessionSummary,
+    ActionAck, CreateSessionRequest, RestartStatus, SessionAction, SessionEvent, SessionSnapshot,
+    SessionSummary,
 };
 use crate::ids::{BlobHash, MsgId, NodeId, SessionId};
 use crate::message::{AgentSendMode, ContentBlock, DeliveryStatus, StopReason, TokenUsage, ToolDisplay};
@@ -289,4 +290,8 @@ pub trait NodePort: Send + Sync {
 
     async fn read_blob(&self, hash: &BlobHash) -> DoorResult<(Vec<u8>, String)>;
     async fn search_entries(&self, query: &str, limit: usize) -> DoorResult<Vec<crate::message::Entry>>;
+
+    async fn restart_status(&self) -> DoorResult<RestartStatus>;
+    async fn request_restart(&self, kill_bg: bool) -> DoorResult<RestartStatus>;
+    async fn cancel_restart(&self) -> DoorResult<RestartStatus>;
 }

@@ -65,7 +65,15 @@ impl DoorServerState {
 
 /// Builds the Axum router serving the v2 REST/SSE API and static UI bundle.
 pub fn build_router(state: DoorServerState) -> Router {
-    let api_router = Router::new()
+    build_router_with_options(state, true)
+}
+
+/// Builds the Axum router, optionally mounting local admin `/api/system/*` routes.
+pub(crate) fn build_router_with_options(
+    state: DoorServerState,
+    enable_system_routes: bool,
+) -> Router {
+    let mut api_router = Router::new()
         .route("/health", get(routes::health))
         .route(
             "/sessions",
@@ -92,8 +100,16 @@ pub fn build_router(state: DoorServerState) -> Router {
         .route("/blobs/{sha256}", get(routes::read_blob))
         .route("/push/vapid-key", get(routes::push_vapid_key))
         .route("/push/subscribe", post(routes::push_subscribe))
-        .route("/push/unsubscribe", post(routes::push_unsubscribe))
-        .fallback(routes::api_not_found);
+        .route("/push/unsubscribe", post(routes::push_unsubscribe));
+    if enable_system_routes {
+        api_router = api_router.route(
+            "/system/restart",
+            get(routes::system_restart_status)
+                .post(routes::system_restart_request)
+                .delete(routes::system_restart_cancel),
+        );
+    }
+    let api_router = api_router.fallback(routes::api_not_found);
 
     Router::new()
         .nest("/api", api_router)
@@ -164,12 +180,13 @@ pub async fn serve(state: DoorServerState, cancel: CancellationToken) -> DoorRes
         ));
     }
 
-    let router = build_router(state.clone());
+    let router = build_router_with_options(state.clone(), true);
 
     let lan_handle = lan_host_trimmed.map(|lan_host| {
         let lan_addr = format_bind_addr(&lan_host, state.config.port);
+        let lan_base_router = build_router_with_options(state.clone(), false);
         let lan_router = if state.config.allowed_hosts.is_empty() {
-            router.clone()
+            lan_base_router
         } else {
             let accepted: Arc<HashSet<String>> = Arc::new(
                 std::iter::once(lan_host.as_str())
@@ -178,7 +195,7 @@ pub async fn serve(state: DoorServerState, cancel: CancellationToken) -> DoorRes
                     .filter(|h| !h.is_empty())
                     .collect(),
             );
-            router.clone().layer(middleware::from_fn(move |req: Request, next: Next| {
+            lan_base_router.layer(middleware::from_fn(move |req: Request, next: Next| {
                 let accepted = accepted.clone();
                 async move {
                     let allowed = req

@@ -17,7 +17,7 @@ pub use agent_bus::{
 };
 pub use background::{BgStopTool, MonitorTool, ProcessSupervisor};
 pub use prompt::{
-    DynamicSections, PrefixInputs, build_fixed_prefix, compile_messages, diff_tail_sections,
+    DynamicSections, PrefixInputs, build_fixed_prefix, build_project_context, compile_messages, diff_tail_sections,
     estimate_entry_tokens, extract_compaction_summary, find_compaction_keep_from,
     latest_compaction_index, load_auto_title_prompt, load_compaction_prompt,
     load_web_search_prompt, prefix_inputs_for_session, render_deferred_tools_section,

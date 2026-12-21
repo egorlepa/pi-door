@@ -858,3 +858,112 @@ fn parse_rfc3339_and_hash_blob_helpers() {
         .expect("put");
     assert_eq!(expected, stored);
 }
+
+
+#[test]
+fn migrate_v1_sessions_and_persist_system_prompt_and_loaded_deferred() {
+    let dir = TempDir::new("migrate-v2");
+    let db_path = dir.path().join("door.db");
+    let blobs_dir = dir.path().join("blobs");
+
+    // Seed a legacy v1 database lacking `system_prompt` and `loaded_deferred_json`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                node_id TEXT NOT NULL DEFAULT 'local',
+                parent_session_id TEXT,
+                parent_node_id TEXT,
+                subagent_ref TEXT,
+                subagent_name TEXT,
+                subagent_type TEXT,
+                cwd TEXT NOT NULL,
+                scope_id TEXT,
+                title TEXT NOT NULL DEFAULT '',
+                lifecycle TEXT NOT NULL DEFAULT 'active',
+                archive_reason TEXT,
+                model_provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                thinking_level TEXT NOT NULL DEFAULT 'off',
+                head_entry_id TEXT,
+                last_seq INTEGER NOT NULL DEFAULT 0,
+                last_seen_seq INTEGER NOT NULL DEFAULT 0,
+                attention TEXT NOT NULL DEFAULT 'none',
+                attention_at INTEGER,
+                tokens_in INTEGER NOT NULL DEFAULT 0,
+                tokens_out INTEGER NOT NULL DEFAULT 0,
+                tokens_cache_read INTEGER NOT NULL DEFAULT 0,
+                tokens_cache_write INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE kv_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO kv_state (key, value, updated_at) VALUES ('schema_version', '1', 100);
+            INSERT INTO sessions (id, cwd, model_provider, model_id, created_at, updated_at)
+            VALUES ('legacy-1', '/tmp/work', 'magpie', 'claude', 1000, 2000);
+            "#,
+        )
+        .expect("seed v1");
+    }
+
+    let store = DoorStore::open(db_path, blobs_dir).expect("migrate v1 -> v2");
+    assert_eq!(
+        store.get_kv("schema_version").expect("schema_version"),
+        Some(schema::SCHEMA_VERSION.to_string())
+    );
+
+    let sid = SessionId::from("legacy-1");
+    let legacy = store.get_session(&sid).expect("get").expect("present");
+    assert_eq!(legacy.system_prompt, None);
+    assert!(legacy.loaded_deferred.is_empty());
+    assert_eq!(legacy.updated_at, 2000);
+
+    store
+        .update_session_system_prompt(&sid, "Verbatim system prompt.")
+        .expect("update system_prompt");
+    store
+        .update_session_loaded_deferred(
+            &sid,
+            &[
+                "web_search".to_string(),
+                "bg_stop".to_string(),
+                "web_search".to_string(),
+            ],
+        )
+        .expect("update loaded_deferred");
+
+    let updated = store.get_session(&sid).expect("get").expect("present");
+    assert_eq!(
+        updated.system_prompt.as_deref(),
+        Some("Verbatim system prompt.")
+    );
+    assert_eq!(
+        updated.loaded_deferred,
+        vec!["bg_stop".to_string(), "web_search".to_string()]
+    );
+    // Neither system_prompt nor loaded_deferred persistence should reorder sidebar updated_at.
+    assert_eq!(updated.updated_at, 2000);
+}
+
+
+#[test]
+fn kv_take_is_atomic_and_single_use() {
+    let dir = TempDir::new("kv-take");
+    let store = DoorStore::open_in_memory(dir.path().join("blobs")).expect("open");
+
+    assert_eq!(store.take_kv("restart_checkpoint").unwrap(), None);
+    store.set_kv("restart_checkpoint", r#"{"sessions":[]}"#).unwrap();
+    assert_eq!(
+        store.take_kv("restart_checkpoint").unwrap().as_deref(),
+        Some(r#"{"sessions":[]}"#)
+    );
+    assert_eq!(store.take_kv("restart_checkpoint").unwrap(), None);
+    assert_eq!(store.get_kv("restart_checkpoint").unwrap(), None);
+}

@@ -148,7 +148,7 @@ export function adaptStats(stats: WireSessionStats): SessionStats {
 }
 
 export function adaptSkill(skill: SkillSummary): SkillItem {
-  const isBuiltin = !skill.path && (skill.name === "reload" || skill.name === "archive");
+  const isBuiltin = !skill.path && (skill.name === "reload" || skill.name === "archive" || skill.name === "compact");
   const command = isBuiltin || skill.name.startsWith("skill:") ? skill.name : `skill:${skill.name}`;
   return { name: skill.name, command, ...(skill.description ? { description: skill.description } : {}) };
 }
@@ -975,6 +975,8 @@ export function reduceWireEvent(state: SessionState, ev: SessionEvent): SessionS
       return { ...state, subagents: p.agents };
     case "background_tasks_updated":
       return { ...state, backgroundTasks: adaptBackgroundTasks(p.tasks) };
+    case "skills_updated":
+      return { ...state, skills: p.skills.map(adaptSkill) };
     case "mcp_servers_updated":
       return { ...state, mcpServers: p.servers.map(adaptMcpServer) };
     case "statuses_updated":
