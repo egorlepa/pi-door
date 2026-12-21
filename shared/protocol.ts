@@ -320,6 +320,7 @@ export interface WireSessionStats {
   toolResults: number;
   totalMessages: number;
   tokens: TokenUsage;
+  lastTurnUsage?: TokenUsage;
   cost: number;
   contextUsage?: ContextUsage;
 }
@@ -576,7 +577,7 @@ export type SessionAction =
   | { type: "refresh_mcp" }
   | { type: "mcp_action"; action: McpAction; serverName: string }
   | { type: "respond_dialog"; id: string; response: DialogResponse }
-  | { type: "fork"; entryId: string };
+  | { type: "regenerate_title" };
 
 export interface ActionAck {
   ok: boolean;

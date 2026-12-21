@@ -826,6 +826,8 @@ name = "door-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -838,6 +840,7 @@ dependencies = [
  "door-server",
  "door-store",
  "door-tools",
+ "eventsource-stream",
  "futures",
  "reqwest",
  "serde",

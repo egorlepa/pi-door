@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { sortSubagents } from "../shared/client";
 import type { ExtensionUiWidget, McpAction, McpServerItem, SessionStats, SubagentItem, SubagentViewMeta } from "../shared/protocol";
 import {
-  canSubmit, formatCost, formatElapsed, formatTokens, getContextTone, imageSrc, shortModelName,
+  canSubmit, computeCacheHit, formatCost, formatElapsed, formatTokens, getContextTone, imageSrc, shortModelName,
   type SessionState,
 } from "../shared/session-state";
 import { formatFileSize } from "./attachments";
@@ -128,11 +128,11 @@ function ContextPopover({ binding, usage, stats, isBusy, onCompact, onClose }: {
   const remaining = tokensUsed !== null && windowSize > 0 ? Math.max(0, windowSize - tokensUsed) : null;
   const isFreshEmpty = tokensUsed === null && (stats?.totalMessages ?? 0) === 0;
   const t = stats?.tokens;
-  const totalInput = t ? t.input + t.cacheRead + t.cacheWrite : 0;
-  const cacheHitPct = t && totalInput > 0 && t.cacheRead > 0 ? Math.round((t.cacheRead / totalInput) * 100) : null;
+  const sessionCacheHit = computeCacheHit(t, stats?.assistantMessages);
+  const lastTurnCacheHit = computeCacheHit(stats?.lastTurnUsage, stats?.assistantMessages);
   const pctLabel = percent !== null ? `${approxPrefix}${Math.round(percent)}%` : isFreshEmpty ? "0%" : "?";
-  const kv = (k: string, v: string) => (
-    <div class="context-kv"><span class="context-k">{k}</span><span class="context-v">{v}</span></div>
+  const kv = (k: string, v: ComponentChildren, valueClass = "") => (
+    <div class="context-kv"><span class="context-k">{k}</span><span class={`context-v ${valueClass}`.trim()}>{v}</span></div>
   );
 
   return (
@@ -151,9 +151,18 @@ function ContextPopover({ binding, usage, stats, isBusy, onCompact, onClose }: {
         </div>
         {t && (
           <div class="context-grid">
+            {lastTurnCacheHit && kv(
+              "Last turn cache",
+              `${lastTurnCacheHit.percent}% (${formatTokens(lastTurnCacheHit.cacheRead)} / ${formatTokens(lastTurnCacheHit.totalInput)})`,
+              `cache-hit-${lastTurnCacheHit.tone}`,
+            )}
+            {sessionCacheHit && kv(
+              "Session cache",
+              `${sessionCacheHit.percent}% (${formatTokens(sessionCacheHit.cacheRead)} / ${formatTokens(sessionCacheHit.totalInput)})`,
+              `cache-hit-${sessionCacheHit.tone}`,
+            )}
             {kv("Input", formatTokens(t.input))}
             {kv("Output", formatTokens(t.output))}
-            {t.cacheRead > 0 && kv("Cache read", `${formatTokens(t.cacheRead)}${cacheHitPct !== null ? ` (${cacheHitPct}%)` : ""}`)}
             {t.cacheWrite > 0 && kv("Cache write", formatTokens(t.cacheWrite))}
             {kv("Session total", formatTokens(t.total))}
             {kv("Turns / tools", `${stats.userMessages} / ${stats.toolCalls}`)}
@@ -717,12 +726,19 @@ export const Composer = memo(function Composer({
     );
   }
 
-  const contextTitle = contextUsage.tokensUsed !== null
+  const sessionCacheHit = computeCacheHit(stats?.tokens, stats?.assistantMessages);
+  const lastTurnCacheHit = computeCacheHit(stats?.lastTurnUsage, stats?.assistantMessages);
+  const badgeCacheHit = lastTurnCacheHit ?? sessionCacheHit;
+  const cacheSummary = lastTurnCacheHit && sessionCacheHit
+    ? ` · Cache hit: ${lastTurnCacheHit.percent}% (session: ${sessionCacheHit.percent}%)`
+    : badgeCacheHit ? ` · Cache hit: ${badgeCacheHit.percent}%` : "";
+  const contextBaseTitle = contextUsage.tokensUsed !== null
     ? `Context: ${contextUsage.approxPrefix}${formatTokens(contextUsage.tokensUsed)} / ${formatTokens(contextUsage.windowSize)} (${contextUsage.approxPrefix}${Math.round(contextUsage.percent ?? 0)}%)`
     : contextUsage.windowSize > 0 ? `Context: ${(stats?.totalMessages ?? 0) === 0 ? "0" : "?"} / ${formatTokens(contextUsage.windowSize)}` : "Context usage";
+  const contextTitle = `${contextBaseTitle}${cacheSummary}`;
   const contextAriaLabel = contextUsage.percent !== null
-    ? `Context usage: ${contextUsage.approxPrefix}${Math.round(contextUsage.percent)}%`
-    : "Context usage";
+    ? `Context usage: ${contextUsage.approxPrefix}${Math.round(contextUsage.percent)}%${badgeCacheHit ? `, cache hit ${badgeCacheHit.percent}%` : ""}`
+    : badgeCacheHit ? `Context usage, cache hit ${badgeCacheHit.percent}%` : "Context usage";
   const busySend = isStreaming || isCompacting;
 
   return (
@@ -805,7 +821,12 @@ export const Composer = memo(function Composer({
 
                 {!draftMode && (
                   <div class="picker-anchor">
-                    <button {...popoverTriggerProps("context")} class={`icon-btn ${openMenu === "context" ? "icon-btn-active" : ""}`} title={contextTitle} aria-label={contextAriaLabel}>
+                    <button
+                      {...popoverTriggerProps("context")}
+                      class={`icon-btn ${openMenu === "context" ? "icon-btn-active" : ""}`}
+                      title={contextTitle}
+                      aria-label={contextAriaLabel}
+                    >
                       <ContextRingIcon percent={contextUsage.percent} />
                     </button>
                     <ContextPopover

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage, SessionEvent } from "../protocol";
-import { buildToolRunsFromMessages, canSubmit, formatModelDisplayName, getActivityLabel, initialSessionState, reduceSessionMessage } from "../session-state";
+import { buildToolRunsFromMessages, canSubmit, computeCacheHit, formatModelDisplayName, getActivityLabel, initialSessionState, reduceSessionMessage } from "../session-state";
 
 const wireEv = (seq: number, payload: SessionEvent["payload"], ts = 1000 + seq): SessionEvent => ({
   sessionId: "s1", seq, ts, payload,
@@ -424,4 +424,34 @@ test("ui_notice warning persists across turn_started, deduplicates, and clears o
     messages: [], models: [], thinkingLevels: [], statuses: [], widgets: [], subagents: [], skills: [], lifecycle: "active",
   });
   expect(state.warnings).toEqual([]);
+});
+
+test("computeCacheHit computes percentages and tones while avoiding false alarms on cold first turn", () => {
+  expect(computeCacheHit(null)).toBeNull();
+  expect(computeCacheHit({ input: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+
+  expect(computeCacheHit({ input: 10_000, cacheRead: 0, cacheWrite: 0 }, 1)).toEqual({
+    percent: 0,
+    cacheRead: 0,
+    totalInput: 10_000,
+    tone: "ok",
+  });
+  expect(computeCacheHit({ input: 10_000, cacheRead: 0, cacheWrite: 0 }, 2)).toEqual({
+    percent: 0,
+    cacheRead: 0,
+    totalInput: 10_000,
+    tone: "miss",
+  });
+  expect(computeCacheHit({ input: 4_000, cacheRead: 6_000, cacheWrite: 0 }, 3)).toEqual({
+    percent: 60,
+    cacheRead: 6_000,
+    totalInput: 10_000,
+    tone: "warn",
+  });
+  expect(computeCacheHit({ input: 500, cacheRead: 9_500, cacheWrite: 0 }, 3)).toEqual({
+    percent: 95,
+    cacheRead: 9_500,
+    totalInput: 10_000,
+    tone: "ok",
+  });
 });

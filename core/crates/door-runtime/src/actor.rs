@@ -363,6 +363,13 @@ impl SessionHandle {
             .unwrap_or(CaptureCheckpointOutcome::Busy)
     }
 
+    pub(crate) fn update_title(&self, title: String) {
+        let _ = self.internal_tx.send(InternalEvent::TitleUpdated {
+            title,
+            expected_provisional: None,
+        });
+    }
+
     pub(crate) fn resume_after_drain_cancel(&self) {
         let _ = self.internal_tx.send(InternalEvent::ResumeAfterDrainCancel);
     }
@@ -1679,28 +1686,9 @@ impl SessionActor {
                 }
                 Ok(ActionAck::ok(None))
             }
-            SessionAction::Fork { entry_id } => {
-                if self.active_turn.is_some()
-            || self.active_compaction.is_some()
-            || self.paused_for_restart
-            || self.is_draining()
-        {
-                    return Err(DoorError::Conflict(
-                        "cannot fork while session is streaming or compacting".to_string(),
-                    ));
-                }
+            SessionAction::RegenerateTitle => {
                 let rt = self.upgrade_runtime()?;
-                let branch = rt
-                    .store()
-                    .fork_session_at_async(self.session_id.clone(), entry_id)
-                    .await?;
-                self.last_context_tokens = last_turn_context_tokens(&branch);
-                self.emitter
-                    .recompute_stats(&rt, self.last_context_tokens, None, Some(&branch))
-                    .await;
-                self.emitter
-                    .emit(SessionEventPayload::EntriesReplaced { entries: branch });
-                rt.notify_catalog_changed();
+                rt.regenerate_session_title(&self.session_id).await?;
                 Ok(ActionAck::ok(None))
             }
         }
@@ -1964,127 +1952,26 @@ impl SessionActor {
         expected_provisional: String,
     ) {
         let cfg = rt.config_snapshot();
-        let catalog = rt.catalog_snapshot();
-
-        // Never fall back to the session model for detached auto-title.
-        let Some((provider, model_id)) = resolve_provider_model(
-            &catalog,
-            &cfg,
-            cfg.auto_title.provider.as_deref(),
-            cfg.auto_title.model.as_deref(),
-        ) else {
-            warn!(
-                session_id = %self.session_id,
-                "auto-title enabled but provider/model is not configured"
-            );
-            self.emitter.emit_notice(
-                "warning",
-                "Auto-title skipped: auto_title.model is not configured.",
-            );
-            return;
-        };
-
-        let resolved = match catalog.resolve(&provider, &model_id) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                warn!(
-                    session_id = %self.session_id,
-                    provider = %provider,
-                    model = %model_id,
-                    error = %err,
-                    "auto-title model resolution failed"
-                );
-                self.emitter.emit_notice(
-                    "warning",
-                    format!("Auto-title failed ({provider}/{model_id}): {err}"),
-                );
-                return;
-            }
-        };
-
         let max_chars = cfg.auto_title.max_input_chars.max(64);
         let wrapped_input = clip_auto_title_input(&user_text, max_chars);
-        let system_prompt = load_auto_title_prompt(&rt.paths().config_dir);
-        let mut req = resolved.into_request(
-            system_prompt,
-            vec![LlmMessage {
-                role: LlmRole::User,
-                content: vec![ContentBlock::Text {
-                    text: wrapped_input,
-                }],
-                tool_call_id: None,
-                tool_name: None,
-                is_error: false,
-            }],
-            Vec::new(),
-            "off",
-            None,
-        );
-        req.max_tokens = cfg.auto_title.max_tokens.max(16);
-
-        let timeout_ms = cfg.auto_title.timeout_ms.clamp(1_000, 120_000);
-        let timeout = Duration::from_millis(timeout_ms);
-        let llm = rt.llm();
-        let store = rt.store().clone();
+        let rt = Arc::clone(rt);
         let session_id = self.session_id.clone();
         let internal_tx = self.internal_tx.clone();
 
         tokio::spawn(async move {
-            let cancel = CancellationToken::new();
-            let cancel_for_stream = cancel.clone();
-            let fetch_result = tokio::time::timeout(timeout, async move {
-                let stream = llm
-                    .stream(req, cancel_for_stream)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let raw = collect_text_stream(stream)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let title = parse_auto_title(&raw);
-                if title.is_empty() {
-                    return Err("model returned an empty title".to_string());
-                }
-                Ok(title)
-            })
-            .await;
-
-            let title = match fetch_result {
-                Ok(Ok(title)) => title,
-                Ok(Err(reason)) => {
-                    warn!(
-                        session_id = %session_id,
-                        provider = %provider,
-                        model = %model_id,
-                        error = %reason,
-                        "auto-title generation failed"
-                    );
+            let title = match generate_auto_title_text(&rt, &session_id, wrapped_input).await {
+                Ok(title) => title,
+                Err(message) => {
                     let _ = internal_tx.send(InternalEvent::Notice {
                         level: "warning".to_string(),
-                        message: format!("Auto-title failed ({provider}/{model_id}): {reason}"),
-                    });
-                    return;
-                }
-                Err(_) => {
-                    cancel.cancel();
-                    let secs = (timeout_ms + 500) / 1_000;
-                    warn!(
-                        session_id = %session_id,
-                        provider = %provider,
-                        model = %model_id,
-                        timeout_ms,
-                        "auto-title generation timed out"
-                    );
-                    let _ = internal_tx.send(InternalEvent::Notice {
-                        level: "warning".to_string(),
-                        message: format!(
-                            "Auto-title failed ({provider}/{model_id}): timed out after {secs}s"
-                        ),
+                        message,
                     });
                     return;
                 }
             };
 
-            match store
+            match rt
+                .store()
                 .update_session_title_async(session_id.clone(), title.clone())
                 .await
             {
@@ -2097,16 +1984,12 @@ impl SessionActor {
                 Err(err) => {
                     warn!(
                         session_id = %session_id,
-                        provider = %provider,
-                        model = %model_id,
                         error = %err,
                         "failed to save auto-generated title"
                     );
                     let _ = internal_tx.send(InternalEvent::Notice {
                         level: "warning".to_string(),
-                        message: format!(
-                            "Auto-title failed ({provider}/{model_id}): failed to save title: {err}"
-                        ),
+                        message: format!("Auto-title failed: failed to save title: {err}"),
                     });
                 }
             }
@@ -4009,16 +3892,22 @@ pub(crate) fn compute_session_stats(
     let mut assistant_messages = 0usize;
     let mut tool_calls = 0usize;
     let mut tool_results = 0usize;
+    let mut last_turn_usage: Option<TokenUsage> = None;
 
     for entry in entries {
         match &entry.payload {
             EntryPayload::User { .. } => user_messages += 1,
-            EntryPayload::Assistant { content, .. } => {
+            EntryPayload::Assistant { content, usage: entry_usage, .. } => {
                 assistant_messages += 1;
                 tool_calls += content
                     .iter()
                     .filter(|b| matches!(b, ContentBlock::ToolCall { .. }))
                     .count();
+                if let Some(u) = entry_usage
+                    && u.input + u.cache_read + u.cache_write > 0
+                {
+                    last_turn_usage = Some(u.clone());
+                }
             }
             EntryPayload::ToolResult { .. } => tool_results += 1,
             _ => {}
@@ -4032,6 +3921,7 @@ pub(crate) fn compute_session_stats(
         tool_results,
         total_messages: user_messages + assistant_messages + tool_results,
         tokens: usage.clone(),
+        last_turn_usage,
         cost,
         context_usage: Some(ContextUsage {
             tokens: last_context_tokens,
@@ -4137,6 +4027,197 @@ pub(crate) fn fallback_title_from_text(raw: &str) -> String {
         return String::new();
     }
     truncate_chars(&normalized, PROVISIONAL_TITLE_MAX_CHARS)
+}
+
+const TITLE_TRANSCRIPT_PER_MSG_CHARS: usize = 600;
+
+/// Calls the configured `[auto_title]` model with a pre-wrapped input payload and returns
+/// the cleaned single-line title, or a user-facing error message.
+pub(crate) async fn generate_auto_title_text(
+    rt: &NodeRuntime,
+    session_id: &SessionId,
+    wrapped_input: String,
+) -> Result<String, String> {
+    let cfg = rt.config_snapshot();
+    let catalog = rt.catalog_snapshot();
+
+    // Never fall back to the session model for detached auto-title.
+    let Some((provider, model_id)) = resolve_provider_model(
+        &catalog,
+        &cfg,
+        cfg.auto_title.provider.as_deref(),
+        cfg.auto_title.model.as_deref(),
+    ) else {
+        warn!(
+            session_id = %session_id,
+            "auto-title requested but provider/model is not configured"
+        );
+        return Err("Auto-title skipped: auto_title.model is not configured.".to_string());
+    };
+
+    let resolved = catalog.resolve(&provider, &model_id).map_err(|err| {
+        warn!(
+            session_id = %session_id,
+            provider = %provider,
+            model = %model_id,
+            error = %err,
+            "auto-title model resolution failed"
+        );
+        format!("Auto-title failed ({provider}/{model_id}): {err}")
+    })?;
+
+    let system_prompt = load_auto_title_prompt(&rt.paths().config_dir);
+    let mut req = resolved.into_request(
+        system_prompt,
+        vec![LlmMessage {
+            role: LlmRole::User,
+            content: vec![ContentBlock::Text {
+                text: wrapped_input,
+            }],
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+        }],
+        Vec::new(),
+        "off",
+        None,
+    );
+    req.max_tokens = cfg.auto_title.max_tokens.max(16);
+
+    let timeout_ms = cfg.auto_title.timeout_ms.clamp(1_000, 120_000);
+    let timeout = Duration::from_millis(timeout_ms);
+    let llm = rt.llm();
+    let cancel = CancellationToken::new();
+    let cancel_for_stream = cancel.clone();
+
+    let fetch_result = tokio::time::timeout(timeout, async move {
+        let stream = llm
+            .stream(req, cancel_for_stream)
+            .await
+            .map_err(|e| e.to_string())?;
+        let raw = collect_text_stream(stream)
+            .await
+            .map_err(|e| e.to_string())?;
+        let title = parse_auto_title(&raw);
+        if title.is_empty() {
+            return Err("model returned an empty title".to_string());
+        }
+        Ok(title)
+    })
+    .await;
+
+    match fetch_result {
+        Ok(Ok(title)) => Ok(title),
+        Ok(Err(reason)) => {
+            warn!(
+                session_id = %session_id,
+                provider = %provider,
+                model = %model_id,
+                error = %reason,
+                "auto-title generation failed"
+            );
+            Err(format!("Auto-title failed ({provider}/{model_id}): {reason}"))
+        }
+        Err(_) => {
+            cancel.cancel();
+            let secs = (timeout_ms + 500) / 1_000;
+            warn!(
+                session_id = %session_id,
+                provider = %provider,
+                model = %model_id,
+                timeout_ms,
+                "auto-title generation timed out"
+            );
+            Err(format!(
+                "Auto-title failed ({provider}/{model_id}): timed out after {secs}s"
+            ))
+        }
+    }
+}
+
+fn extract_plain_text_blocks(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => {
+                let t = text.trim();
+                (!t.is_empty()).then_some(t)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Extracts only User and Assistant text turns (no tool calls/results, thinking,
+/// system updates, attached file bodies, or expanded skills), clips to `max_chars`,
+/// and wraps inside `<conversation>` tags for `auto-title.md`.
+pub(crate) fn build_auto_title_transcript(entries: &[Entry], max_chars: usize) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for entry in entries {
+        match &entry.payload {
+            EntryPayload::User { content, skill, .. } => {
+                let raw = extract_plain_text_blocks(content);
+                let combined = match (skill.as_ref().map(|s| format!("/{}", s.name)), raw.is_empty()) {
+                    (Some(s), true) => s,
+                    (Some(s), false) => format!("{s} {raw}"),
+                    (None, false) => raw,
+                    (None, true) => continue,
+                };
+                let clipped = truncate_chars(combined.trim(), TITLE_TRANSCRIPT_PER_MSG_CHARS);
+                if !clipped.is_empty() {
+                    lines.push(format!("User: {clipped}"));
+                }
+            }
+            EntryPayload::Assistant { content, .. } => {
+                let raw = extract_plain_text_blocks(content);
+                let clipped = truncate_chars(raw.trim(), TITLE_TRANSCRIPT_PER_MSG_CHARS);
+                if !clipped.is_empty() {
+                    lines.push(format!("Assistant: {clipped}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+
+    let budget = max_chars.max(256);
+    let joined = lines.join("\n\n");
+    let body = if joined.chars().count() <= budget {
+        joined
+    } else if lines.len() == 1 {
+        truncate_chars(&joined, budget)
+    } else {
+        let marker = "\n\n[...]\n\n";
+        let first = truncate_chars(&lines[0], budget / 3);
+        let remaining = budget.saturating_sub(first.chars().count() + marker.chars().count());
+        let mut tail: Vec<&str> = Vec::new();
+        let mut tail_chars = 0usize;
+        for line in lines[1..].iter().rev() {
+            let add = line.chars().count() + if tail.is_empty() { 0 } else { 2 };
+            if tail_chars + add > remaining {
+                break;
+            }
+            tail.push(line.as_str());
+            tail_chars += add;
+        }
+        if tail.is_empty() {
+            let last = truncate_chars(lines.last().unwrap(), remaining);
+            format!("{first}{marker}{last}")
+        } else {
+            tail.reverse();
+            format!("{first}{marker}{}", tail.join("\n\n"))
+        }
+    };
+
+    let escaped = body
+        .replace("</conversation>", "<\\/conversation>")
+        .replace("</CONVERSATION>", "<\\/CONVERSATION>");
+    Some(format!(
+        "Title this conversation.\n\n<conversation>\n{escaped}\n</conversation>"
+    ))
 }
 
 /// Clips and wraps the user message excerpt inside `<user_message>` tags for `auto-title.md`.

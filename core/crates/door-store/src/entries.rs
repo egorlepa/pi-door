@@ -295,55 +295,6 @@ impl DoorStore {
             .map_err(sql_err)
     }
 
-    /// Moves `sessions.head_entry_id` to `target_entry_id` after verifying it belongs to the session,
-    /// and returns the resulting active branch in chronological order.
-    pub fn fork_session_at(
-        &self,
-        session_id: &SessionId,
-        target_entry_id: &EntryId,
-    ) -> DoorResult<Vec<Entry>> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_err)?;
-
-        let session_exists: Option<String> = tx
-            .query_row(
-                "SELECT id FROM sessions WHERE id = ?1",
-                params![session_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        if session_exists.is_none() {
-            return Err(DoorError::NotFound(format!("session {session_id}")));
-        }
-
-        let entry_exists: Option<String> = tx
-            .query_row(
-                "SELECT id FROM entries WHERE id = ?1 AND session_id = ?2",
-                params![target_entry_id.as_str(), session_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        if entry_exists.is_none() {
-            return Err(DoorError::NotFound(format!(
-                "entry {target_entry_id} in session {session_id}"
-            )));
-        }
-
-        tx.execute(
-            "UPDATE sessions SET head_entry_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![target_entry_id.as_str(), now_ms(), session_id.as_str()],
-        )
-        .map_err(sql_err)?;
-
-        let branch = collect_branch(&tx, session_id, Some(target_entry_id.clone()))?;
-        tx.commit().map_err(sql_err)?;
-        Ok(branch)
-    }
-
     /// Full-text searches entry contents across all sessions using FTS5.
     /// Falls back to phrase-quoted whitespace terms when raw FTS5 syntax fails.
     pub fn search_entries(&self, query: &str, limit: usize) -> DoorResult<Vec<Entry>> {
@@ -390,8 +341,6 @@ async_store! {
         |s| s.get_active_branch(&session_id);
     get_entries_since_async(session_id: SessionId, after_seq: u64) -> Vec<Entry> =>
         |s| s.get_entries_since(&session_id, after_seq);
-    fork_session_at_async(session_id: SessionId, target_entry_id: EntryId) -> Vec<Entry> =>
-        |s| s.fork_session_at(&session_id, &target_entry_id);
     search_entries_async(query: String, limit: usize) -> Vec<Entry> =>
         |s| s.search_entries(&query, limit);
 }

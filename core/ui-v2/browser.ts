@@ -155,6 +155,7 @@ interface SessionView {
   activate(summary?: SessionSummary): void;
   deactivate(): void;
   reconnect(): void;
+  regenerateTitle(): Promise<void>;
   dispose(): void;
 }
 
@@ -162,6 +163,7 @@ const appRoot = byId("app");
 const cacheRoot = byId("chat-cache");
 const conversation = byId("conversation");
 const titleEl = byId("session-title");
+const regenerateTitleBtn = byId<HTMLButtonElement>("regenerate-title");
 const scopeEl = document.getElementById("session-scope");
 const connection = byId("connection");
 const mobileQuery = window.matchMedia("(max-width: 900px)");
@@ -187,6 +189,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   let unseenInTab = false;
   let seenInFlight = false;
   let seenQueued = false;
+  let regeneratingTitle = false;
 
   const listeners = new Set<(message: SessionUiMessage) => void>();
   const respond = (message: SessionUiMessage) => {
@@ -194,6 +197,13 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   };
   const abortSnapshot = () => { snapshotController?.abort(); snapshotController = undefined; };
   const isSubagentView = () => Boolean(parentSessionId || cachedMeta?.subagent);
+
+  const syncRegenerateTitleBtn = () => {
+    if (disposed || !active) return;
+    regenerateTitleBtn.hidden = isSubagentView() || notFound;
+    regenerateTitleBtn.disabled = regeneratingTitle;
+    regenerateTitleBtn.classList.toggle("is-busy", regeneratingTitle);
+  };
 
   const renderHeaderMeta = (meta: SessionMetaSummary | undefined) => {
     if (disposed || !active) return;
@@ -209,6 +219,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     const docTitle = meta ? `${title} - Pi Door` : "Pi Door";
     if (titleEl.textContent !== title) titleEl.textContent = title;
     if (titleEl.title !== cwd) titleEl.title = cwd;
+    syncRegenerateTitleBtn();
     if (scopeEl) {
       if (scopeEl.textContent !== scope) scopeEl.textContent = scope;
       if (scopeEl.title !== cwd) scopeEl.title = cwd;
@@ -286,6 +297,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   const markNotFound = () => {
     if (notFound) return;
     notFound = true;
+    syncRegenerateTitleBtn();
     events?.pause();
     dialogs.reset();
     const label = isSubagentView() ? "Subagent not found" : "Session not found";
@@ -514,6 +526,26 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     catch (error) { respond({ type: "error", message: errMsg(error) }); }
   }
 
+  async function regenerateTitle(): Promise<void> {
+    if (disposed || isSubagentView() || notFound || regeneratingTitle) return;
+    regeneratingTitle = true;
+    syncRegenerateTitleBtn();
+    try {
+      const ack = await webApi<ActionAck>(`${base}/action`, { type: "regenerate_title" });
+      if (disposed) return;
+      if (!ack.ok) {
+        respond({ type: "error", message: ack.error || "Failed to regenerate title." });
+      } else if (lastLifecycle === "archived") {
+        connect();
+      }
+    } catch (error) {
+      if (!disposed) respond({ type: "error", message: errMsg(error) });
+    } finally {
+      regeneratingTitle = false;
+      syncRegenerateTitleBtn();
+    }
+  }
+
   const mountedApp = mountChat(container, {
     sendAction: (action) => { void sendAction(action); },
     archive: (opts) => { void archive(opts); },
@@ -585,6 +617,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       if (events) events.reconnect();
       else connect();
     },
+    regenerateTitle,
     dispose,
   };
   return view;
@@ -658,6 +691,7 @@ function evictCachedChat(id: string): void {
 }
 
 byId<HTMLButtonElement>("reconnect-session").addEventListener("click", () => activeChat?.reconnect());
+regenerateTitleBtn.addEventListener("click", () => { void activeChat?.regenerateTitle(); });
 
 function releaseActiveChat(): void {
   const current = activeChat;

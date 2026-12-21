@@ -150,13 +150,17 @@ pub struct RunArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Skip connecting global MCP servers
-    #[arg(long)]
-    pub no_mcp: bool,
+    /// Submit prompt to the running daemon and exit immediately (prints session ID)
+    #[arg(short = 'd', long)]
+    pub detach: bool,
 
-    /// Skip /v1/models discovery
+    /// Target daemon host (defaults to server.host in config.toml)
     #[arg(long)]
-    pub no_discover: bool,
+    pub host: Option<String>,
+
+    /// Target daemon port (defaults to server.port in config.toml)
+    #[arg(long)]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Subcommand)]

@@ -1,27 +1,16 @@
 use crate::cli::RestartArgs;
-use crate::config;
+use crate::commands::resolve_daemon_base_url;
 use anyhow::{Context, Result, bail};
 use door_proto::{DoorPaths, RestartStatus};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
 fn resolve_target_base_url(paths: &DoorPaths, args: &RestartArgs) -> Result<String> {
-    let server_cfg = config::load_all(paths)
-        .map(|l| l.config.server)
-        .unwrap_or_default();
-    let host = args
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .unwrap_or(server_cfg.host.as_str());
-    let port = args.port.unwrap_or(server_cfg.port);
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    Ok(format!("http://{formatted_host}:{port}"))
+    Ok(resolve_daemon_base_url(
+        paths,
+        args.host.as_deref(),
+        args.port,
+    ))
 }
 
 fn print_status(status: &RestartStatus) {

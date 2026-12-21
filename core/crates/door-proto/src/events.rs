@@ -162,6 +162,8 @@ pub struct SessionStats {
     pub tool_results: usize,
     pub total_messages: usize,
     pub tokens: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_usage: Option<TokenUsage>,
     pub cost: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
@@ -478,10 +480,7 @@ pub enum SessionAction {
         id: String,
         response: DialogResponse,
     },
-    Fork {
-        #[serde(rename = "entryId")]
-        entry_id: EntryId,
-    },
+    RegenerateTitle,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

@@ -257,7 +257,7 @@ fn session_crud_and_updates() {
 }
 
 #[test]
-fn dag_branching_and_fork_session_at() {
+fn dag_active_branch_and_parent_validation() {
     let dir = TempDir::new("dag");
     let store = DoorStore::open_in_memory(dir.path().join("blobs")).expect("open");
 
@@ -322,25 +322,11 @@ fn dag_branching_and_fork_session_at() {
         vec![3, 4]
     );
 
-    // fork_session_at back to branch A (e3).
-    let forked_a = store.fork_session_at(&s1, &e3.id).expect("fork to e3");
-    assert_eq!(
-        forked_a.iter().map(|e| &e.id).collect::<Vec<_>>(),
-        vec![&e1.id, &e2.id, &e3.id]
-    );
-    let session_after_fork = store.get_session(&s1).expect("get").expect("exists");
-    assert_eq!(session_after_fork.head_entry_id, Some(e3.id.clone()));
-    assert_eq!(session_after_fork.last_seq, 4);
-
-    // Cross-session entry fork and append must fail.
+    // Cross-session parent override must fail.
     let foreign_entry = store
         .append_entry(&s2, None, None, user_payload("other"))
         .expect("s2 entry")
         .expect("inserted");
-    assert!(matches!(
-        store.fork_session_at(&s1, &foreign_entry.id),
-        Err(DoorError::NotFound(_))
-    ));
     assert!(matches!(
         store.append_entry(&s1, Some(foreign_entry.id), None, user_payload("bad parent")),
         Err(DoorError::NotFound(_))

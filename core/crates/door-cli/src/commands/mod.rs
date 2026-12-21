@@ -27,6 +27,28 @@ pub struct RuntimeBundle {
     pub runtime: Arc<NodeRuntime>,
 }
 
+/// Resolves the local `door serve` HTTP base URL from CLI overrides or `config.toml`.
+pub fn resolve_daemon_base_url(
+    paths: &DoorPaths,
+    host_override: Option<&str>,
+    port_override: Option<u16>,
+) -> String {
+    let server_cfg = crate::config::load_all(paths)
+        .map(|l| l.config.server)
+        .unwrap_or_default();
+    let host = host_override
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or(server_cfg.host.as_str());
+    let port = port_override.unwrap_or(server_cfg.port);
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    format!("http://{formatted_host}:{port}")
+}
+
 /// Opens the SQLite session store and blob directory at `paths`.
 pub fn open_store(paths: &DoorPaths) -> Result<DoorStore> {
     DoorStore::open(paths.db_path(), paths.blobs_dir())

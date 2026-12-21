@@ -328,6 +328,28 @@ export const getContextTone = (percent: number | null | undefined): "ok" | "warn
 export const formatCost = (cost: number): string =>
   "$" + cost.toFixed(cost >= 0.01 ? 2 : 4);
 
+export interface CacheHitStats {
+  percent: number;
+  cacheRead: number;
+  totalInput: number;
+  tone: "ok" | "warn" | "miss";
+}
+
+export function computeCacheHit(
+  usage: { input: number; cacheRead: number; cacheWrite: number } | null | undefined,
+  assistantMessages?: number,
+): CacheHitStats | null {
+  if (!usage) return null;
+  const totalInput = usage.input + usage.cacheRead + usage.cacheWrite;
+  if (totalInput <= 0) return null;
+  const percent = Math.round((usage.cacheRead / totalInput) * 100);
+  // First turn of a fresh session is naturally cold; avoid false miss alarms until turn 2+.
+  const coldFirstTurn = assistantMessages !== undefined && assistantMessages <= 1;
+  const tone: "ok" | "warn" | "miss" =
+    percent >= 80 || coldFirstTurn ? "ok" : percent >= 40 ? "warn" : "miss";
+  return { percent, cacheRead: usage.cacheRead, totalInput, tone };
+}
+
 const clipText = (text: string): string => text.length <= 240 ? text : `${text.slice(0, 237)}...`;
 const XML_ENTITIES: Record<string, string> = { quot: '"', apos: "'", lt: "<", gt: ">", amp: "&" };
 

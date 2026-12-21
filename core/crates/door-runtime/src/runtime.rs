@@ -1,6 +1,7 @@
 use crate::actor::{
     CaptureCheckpointOutcome, SessionActor, SessionCheckpoint, SessionHandle,
-    compute_session_stats, extract_assistant_text, last_turn_context_tokens, resolve_model_display,
+    build_auto_title_transcript, compute_session_stats, extract_assistant_text,
+    generate_auto_title_text, last_turn_context_tokens, resolve_model_display,
 };
 use crate::agent_bus::{LocalAgentBus, load_agent_template};
 use serde::de::DeserializeOwned;
@@ -812,6 +813,28 @@ impl NodeRuntime {
             .count()
     }
 
+    /// Regenerates a session's title from its clean User/Assistant transcript without
+    /// blocking any active turn or waking a cold/archived actor.
+    pub(crate) async fn regenerate_session_title(&self, session_id: &SessionId) -> DoorResult<String> {
+        let entries = self.store.get_active_branch_async(session_id.clone()).await?;
+        let max_chars = self.config_snapshot().auto_title.max_transcript_chars;
+        let wrapped_input = build_auto_title_transcript(&entries, max_chars).ok_or_else(|| {
+            DoorError::InvalidArgument("Session has no messages to title.".to_string())
+        })?;
+        let title = generate_auto_title_text(self, session_id, wrapped_input)
+            .await
+            .map_err(DoorError::Internal)?;
+        self.store
+            .update_session_title_async(session_id.clone(), title.clone())
+            .await?;
+        if let Some(handle) = self.get_live_actor(session_id) {
+            handle.update_title(title.clone());
+        } else {
+            self.notify_catalog_changed();
+        }
+        Ok(title)
+    }
+
     pub(crate) fn notify_catalog_changed(&self) {
         if self.catalog_tx.receiver_count() == 0 {
             return;
@@ -1193,6 +1216,15 @@ impl NodePort for NodeRuntime {
             .get_session_async(session_id.clone())
             .await?
             .ok_or_else(|| DoorError::NotFound(format!("session {session_id}")))?;
+        if matches!(action, SessionAction::RegenerateTitle) {
+            if stored.parent_session_id.is_some() {
+                return Err(DoorError::InvalidArgument(
+                    "cannot regenerate title for a subagent session".to_string(),
+                ));
+            }
+            self.regenerate_session_title(session_id).await?;
+            return Ok(ActionAck::ok(None));
+        }
         if stored.lifecycle == SessionLifecycle::Archived {
             return Err(DoorError::Conflict(format!(
                 "session {session_id} is archived; reopen it before sending actions"

@@ -83,6 +83,8 @@ For systemd user units, configure `RestartForceExitStatus=75` (and e.g. `Restart
 
 ### 3. Run a headless turn (`door run`)
 
+`door run` connects to the running `door serve` daemon (configured via `[server]` in `config.toml` or `--host`/`--port`), reusing its live MCP connections, model catalog, and Inbox SSE stream:
+
 ```bash
 door run -p "Summarize the workspace layout"
 door run -p "Run cargo test" --cwd ~/projects/my-app --model codex/gpt-5.3 --thinking low
@@ -90,14 +92,15 @@ echo "Explain this error" | door run
 door run -p - < prompt.txt
 ```
 
-Resume an existing session or stream raw `SessionEvent` NDJSON lines:
+Resume an existing session, fire-and-forget into the Inbox (`--detach`), or stream raw `SessionEvent` NDJSON lines:
 
 ```bash
 door run --session <SESSION_ID> -p "Now add unit tests"
+door run --detach -p "Audit nightly logs"
 door run -p "List files" --json
 ```
 
-Pressing `Ctrl-C` (`SIGINT`) sends `Abort` to the active turn and shuts down cleanly.
+Pressing `Ctrl-C` (`SIGINT`) sends `Abort` to the active turn on the daemon.
 
 ### 4. Manage MCP servers (`door mcp`)
 

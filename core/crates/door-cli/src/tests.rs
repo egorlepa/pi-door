@@ -99,8 +99,11 @@ fn clap_parses_all_subcommands_and_global_flags() {
         "--session",
         "sess-123",
         "--json",
-        "--no-mcp",
-        "--no-discover",
+        "--detach",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "3737",
     ])
     .expect("parse run");
 
@@ -113,8 +116,9 @@ fn clap_parses_all_subcommands_and_global_flags() {
             assert_eq!(args.thinking.as_deref(), Some("low"));
             assert_eq!(args.session.as_deref(), Some("sess-123"));
             assert!(args.json);
-            assert!(args.no_mcp);
-            assert!(args.no_discover);
+            assert!(args.detach);
+            assert_eq!(args.host.as_deref(), Some("127.0.0.1"));
+            assert_eq!(args.port, Some(3737));
         }
         other => panic!("expected Run, got {other:?}"),
     }
@@ -1301,4 +1305,211 @@ fn clap_parses_restart_subcommand_flags() {
     // Conflicting flags are rejected.
     assert!(Cli::try_parse_from(["door", "restart", "--status", "--cancel"]).is_err());
     assert!(Cli::try_parse_from(["door", "restart", "--cancel", "--wait"]).is_err());
+}
+
+#[tokio::test]
+async fn run_proxies_through_live_daemon_for_stream_resume_detach_and_offline_error() {
+    use crate::cli::RunArgs;
+    use crate::commands::run::run_against_daemon;
+    use async_trait::async_trait;
+    use door_ext::LuaExtCatalog;
+    use door_llm::ModelCatalog;
+    use door_mcp::McpManager;
+    use door_proto::{
+        DoorResult, LlmRequest, LlmStreamEvent, LlmTransport, NodePort, ScopesConfig, StopReason,
+        TokenUsage,
+    };
+    use door_runtime::{NodeRuntime, StoreMcpPersistence};
+    use door_proto::ServerConfig;
+    use door_server::{DoorServerState, build_router};
+    use futures::StreamExt;
+    use futures::stream::{self, BoxStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    struct StaticMockLlm {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmTransport for StaticMockLlm {
+        async fn stream(
+            &self,
+            _req: LlmRequest,
+            _cancel: CancellationToken,
+        ) -> DoorResult<BoxStream<'static, DoorResult<LlmStreamEvent>>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let events = vec![
+                Ok(LlmStreamEvent::TextDelta(format!(
+                    "Reply #{n} from daemon"
+                ))),
+                Ok(LlmStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage {
+                        input: 100,
+                        output: 10,
+                        cache_read: 0,
+                        cache_write: 0,
+                    },
+                }),
+            ];
+            Ok(stream::iter(events).boxed())
+        }
+    }
+
+    let dir = TempDir::new("run-daemon-proxy");
+    let paths = DoorPaths {
+        config_dir: dir.path().join("config"),
+        data_dir: dir.path().join("data"),
+        runtime_dir: dir.path().join("run"),
+    };
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    std::fs::create_dir_all(&paths.runtime_dir).unwrap();
+
+    let store = DoorStore::open(paths.db_path(), paths.blobs_dir()).unwrap();
+    let mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(store.clone())));
+    let mut cfg = DoorConfig::default();
+    cfg.auto_title.enabled = false;
+    let catalog = ModelCatalog::default_magpie();
+
+    let runtime = NodeRuntime::new(
+        cfg,
+        paths,
+        store.clone(),
+        catalog,
+        Arc::new(StaticMockLlm {
+            calls: AtomicUsize::new(0),
+        }),
+        mcp,
+        Arc::new(LuaExtCatalog::empty()),
+        ScopesConfig::default(),
+    );
+    let node: Arc<dyn NodePort> = runtime.clone();
+    let state = DoorServerState::new(node, store.clone(), ServerConfig::default()).unwrap();
+    let router = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // 1. Streaming new session via daemon
+    let mut out1 = Vec::new();
+    let sid = run_against_daemon(
+        &base_url,
+        &RunArgs {
+            prompt: None,
+            cwd: Some(dir.path().to_path_buf()),
+            provider: None,
+            model: None,
+            thinking: None,
+            session: None,
+            json: false,
+            detach: false,
+            host: None,
+            port: None,
+        },
+        "First prompt".to_string(),
+        None,
+        &mut out1,
+    )
+    .await
+    .expect("streaming run");
+    assert_eq!(String::from_utf8(out1).unwrap(), "Reply #1 from daemon\n");
+
+    // 2. Resume via unique session ID prefix + NDJSON output
+    let prefix = sid.as_str()[..8].to_string();
+    let mut out2 = Vec::new();
+    let sid2 = run_against_daemon(
+        &base_url,
+        &RunArgs {
+            prompt: None,
+            cwd: None,
+            provider: None,
+            model: None,
+            thinking: None,
+            session: Some(prefix),
+            json: true,
+            detach: false,
+            host: None,
+            port: None,
+        },
+        "Second prompt".to_string(),
+        None,
+        &mut out2,
+    )
+    .await
+    .expect("resumed json run");
+    assert_eq!(sid2, sid);
+    let out2_text = String::from_utf8(out2).unwrap();
+    assert!(out2_text.contains("Reply #2 from daemon"));
+
+    // 3. Detach mode submits prompt and prints session ID immediately
+    let mut out3 = Vec::new();
+    let sid3 = run_against_daemon(
+        &base_url,
+        &RunArgs {
+            prompt: None,
+            cwd: Some(dir.path().to_path_buf()),
+            provider: None,
+            model: None,
+            thinking: None,
+            session: None,
+            json: false,
+            detach: true,
+            host: None,
+            port: None,
+        },
+        "Detached prompt".to_string(),
+        None,
+        &mut out3,
+    )
+    .await
+    .expect("detached run");
+    assert_eq!(String::from_utf8(out3).unwrap().trim(), sid3.as_str());
+    assert_ne!(sid3, sid);
+
+    // Wait briefly so detached turn settles before shutdown
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let stored3 = store.get_active_branch(&sid3).unwrap();
+    assert!(
+        stored3.len() >= 2,
+        "expected detached session to execute on daemon"
+    );
+
+    server_task.abort();
+    runtime.shutdown().await;
+
+    // 4. Offline daemon returns a clear error
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let mut out4 = Vec::new();
+    let err = run_against_daemon(
+        &format!("http://{closed_addr}"),
+        &RunArgs {
+            prompt: None,
+            cwd: None,
+            provider: None,
+            model: None,
+            thinking: None,
+            session: None,
+            json: false,
+            detach: false,
+            host: None,
+            port: None,
+        },
+        "Should fail".to_string(),
+        None,
+        &mut out4,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("door serve is not running"),
+        "unexpected error: {err}"
+    );
 }

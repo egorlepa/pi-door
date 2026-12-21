@@ -23,7 +23,7 @@ Include:\n\
 Keep the summary compact, factual, and free of filler.";
 
 const DEFAULT_AUTO_TITLE_PROMPT: &str = "\
-Generate a short, descriptive title (3 to 6 words) summarizing the user's request.\n\
+Generate a short, descriptive title (3 to 6 words) summarizing the user's request or conversation.\n\
 Match the user's language. Output only the title text without quotes, markdown, or trailing punctuation.";
 
 const DEFAULT_WEB_SEARCH_PROMPT: &str = "\

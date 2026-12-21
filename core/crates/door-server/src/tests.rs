@@ -130,6 +130,7 @@ fn sample_snapshot(summary: &SessionSummary) -> SessionSnapshot {
             tool_results: 0,
             total_messages: 2,
             tokens: TokenUsage::default(),
+            last_turn_usage: None,
             cost: 0.0,
             context_usage: None,
         },

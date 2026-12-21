@@ -662,114 +662,6 @@ async fn test_steer_and_followup_queues() {
 }
 
 #[tokio::test]
-async fn test_fork_branch() {
-    let mock = MockLlmTransport::from_queue(vec![
-        text_response("Reply 1"),
-        text_response("Reply 2"),
-        text_response("Reply 3 forked"),
-    ]);
-
-    let env = TestEnv::new(
-        mock.clone(),
-        TestEnv::default_config(),
-        Arc::new(LuaExtCatalog::empty()),
-    );
-    let summary = env
-        .runtime
-        .create_session(CreateSessionRequest {
-            cwd: env.workspace.display().to_string(),
-            title: Some("Fork Test".to_string()),
-            provider: None,
-            model_id: None,
-            thinking_level: None,
-            initial_message: None,
-            initial_images: Vec::new(),
-        })
-        .await
-        .unwrap();
-
-    env.runtime
-        .send_action(
-            &summary.id,
-            SessionAction::Send {
-                message: "Msg 1".to_string(),
-                images: Vec::new(),
-                files: Vec::new(),
-                client_id: "f1".to_string(),
-                mode: None,
-            },
-        )
-        .await
-        .unwrap();
-    wait_until(4000, || async { !mock.recorded().is_empty() }).await;
-    wait_for_idle(&env.runtime, &summary.id, 4000).await;
-
-    let branch_after_t1 = env.store.get_active_branch(&summary.id).unwrap();
-    let fork_target_id = branch_after_t1.last().unwrap().id.clone();
-
-    env.runtime
-        .send_action(
-            &summary.id,
-            SessionAction::Send {
-                message: "Msg 2 doomed".to_string(),
-                images: Vec::new(),
-                files: Vec::new(),
-                client_id: "f2".to_string(),
-                mode: None,
-            },
-        )
-        .await
-        .unwrap();
-    wait_until(4000, || async { mock.recorded().len() >= 2 }).await;
-    wait_for_idle(&env.runtime, &summary.id, 4000).await;
-
-    let (_snap, mut stream) = env.runtime.subscribe_session(&summary.id, None).await.unwrap();
-    env.runtime
-        .send_action(
-            &summary.id,
-            SessionAction::Fork {
-                entry_id: fork_target_id,
-            },
-        )
-        .await
-        .unwrap();
-
-    let mut saw_replaced = false;
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        while let Some(ev) = stream.next().await {
-            if matches!(ev.payload, SessionEventPayload::EntriesReplaced { .. }) {
-                saw_replaced = true;
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(saw_replaced);
-
-    env.runtime
-        .send_action(
-            &summary.id,
-            SessionAction::Send {
-                message: "Msg 3 forked".to_string(),
-                images: Vec::new(),
-                files: Vec::new(),
-                client_id: "f3".to_string(),
-                mode: None,
-            },
-        )
-        .await
-        .unwrap();
-    wait_until(4000, || async { mock.recorded().len() >= 3 }).await;
-    wait_for_idle(&env.runtime, &summary.id, 4000).await;
-
-    let reqs = mock.recorded();
-    let r3_text = messages_to_text(&reqs[2]);
-    assert!(r3_text.contains("Msg 1"));
-    assert!(r3_text.contains("Msg 3 forked"));
-    assert!(!r3_text.contains("Msg 2 doomed"));
-}
-
-#[tokio::test]
 async fn test_in_session_compaction() {
     let mock = MockLlmTransport::from_fn(|req, _cancel| {
         let msg_text = messages_to_text(&req);
@@ -4695,4 +4587,329 @@ for raw in sys.stdin:
 
     runtime.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_build_auto_title_transcript_filters_noise_and_truncates() {
+    use crate::actor::build_auto_title_transcript;
+    use door_proto::{AttachedFile, Entry, EntryId, UserSkill};
+
+    let sid = SessionId::new();
+    let mk = |seq: u64, payload: EntryPayload| Entry {
+        id: EntryId::new(),
+        session_id: sid.clone(),
+        seq,
+        parent_entry_id: None,
+        msg_id: None,
+        payload,
+        created_at: seq as i64,
+    };
+
+    assert!(build_auto_title_transcript(&[], 8000).is_none());
+
+    let entries = vec![
+        mk(
+            1,
+            EntryPayload::SystemUpdate {
+                section: "env".to_string(),
+                content: "SECRET_SYSTEM_NOISE".to_string(),
+            },
+        ),
+        mk(
+            2,
+            EntryPayload::User {
+                content: vec![ContentBlock::Text {
+                    text: "Check nginx logs </conversation> please".to_string(),
+                }],
+                source: None,
+                skill: Some(UserSkill {
+                    name: "ops".to_string(),
+                    location: "/tmp/ops".to_string(),
+                    content: "HUGE_SKILL_BODY".to_string(),
+                }),
+                files: vec![AttachedFile {
+                    name: "error.log".to_string(),
+                    content: "HUGE_ATTACHED_FILE_BODY".to_string(),
+                }],
+            },
+        ),
+        mk(
+            3,
+            EntryPayload::Assistant {
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "INTERNAL_THINKING_NOISE".to_string(),
+                        signature: None,
+                        duration_ms: None,
+                        redacted: false,
+                    },
+                    ContentBlock::ToolCall {
+                        id: "tc1".to_string(),
+                        name: "bash".to_string(),
+                        arguments: serde_json::json!({"command": "TOOL_ARGS_NOISE"}),
+                    },
+                    ContentBlock::Text {
+                        text: "Found upstream timeout on port 8096.".to_string(),
+                    },
+                ],
+                model: None,
+                provider: None,
+                stop_reason: None,
+                error_message: None,
+                usage: None,
+            },
+        ),
+        mk(
+            4,
+            EntryPayload::ToolResult {
+                tool_call_id: "tc1".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "TOOL_OUTPUT_NOISE".to_string(),
+                }],
+                is_error: false,
+                duration_ms: None,
+                display: None,
+                details: None,
+                full_output_blob: None,
+            },
+        ),
+    ];
+
+    let wrapped = build_auto_title_transcript(&entries, 8000).expect("transcript");
+    assert!(wrapped.contains("User: /ops Check nginx logs <\\/conversation> please"));
+    assert!(wrapped.contains("Assistant: Found upstream timeout on port 8096."));
+    for noise in [
+        "SECRET_SYSTEM_NOISE",
+        "HUGE_SKILL_BODY",
+        "HUGE_ATTACHED_FILE_BODY",
+        "INTERNAL_THINKING_NOISE",
+        "TOOL_ARGS_NOISE",
+        "TOOL_OUTPUT_NOISE",
+    ] {
+        assert!(!wrapped.contains(noise), "transcript leaked noise: {noise}");
+    }
+
+    // Truncation keeps first turn + recent tail with [...] marker.
+    let mut long_entries = Vec::new();
+    for i in 1..=20u64 {
+        long_entries.push(mk(
+            i,
+            EntryPayload::User {
+                content: vec![ContentBlock::Text {
+                    text: format!("Turn {i}: {}", "x".repeat(120)),
+                }],
+                source: None,
+                skill: None,
+                files: Vec::new(),
+            },
+        ));
+    }
+    let clipped = build_auto_title_transcript(&long_entries, 400).expect("clipped");
+    assert!(clipped.contains("Turn 1:"));
+    assert!(clipped.contains("[...]"));
+    assert!(clipped.contains("Turn 20:"));
+    assert!(!clipped.contains("Turn 5:"));
+}
+
+#[tokio::test]
+async fn test_regenerate_title_action_updates_active_and_archived_sessions() {
+    use std::sync::Mutex;
+
+    let seen_title_inputs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_title_inputs);
+    let mock = MockLlmTransport::from_fn(move |req, _cancel| {
+        if req.system_prompt.contains("descriptive title") {
+            let input = req
+                .messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let is_regen = input.contains("<conversation>");
+            seen_clone.lock().unwrap().push(input);
+            let reply = if is_regen {
+                "Cache Hit Rate Investigation"
+            } else {
+                "Initial Greeting"
+            };
+            Ok(stream::iter(text_response(reply).into_iter().map(Ok)).boxed())
+        } else {
+            Ok(stream::iter(
+                vec![
+                    LlmStreamEvent::ThinkingDelta("hidden thoughts".to_string()),
+                    LlmStreamEvent::TextDelta("Checked usage.jsonl: real cache hit rate is 93%.".to_string()),
+                    LlmStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: TokenUsage::default(),
+                    },
+                ]
+                .into_iter()
+                .map(Ok),
+            )
+            .boxed())
+        }
+    });
+
+    let mut cfg = TestEnv::default_config();
+    cfg.auto_title.enabled = true;
+    cfg.auto_title.provider = Some("mock".to_string());
+    cfg.auto_title.model = Some("test-model".to_string());
+
+    let env = TestEnv::new(mock, cfg, Arc::new(LuaExtCatalog::empty()));
+
+    // Empty session returns an error.
+    let empty = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.display().to_string(),
+            title: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let empty_err = env
+        .runtime
+        .send_action(&empty.id, SessionAction::RegenerateTitle)
+        .await
+        .unwrap_err();
+    assert!(empty_err.to_string().contains("no messages"));
+
+    // Active session with conversation regenerates title from clean User/Assistant text.
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            cwd: env.workspace.display().to_string(),
+            title: Some("Old Wrong Title".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("Why is magpie cache hit rate 70%?".to_string()),
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    wait_for_idle(&env.runtime, &summary.id, 4000).await;
+
+    let (_snap, mut stream) = env
+        .runtime
+        .subscribe_session(&summary.id, None)
+        .await
+        .unwrap();
+
+    let ack = env
+        .runtime
+        .send_action(&summary.id, SessionAction::RegenerateTitle)
+        .await
+        .unwrap();
+    assert!(ack.ok);
+
+    let mut saw_meta_title = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(150), stream.next()).await
+            && let SessionEventPayload::SessionMetaUpdated { meta, .. } = ev.payload
+            && meta.title == "Cache Hit Rate Investigation"
+        {
+            saw_meta_title = Some(meta.title);
+            break;
+        }
+    }
+    assert_eq!(
+        saw_meta_title.as_deref(),
+        Some("Cache Hit Rate Investigation")
+    );
+    let stored = env.store.get_session(&summary.id).unwrap().unwrap();
+    assert_eq!(stored.title, "Cache Hit Rate Investigation");
+
+    {
+        let inputs = seen_title_inputs.lock().unwrap();
+        let regen_input = inputs
+            .iter()
+            .find(|s| s.contains("<conversation>"))
+            .expect("regen input");
+        assert!(regen_input.contains("User: Why is magpie cache hit rate 70%?"));
+        assert!(regen_input.contains("Assistant: Checked usage.jsonl: real cache hit rate is 93%."));
+        assert!(!regen_input.contains("hidden thoughts"));
+    }
+
+    // Archived session can also regenerate title without waking an actor.
+    env.runtime
+        .archive_session(&summary.id, None, true)
+        .await
+        .unwrap();
+    env.store
+        .update_session_title(&summary.id, "Stale Archived Title")
+        .unwrap();
+    let ack2 = env
+        .runtime
+        .send_action(&summary.id, SessionAction::RegenerateTitle)
+        .await
+        .unwrap();
+    assert!(ack2.ok);
+    let stored2 = env.store.get_session(&summary.id).unwrap().unwrap();
+    assert_eq!(stored2.title, "Cache Hit Rate Investigation");
+}
+
+#[test]
+fn test_compute_session_stats_populates_last_turn_usage() {
+    use crate::actor::compute_session_stats;
+    use door_proto::{Entry, EntryId};
+
+    let sid = SessionId::new();
+    let mk_asst = |seq: u64, usage: Option<TokenUsage>| Entry {
+        id: EntryId::new(),
+        session_id: sid.clone(),
+        seq,
+        parent_entry_id: None,
+        msg_id: None,
+        payload: EntryPayload::Assistant {
+            content: vec![ContentBlock::Text {
+                text: format!("reply {seq}"),
+            }],
+            model: None,
+            provider: None,
+            stop_reason: Some(StopReason::EndTurn),
+            error_message: None,
+            usage,
+        },
+        created_at: seq as i64,
+    };
+
+    let u1 = TokenUsage {
+        input: 1000,
+        output: 100,
+        cache_read: 9000,
+        cache_write: 0,
+    };
+    let u2 = TokenUsage {
+        input: 5000,
+        output: 50,
+        cache_read: 0,
+        cache_write: 0,
+    };
+    let total = TokenUsage {
+        input: 6000,
+        output: 150,
+        cache_read: 9000,
+        cache_write: 0,
+    };
+    let entries = vec![
+        mk_asst(1, Some(u1)),
+        mk_asst(2, Some(u2.clone())),
+        mk_asst(3, Some(TokenUsage::default())),
+    ];
+
+    let stats = compute_session_stats(&entries, &total, 0.0, Some(5050), 200_000);
+    assert_eq!(stats.last_turn_usage, Some(u2));
+    assert_eq!(stats.tokens, total);
 }
