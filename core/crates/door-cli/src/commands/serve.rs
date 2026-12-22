@@ -5,7 +5,7 @@ use crate::commands::{
 use crate::config;
 use anyhow::{Context, Result};
 use door_proto::DoorPaths;
-use door_server::DoorServerState;
+use door_server::{DoorServerState, FederatedAgentBus, FederationManager};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -39,8 +39,21 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<bool> {
     );
 
     let server_cfg = loaded.config.server.clone();
+    let fed_cfg = loaded.config.federation.clone();
     let transport = init_transport_and_discover(&mut loaded, args.no_discover).await;
     let bundle = bootstrap_runtime(paths, loaded, transport, args.no_mcp).await?;
+
+    let federation = FederationManager::new(
+        bundle.runtime.clone(),
+        bundle.store.clone(),
+        fed_cfg,
+        Some(paths.config_dir.clone()),
+    )
+    .context("failed to initialize federation manager")?;
+    if federation.is_enabled() {
+        let fed_bus = FederatedAgentBus::new(bundle.runtime.local_agent_bus(), federation.clone());
+        bundle.runtime.set_agent_bus(fed_bus);
+    }
 
     if let Some(ref ui_dir) = server_cfg.ui_dist_dir {
         info!(ui_dir = %ui_dir.display(), "serving static UI bundle");
@@ -48,8 +61,13 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<bool> {
         info!("no static UI bundle detected; serving fallback page");
     }
 
-    let state = DoorServerState::new(bundle.runtime.clone(), bundle.store, server_cfg)
-        .context("failed to initialize door-server state")?;
+    let state = DoorServerState::with_federation(
+        bundle.runtime.clone(),
+        bundle.store,
+        server_cfg,
+        federation,
+    )
+    .context("failed to initialize door-server state")?;
 
     let cancel = CancellationToken::new();
     bundle.runtime.set_restart_cancel(cancel.clone());

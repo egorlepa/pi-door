@@ -39,6 +39,8 @@ pub enum Commands {
     Restart(RestartArgs),
     /// Run a single headless agent turn and stream output to stdout
     Run(RunArgs),
+    /// List local and federated peer nodes reported by the running daemon
+    Nodes(NodesArgs),
     /// Manage global and project MCP servers and OAuth credentials
     Mcp {
         #[command(subcommand)]
@@ -115,6 +117,25 @@ pub struct RestartArgs {
     #[arg(long)]
     pub host: Option<String>,
 
+    /// Target federated node ID (defaults to local daemon)
+    #[arg(long)]
+    pub node: Option<String>,
+
+    /// Override server port (default: server.port from config.toml)
+    #[arg(long)]
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Args)]
+pub struct NodesArgs {
+    /// Output raw JSON response from /api/nodes
+    #[arg(long)]
+    pub json: bool,
+
+    /// Override server host (default: server.host from config.toml)
+    #[arg(long)]
+    pub host: Option<String>,
+
     /// Override server port (default: server.port from config.toml)
     #[arg(long)]
     pub port: Option<u16>,
@@ -125,6 +146,10 @@ pub struct RunArgs {
     /// Prompt text to send (pass '-' or omit with piped stdin to read from stdin)
     #[arg(short = 'p', long = "prompt", value_name = "PROMPT")]
     pub prompt: Option<String>,
+
+    /// Target federated node ID for a newly created session (defaults to local daemon)
+    #[arg(long, value_name = "NODE")]
+    pub node: Option<String>,
 
     /// Working directory for a newly created session (default: current directory)
     #[arg(long, value_name = "DIR")]

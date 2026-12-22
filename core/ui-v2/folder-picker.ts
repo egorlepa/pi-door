@@ -12,6 +12,7 @@ export interface FolderPickerOpenOptions {
   recent: string[];
   presets?: ScopePreset[];
   home?: string;
+  nodeId?: string;
 }
 
 const ICON_CHEVRON = createSvg(["M6 4l4 4-4 4"], 12, "1.65");
@@ -57,6 +58,7 @@ export function createFolderPicker(onChoose: (path: string) => void) {
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let openGeneration = 0;
   let homeDir: string | undefined;
+  let currentNodeId: string | undefined;
   let currentRootPath = "";
   let selectedPath = "";
   let filterQuery = "";
@@ -122,7 +124,9 @@ export function createFolderPicker(onChoose: (path: string) => void) {
     state.loading = true;
     renderTree();
     try {
-      const listing = await webApi<FolderListing>(`/api/folders?${new URLSearchParams({ path: entry.path })}`, undefined, controller.signal);
+      const expandParams = new URLSearchParams({ path: entry.path });
+      if (currentNodeId) expandParams.set("node", currentNodeId);
+      const listing = await webApi<FolderListing>(`/api/folders?${expandParams}`, undefined, controller.signal);
       if (controller.signal.aborted || gen !== openGeneration) return;
       state.children = listing.directories;
       state.truncated = listing.truncated;
@@ -226,6 +230,7 @@ export function createFolderPicker(onChoose: (path: string) => void) {
     const gen = openGeneration;
     const current = request = new AbortController();
     const params = new URLSearchParams({ path });
+    if (currentNodeId) params.set("node", currentNodeId);
     if (mode === "complete") params.set("complete", "1");
     choose.disabled = mode === "choose";
     status.textContent = "Loading folders…";
@@ -360,6 +365,7 @@ export function createFolderPicker(onChoose: (path: string) => void) {
     open(options: FolderPickerOpenOptions) {
       cancelPending();
       homeDir = options.home;
+      currentNodeId = options.nodeId;
       filterQuery = "";
       nodeStates.clear();
       renderShortcuts(options.presets ?? [], options.recent);

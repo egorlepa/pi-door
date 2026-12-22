@@ -267,6 +267,7 @@ async fn test_multi_turn_tool_loop_and_output_guard_blob() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Tool Loop".to_string()),
             provider: None,
@@ -376,6 +377,7 @@ async fn test_prompt_cache_invariant_and_tail_system_updates() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Cache Test".to_string()),
             provider: None,
@@ -475,6 +477,7 @@ async fn test_abort_mid_stream() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Abort Test".to_string()),
             provider: None,
@@ -574,6 +577,7 @@ async fn test_steer_and_followup_queues() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Queue Test".to_string()),
             provider: None,
@@ -686,6 +690,7 @@ async fn test_in_session_compaction() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Compaction Test".to_string()),
             provider: None,
@@ -821,6 +826,7 @@ async fn test_auto_title_generation() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: None,
             provider: None,
@@ -937,6 +943,7 @@ async fn test_background_bash_monitor_and_bg_stop() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("BG Test".to_string()),
             provider: None,
@@ -1062,6 +1069,7 @@ async fn test_subagent_full_lifecycle() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Parent Session".to_string()),
             provider: None,
@@ -1134,6 +1142,7 @@ end)
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Lua Hook Test".to_string()),
             provider: None,
@@ -1223,6 +1232,7 @@ async fn test_node_port_smoke_and_run_oneshot() {
     let created = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Smoke Session".to_string()),
             provider: None,
@@ -1339,6 +1349,7 @@ async fn test_session_archive_and_web_search_tools() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("System Tools".to_string()),
             provider: None,
@@ -1393,6 +1404,7 @@ async fn test_subscribe_from_seq_replays_missed_entries() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Replay Test".to_string()),
             provider: None,
@@ -1546,6 +1558,7 @@ async fn test_abort_tool_and_orphan_tool_call_guard() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Orphan Guard".to_string()),
             provider: None,
@@ -1697,6 +1710,7 @@ async fn test_thinking_signature_concatenates_chunks() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Sig Test".to_string()),
             provider: None,
@@ -1732,6 +1746,7 @@ async fn test_consistent_entry_id_across_turn_events() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("EntryId Match".to_string()),
             provider: None,
@@ -1811,6 +1826,7 @@ async fn test_subscribe_lag_emits_entries_replaced() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Lag Test".to_string()),
             provider: None,
@@ -1871,6 +1887,7 @@ async fn test_archive_active_work_error_and_slash_archive_exits() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Archive Guard".to_string()),
             provider: None,
@@ -1971,6 +1988,7 @@ async fn test_shutdown_awaits_bg_process_group_cleanup() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Shutdown Test".to_string()),
             provider: None,
@@ -2013,6 +2031,7 @@ async fn test_auto_title_skips_unconfigured() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: None,
             provider: None,
@@ -2070,6 +2089,7 @@ async fn test_archived_parent_not_woken_and_subagent_template_revived_and_skill_
     let parent = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Parent".to_string()),
             provider: None,
@@ -2284,6 +2304,7 @@ async fn test_provisional_title_and_auto_title_failure_notice_for_late_subscribe
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: None,
             provider: None,
@@ -2352,6 +2373,7 @@ async fn test_auto_title_empty_output_and_timeout_emit_warning() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: None,
             provider: None,
@@ -2411,6 +2433,7 @@ async fn test_auto_title_empty_output_and_timeout_emit_warning() {
     let summary2 = env2
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env2.workspace.display().to_string(),
             title: None,
             provider: None,
@@ -2541,6 +2564,7 @@ async fn test_session_startup_and_refresh_mcp_preserve_global_and_scope_servers(
     // 1. Personal session (no .mcp.json, no scope mcp_files) must keep global_srv after startup & refresh.
     let personal_sess = runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: personal_dir.display().to_string(),
             title: Some("Personal MCP".to_string()),
             provider: None,
@@ -2570,6 +2594,7 @@ async fn test_session_startup_and_refresh_mcp_preserve_global_and_scope_servers(
     // 2. Work session must load work_srv WITHOUT wiping global_srv.
     let work_sess = runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: work_sub.display().to_string(),
             title: Some("Work MCP".to_string()),
             provider: None,
@@ -2822,6 +2847,7 @@ async fn typed_harness_events_and_tool_display_end_to_end() {
     let session = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: None,
             provider: None,
@@ -2960,6 +2986,7 @@ async fn test_session_respawn_preserves_prefix_and_deferred_tools_and_updates_pr
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Respawn Cache Test".to_string()),
             provider: None,
@@ -3133,6 +3160,7 @@ async fn test_compaction_filters_old_system_updates_and_refreshes_context() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Compaction Refresh Test".to_string()),
             provider: None,
@@ -3310,6 +3338,7 @@ async fn test_reload_emits_notice_and_skills_updated_with_builtins_and_removed_s
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Reload Skills Test".to_string()),
             provider: None,
@@ -3453,6 +3482,7 @@ async fn test_default_steer_and_send_steer_now_interrupts_active_turn() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Steer Now Test".to_string()),
             provider: None,
@@ -3736,6 +3766,7 @@ async fn test_restart_drain_round_barrier_checkpoint_and_resume_across_runtime()
 
     let summary = rt1
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: workspace.display().to_string(),
             title: Some("Checkpointed Session".to_string()),
             provider: None,
@@ -3886,6 +3917,7 @@ async fn test_restart_barrier_waits_for_bg_task_and_delivers_result_after_resume
 
     let summary = rt1
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: workspace.display().to_string(),
             title: Some("BG Barrier Session".to_string()),
             provider: None,
@@ -4038,6 +4070,7 @@ async fn test_restart_cancel_resumes_paused_session_and_kill_bg_unblocks_monitor
     // Session 2: start a long-running monitor that holds the barrier.
     let s2 = rt
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: workspace.display().to_string(),
             title: Some("Monitor Session".to_string()),
             provider: None,
@@ -4071,6 +4104,7 @@ async fn test_restart_cancel_resumes_paused_session_and_kill_bg_unblocks_monitor
     // Session 1: start a multi-round turn that will pause on the barrier.
     let s1 = rt
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: workspace.display().to_string(),
             title: Some("Paused Session".to_string()),
             provider: None,
@@ -4185,6 +4219,7 @@ async fn test_builtin_tool_exposure_and_feature_flags() {
     let s1 = env_default
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env_default.workspace.display().to_string(),
             title: Some("Default Exposure".to_string()),
             provider: None,
@@ -4256,6 +4291,7 @@ async fn test_builtin_tool_exposure_and_feature_flags() {
     let s2 = env_flags
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env_flags.workspace.display().to_string(),
             title: Some("Flagged Exposure".to_string()),
             provider: None,
@@ -4463,6 +4499,7 @@ for raw in sys.stdin:
 
     let sess = runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: repo_dir.to_string_lossy().to_string(),
             title: Some("MCP Live & Reload".to_string()),
             provider: None,
@@ -4806,6 +4843,7 @@ async fn test_regenerate_title_action_updates_active_and_archived_sessions() {
     let empty = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: None,
             provider: None,
@@ -4827,6 +4865,7 @@ async fn test_regenerate_title_action_updates_active_and_archived_sessions() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.display().to_string(),
             title: Some("Old Wrong Title".to_string()),
             provider: None,
@@ -4976,6 +5015,7 @@ async fn test_sse_transient_error_before_first_token_retries_cleanly() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.to_string_lossy().to_string(),
             provider: None,
             model_id: None,
@@ -5069,6 +5109,7 @@ async fn test_reactive_overflow_compaction_and_retry() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.to_string_lossy().to_string(),
             provider: None,
             model_id: None,
@@ -5183,6 +5224,7 @@ async fn test_proactive_mid_turn_compaction_between_tool_rounds() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.to_string_lossy().to_string(),
             provider: None,
             model_id: None,
@@ -5249,6 +5291,7 @@ async fn test_manual_compact_falls_back_to_trimmed_on_overflow() {
     let summary = env
         .runtime
         .create_session(CreateSessionRequest {
+            node_id: None,
             cwd: env.workspace.to_string_lossy().to_string(),
             provider: None,
             model_id: None,
@@ -5296,4 +5339,98 @@ async fn test_manual_compact_falls_back_to_trimmed_on_overflow() {
             ..
         } if summary == "Fallback trimmed summary"
     )));
+}
+
+#[tokio::test]
+async fn test_empty_sessions_hidden_until_first_message_and_deleted_when_abandoned() {
+    let mock = MockLlmTransport::from_queue(vec![text_response("Hello back")]);
+    let env = TestEnv::new(
+        mock,
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+
+    // 1. Creating an empty session ("Open empty") keeps it hidden from list_sessions.
+    let empty_a = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: env.workspace.display().to_string(),
+            title: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        env.runtime.list_sessions().await.unwrap().is_empty(),
+        "empty session must stay hidden from catalog"
+    );
+    // Direct snapshot/reload still works while open.
+    let snap = env.runtime.get_snapshot(&empty_a.id).await.unwrap();
+    assert_eq!(snap.meta.id, empty_a.id);
+    env.runtime
+        .send_action(&empty_a.id, SessionAction::Reload)
+        .await
+        .unwrap();
+    assert!(
+        env.runtime.list_sessions().await.unwrap().is_empty(),
+        "/reload must keep empty session hidden from catalog"
+    );
+
+    // 2. While subscribed, abandoned-empty eviction does NOT delete it.
+    let (_snap, sub) = env
+        .runtime
+        .subscribe_session(&empty_a.id, None)
+        .await
+        .unwrap();
+    env.runtime.evict_idle_sessions_with_empty_timeout(0).await;
+    assert!(env.runtime.get_snapshot(&empty_a.id).await.is_ok());
+
+    // 3. Dropping the last subscriber allows eviction to delete the abandoned empty session.
+    drop(sub);
+    env.runtime.evict_idle_sessions_with_empty_timeout(0).await;
+    assert!(
+        env.runtime.get_snapshot(&empty_a.id).await.is_err(),
+        "abandoned empty session should be deleted from store"
+    );
+
+    // 4. Sending a message promotes an empty session into the active catalog.
+    let empty_b = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: env.workspace.display().to_string(),
+            title: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(env.runtime.list_sessions().await.unwrap().is_empty());
+
+    env.runtime
+        .send_action(
+            &empty_b.id,
+            SessionAction::Send {
+                message: "Promote me".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "c1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_idle(&env.runtime, &empty_b.id, 5000).await;
+
+    let listed = env.runtime.list_sessions().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, empty_b.id);
 }

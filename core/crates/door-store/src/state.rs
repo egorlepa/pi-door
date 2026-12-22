@@ -1,8 +1,21 @@
 use crate::{DoorStore, now_ms, sql_err};
 use door_proto::{
-    BackgroundTaskSummary, DoorResult, PushSubscription, PushSubscriptionKeys, SessionId,
+    BackgroundTaskSummary, DoorError, DoorResult, MsgId, NodeId, PushSubscription,
+    PushSubscriptionKeys, SessionCommand, SessionId, SessionSummary,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+
+
+#[derive(Debug, Clone)]
+pub struct FedOutboxItem {
+    pub msg_id: MsgId,
+    pub target_node_id: NodeId,
+    pub target_session_id: SessionId,
+    pub command: SessionCommand,
+    pub attempts: u32,
+    pub next_retry_at: i64,
+    pub created_at: i64,
+}
 
 impl DoorStore {
     fn get_string_by_key(&self, sql: &str, key: &str) -> DoorResult<Option<String>> {
@@ -230,6 +243,175 @@ impl DoorStore {
         tx.commit().map_err(sql_err)?;
         Ok(value)
     }
+
+    // --- Federation peer session cache ---
+
+    pub fn replace_peer_sessions(
+        &self,
+        node_id: &NodeId,
+        sessions: &[SessionSummary],
+    ) -> DoorResult<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM peer_sessions_cache WHERE node_id = ?1",
+            params![node_id.as_str()],
+        )
+        .map_err(sql_err)?;
+        let now = now_ms();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO peer_sessions_cache (node_id, session_id, summary_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(sql_err)?;
+            for summary in sessions {
+                let json = serde_json::to_string(summary)?;
+                stmt.execute(params![node_id.as_str(), summary.id.as_str(), json, now])
+                    .map_err(sql_err)?;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn list_cached_peer_sessions(&self, node_id: &NodeId) -> DoorResult<Vec<SessionSummary>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT summary_json FROM peer_sessions_cache WHERE node_id = ?1 ORDER BY updated_at DESC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![node_id.as_str()], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for raw in rows {
+            if let Ok(summary) = serde_json::from_str::<SessionSummary>(&raw) {
+                out.push(summary);
+            }
+        }
+        Ok(out)
+    }
+
+    // --- Federation durable outbox ---
+
+    pub fn enqueue_outbox(
+        &self,
+        msg_id: &MsgId,
+        target_node_id: &NodeId,
+        target_session_id: &SessionId,
+        command: &SessionCommand,
+    ) -> DoorResult<()> {
+        let conn = self.lock_conn()?;
+        let command_json = serde_json::to_string(command)?;
+        let now = now_ms();
+        conn.execute(
+            "INSERT OR IGNORE INTO fed_outbox
+                (msg_id, target_node_id, target_session_id, command_json, attempts, next_retry_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+            params![
+                msg_id.as_str(),
+                target_node_id.as_str(),
+                target_session_id.as_str(),
+                command_json,
+                now,
+            ],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn list_due_outbox(
+        &self,
+        target_node_id: Option<&NodeId>,
+        now_ms_val: i64,
+        limit: usize,
+    ) -> DoorResult<Vec<FedOutboxItem>> {
+        let conn = self.lock_conn()?;
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(100);
+        let mut out = Vec::new();
+        let row_mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String, String, i64, i64, i64)> {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        };
+        let raw_rows = if let Some(node) = target_node_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT msg_id, target_node_id, target_session_id, command_json, attempts, next_retry_at, created_at
+                     FROM fed_outbox
+                     WHERE target_node_id = ?1 AND next_retry_at <= ?2
+                     ORDER BY created_at ASC
+                     LIMIT ?3",
+                )
+                .map_err(sql_err)?;
+            stmt.query_map(params![node.as_str(), now_ms_val, limit_i64], row_mapper)
+                .map_err(sql_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_err)?
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT msg_id, target_node_id, target_session_id, command_json, attempts, next_retry_at, created_at
+                     FROM fed_outbox
+                     WHERE next_retry_at <= ?1
+                     ORDER BY created_at ASC
+                     LIMIT ?2",
+                )
+                .map_err(sql_err)?;
+            stmt.query_map(params![now_ms_val, limit_i64], row_mapper)
+                .map_err(sql_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_err)?
+        };
+
+        for (msg_id, node_id, session_id, command_json, attempts, next_retry_at, created_at) in raw_rows {
+            let command = serde_json::from_str::<SessionCommand>(&command_json).map_err(|e| {
+                DoorError::Storage(format!("corrupt fed_outbox command {msg_id}: {e}"))
+            })?;
+            out.push(FedOutboxItem {
+                msg_id: MsgId(msg_id),
+                target_node_id: NodeId(node_id),
+                target_session_id: SessionId(session_id),
+                command,
+                attempts: u32::try_from(attempts.max(0)).unwrap_or(u32::MAX),
+                next_retry_at,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn mark_outbox_retry(
+        &self,
+        msg_id: &MsgId,
+        attempts: u32,
+        next_retry_at: i64,
+    ) -> DoorResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE fed_outbox SET attempts = ?2, next_retry_at = ?3 WHERE msg_id = ?1",
+            params![msg_id.as_str(), i64::from(attempts), next_retry_at],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn delete_outbox(&self, msg_id: &MsgId) -> DoorResult<bool> {
+        self.delete_by_key("DELETE FROM fed_outbox WHERE msg_id = ?1", msg_id.as_str())
+    }
 }
 
 async_store! {
@@ -261,4 +443,21 @@ async_store! {
         |s| s.delete_kv(&key);
     take_kv_async(key: String) -> Option<String> =>
         |s| s.take_kv(&key);
+    replace_peer_sessions_async(node_id: NodeId, sessions: Vec<SessionSummary>) -> () =>
+        |s| s.replace_peer_sessions(&node_id, &sessions);
+    list_cached_peer_sessions_async(node_id: NodeId) -> Vec<SessionSummary> =>
+        |s| s.list_cached_peer_sessions(&node_id);
+    enqueue_outbox_async(
+        msg_id: MsgId,
+        target_node_id: NodeId,
+        target_session_id: SessionId,
+        command: SessionCommand,
+    ) -> () =>
+        |s| s.enqueue_outbox(&msg_id, &target_node_id, &target_session_id, &command);
+    list_due_outbox_async(target_node_id: Option<NodeId>, now_ms_val: i64, limit: usize) -> Vec<FedOutboxItem> =>
+        |s| s.list_due_outbox(target_node_id.as_ref(), now_ms_val, limit);
+    mark_outbox_retry_async(msg_id: MsgId, attempts: u32, next_retry_at: i64) -> () =>
+        |s| s.mark_outbox_retry(&msg_id, attempts, next_retry_at);
+    delete_outbox_async(msg_id: MsgId) -> bool =>
+        |s| s.delete_outbox(&msg_id);
 }

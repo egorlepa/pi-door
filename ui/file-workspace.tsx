@@ -29,6 +29,7 @@ interface PersistedSessionState {
 
 interface SessionFileState {
   cwd?: string;
+  nodeId?: string;
   explorerOpen: boolean;
   explorerMode?: ExplorerMode;
   tabs: OpenFileTab[];
@@ -50,8 +51,8 @@ export interface FileWorkspaceElements {
 }
 
 export interface FileWorkspaceController {
-  setSession(sessionId: string | undefined, cwd: string | undefined): void;
-  updateCwd(sessionId: string, cwd: string | undefined): void;
+  setSession(sessionId: string | undefined, cwd: string | undefined, nodeId?: string): void;
+  updateCwd(sessionId: string, cwd: string | undefined, nodeId?: string): void;
   dropSession(sessionId: string): void;
   pruneSessions(liveSessionIds: ReadonlySet<string>): void;
   openReference(href: string, baseDir?: string): void;
@@ -142,6 +143,8 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
 
   let currentSessionId: string | undefined;
   let currentCwd: string | undefined;
+  let currentNodeId: string | undefined;
+  const gitCacheKey = (cwd: string, nodeId?: string) => (nodeId ? `${nodeId}\0${cwd}` : cwd);
   let mobileExplorerOpen = false;
   let explorerWidth: number | undefined;
   let viewerRatio = DEFAULT_VIEWER_RATIO;
@@ -264,15 +267,19 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
 
   async function fetchGitStatus(cwd: string, options?: { silent?: boolean; skipDiffRefresh?: boolean }): Promise<void> {
     const reqId = ++gitReqSeq;
-    if (!options?.silent && !gitCache.has(cwd)) {
+    const nodeId = currentNodeId;
+    const cacheKey = gitCacheKey(cwd, nodeId);
+    if (!options?.silent && !gitCache.has(cacheKey)) {
       gitLoading = true;
       gitError = undefined;
       if (currentCwd === cwd) syncLayout();
     }
     try {
-      const res = await webApi<GitStatusResponse>(`/api/git/status?${new URLSearchParams({ dir: cwd }).toString()}`);
-      if (reqId !== gitReqSeq || currentCwd !== cwd) return;
-      gitCache.set(cwd, res);
+      const gitParams = new URLSearchParams({ dir: cwd });
+      if (nodeId) gitParams.set("node", nodeId);
+      const res = await webApi<GitStatusResponse>(`/api/git/status?${gitParams.toString()}`);
+      if (reqId !== gitReqSeq || currentCwd !== cwd || currentNodeId !== nodeId) return;
+      gitCache.set(cacheKey, res);
       gitLoading = false;
       gitError = undefined;
       syncLayout();
@@ -289,7 +296,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
         }
       }
     } catch (err) {
-      if (reqId !== gitReqSeq || currentCwd !== cwd) return;
+      if (reqId !== gitReqSeq || currentCwd !== cwd || currentNodeId !== nodeId) return;
       gitLoading = false;
       if (!options?.silent) {
         gitError = err instanceof Error ? err.message : String(err);
@@ -316,7 +323,8 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     opts?: { oldPath?: string; gitStatus?: GitChangeStatus; silent?: boolean; activate?: boolean },
   ): Promise<void> {
     const state = getState(sessionId);
-    const repoRoot = state.cwd ? (gitCache.get(state.cwd)?.repoRoot ?? state.cwd) : currentCwd;
+    const nodeId = state.nodeId ?? currentNodeId;
+    const repoRoot = state.cwd ? (gitCache.get(gitCacheKey(state.cwd, nodeId))?.repoRoot ?? state.cwd) : currentCwd;
     if (!repoRoot) return;
 
     const { tab } = ensureTab(state, tabPath, {
@@ -339,6 +347,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
 
     const params = new URLSearchParams({ dir: repoRoot, path: tab.path });
     if (tab.gitOldPath) params.set("oldPath", tab.gitOldPath);
+    if (nodeId) params.set("node", nodeId);
 
     try {
       const res = await webApi<GitDiffResponse>(`/api/git/diff?${params.toString()}`, undefined, controller.signal);
@@ -398,7 +407,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     const controller = startTabReq(fileControllers, tab);
     try {
       const res = await webApi<FileContentResponse>(
-        `/api/files/content?${new URLSearchParams({ path: tab.path }).toString()}`,
+        `/api/files/content?${(() => { const p = new URLSearchParams({ path: tab.path }); const nid = state.nodeId ?? currentNodeId; if (nid) p.set("node", nid); return p.toString(); })()}`,
         undefined,
         controller.signal,
       );
@@ -455,6 +464,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     const params = new URLSearchParams();
     for (const d of dirs) params.append("dir", d);
     for (const f of files) params.append("file", f);
+    if (currentNodeId) params.set("node", currentNodeId);
     const nextUrl = `/api/files/watch?${params.toString()}`;
     if (watchTimer !== undefined) {
       window.clearTimeout(watchTimer);
@@ -571,12 +581,13 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       render(
         <FileExplorer
           rootPath={currentCwd}
+          nodeId={currentNodeId}
           activeFilePath={state?.activePath}
           mode={explorerMode}
           onModeChange={(nextMode) => {
             setExplorerMode(nextMode);
             if (nextMode === "changes" && currentCwd) {
-              void fetchGitStatus(currentCwd, { silent: gitCache.has(currentCwd), skipDiffRefresh: true });
+              void fetchGitStatus(currentCwd, { silent: gitCache.has(gitCacheKey(currentCwd, currentNodeId)), skipDiffRefresh: true });
             }
           }}
           gitStatus={gitStatus}
@@ -615,6 +626,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
           tabs={tabs}
           activePath={state?.activePath}
           rootPath={currentCwd}
+          nodeId={currentNodeId}
           maximized={viewerMaximized}
           gitChangedPaths={gitChangedPaths}
           onSelectTab={(path) => {
@@ -769,13 +781,14 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     if (removed?.cwd) {
       let stillReferenced = false;
       for (const state of sessionStates.values()) {
-        if (state.cwd === removed.cwd) { stillReferenced = true; break; }
+        if (state.cwd === removed.cwd && state.nodeId === removed.nodeId) { stillReferenced = true; break; }
       }
-      if (!stillReferenced) { dropExplorerCache(removed.cwd); gitCache.delete(removed.cwd); }
+      if (!stillReferenced) { dropExplorerCache(removed.cwd, removed.nodeId); gitCache.delete(gitCacheKey(removed.cwd, removed.nodeId)); }
     }
     if (currentSessionId === sessionId) {
       currentSessionId = undefined;
       currentCwd = undefined;
+      currentNodeId = undefined;
       mobileExplorerOpen = false;
       viewerMaximized = false;
       syncLayout();
@@ -825,6 +838,8 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
 
     const params = new URLSearchParams({ path: requestedPath });
     if (opts?.baseDir) params.set("baseDir", opts.baseDir);
+    const nodeId = state.nodeId ?? currentNodeId;
+    if (nodeId) params.set("node", nodeId);
 
     try {
       const res = await webApi<FileContentResponse>(`/api/files/content?${params.toString()}`, undefined, controller.signal);
@@ -901,6 +916,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     if (parsed.trailingSlash) {
       const params = new URLSearchParams({ path: parsed.path });
       if (resolvedBase) params.set("baseDir", resolvedBase);
+      if (currentNodeId) params.set("node", currentNodeId);
       void webApi<FileContentResponse>(`/api/files/content?${params.toString()}`)
         .then((res) => {
           if (res.kind === "dir") revealInTree(res.path, true);
@@ -1002,7 +1018,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
       getState(currentSessionId).explorerMode = "changes";
       persistStates();
       setExplorerOpen(true);
-      if (currentCwd) void fetchGitStatus(currentCwd, { silent: gitCache.has(currentCwd), skipDiffRefresh: true });
+      if (currentCwd) void fetchGitStatus(currentCwd, { silent: gitCache.has(gitCacheKey(currentCwd, currentNodeId)), skipDiffRefresh: true });
     }
   });
 
@@ -1052,21 +1068,25 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
   });
 
   return {
-    setSession(sessionId, cwd) {
-      if (currentCwd !== cwd) watchedExplorerDirs = [];
+    setSession(sessionId, cwd, nodeId) {
+      if (currentCwd !== cwd || currentNodeId !== nodeId) watchedExplorerDirs = [];
       if (gitRefreshTimer !== undefined) { window.clearTimeout(gitRefreshTimer); gitRefreshTimer = undefined; }
       currentSessionId = sessionId;
       currentCwd = cwd;
+      currentNodeId = nodeId;
       gitError = undefined;
-      if (sessionId && cwd) {
+      if (sessionId) {
         const existing = sessionStates.get(sessionId);
-        if (existing) existing.cwd = cwd;
+        if (existing) {
+          if (cwd) existing.cwd = cwd;
+          existing.nodeId = nodeId;
+        }
       }
       mobileExplorerOpen = false;
       viewerMaximized = false;
       syncLayout();
       if (sessionId && cwd) {
-        void fetchGitStatus(cwd, { silent: gitCache.has(cwd), skipDiffRefresh: true });
+        void fetchGitStatus(cwd, { silent: gitCache.has(gitCacheKey(cwd, nodeId)), skipDiffRefresh: true });
       }
       if (sessionId) {
         const restored = sessionStates.get(sessionId);
@@ -1083,14 +1103,19 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
         }
       }
     },
-    updateCwd(sessionId, cwd) {
+    updateCwd(sessionId, cwd, nodeId) {
       const existing = sessionStates.get(sessionId);
-      if (existing) existing.cwd = cwd;
-      if (currentSessionId !== sessionId || currentCwd === cwd) return;
+      if (existing) {
+        existing.cwd = cwd;
+        if (nodeId !== undefined) existing.nodeId = nodeId;
+      }
+      const nextNodeId = nodeId !== undefined ? nodeId : currentNodeId;
+      if (currentSessionId !== sessionId || (currentCwd === cwd && currentNodeId === nextNodeId)) return;
       currentCwd = cwd;
+      currentNodeId = nextNodeId;
       gitError = undefined;
       syncLayout();
-      if (cwd) void fetchGitStatus(cwd, { silent: gitCache.has(cwd), skipDiffRefresh: true });
+      if (cwd) void fetchGitStatus(cwd, { silent: gitCache.has(gitCacheKey(cwd, nextNodeId)), skipDiffRefresh: true });
     },
     dropSession,
     pruneSessions,

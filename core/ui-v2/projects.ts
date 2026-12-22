@@ -5,8 +5,8 @@ import {
   clampThinkingLevel, isAbsoluteFolderInput, normalizeComparePath, scoreScopeMatch,
   sessionAttention, sessionDisplayTitle, sessionScopeDisplay, shortenPath, WebApiError, webApi,
   type DraftModelOption, type DraftModelsResponse, type FolderEntry, type FolderListing,
-  type FolderSearchResponse, type ScopePreset, type ScopesResponse, type SessionSummary,
-  type WebBootstrapData,
+  type FolderSearchResponse, type NodeInfo, type NodesResponse, type ScopePreset,
+  type ScopesResponse, type SessionSummary, type WebBootstrapData,
 } from "../../shared/client";
 import { createFolderPicker, folderName } from "./folder-picker";
 import { byId, createCheckIcon, createEl, errMsg, readStoredList, readStoredString, writeStorage } from "./dom";
@@ -14,6 +14,7 @@ import { openResilientEventSource } from "./sse";
 
 const RECENT_KEY = "pi-door.recent-projects";
 const LAST_SCOPE_KEY = "pi-door.last-scope";
+const LAST_NODE_KEY = "pi-door.last-node";
 function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
   return new Promise((resolve) => {
     const dialog = createEl("dialog", "confirm-dialog");
@@ -45,6 +46,9 @@ export type NavigateFn = (to: string, options?: NavigateOptions) => void;
 export interface ProjectsController {
   setRoute(route: AppRoute): void;
   getSession(id: string): SessionSummary | undefined;
+  getNodes(): readonly NodeInfo[];
+  getLocalNodeId(): string | undefined;
+  getNodeLabel(nodeId: string): string;
   refresh(): Promise<void>;
   focusInitial(): void;
   closeOverlays(): void;
@@ -56,13 +60,20 @@ export function mountProjects(
   initialRoute: AppRoute,
   bootstrap: WebBootstrapData | undefined,
   navigate: NavigateFn,
-  onSessionsUpdated?: (sessions: readonly SessionSummary[], raw?: readonly SessionSummary[]) => void,
+  onSessionsUpdated?: (sessions: readonly SessionSummary[], raw?: readonly SessionSummary[], nodes?: readonly NodeInfo[]) => void,
   onEvictSession?: (id: string) => void,
 ): ProjectsController {
   const mobileQuery = window.matchMedia("(max-width: 900px)");
   const shell = byId("workspace");
   const title = byId("session-title");
+  const sessionNodeEl = document.getElementById("session-node");
   const sessionScopeEl = byId("session-scope");
+  const chooseNodeBtn = document.getElementById("choose-node") as HTMLButtonElement | null;
+  const draftNodeDot = document.getElementById("draft-node-dot");
+  const draftNodeLabel = document.getElementById("draft-node-label");
+  const nodeMenu = document.getElementById("node-menu");
+  const nodeMenuList = document.getElementById("node-menu-list");
+  const inboxNodeBar = document.getElementById("inbox-node-bar");
   const back = byId<HTMLButtonElement>("back-to-sessions");
   const backToInbox = byId<HTMLButtonElement>("back-to-inbox");
   const list = byId("project-sessions");
@@ -90,7 +101,13 @@ export function mountProjects(
   let mobileDraftOpen = !sessionId && initialRoute.newDraft;
 
   let sessions: SessionSummary[] = bootstrap?.sessions ?? [];
+  let nodes: NodeInfo[] = [];
+  let localNodeId: string | undefined;
+  let defaultNodeId: string | undefined;
+  let selectedDraftNodeId: string | undefined = readStoredString(LAST_NODE_KEY);
+  let inboxNodeFilter: string | undefined;
   let scopesCatalog: ScopesResponse = bootstrap?.scopes ?? { home: "", presets: [], scopes: [] };
+  let draftFetchSeq = 0;
   let draftModels: DraftModelOption[] = [];
   let selectedModel: DraftModelOption | undefined;
   let selectedThinkingLevel = "off";
@@ -126,6 +143,26 @@ export function mountProjects(
   const focusDraftEditor = () => draftComposerRoot.querySelector<HTMLTextAreaElement>("textarea.prompt-input")?.focus();
   const currentDraftThinkingLevels = () => selectedModel?.thinkingLevels ?? [];
   const effectiveScopePath = () => selectedScopePath || scopesCatalog.presets[0]?.path || scopesCatalog.home || "~";
+  const hasMultipleNodes = () => nodes.length > 1;
+  const activeDraftNodeId = (): string | undefined => {
+    if (!hasMultipleNodes()) return undefined;
+    const picked = selectedDraftNodeId ? nodes.find((n) => n.id === selectedDraftNodeId && n.online) : undefined;
+    if (picked) return picked.id;
+    const configuredDefault = defaultNodeId ? nodes.find((n) => n.id === defaultNodeId && n.online) : undefined;
+    if (configuredDefault) return configuredDefault.id;
+    return nodes.find((n) => n.local)?.id ?? nodes.find((n) => n.online)?.id;
+  };
+  const remoteDraftNodeId = (): string | undefined => {
+    const id = activeDraftNodeId();
+    return id && id !== localNodeId ? id : undefined;
+  };
+  const nodeLabelMap = (): Record<string, string> => {
+    const map: Record<string, string> = {};
+    for (const n of nodes) map[n.id] = n.label || n.id;
+    return map;
+  };
+  const scopeStorageKey = (nodeId?: string) => (nodeId && nodeId !== localNodeId ? `${LAST_SCOPE_KEY}.${nodeId}` : LAST_SCOPE_KEY);
+  const recentStorageKey = (nodeId?: string) => (nodeId && nodeId !== localNodeId ? `${RECENT_KEY}.${nodeId}` : RECENT_KEY);
 
   function applyDraftModelsCatalog(catalog: DraftModelsResponse): void {
     draftModels = catalog.models;
@@ -156,10 +193,11 @@ export function mountProjects(
 
   function remember(path: string): void {
     const clean = normalizeComparePath(path);
-    writeStorage(LAST_SCOPE_KEY, clean);
+    const nodeKey = remoteDraftNodeId();
+    writeStorage(scopeStorageKey(nodeKey), clean);
     if (remembered[0] === clean) return;
     remembered = [clean, ...remembered.filter((item) => item !== clean)].slice(0, 24);
-    writeStorage(RECENT_KEY, JSON.stringify(remembered));
+    writeStorage(recentStorageKey(nodeKey), JSON.stringify(remembered));
   }
 
   function labelForPath(path: string): string {
@@ -178,7 +216,10 @@ export function mountProjects(
       if (clean && !seen.has(clean)) { seen.add(clean); result.push(clean); }
     };
     for (const p of remembered) add(p);
-    for (const session of sessions) add(session.cwd);
+    const targetNode = activeDraftNodeId();
+    for (const session of sessions) {
+      if (!targetNode || !session.nodeId || session.nodeId === targetNode) add(session.cwd);
+    }
     return Number.isFinite(limit) ? result.slice(0, limit) : result;
   }
 
@@ -260,6 +301,7 @@ export function mountProjects(
       recent: allRecentFolders(),
       presets: scopesCatalog.presets,
       home: scopesCatalog.home || undefined,
+      nodeId: remoteDraftNodeId(),
     });
   }
 
@@ -432,13 +474,17 @@ export function mountProjects(
     const controller = beginScopeRemote();
     if (scopeMenuList.querySelectorAll(".scope-menu-item").length === 0) renderScopeMenuList(true);
     try {
+      const nodeParam = remoteDraftNodeId();
       if (isAbsoluteFolderInput(query)) {
-        const listing = await webApi<FolderListing>(`/api/folders?${new URLSearchParams({ path: query, complete: "1" })}`, undefined, controller.signal);
+        const params = new URLSearchParams({ path: query, complete: "1" });
+        if (nodeParam) params.set("node", nodeParam);
+        const listing = await webApi<FolderListing>(`/api/folders?${params}`, undefined, controller.signal);
         if (controller.signal.aborted || scopeQuery.trim() !== query) return;
         scopeRemoteEntries = listing.directories;
         scopeRemoteExactPath = listing.path;
       } else {
         const params = new URLSearchParams({ query });
+        if (nodeParam) params.set("node", nodeParam);
         for (const root of collectSearchRoots()) params.append("root", root);
         const result = await webApi<FolderSearchResponse>(`/api/folders?${params}`, undefined, controller.signal);
         if (controller.signal.aborted || scopeQuery.trim() !== query) return;
@@ -463,6 +509,8 @@ export function mountProjects(
     renderScopeMenuList(true);
     try {
       const params = new URLSearchParams({ path: rawPath, select: "1" });
+      const nodeParam = remoteDraftNodeId();
+      if (nodeParam) params.set("node", nodeParam);
       const selection = await webApi<Pick<FolderListing, "path">>(`/api/folders?${params}`, undefined, controller.signal);
       if (controller.signal.aborted) return;
       closeScopeMenu(false);
@@ -490,7 +538,125 @@ export function mountProjects(
     }, 120);
   }
 
+  const isNodeMenuOpen = (): boolean => Boolean(nodeMenu?.matches(":popover-open"));
+
+  function closeNodeMenu(restoreFocus = false): void {
+    if (isNodeMenuOpen()) {
+      try { nodeMenu?.hidePopover(); } catch { /* ignore */ }
+    }
+    chooseNodeBtn?.setAttribute("aria-expanded", "false");
+    if (restoreFocus) chooseNodeBtn?.focus();
+  }
+
+  function renderNodeMenuList(): void {
+    if (!nodeMenuList) return;
+    const activeId = activeDraftNodeId();
+    const items: HTMLElement[] = [];
+    for (const node of nodes) {
+      const isCurrent = node.id === activeId;
+      const btn = Object.assign(createEl("button", "scope-menu-item"), {
+        type: "button" as const,
+        disabled: !node.online,
+      });
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(isCurrent));
+      btn.dataset.nodeId = node.id;
+      if (isCurrent) btn.dataset.current = "true";
+      btn.title = node.online
+        ? (node.description ? `${node.label} (${node.id}) - ${node.description}` : `${node.label} (${node.id})`)
+        : `${node.label} (${node.id}) - offline${node.lastError ? `: ${node.lastError}` : ""}`;
+
+      const row = createEl("span", "scope-menu-row");
+      const dot = createEl("span", `node-dot ${node.online ? "is-online" : "is-offline"}`);
+      dot.setAttribute("aria-hidden", "true");
+      row.append(dot, createEl("span", "scope-menu-label", node.label || node.id));
+      if (!node.online) row.append(createEl("span", "scope-menu-badge", "offline"));
+      if (isCurrent) row.append(createCheckIcon("scope-menu-check"));
+      btn.append(row);
+      if (node.description) {
+        btn.append(createEl("span", "scope-menu-detail", node.description));
+      }
+      items.push(btn);
+    }
+    nodeMenuList.replaceChildren(...items);
+  }
+
+  function renderNodeBars(): void {
+    const multi = hasMultipleNodes();
+    if (chooseNodeBtn) {
+      chooseNodeBtn.hidden = !multi;
+      if (multi) {
+        const activeId = activeDraftNodeId();
+        const activeNode = nodes.find((n) => n.id === activeId) ?? nodes[0];
+        if (draftNodeLabel && activeNode) draftNodeLabel.textContent = activeNode.label || activeNode.id;
+        if (draftNodeDot && activeNode) {
+          draftNodeDot.className = `node-dot ${activeNode.online ? "is-online" : "is-offline"}`;
+        }
+        chooseNodeBtn.disabled = creating;
+        chooseNodeBtn.title = activeNode
+          ? (activeNode.description ? `${activeNode.label} - ${activeNode.description}` : activeNode.label || activeNode.id)
+          : "Choose node";
+        if (isNodeMenuOpen()) renderNodeMenuList();
+      } else {
+        closeNodeMenu(false);
+      }
+    }
+
+    if (inboxNodeBar) {
+      inboxNodeBar.hidden = !multi;
+      if (multi) {
+        const makeFilterBtn = (label: string, filterId: string | undefined, online?: boolean, titleText?: string) => {
+          const active = inboxNodeFilter === filterId;
+          const btn = createEl("button", `node-chip node-chip-compact${active ? " is-active" : ""}${online === false ? " is-offline" : ""}`);
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", String(active));
+          if (titleText) btn.title = titleText;
+          if (online !== undefined) {
+            const dot = createEl("span", `node-dot ${online ? "is-online" : "is-offline"}`);
+            dot.setAttribute("aria-hidden", "true");
+            btn.append(dot);
+          }
+          btn.append(createEl("span", "node-chip-label", label));
+          btn.addEventListener("click", () => {
+            inboxNodeFilter = filterId;
+            render();
+          });
+          return btn;
+        };
+        const buttons = [
+          makeFilterBtn("All", undefined, undefined, "Show sessions from all nodes"),
+          ...nodes.map((node) => makeFilterBtn(
+            node.label || node.id,
+            node.id,
+            node.online,
+            node.online ? `${node.label} (${node.id}) - online` : `${node.label} (${node.id}) - offline`,
+          )),
+        ];
+        inboxNodeBar.replaceChildren(...buttons);
+      } else {
+        inboxNodeBar.replaceChildren();
+      }
+    }
+  }
+
+  function selectDraftNode(nodeId: string): void {
+    selectedDraftNodeId = nodeId;
+    writeStorage(LAST_NODE_KEY, nodeId);
+    const nodeKey = nodeId !== localNodeId ? nodeId : undefined;
+    remembered = readStoredList(recentStorageKey(nodeKey));
+    selectedScopePath = readStoredString(scopeStorageKey(nodeKey)) ?? "";
+    userPickedModel = false;
+    userPickedThinking = false;
+    modelsLoaded = false;
+    cancelScopeRemoteSearch();
+    clearScopeRemoteResults();
+    renderDraftControls();
+    void loadScopes();
+    void loadModels();
+  }
+
   function renderDraftControls(): void {
+    renderNodeBars();
     const current = effectiveScopePath();
     draftScopeLabel.textContent = labelForPath(current);
     chooseScopeBtn.title = current;
@@ -507,10 +673,20 @@ export function mountProjects(
     shell.classList.toggle("workspace-chat", Boolean(sessionId));
     shell.classList.toggle("workspace-draft", !sessionId && mobileDraftOpen);
 
+    const labels = nodeLabelMap();
     if (activeSubagent && activeSession) {
       const subTitle = sessionDisplayTitle(activeSubagent.name, "Subagent");
       title.textContent = subTitle;
       title.title = activeSubagent.cwd ?? activeSession.cwd;
+      if (sessionNodeEl) {
+        const subNode = activeSubagent.nodeId;
+        const showNode = Boolean(hasMultipleNodes() && subNode);
+        sessionNodeEl.hidden = !showNode;
+        if (showNode && subNode) {
+          sessionNodeEl.textContent = labels[subNode] ?? subNode;
+          sessionNodeEl.title = `Node: ${subNode}`;
+        }
+      }
       sessionScopeEl.textContent = sessionDisplayTitle(activeSession.title);
       sessionScopeEl.title = activeSession.cwd;
       sessionScopeEl.hidden = false;
@@ -519,6 +695,15 @@ export function mountProjects(
       const displayTitle = sessionDisplayTitle(activeSession.title);
       title.textContent = displayTitle;
       title.title = activeSession.cwd;
+      if (sessionNodeEl) {
+        const sNode = activeSession.nodeId;
+        const showNode = Boolean(hasMultipleNodes() && sNode);
+        sessionNodeEl.hidden = !showNode;
+        if (showNode && sNode) {
+          sessionNodeEl.textContent = labels[sNode] ?? sNode;
+          sessionNodeEl.title = `Node: ${sNode}`;
+        }
+      }
       sessionScopeEl.textContent = sessionScopeDisplay(activeSession);
       sessionScopeEl.title = activeSession.cwd;
       sessionScopeEl.hidden = false;
@@ -536,11 +721,23 @@ export function mountProjects(
     if (!sessionId) document.title = attentionCount > 0 ? `(${attentionCount}) Pi Door` : "Pi Door";
 
     newButton.disabled = creating;
-    const emptyText = error ?? (!loaded ? "Loading sessions…" : sessions.length ? undefined : "No active sessions yet");
+    const visibleSessions = inboxNodeFilter
+      ? sessions.filter((item) => item.nodeId === inboxNodeFilter)
+      : sessions;
+    const emptyText = error ?? (!loaded
+      ? "Loading sessions…"
+      : visibleSessions.length
+        ? undefined
+        : inboxNodeFilter
+          ? `No sessions on ${labels[inboxNodeFilter] ?? inboxNodeFilter}`
+          : "No active sessions yet");
     mountSessionList(list, {
-      items: sessions,
+      items: visibleSessions,
       selectedId: sessionId,
       selectedSubagentId: subagentId,
+      showNodeBadges: hasMultipleNodes(),
+      localNodeId,
+      nodeLabels: labels,
       open: (id) => navigate(`/sessions/${id}`),
       openSubagent: (parentId, sid) => navigate(`/sessions/${parentId}/subagents/${sid}`),
       archive: (item) => { void archiveFromList(item); },
@@ -593,6 +790,10 @@ export function mountProjects(
     };
     try {
       const payload: CreateSessionRequest = { cwd };
+      const activeNode = activeDraftNodeId();
+      if (activeNode) writeStorage(LAST_NODE_KEY, activeNode);
+      const targetNode = remoteDraftNodeId();
+      if (targetNode) payload.nodeId = targetNode;
       if (selectedModel) { payload.provider = selectedModel.provider; payload.modelId = selectedModel.id; }
       if (selectedThinkingLevel) payload.thinkingLevel = selectedThinkingLevel;
       if (options.prompt !== undefined) payload.initialMessage = options.prompt;
@@ -609,7 +810,9 @@ export function mountProjects(
       remember(session.cwd);
       if (options.clientId) emitDraft({ type: "send_result", clientId: options.clientId, ok: true });
       const fromNewDraft = !sessionId && new URLSearchParams(location.search).get("new") === "1";
-      sessions = [session, ...sessions.filter((item) => item.id !== session.id)];
+      if (options.prompt !== undefined || (options.images?.length ?? 0) > 0) {
+        sessions = [session, ...sessions.filter((item) => item.id !== session.id)];
+      }
       finish();
       navigate(`/sessions/${session.id}`, fromNewDraft ? { replace: true } : undefined);
       void refresh();
@@ -654,6 +857,47 @@ export function mountProjects(
     }
     if (!modelsLoaded && !modelsLoading) void loadModels();
   }
+
+  chooseNodeBtn?.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" && !isNodeMenuOpen()) {
+      event.preventDefault();
+      try { nodeMenu?.showPopover(); } catch { /* ignore */ }
+    }
+  });
+  nodeMenuList?.addEventListener("mousedown", (event) => {
+    if (event.target instanceof Element && event.target.closest(".scope-menu-item")) event.preventDefault();
+  });
+  nodeMenuList?.addEventListener("click", (event) => {
+    const btn = event.target instanceof Element ? event.target.closest<HTMLButtonElement>(".scope-menu-item") : null;
+    const nodeId = btn?.dataset.nodeId;
+    if (!nodeId || btn.disabled) return;
+    closeNodeMenu(false);
+    if (nodeId !== activeDraftNodeId()) selectDraftNode(nodeId);
+    focusDraftEditor();
+  });
+  nodeMenu?.addEventListener("beforetoggle", (event) => {
+    if ((event as ToggleEvent).newState === "open") renderNodeMenuList();
+  });
+  nodeMenu?.addEventListener("toggle", (event) => {
+    const open = (event as ToggleEvent).newState === "open";
+    chooseNodeBtn?.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      const current = nodeMenuList?.querySelector<HTMLButtonElement>('.scope-menu-item[data-current="true"]:not(:disabled)')
+        ?? nodeMenuList?.querySelector<HTMLButtonElement>(".scope-menu-item:not(:disabled)");
+      current?.focus({ preventScroll: true });
+    }
+  });
+  nodeMenu?.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); closeNodeMenu(true); return; }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const items = [...(nodeMenuList?.querySelectorAll<HTMLButtonElement>(".scope-menu-item:not(:disabled)") ?? [])];
+    if (!items.length) return;
+    event.preventDefault();
+    const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    const nextIdx = curIdx < 0 ? (delta > 0 ? 0 : items.length - 1) : (curIdx + delta + items.length) % items.length;
+    items[nextIdx]?.focus({ preventScroll: true });
+  });
 
   chooseScopeBtn.addEventListener("pointerdown", (event) => { scopeOpenedByTouch = event.pointerType === "touch"; });
   chooseScopeBtn.addEventListener("keydown", (event) => {
@@ -754,16 +998,58 @@ export function mountProjects(
     navigate("/", { replace: true });
   });
 
+  function applyNodesUpdate(nextNodes: NodeInfo[], nextLocalId?: string, nextDefaultId?: string): boolean {
+    const prevRemote = remoteDraftNodeId();
+    if (nextLocalId) localNodeId = nextLocalId;
+    else if (!localNodeId) localNodeId = nextNodes.find((n) => n.local)?.id;
+    if (nextDefaultId) defaultNodeId = nextDefaultId;
+    nodes = nextNodes;
+    if (selectedDraftNodeId && !nodes.some((n) => n.id === selectedDraftNodeId && n.online)) {
+      selectedDraftNodeId = undefined;
+    }
+    if (inboxNodeFilter && !nodes.some((n) => n.id === inboxNodeFilter)) {
+      inboxNodeFilter = undefined;
+    }
+    const nextRemote = remoteDraftNodeId();
+    return prevRemote !== nextRemote;
+  }
+
+  async function loadNodes(): Promise<void> {
+    try {
+      const res = await webApi<NodesResponse>("/api/nodes");
+      if (Array.isArray(res.nodes)) {
+        const draftNodeChanged = applyNodesUpdate(res.nodes, res.localNodeId, res.defaultNodeId);
+        if (draftNodeChanged) {
+          const nodeKey = remoteDraftNodeId();
+          remembered = readStoredList(recentStorageKey(nodeKey));
+          if (!initialQueryFolder) {
+            selectedScopePath = readStoredString(scopeStorageKey(nodeKey)) ?? "";
+          }
+          userPickedModel = false;
+          userPickedThinking = false;
+          modelsLoaded = false;
+          void loadScopes();
+          if (!sessionId) void loadModels();
+        }
+        onSessionsUpdated?.(sessions, undefined, nodes);
+        render();
+      }
+    } catch { /* Single-node fallback if /api/nodes is unavailable. */ }
+  }
+
   async function refresh(): Promise<void> {
     const request = ++requestId;
     try {
-      const response = await webApi<{ sessions: SessionSummary[] }>("/api/sessions");
+      const response = await webApi<{ sessions: SessionSummary[]; nodes?: NodeInfo[] }>("/api/sessions");
       if (request !== requestId) return;
+      if (Array.isArray(response.nodes) && response.nodes.length > 0) {
+        applyNodesUpdate(response.nodes);
+      }
       const raw = Array.isArray(response.sessions) ? response.sessions : [];
       sessions = raw.filter((item) => !item.parentSessionId);
       error = undefined;
       loaded = true;
-      onSessionsUpdated?.(sessions, raw);
+      onSessionsUpdated?.(sessions, raw, nodes);
     } catch (cause) {
       if (request !== requestId) return;
       error = errMsg(cause);
@@ -772,18 +1058,26 @@ export function mountProjects(
   }
 
   async function loadScopes(): Promise<void> {
+    const seq = ++draftFetchSeq;
+    const nodeParam = remoteDraftNodeId();
+    const url = nodeParam ? `/api/scopes?${new URLSearchParams({ node: nodeParam })}` : "/api/scopes";
     try {
-      scopesCatalog = await webApi<ScopesResponse>("/api/scopes");
+      const nextCatalog = await webApi<ScopesResponse>(url);
+      if (seq !== draftFetchSeq && remoteDraftNodeId() !== nodeParam) return;
+      scopesCatalog = nextCatalog;
       if (!selectedScopePath) selectedScopePath = scopesCatalog.presets[0]?.path ?? scopesCatalog.home;
       render();
     } catch { /* Fall back to default General (~) preset. */ }
   }
 
   async function loadModels(): Promise<void> {
-    if (modelsLoading) return;
+    const nodeParam = remoteDraftNodeId();
+    const url = nodeParam ? `/api/models?${new URLSearchParams({ node: nodeParam })}` : "/api/models";
     modelsLoading = true;
     try {
-      applyDraftModelsCatalog(await webApi<DraftModelsResponse>("/api/models"));
+      const catalog = await webApi<DraftModelsResponse>(url);
+      if (remoteDraftNodeId() !== nodeParam) return;
+      applyDraftModelsCatalog(catalog);
       modelsLoaded = true;
       emitDraft(draftInitPayload());
     } catch { /* Composer stays usable with Pi defaults even if /api/models fails. */ }
@@ -801,6 +1095,7 @@ export function mountProjects(
       }, () => {});
   }
 
+  void loadNodes();
   if (initialQueryFolder && !bootstrap) resolveQueryFolder(initialQueryFolder);
   if (!bootstrap?.scopes) void loadScopes();
   if (!sessionId) ensureDraftReady();
@@ -810,14 +1105,17 @@ export function mountProjects(
     eventNames: ["catalog"],
     onMessage: (event) => {
       try {
-        const payload = JSON.parse(String(event.data)) as { sessions?: SessionSummary[] };
+        const payload = JSON.parse(String(event.data)) as { sessions?: SessionSummary[]; nodes?: NodeInfo[] };
+        if (Array.isArray(payload?.nodes) && payload.nodes.length > 0) {
+          applyNodesUpdate(payload.nodes);
+        }
         if (Array.isArray(payload?.sessions)) {
           requestId++;
           const raw = payload.sessions;
           sessions = raw.filter((item) => !item.parentSessionId);
           error = undefined;
           loaded = true;
-          onSessionsUpdated?.(sessions, raw);
+          onSessionsUpdated?.(sessions, raw, nodes);
           render();
           return;
         }
@@ -842,8 +1140,11 @@ export function mountProjects(
       render();
     },
     getSession: (id: string) => sessions.find((item) => item.id === id),
+    getNodes: () => nodes,
+    getLocalNodeId: () => localNodeId,
+    getNodeLabel: (id: string) => nodes.find((n) => n.id === id)?.label || id,
     refresh,
-    closeOverlays() { closeScopeMenu(false); picker.close(); },
+    closeOverlays() { closeNodeMenu(false); closeScopeMenu(false); picker.close(); },
     focusInitial() {
       if (!sessionId && (!mobileQuery.matches || mobileDraftOpen)) focusDraftEditor();
     },

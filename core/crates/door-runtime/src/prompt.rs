@@ -151,6 +151,7 @@ pub struct DynamicSections {
     pub mcp_servers: Option<String>,
     pub deferred_tools: Option<String>,
     pub agents: Option<String>,
+    pub nodes: Option<String>,
     pub lua_patches: Vec<SystemSectionPatch>,
 }
 
@@ -205,6 +206,11 @@ pub fn diff_tail_sections(
         && !agents.trim().is_empty()
     {
         desired.push(("agents".to_string(), agents.clone()));
+    }
+    if let Some(ref nodes) = sections.nodes
+        && !nodes.trim().is_empty()
+    {
+        desired.push(("nodes".to_string(), nodes.clone()));
     }
 
     for patch in &sections.lua_patches {

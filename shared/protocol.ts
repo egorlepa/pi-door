@@ -587,7 +587,20 @@ export interface ActionAck {
   error?: string;
 }
 
+export interface NodeInfo {
+  id: string;
+  label: string;
+  local: boolean;
+  online: boolean;
+  description?: string;
+  activeUrl?: string;
+  lastSeenAt?: number;
+  lastError?: string;
+  canSpawn?: boolean;
+}
+
 export interface CreateSessionRequest {
+  nodeId?: string;
   cwd: string;
   title?: string;
   provider?: string;

@@ -21,6 +21,7 @@ pub mod state;
 mod tests;
 
 pub use models::{ImportOutcome, ImportSessionData, NewSessionRecord, StoredSession};
+pub use state::FedOutboxItem;
 
 use chrono::Utc;
 use door_proto::{DoorError, DoorResult};

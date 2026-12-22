@@ -42,6 +42,7 @@
               <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/>
             </svg>
           </button>
+          <span id="session-node" class="top-bar-node" hidden></span>
           <span id="session-scope" class="top-bar-scope" hidden></span>
           <button id="session-git" class="top-bar-git" type="button" hidden aria-pressed="false" title="Toggle git changes">
             <svg class="top-bar-git-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -79,6 +80,14 @@
           <button id="draft-open-empty" type="button" class="draft-secondary-btn" title="Open an empty session in this scope before sending">Open empty</button>
         </div>
         <div class="draft-scope-bar">
+          <button id="choose-node" type="button" class="draft-scope-trigger draft-node-trigger" popovertarget="node-menu" aria-haspopup="dialog" aria-expanded="false" aria-controls="node-menu" hidden>
+            <span id="draft-node-dot" class="node-dot is-online" aria-hidden="true"></span>
+            <span id="draft-node-label">Node</span>
+            <svg class="draft-scope-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div id="node-menu" popover="auto" class="scope-popover-menu node-popover-menu" role="dialog" aria-label="Choose node">
+            <div id="node-menu-list" class="scope-menu-list" role="listbox" aria-label="Nodes"></div>
+          </div>
           <button id="choose-scope" type="button" class="draft-scope-trigger" popovertarget="scope-menu" aria-haspopup="dialog" aria-expanded="false" aria-controls="scope-menu">
             <svg class="draft-scope-icon" width="14" height="14" aria-hidden="true"><use href="#icon-folder"/></svg>
             <span id="draft-scope-label">General</span>
@@ -124,6 +133,7 @@
         </button>
         <button id="new-session" type="button" title="New session" aria-label="New session">+</button>
       </header>
+      <div id="inbox-node-bar" class="inbox-node-bar" role="group" aria-label="Filter by node" hidden></div>
       <p id="project-action-status" role="status"></p>
       <div id="project-sessions"></div>
     </aside>

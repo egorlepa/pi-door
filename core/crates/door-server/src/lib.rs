@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod error;
+pub mod federation;
 pub mod push;
 pub mod routes;
 pub mod tls;
@@ -9,6 +10,7 @@ mod tests;
 
 pub use assets::{CachedAsset, UiAssets};
 pub use error::{ApiError, ErrorBody};
+pub use federation::{AuthenticatedPeer, FederatedAgentBus, FederationManager};
 pub use push::{KV_VAPID_PRIVATE_PEM, KV_VAPID_PUBLIC_KEY, PushSendReport, PushService};
 
 use axum::Router;
@@ -43,6 +45,7 @@ pub struct DoorServerState {
     pub push: Arc<PushService>,
     pub assets: Arc<UiAssets>,
     pub config: ServerConfig,
+    pub federation: Arc<FederationManager>,
 }
 
 impl DoorServerState {
@@ -50,6 +53,16 @@ impl DoorServerState {
         node: Arc<dyn NodePort>,
         store: DoorStore,
         config: ServerConfig,
+    ) -> DoorResult<Self> {
+        let federation = FederationManager::standalone(node.clone(), store.clone());
+        Self::with_federation(node, store, config, federation)
+    }
+
+    pub fn with_federation(
+        node: Arc<dyn NodePort>,
+        store: DoorStore,
+        config: ServerConfig,
+        federation: Arc<FederationManager>,
     ) -> DoorResult<Self> {
         let push = Arc::new(PushService::new(store.clone(), config.vapid_subject.clone())?);
         let assets = Arc::new(UiAssets::new(config.ui_dist_dir.clone()));
@@ -59,6 +72,7 @@ impl DoorServerState {
             push,
             assets,
             config,
+            federation,
         })
     }
 }
@@ -73,8 +87,38 @@ pub(crate) fn build_router_with_options(
     state: DoorServerState,
     enable_system_routes: bool,
 ) -> Router {
+    let internal_router = Router::new()
+        .route("/agent/spawn", post(routes::internal_agent_spawn))
+        .route("/agent/deliver", post(routes::internal_agent_deliver))
+        .route("/agent/list", get(routes::internal_agent_list))
+        .route("/agent/stop", post(routes::internal_agent_stop))
+        .route(
+            "/restart",
+            get(routes::internal_restart_status)
+                .post(routes::internal_restart_request)
+                .delete(routes::internal_restart_cancel),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_internal_bearer,
+        ));
+
+    let fed_router = Router::new()
+        .route("/nodes", get(routes::fed_nodes))
+        .route("/wakeup", post(routes::fed_wakeup))
+        .route("/agent/spawn", post(routes::fed_agent_spawn))
+        .route("/agent/deliver", post(routes::fed_agent_deliver))
+        .route("/agent/send", post(routes::fed_agent_send))
+        .route("/agent/list", get(routes::fed_agent_list))
+        .route("/agent/stop", post(routes::fed_agent_stop))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_peer_auth,
+        ));
+
     let mut api_router = Router::new()
         .route("/health", get(routes::health))
+        .route("/nodes", get(routes::list_nodes))
         .route(
             "/sessions",
             get(routes::list_sessions).post(routes::create_session),
@@ -100,7 +144,9 @@ pub(crate) fn build_router_with_options(
         .route("/blobs/{sha256}", get(routes::read_blob))
         .route("/push/vapid-key", get(routes::push_vapid_key))
         .route("/push/subscribe", post(routes::push_subscribe))
-        .route("/push/unsubscribe", post(routes::push_unsubscribe));
+        .route("/push/unsubscribe", post(routes::push_unsubscribe))
+        .nest("/internal", internal_router)
+        .nest("/fed", fed_router);
     if enable_system_routes {
         api_router = api_router.route(
             "/system/restart",
@@ -144,6 +190,32 @@ async fn security_headers(req: Request, next: Next) -> Response {
     resp
 }
 
+async fn require_internal_bearer(
+    axum::extract::State(state): axum::extract::State<DoorServerState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.federation.verify_local_bearer(req.headers()) {
+        return ApiError::unauthorized("invalid or missing federation bearer token")
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn require_peer_auth(
+    axum::extract::State(state): axum::extract::State<DoorServerState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    match state.federation.verify_peer_request(req.headers()) {
+        Ok(peer_id) => {
+            req.extensions_mut().insert(AuthenticatedPeer(peer_id));
+            next.run(req).await
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
 /// Runs the HTTP/SSE server until `cancel` is triggered.
 ///
 /// - Binds the primary listener (`config.host:config.port`).
@@ -182,9 +254,27 @@ pub async fn serve(state: DoorServerState, cancel: CancellationToken) -> DoorRes
 
     let router = build_router_with_options(state.clone(), true);
 
+    let lan_port = state.config.lan_port.unwrap_or(state.config.port);
     let lan_handle = lan_host_trimmed.map(|lan_host| {
-        let lan_addr = format_bind_addr(&lan_host, state.config.port);
-        let lan_base_router = build_router_with_options(state.clone(), false);
+        let lan_addr = format_bind_addr(&lan_host, lan_port);
+        let mut lan_base_router = build_router_with_options(state.clone(), false);
+        if state.federation.require_auth_on_lan() {
+            let fed_auth = state.federation.clone();
+            lan_base_router = lan_base_router.layer(middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let fed_auth = fed_auth.clone();
+                    async move {
+                        if !fed_auth.verify_local_bearer(req.headers()) {
+                            return ApiError::unauthorized(
+                                "authentication required on this node",
+                            )
+                            .into_response();
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+        }
         let lan_router = if state.config.allowed_hosts.is_empty() {
             lan_base_router
         } else {
@@ -226,8 +316,13 @@ pub async fn serve(state: DoorServerState, cancel: CancellationToken) -> DoorRes
     #[cfg(unix)]
     let sighup_handle = spawn_sighup_reloader(state.assets.clone(), cancel.clone());
 
-    let watcher_handle =
-        spawn_attention_watcher(state.node.clone(), state.push.clone(), cancel.clone());
+    state.federation.start_background_tasks(cancel.clone());
+
+    let watcher_handle = spawn_attention_watcher_federated(
+        state.federation.clone(),
+        state.push.clone(),
+        cancel.clone(),
+    );
 
     let serve_result = axum::serve(primary_listener, router)
         .with_graceful_shutdown(cancel.clone().cancelled_owned())
@@ -363,6 +458,81 @@ fn spawn_sighup_reloader(
     })
 }
 
+pub(crate) fn spawn_attention_watcher_federated(
+    federation: Arc<FederationManager>,
+    push: Arc<PushService>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut prev_attention: HashMap<SessionId, SessionAttention> = HashMap::new();
+        let mut seeded = false;
+        let mut retry_delay = Duration::from_secs(1);
+
+        while !cancel.is_cancelled() {
+            let stream_res = tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = federation.subscribe_merged_sessions_only() => res,
+            };
+
+            let mut catalog_stream = match stream_res {
+                Ok(stream) => {
+                    retry_delay = Duration::from_secs(1);
+                    stream
+                }
+                Err(err) => {
+                    warn!(error = %err, "attention watcher failed to subscribe to catalog");
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(retry_delay) => {}
+                    }
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(15));
+                    continue;
+                }
+            };
+
+            if !seeded {
+                if let Ok(initial) = federation.list_merged_sessions().await {
+                    for s in initial {
+                        prev_attention.insert(s.id, s.attention);
+                    }
+                }
+                seeded = true;
+            }
+
+            loop {
+                let next_batch = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    item = catalog_stream.next() => item,
+                };
+                let Some(sessions) = next_batch else {
+                    break;
+                };
+                let payloads = collect_attention_transitions(&mut prev_attention, &sessions);
+                for payload in payloads {
+                    let push_clone = push.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = push_clone.send_notification(&payload).await {
+                            warn!(
+                                session_id = %payload.session_id,
+                                error = %err,
+                                "failed to dispatch attention web push"
+                            );
+                        }
+                    });
+                }
+            }
+
+            if !cancel.is_cancelled() {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        }
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spawn_attention_watcher(
     node: Arc<dyn NodePort>,
     push: Arc<PushService>,

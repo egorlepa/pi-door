@@ -12,11 +12,12 @@ use door_ext::LuaExtCatalog;
 use door_llm::{HttpTransport, ModelCatalog, clamp_thinking_level};
 use door_mcp::{McpManager, load_global_mcp_configs, load_trusted_mcp_file, normalize_project_path};
 use door_proto::{
-    ActionAck, AgentBus, BlobHash, CreateSessionRequest, DoorConfig, DoorError,
-    DoorPaths, DoorResult, DraftModelsResponse, Entry, EntryPayload, FileContentResponse,
-    FileSearchResponse, FileTreeResponse, FileWatchEvent, FolderListing, FolderSearchResponse,
-    GitDiffResponse, GitStatusResponse, LlmTransport, McpServerConfig, ModelRef,
-    NodeId, NodePort, RawFileData, RestartBlocker, RestartStatus, ScopeConfig, ScopesConfig,
+    ActionAck, AgentBus, AgentPeer, AgentSpawnResult, BlobHash, CreateSessionRequest, DoorConfig,
+    DoorError, DoorPaths, DoorResult, DraftModelsResponse, Entry, EntryPayload,
+    FileContentResponse, FileSearchResponse, FileTreeResponse, FileWatchEvent, FolderListing,
+    FolderSearchResponse, GitDiffResponse, GitStatusResponse, LlmTransport, McpServerConfig,
+    ModelRef, NodeId, NodePort, RawFileData, RemoteSpawnRequest, RestartBlocker, RestartStatus,
+    ScopeConfig, ScopesConfig,
     ScopesResponse, SessionAction, SessionCommand,
     SessionEvent, SessionEventPayload, SessionId, SessionLifecycle, SessionMeta, SessionSnapshot,
     SessionStatus, SessionSummary, StopReason, SubagentStatus, SubagentSummary,
@@ -41,6 +42,8 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 const CATALOG_BROADCAST_CAPACITY: usize = 64;
+const EMPTY_SESSION_EVICTION_MS: i64 = 15_000;
+const EVICTION_TICK_MAX_SECS: u64 = 5;
 const ACTOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_FINALIZE_GRACE: Duration = Duration::from_millis(120);
@@ -65,7 +68,8 @@ pub struct NodeRuntime {
     mcp: McpManager,
     ext_catalog: Arc<LuaExtCatalog>,
     scopes: Arc<RwLock<ScopesConfig>>,
-    agent_bus: Arc<LocalAgentBus>,
+    local_agent_bus: Arc<LocalAgentBus>,
+    agent_bus: RwLock<Arc<dyn AgentBus>>,
     actors: DashMap<SessionId, Arc<SessionHandle>>,
     spawn_lock: Mutex<()>,
     trusted_hook_dirs: std::sync::Mutex<Vec<PathBuf>>,
@@ -111,6 +115,9 @@ impl NodeRuntime {
         if let Err(err) = store.mark_all_bg_tasks_stopped() {
             warn!(error = %err, "failed to reset stale bg_tasks on runtime startup");
         }
+        if let Err(err) = store.delete_abandoned_empty_sessions() {
+            warn!(error = %err, "failed to prune abandoned empty sessions on runtime startup");
+        }
 
         let node_id = if config.node_id.trim().is_empty() {
             NodeId::local()
@@ -131,7 +138,8 @@ impl NodeRuntime {
             mcp,
             ext_catalog,
             scopes: Arc::new(RwLock::new(scopes)),
-            agent_bus: Arc::new(LocalAgentBus::new(weak.clone())),
+            local_agent_bus: Arc::new(LocalAgentBus::new(weak.clone())),
+            agent_bus: RwLock::new(Arc::new(LocalAgentBus::new(weak.clone())) as Arc<dyn AgentBus>),
             actors: DashMap::new(),
             spawn_lock: Mutex::new(()),
             trusted_hook_dirs: std::sync::Mutex::new(Vec::new()),
@@ -147,11 +155,15 @@ impl NodeRuntime {
             self_weak: weak.clone(),
         });
 
-        // Start background idle session eviction loop if configured.
-        if eviction_secs > 0 {
+        // Start background idle & abandoned-empty session eviction loop.
+        {
             let weak = Arc::downgrade(&runtime);
             let cancel = shutdown_cancel;
-            let interval_secs = (eviction_secs / 2).clamp(1, 60);
+            let interval_secs = if eviction_secs > 0 {
+                (eviction_secs / 2).clamp(1, EVICTION_TICK_MAX_SECS)
+            } else {
+                EVICTION_TICK_MAX_SECS
+            };
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -339,9 +351,24 @@ impl NodeRuntime {
         Ok(true)
     }
 
-    /// Exposes the local `AgentBus` implementation.
+    /// Exposes the local in-process `AgentBus` implementation.
+    pub fn local_agent_bus(&self) -> Arc<dyn AgentBus> {
+        Arc::clone(&self.local_agent_bus) as Arc<dyn AgentBus>
+    }
+
+    /// Exposes the active `AgentBus` implementation (local by default, or federated when wired by the server).
     pub fn agent_bus(&self) -> Arc<dyn AgentBus> {
-        Arc::clone(&self.agent_bus) as Arc<dyn AgentBus>
+        self.agent_bus
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| Arc::clone(&self.local_agent_bus) as Arc<dyn AgentBus>)
+    }
+
+    /// Replaces the active `AgentBus` (e.g. with a federated wrapper around `local_agent_bus()`).
+    pub fn set_agent_bus(&self, bus: Arc<dyn AgentBus>) {
+        if let Ok(mut guard) = self.agent_bus.write() {
+            *guard = bus;
+        }
     }
 
     /// Returns the number of currently live in-memory `SessionActor`s.
@@ -361,6 +388,7 @@ impl NodeRuntime {
     ) -> DoorResult<String> {
         let summary = self
             .create_session(CreateSessionRequest {
+                node_id: None,
                 cwd: cwd.to_string(),
                 title: None,
                 provider: provider.map(str::to_string),
@@ -850,16 +878,50 @@ impl NodeRuntime {
     }
 
     async fn evict_idle_sessions(&self) {
+        self.evict_idle_sessions_with_empty_timeout(EMPTY_SESSION_EVICTION_MS)
+            .await;
+    }
+
+    pub(crate) async fn evict_idle_sessions_with_empty_timeout(&self, empty_timeout_ms: i64) {
         if self.is_draining() {
             return;
         }
         let eviction_secs = self.config_snapshot().session_eviction_secs;
-        if eviction_secs == 0 {
-            return;
-        }
         let eviction_ms = (eviction_secs as i64).saturating_mul(1000);
         let now_ms = Utc::now().timestamp_millis();
 
+        // 1. Abandoned empty sessions (no messages, no subscribers for >= empty_timeout_ms)
+        // are evicted AND deleted from SQLite so "Open empty" never litters the DB.
+        let abandoned_empty: Vec<SessionId> = self
+            .actors
+            .iter()
+            .filter(|entry| {
+                let h = entry.value();
+                h.is_empty_conversation() && h.is_idle_for_eviction(now_ms, empty_timeout_ms)
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        for sid in abandoned_empty {
+            if self.count_running_subagents(&sid).await > 0 {
+                continue;
+            }
+            debug!(session_id = %sid, "deleting abandoned empty session");
+            self.stop_actor(&sid, false).await;
+            if let Ok(Some(stored)) = self.store.get_session_async(sid.clone()).await
+                && stored.head_entry_id.is_none()
+                && stored.last_seq == 0
+                && stored.lifecycle == SessionLifecycle::Active
+            {
+                let _ = self.store.delete_session_async(sid).await;
+            }
+        }
+
+        if eviction_secs == 0 {
+            return;
+        }
+
+        // 2. Normal non-empty idle sessions: unload actor from memory while keeping SQLite state.
         let to_evict: Vec<SessionId> = self
             .actors
             .iter()
@@ -948,6 +1010,7 @@ impl NodeRuntime {
                 created_at: v.created_at,
                 updated_at: v.updated_at.max(stored.updated_at),
                 subagents,
+                node_offline: false,
             };
         }
 
@@ -985,6 +1048,7 @@ impl NodeRuntime {
             created_at: stored.created_at,
             updated_at: stored.updated_at,
             subagents,
+            node_offline: false,
         }
     }
 
@@ -1071,15 +1135,17 @@ impl NodePort for NodeRuntime {
         let scopes = self.scopes_snapshot();
         let catalog = self.catalog_snapshot();
 
-        let mut subs_by_parent: HashMap<SessionId, Vec<SubagentSummary>> = HashMap::new();
+        let mut subs_by_parent: HashMap<SessionId, Vec<(StoredSession, SubagentSummary)>> =
+            HashMap::new();
         let mut top_level: Vec<StoredSession> = Vec::new();
 
         for s in all {
             if let Some(ref parent_id) = s.parent_session_id {
+                let sub_summary = self.build_subagent_summary(&s);
                 subs_by_parent
                     .entry(parent_id.clone())
                     .or_default()
-                    .push(self.build_subagent_summary(&s));
+                    .push((s, sub_summary));
             } else {
                 top_level.push(s);
             }
@@ -1087,8 +1153,39 @@ impl NodePort for NodeRuntime {
 
         let mut summaries = Vec::with_capacity(top_level.len());
         for s in top_level {
-            let subs = subs_by_parent.remove(&s.id).unwrap_or_default();
+            let subs: Vec<SubagentSummary> = subs_by_parent
+                .remove(&s.id)
+                .map(|pairs| pairs.into_iter().map(|(_, sub)| sub).collect())
+                .unwrap_or_default();
+            // Hide empty active top-level sessions (e.g. from "Open empty") from the catalog
+            // until they receive their first message or spawn a subagent.
+            if s.lifecycle == SessionLifecycle::Active
+                && s.head_entry_id.is_none()
+                && s.last_seq == 0
+                && subs.is_empty()
+            {
+                let still_empty = self
+                    .get_live_actor(&s.id)
+                    .is_none_or(|h| h.is_empty_conversation());
+                if still_empty {
+                    continue;
+                }
+            }
             summaries.push(self.build_session_summary(&s, subs, &scopes, &catalog));
+        }
+
+        // Emit any cross-node subagents (whose parent lives on another node) as
+        // `parent_session_id: Some(...)` entries carrying their `SubagentSummary`
+        // so a federation hub can attach them to their remote parent session.
+        for (_parent_id, orphan_pairs) in subs_by_parent {
+            for (stored, sub_summary) in orphan_pairs {
+                summaries.push(self.build_session_summary(
+                    &stored,
+                    vec![sub_summary],
+                    &scopes,
+                    &catalog,
+                ));
+            }
         }
 
         Ok(summaries)
@@ -1276,7 +1373,7 @@ impl NodePort for NodeRuntime {
         }
 
         if force {
-            let _ = self.agent_bus.stop(session_id, None).await;
+            let _ = self.agent_bus().stop(session_id, None).await;
         }
 
         self.stop_actor(session_id, force).await;
@@ -1447,6 +1544,222 @@ impl NodePort for NodeRuntime {
             }
         }
         Ok(self.build_restart_status())
+    }
+
+    async fn remote_spawn_subagent(
+        &self,
+        req: RemoteSpawnRequest,
+    ) -> DoorResult<AgentSpawnResult> {
+        let cfg = self.config_snapshot();
+        let catalog = self.catalog_snapshot();
+        let scopes = self.scopes_snapshot();
+
+        let existing_subagents = self
+            .store
+            .list_subagents_async(req.parent_session_id.clone())
+            .await?;
+
+        let running_count = self.count_running_subagents(&req.parent_session_id).await;
+        if cfg.subagent.max_concurrent > 0 && running_count >= cfg.subagent.max_concurrent {
+            return Err(DoorError::Conflict(format!(
+                "subagent concurrency limit ({}) reached on node {}",
+                cfg.subagent.max_concurrent, self.node_id
+            )));
+        }
+
+        let used_refs: HashSet<String> = existing_subagents
+            .iter()
+            .filter_map(|s| s.subagent_ref.clone())
+            .collect();
+        let mut sub_ref = uuid::Uuid::new_v4().simple().to_string()[..6].to_string();
+        for _ in 0..32 {
+            if !used_refs.contains(&sub_ref) {
+                break;
+            }
+            sub_ref = uuid::Uuid::new_v4().simple().to_string()[..6].to_string();
+        }
+
+        let cwd = req
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| expand_home(p).display().to_string())
+            .unwrap_or_else(|| {
+                home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .display()
+                    .to_string()
+            });
+
+        let scope = resolve_scope(&scopes, &cwd);
+        let scope_agents_dirs = scope_agents_dirs(scope);
+        let template = req
+            .template
+            .as_deref()
+            .and_then(|name| load_agent_template(name, &self.paths.config_dir, &scope_agents_dirs));
+
+        let (provider, model_id) = resolve_provider_model(
+            &catalog,
+            &cfg,
+            req.provider.as_deref(),
+            req.model_id.as_deref(),
+        )
+        .or_else(|| {
+            template.as_ref().and_then(|tpl| {
+                resolve_provider_model(&catalog, &cfg, tpl.provider.as_deref(), tpl.model.as_deref())
+            })
+        })
+        .or_else(|| {
+            resolve_provider_model(
+                &catalog,
+                &cfg,
+                cfg.subagent.default_provider.as_deref(),
+                cfg.subagent.default_model.as_deref(),
+            )
+        })
+        .unwrap_or_else(|| (cfg.default_provider.clone(), cfg.default_model.clone()));
+
+        let raw_thinking = req
+            .thinking_level
+            .clone()
+            .or_else(|| template.as_ref().and_then(|t| t.thinking_level.clone()))
+            .or_else(|| cfg.subagent.default_thinking_level.clone())
+            .unwrap_or_else(|| cfg.default_thinking_level.clone());
+        let thinking_level = catalog
+            .resolve(&provider, &model_id)
+            .map(|m| clamp_thinking_level(&m.thinking_levels, &raw_thinking))
+            .unwrap_or(raw_thinking);
+
+        let name = if req.name.trim().is_empty() {
+            sub_ref.clone()
+        } else {
+            req.name.trim().to_string()
+        };
+
+        let mut rec = NewSessionRecord::new(&cwd, &provider, &model_id);
+        rec.node_id = self.node_id.clone();
+        rec.parent_session_id = Some(req.parent_session_id.clone());
+        rec.parent_node_id = Some(req.parent_node_id.clone());
+        rec.subagent_ref = Some(sub_ref.clone());
+        rec.subagent_name = Some(name.clone());
+        rec.subagent_type = req.template.clone();
+        rec.scope_id = scope.map(|s| s.id.clone());
+        rec.title = name;
+        rec.thinking_level = thinking_level;
+
+        let stored = self.store.create_session_async(rec).await?;
+        let child_id = stored.id.clone();
+        let child_node = stored.node_id.clone();
+
+        let template_body = template
+            .map(|t| t.body)
+            .or(req.template_body)
+            .filter(|b| !b.trim().is_empty());
+        let handle = self.spawn_actor_with_template(stored, template_body).await?;
+
+        self.notify_catalog_changed();
+
+        handle.send_command(SessionCommand::Action(SessionAction::Send {
+            message: req.prompt,
+            images: Vec::new(),
+            files: Vec::new(),
+            client_id: format!("remote-spawn-{}", uuid::Uuid::new_v4()),
+            mode: None,
+        }))?;
+
+        Ok(AgentSpawnResult {
+            session_id: child_id,
+            node_id: child_node,
+            r#ref: sub_ref,
+        })
+    }
+
+    async fn remote_deliver_command(
+        &self,
+        session_id: &SessionId,
+        command: SessionCommand,
+    ) -> DoorResult<bool> {
+        let revived = self.deliver_command(session_id, command, true).await?;
+        self.notify_catalog_changed();
+        Ok(revived)
+    }
+
+    async fn remote_list_subagents(
+        &self,
+        caller_session_id: &SessionId,
+    ) -> DoorResult<Vec<AgentPeer>> {
+        let subs = self
+            .store
+            .list_subagents_async(caller_session_id.clone())
+            .await?;
+        let mut peers = Vec::with_capacity(subs.len());
+        for s in subs {
+            let live = self.get_live_actor(&s.id);
+            let status = if let Some(ref handle) = live {
+                match handle.status() {
+                    SessionStatus::Running => "running",
+                    SessionStatus::Idle => "idle",
+                    SessionStatus::Stopped => "stopped",
+                    SessionStatus::Saved => "saved",
+                }
+            } else if s.lifecycle == SessionLifecycle::Archived {
+                "archived"
+            } else {
+                "stopped"
+            };
+            let r#ref = s
+                .subagent_ref
+                .clone()
+                .unwrap_or_else(|| format!("id:{}", s.id));
+            let title = s
+                .subagent_name
+                .clone()
+                .or_else(|| (!s.title.is_empty()).then_some(s.title.clone()));
+            peers.push(AgentPeer {
+                session_id: s.id,
+                node_id: s.node_id,
+                r#ref,
+                status: status.to_string(),
+                title,
+                cwd: s.cwd,
+            });
+        }
+        Ok(peers)
+    }
+
+    async fn remote_stop_subagents(
+        &self,
+        caller_session_id: &SessionId,
+        target: Option<&str>,
+    ) -> DoorResult<Vec<String>> {
+        let subs = self
+            .store
+            .list_subagents_async(caller_session_id.clone())
+            .await?;
+        let filter = target.map(str::trim).filter(|s| !s.is_empty());
+        let mut stopped = Vec::new();
+        for sub in subs {
+            let matches = match filter {
+                None => true,
+                Some(t) => {
+                    let key = t.strip_prefix("id:").unwrap_or(t);
+                    sub.subagent_ref.as_deref() == Some(key)
+                        || sub.subagent_name.as_deref() == Some(key)
+                        || sub.id.as_str() == key
+                }
+            };
+            if !matches {
+                continue;
+            }
+            if self.stop_actor(&sub.id, true).await {
+                stopped.push(sub.subagent_ref.unwrap_or(sub.id.0));
+            }
+        }
+        if !stopped.is_empty() {
+            self.notify_catalog_changed();
+        }
+        Ok(stopped)
     }
 }
 

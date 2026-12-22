@@ -1401,6 +1401,7 @@ async fn run_proxies_through_live_daemon_for_stream_resume_detach_and_offline_er
     let sid = run_against_daemon(
         &base_url,
         &RunArgs {
+            node: None,
             prompt: None,
             cwd: Some(dir.path().to_path_buf()),
             provider: None,
@@ -1426,6 +1427,7 @@ async fn run_proxies_through_live_daemon_for_stream_resume_detach_and_offline_er
     let sid2 = run_against_daemon(
         &base_url,
         &RunArgs {
+            node: None,
             prompt: None,
             cwd: None,
             provider: None,
@@ -1452,6 +1454,7 @@ async fn run_proxies_through_live_daemon_for_stream_resume_detach_and_offline_er
     let sid3 = run_against_daemon(
         &base_url,
         &RunArgs {
+            node: None,
             prompt: None,
             cwd: Some(dir.path().to_path_buf()),
             provider: None,
@@ -1491,6 +1494,7 @@ async fn run_proxies_through_live_daemon_for_stream_resume_detach_and_offline_er
     let err = run_against_daemon(
         &format!("http://{closed_addr}"),
         &RunArgs {
+            node: None,
             prompt: None,
             cwd: None,
             provider: None,
@@ -1512,4 +1516,427 @@ async fn run_proxies_through_live_daemon_for_stream_resume_detach_and_offline_er
         err.to_string().contains("door serve is not running"),
         "unexpected error: {err}"
     );
+}
+
+#[tokio::test]
+async fn federation_hub_spoke_proxy_blobs_cross_node_spawn_and_outbox() {
+    use door_ext::LuaExtCatalog;
+    use door_llm::ModelCatalog;
+    use door_mcp::McpManager;
+    use door_proto::{
+        AgentSpawnRequest, CreateSessionRequest, DoorConfig, DoorResult, FederationConfig,
+        FederationPeerConfig, LlmRequest, LlmStreamEvent, LlmTransport, MsgId, NodeId, NodePort,
+        RemoteDeliverRequest, ScopesConfig, ServerConfig, SessionCommand, StopReason, TokenUsage,
+    };
+    use door_runtime::{NodeRuntime, StoreMcpPersistence};
+    use door_server::{DoorServerState, FederatedAgentBus, FederationManager, build_router};
+    use futures::stream;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    struct StaticReplyLlm(String);
+    #[async_trait::async_trait]
+    impl LlmTransport for StaticReplyLlm {
+        async fn stream(
+            &self,
+            _req: LlmRequest,
+            _cancel: CancellationToken,
+        ) -> DoorResult<door_proto::LlmEventStream> {
+            let reply = self.0.clone();
+            let evs = vec![
+                Ok(LlmStreamEvent::TextDelta(reply)),
+                Ok(LlmStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage {
+                        input: 5,
+                        output: 3,
+                        cache_read: 0,
+                        cache_write: 0,
+                    },
+                }),
+            ];
+            Ok(Box::pin(stream::iter(evs)))
+        }
+    }
+
+    let tmp_hub = TempDir::new("fed-hub");
+    let tmp_spoke = TempDir::new("fed-spoke");
+    let spoke_work = tmp_spoke.path().join("workspace");
+    std::fs::create_dir_all(&spoke_work).unwrap();
+    std::fs::write(spoke_work.join("hello.txt"), "from spoke").unwrap();
+
+    // Pre-bind listeners so hub and spoke know each other's URLs upfront.
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let hub_url = format!("http://{hub_addr}");
+
+    let spoke_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spoke_addr = spoke_listener.local_addr().unwrap();
+    let spoke_url = format!("http://{spoke_addr}");
+
+    let secret = "test-fed-secret-123".to_string();
+
+    // --- Build Spoke ---
+    let spoke_paths = DoorPaths::from_dirs(
+        tmp_spoke.path().join("cfg"),
+        tmp_spoke.path().join("data"),
+        tmp_spoke.path().join("run"),
+    );
+    let mut spoke_cfg = DoorConfig {
+        node_id: "spoke".to_string(),
+        federation: FederationConfig {
+        label: Some("Spoke Node".to_string()),
+        auth_token: Some(secret.clone()),
+        hub_url: Some(hub_url.clone()),
+            allow_spawn_from: vec!["hub".to_string()],
+            ..FederationConfig::default()
+        },
+        ..DoorConfig::default()
+    };
+    spoke_cfg.auto_title.enabled = false;
+
+    let spoke_store = DoorStore::open(spoke_paths.db_path(), spoke_paths.blobs_dir()).unwrap();
+    let spoke_mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(spoke_store.clone())));
+    let spoke_rt = NodeRuntime::new(
+        spoke_cfg.clone(),
+        spoke_paths.clone(),
+        spoke_store.clone(),
+        ModelCatalog::default_magpie(),
+        Arc::new(StaticReplyLlm("spoke subagent finished!".to_string())),
+        spoke_mcp,
+        Arc::new(LuaExtCatalog::new(spoke_paths.hooks_dir())),
+        ScopesConfig::default(),
+    );
+    let spoke_fed = FederationManager::new(
+        spoke_rt.clone(),
+        spoke_store.clone(),
+        spoke_cfg.federation.clone(),
+        Some(spoke_paths.config_dir.clone()),
+    )
+    .unwrap();
+    spoke_rt.set_agent_bus(FederatedAgentBus::new(
+        spoke_rt.local_agent_bus(),
+        spoke_fed.clone(),
+    ));
+
+    let spoke_cancel = CancellationToken::new();
+    let spoke_state = DoorServerState::with_federation(
+        spoke_rt.clone(),
+        spoke_store.clone(),
+        ServerConfig::default(),
+        spoke_fed.clone(),
+    )
+    .unwrap();
+    let spoke_router = build_router(spoke_state);
+    spoke_fed.start_background_tasks(spoke_cancel.clone());
+    let spoke_server_cancel = spoke_cancel.clone();
+    let spoke_task = tokio::spawn(async move {
+        let _ = axum::serve(spoke_listener, spoke_router)
+            .with_graceful_shutdown(spoke_server_cancel.cancelled_owned())
+            .await;
+    });
+
+    // --- Build Hub ---
+    let hub_paths = DoorPaths::from_dirs(
+        tmp_hub.path().join("cfg"),
+        tmp_hub.path().join("data"),
+        tmp_hub.path().join("run"),
+    );
+    let mut hub_cfg = DoorConfig {
+        node_id: "hub".to_string(),
+        ..DoorConfig::default()
+    };
+    hub_cfg.auto_title.enabled = false;
+    hub_cfg.federation.label = Some("Hub Node".to_string());
+    hub_cfg.federation.allow_spawn_from = vec!["spoke".to_string()];
+    hub_cfg.federation.peers.insert(
+        "spoke".to_string(),
+        FederationPeerConfig {
+            label: Some("Spoke Node".to_string()),
+            urls: vec![spoke_url.clone()],
+            token: Some(secret.clone()),
+            allow_spawn_from: vec!["hub".to_string()],
+            ..FederationPeerConfig::default()
+        },
+    );
+
+    let hub_store = DoorStore::open(hub_paths.db_path(), hub_paths.blobs_dir()).unwrap();
+    let hub_mcp = McpManager::new(Arc::new(StoreMcpPersistence::new(hub_store.clone())));
+    let hub_rt = NodeRuntime::new(
+        hub_cfg.clone(),
+        hub_paths.clone(),
+        hub_store.clone(),
+        ModelCatalog::default_magpie(),
+        Arc::new(StaticReplyLlm("hub parent reply".to_string())),
+        hub_mcp,
+        Arc::new(LuaExtCatalog::new(hub_paths.hooks_dir())),
+        ScopesConfig::default(),
+    );
+    let hub_fed = FederationManager::new(
+        hub_rt.clone(),
+        hub_store.clone(),
+        hub_cfg.federation.clone(),
+        Some(hub_paths.config_dir.clone()),
+    )
+    .unwrap();
+    hub_rt.set_agent_bus(FederatedAgentBus::new(
+        hub_rt.local_agent_bus(),
+        hub_fed.clone(),
+    ));
+
+    let hub_cancel = CancellationToken::new();
+    let hub_state = DoorServerState::with_federation(
+        hub_rt.clone(),
+        hub_store.clone(),
+        ServerConfig::default(),
+        hub_fed.clone(),
+    )
+    .unwrap();
+    let hub_router = build_router(hub_state);
+    hub_fed.start_background_tasks(hub_cancel.clone());
+    let hub_server_cancel = hub_cancel.clone();
+    let hub_task = tokio::spawn(async move {
+        let _ = axum::serve(hub_listener, hub_router)
+            .with_graceful_shutdown(hub_server_cancel.cancelled_owned())
+            .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Auth enforcement checks on /api/internal/* and /api/fed/*
+    let unauth_internal = client
+        .post(format!("{spoke_url}/api/internal/agent/stop"))
+        .json(&serde_json::json!({
+            "parentSessionId": "s1",
+            "parentNodeId": "hub"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_internal.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let bad_fed = client
+        .get(format!("{hub_url}/api/fed/nodes"))
+        .header("x-door-from-node", "spoke")
+        .bearer_auth("wrong-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_fed.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Wait for hub to connect to spoke via SSE watcher
+    let mut spoke_online = false;
+    for _ in 0..40 {
+        let nodes: serde_json::Value = client
+            .get(format!("{hub_url}/api/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if nodes["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == "spoke" && n["online"] == true)
+        {
+            spoke_online = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(spoke_online, "hub should mark spoke online");
+
+    // 3. Create session on spoke through hub, verify merged catalog and proxied files_tree
+    let create_resp: serde_json::Value = client
+        .post(format!("{hub_url}/api/sessions"))
+        .json(&CreateSessionRequest {
+            node_id: Some(NodeId("spoke".to_string())),
+            cwd: spoke_work.display().to_string(),
+            title: Some("Remote Session".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("Hello remote spoke".to_string()),
+            initial_images: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remote_sid = create_resp["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(create_resp["session"]["nodeId"], "spoke");
+
+    // Proxied snapshot works immediately after creation (no race condition)
+    let snap_resp: serde_json::Value = client
+        .get(format!("{hub_url}/api/sessions/{remote_sid}/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_resp["meta"]["id"], remote_sid);
+    assert_eq!(snap_resp["meta"]["nodeId"], "spoke");
+
+    // Proxied files_tree with ?node=spoke sees spoke's hello.txt
+    let tree_url = reqwest::Url::parse_with_params(
+        &format!("{hub_url}/api/files/tree"),
+        &[
+            ("dir", spoke_work.to_string_lossy().as_ref()),
+            ("node", "spoke"),
+        ],
+    )
+    .unwrap();
+    let tree_resp: serde_json::Value = client
+        .get(tree_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        tree_resp["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "hello.txt")
+    );
+
+    // 4. Read-through blob cache on hub
+    let blob_hash = spoke_store
+        .put_blob(&NodeId("spoke".to_string()), b"remote-blob-payload", "text/plain")
+        .unwrap();
+    let blob_bytes = client
+        .get(format!("{hub_url}/api/blobs/{blob_hash}?node=spoke"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(blob_bytes.as_ref(), b"remote-blob-payload");
+    // Now cached locally on hub
+    let (cached_bytes, _) = hub_store.get_blob(&blob_hash).expect("cached blob");
+    assert_eq!(cached_bytes, b"remote-blob-payload");
+
+    // 5. Cross-node agent_spawn (hub parent -> spoke child) + automatic result delivery + catalog stitch
+    let parent = hub_rt
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: tmp_hub.path().display().to_string(),
+            title: Some("Hub Parent".to_string()),
+            ..CreateSessionRequest::default()
+        })
+        .await
+        .unwrap();
+
+    let spawned = hub_rt
+        .agent_bus()
+        .spawn(AgentSpawnRequest {
+            parent_session_id: parent.id.clone(),
+            name: "remote-worker".to_string(),
+            prompt: "Do work on spoke".to_string(),
+            cwd: Some(spoke_work.display().to_string()),
+            template: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            node_id: Some(NodeId("spoke".to_string())),
+        })
+        .await
+        .expect("cross-node spawn");
+    assert_eq!(spawned.node_id, NodeId("spoke".to_string()));
+
+    // Wait for spoke subagent to finish and deliver result back to hub parent!
+    let mut delivered_to_parent = false;
+    for _ in 0..50 {
+        let entries = hub_store.get_active_branch(&parent.id).unwrap();
+        if entries
+            .iter()
+            .any(|e| e.payload.searchable_text().contains("spoke subagent finished!"))
+        {
+            delivered_to_parent = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        delivered_to_parent,
+        "spoke subagent result should be delivered back to hub parent session"
+    );
+
+    // Wait for merged catalog to stitch remote subagent under hub parent
+    let mut stitched = false;
+    for _ in 0..30 {
+        let sessions = hub_fed.list_merged_sessions().await.unwrap();
+        if let Some(p) = sessions.iter().find(|s| s.id == parent.id)
+            && p.subagents
+                .iter()
+                .any(|sub| sub.id == spawned.session_id && sub.node_id == NodeId("spoke".to_string()))
+        {
+            stitched = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(stitched, "hub merged catalog should stitch remote subagent onto parent");
+
+    // 6. Shut down spoke -> verify hub marks spoke offline, preserves cached session, and queues outbox
+    spoke_cancel.cancel();
+    spoke_task.abort();
+
+    let mut marked_offline = false;
+    for _ in 0..40 {
+        let sessions = hub_fed.list_merged_sessions().await.unwrap();
+        if let Some(rs) = sessions.iter().find(|s| s.id.as_str() == remote_sid)
+            && rs.node_offline
+        {
+            marked_offline = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        marked_offline,
+        "hub should preserve cached spoke session with nodeOffline=true when spoke stops"
+    );
+
+    let deliver_resp = hub_fed
+        .hub_deliver_command(RemoteDeliverRequest {
+            target_node_id: NodeId("spoke".to_string()),
+            target_session_id: door_proto::SessionId(remote_sid.clone()),
+            command: SessionCommand::DeliverSubagentResult {
+                msg_id: MsgId::new(),
+                subagent_id: door_proto::SessionId("sub-x".to_string()),
+                subagent_ref: "subx".to_string(),
+                subagent_name: "late".to_string(),
+                status: "done".to_string(),
+                output: "queued while offline".to_string(),
+                template: None,
+                model: None,
+                turns: Some(1),
+                tokens: Some(10),
+            },
+        })
+        .await
+        .expect("deliver while offline queues in outbox");
+    assert!(deliver_resp.queued);
+    assert_eq!(
+        hub_store
+            .list_due_outbox(Some(&NodeId("spoke".to_string())), i64::MAX, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    hub_cancel.cancel();
+    hub_task.abort();
+    hub_rt.shutdown().await;
+    spoke_rt.shutdown().await;
 }

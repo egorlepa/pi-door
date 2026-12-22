@@ -92,6 +92,7 @@ fn sample_session_summary(id: &str, title: &str) -> SessionSummary {
         created_at: 1_700_000_000_000,
         updated_at: 1_700_000_000_100,
         subagents: Vec::new(),
+        node_offline: false,
     }
 }
 
@@ -537,12 +538,14 @@ fn make_test_state(
     };
     let push = Arc::new(PushService::new(store.clone(), config.vapid_subject.clone()).unwrap());
     let assets = Arc::new(UiAssets::new(ui_dist_dir));
+    let federation = crate::FederationManager::standalone(node.clone(), store.clone());
     let state = DoorServerState {
         node,
         store,
         push,
         assets,
         config,
+        federation,
     };
     (state, TempDirGuard(tmp))
 }

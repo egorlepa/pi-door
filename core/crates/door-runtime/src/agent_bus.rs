@@ -3,9 +3,9 @@ use crate::system_tools::req_str;
 use async_trait::async_trait;
 use door_proto::{
     AgentBus, AgentPeer, AgentSendMode, AgentSendRequest, AgentSendResult, AgentSpawnRequest,
-    AgentSpawnResult, DeliveryStatus, DoorError, DoorResult, MsgId, SessionAction, SessionCommand,
-    SessionId, SessionLifecycle, SessionStatus, Tool, ToolContext, ToolDefinition, ToolDisplay,
-    ToolDisplayAgentPeer, ToolExposure, ToolOutput,
+    AgentSpawnResult, DeliveryStatus, DoorError, DoorResult, MsgId, NodeId, NodeInfo,
+    SessionAction, SessionCommand, SessionId, SessionLifecycle, SessionStatus, Tool, ToolContext,
+    ToolDefinition, ToolDisplay, ToolDisplayAgentPeer, ToolExposure, ToolOutput,
 };
 use door_store::{NewSessionRecord, StoredSession};
 use door_tools::{expand_home, resolve_scope};
@@ -111,6 +111,26 @@ pub fn render_agents_section(templates: &[AgentTemplate]) -> Option<String> {
     }
     out.push_str("</agents>");
     Some(out)
+}
+
+
+/// Renders the `<nodes>` dynamic tail section when remote spawnable nodes are configured,
+/// or `None` in standalone mode (zero extra prompt tokens).
+/// Intentionally omits volatile online/offline state and verbose descriptions so laptop sleep/wake
+/// never triggers mid-conversation `SystemUpdate` churn.
+pub fn render_nodes_section(nodes: &[NodeInfo], local_node_id: &NodeId) -> Option<String> {
+    let remote_ids: Vec<&str> = nodes
+        .iter()
+        .filter(|n| &n.id != local_node_id && n.can_spawn)
+        .map(|n| n.id.as_str())
+        .collect();
+    if remote_ids.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<nodes>\nCurrent node: {local_node_id}. Other nodes (for `agent_spawn` `node` only when targeting that machine): {}\n</nodes>",
+        remote_ids.join(", ")
+    ))
 }
 
 fn parse_agent_template(default_name: &str, raw: &str, path: PathBuf) -> AgentTemplate {
@@ -522,57 +542,107 @@ impl AgentBus for LocalAgentBus {
 
         Ok(stopped)
     }
+
+    async fn deliver_subagent_result(
+        &self,
+        parent_session_id: &SessionId,
+        _parent_node_id: Option<&NodeId>,
+        command: SessionCommand,
+    ) -> DoorResult<()> {
+        let rt = self.upgrade()?;
+        let _ = rt.deliver_command(parent_session_id, command, true).await?;
+        Ok(())
+    }
 }
 
 /// Eager built-in tool for spawning a background subagent session.
 pub struct AgentSpawnTool {
     bus: Arc<dyn AgentBus>,
+    include_node_param: bool,
 }
 
 impl AgentSpawnTool {
     pub fn new(bus: Arc<dyn AgentBus>) -> Self {
-        Self { bus }
+        Self {
+            bus,
+            include_node_param: false,
+        }
+    }
+
+    pub fn with_node_param(mut self, enabled: bool) -> Self {
+        self.include_node_param = enabled;
+        self
     }
 }
 
 #[async_trait]
 impl Tool for AgentSpawnTool {
     fn definition(&self) -> ToolDefinition {
+        let mut props = serde_json::Map::new();
+        props.insert(
+            "name".to_string(),
+            json!({
+                "type": "string",
+                "description": "Short descriptive name for the subagent."
+            }),
+        );
+        props.insert(
+            "prompt".to_string(),
+            json!({
+                "type": "string",
+                "description": "Initial task instructions for the subagent."
+            }),
+        );
+        props.insert(
+            "cwd".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional working directory (defaults to caller cwd)."
+            }),
+        );
+        props.insert(
+            "template".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional agent template name from <agents>."
+            }),
+        );
+        props.insert(
+            "provider".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional LLM provider override."
+            }),
+        );
+        props.insert(
+            "model".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional model id or alias override."
+            }),
+        );
+        props.insert(
+            "thinking".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional thinking level override."
+            }),
+        );
+        if self.include_node_param {
+            props.insert(
+                "node".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "Optional target node ID from <nodes> (only when targeting another machine; defaults to current node)."
+                }),
+            );
+        }
         ToolDefinition {
             name: "agent_spawn".to_string(),
             description: "Spawn a background subagent session to work on a task in parallel. Returns a short ref immediately; the subagent's final response is pushed back automatically when it finishes.".to_string(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "Short descriptive name for the subagent."
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "Initial task instructions for the subagent."
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": "Optional working directory (defaults to caller cwd)."
-                    },
-                    "template": {
-                        "type": "string",
-                        "description": "Optional agent template name from <agents>."
-                    },
-                    "provider": {
-                        "type": "string",
-                        "description": "Optional LLM provider override."
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": "Optional model id or alias override."
-                    },
-                    "thinking": {
-                        "type": "string",
-                        "description": "Optional thinking level override."
-                    }
-                },
+                "properties": props,
                 "required": ["name", "prompt"],
                 "additionalProperties": false
             }),
@@ -590,6 +660,10 @@ impl Tool for AgentSpawnTool {
             Ok(p) => p,
             Err(err_out) => return Ok(err_out),
         };
+        let node_id = opt_str(&args, "node", Some("node_id"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(NodeId);
 
         let req = AgentSpawnRequest {
             parent_session_id: ctx.session_id,
@@ -600,15 +674,20 @@ impl Tool for AgentSpawnTool {
             provider: opt_str(&args, "provider", None),
             model_id: opt_str(&args, "model", Some("model_id")),
             thinking_level: opt_str(&args, "thinking", Some("thinking_level")),
-            node_id: None,
+            node_id,
         };
 
         let res = self.bus.spawn(req).await?;
+        let node_note = if res.node_id != ctx.node_id {
+            format!(" on node '{}'", res.node_id)
+        } else {
+            String::new()
+        };
         Ok(ToolOutput {
             content: vec![door_proto::ContentBlock::Text {
                 text: format!(
-                    "Spawned subagent '{}' (ref: {}, session_id: {}). Its result will be delivered automatically when done.",
-                    name, res.r#ref, res.session_id
+                    "Spawned subagent '{}'{} (ref: {}, session_id: {}). Its result will be delivered automatically when done.",
+                    name, node_note, res.r#ref, res.session_id
                 ),
             }],
             is_error: false,

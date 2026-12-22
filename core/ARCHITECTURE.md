@@ -136,9 +136,15 @@ SQLite в режиме `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; 
   - Статика `ui/` с перечитыванием ассетов по `SIGHUP` без разрыва активных сессий.
 - На стороне фронтенда обновляется только тонкий адаптер протокола (`shared/protocol.ts`, `shared/session-state.ts`, `ui/session-client.ts`); Preact-компоненты `ui/*.tsx` не переписываются.
 
-## 6. Задел под будущую федерацию (6 швов без сетевого кода сейчас)
+## 6. Федерация нод (реализовано поверх HTTP/SSE и 6 швов)
 
-Сетевой слой не пишется до доказанной необходимости, но следующие инварианты обязательны с Среза 1:
+Федерация работает без отдельного транспортного протокола и без нового крейта - через прямой HTTP/SSE (`door-server/src/federation.rs`) между хабом и нодами (поверх LAN/VPN) с общим per-peer Bearer-токеном:
+- Каждая нода владеет своей SQLite `door.db` и `blobs/` (единый писатель, автономная работа и независимый `door restart` с чекпоинтом).
+- Хаб держит фоновый SSE (`/api/sessions/events`) к пирам по `urls` (failover LAN/VPN), кэширует последние `SessionSummary` в `peer_sessions_cache`, склеивает каталог и кросс-нодовых сабагентов для UI и `PushService`, проксирует `/api/sessions/*`, `/api/files/*`, `/api/git/*`, `/api/folders`, `/api/scopes`, `/api/models`, `/api/system/restart?node=...` и кэширует `blobs/` (read-through с проверкой SHA-256).
+- Кросс-нодовые `agent_spawn`/`agent_send`/`agent_list`/`agent_stop` и возврат результатов идут через `FederatedAgentBus` (`/api/fed/*` на хабе и `/api/internal/*` на нодах) с проверкой `allow_spawn_from` и таблицей `fed_outbox` + дедупликацией по `idx_entries_msg_id`.
+- В standalone-режиме (без `[federation]`) фоновые задачи, `<nodes>` в `SystemUpdate` и элементы выбора ноды в UI полностью отключены.
+
+Исходные 6 швов, на которых это построено:
 
 1. **`NodePort` на границе `door-server <-> door-runtime`:** HTTP-хэндлеры работают строго через `Arc<dyn NodePort>` (сессии, события, файлы, git, scopes, models, blobs), никогда не обращаясь напрямую к `std::fs`, `git` или `rusqlite`.
 2. **Сериализуемые `SessionCommand` / `SessionEvent { seq, ts, payload }`:** все взаимодействия с `SessionActor` готовы к пересылке по сети без рефакторинга.

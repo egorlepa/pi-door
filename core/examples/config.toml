@@ -72,3 +72,24 @@ timeout_ms = 5000
 [mcp]
 # Expose deferred MCP resource tools (list_mcp_resources, list_mcp_resource_templates, read_mcp_resource):
 expose_resources = false
+
+# Optional HTTP/SSE federation across multiple Door nodes (hub + spokes):
+# [federation]
+# label = "hub"
+# default_node = "desktop"
+# node_order = ["desktop", "hub"]
+# description = "Main always-on server"
+# # Optional custom CA PEM for verifying peer/hub mkcert HTTPS certs:
+# # tls_ca_cert = "~/.local/share/mkcert/rootCA.pem"
+# # Spoke mode (points to hub and authenticates incoming hub requests):
+# # hub_url = "https://198.51.100.10:3737"
+# # auth_token_cmd = ["secret-tool", "lookup", "service", "door-fed", "user", "desktop"]
+# # allow_spawn_from = ["hub"]
+#
+# # Hub mode (aggregates peer catalogs, proxies UI/FS/Git/Blobs, routes cross-node subagents):
+# # [federation.peers.desktop]
+# # label = "desktop"
+# # description = "Workstation with local repos and browser"
+# # urls = ["https://198.51.100.20:3737"]
+# # token_cmd = ["secret-tool", "lookup", "service", "door-fed", "user", "desktop"]
+# # allow_spawn_from = ["hub", "laptop"]

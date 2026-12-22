@@ -1,4 +1,5 @@
-import type { PiModel, SessionAttention, SessionLifecycle, SessionStatus, SubagentItem } from "./protocol";
+import type { NodeInfo, PiModel, SessionAttention, SessionLifecycle, SessionStatus, SubagentItem } from "./protocol";
+export type { NodeInfo };
 
 export const isSessionId = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
@@ -27,6 +28,13 @@ export interface SessionSummary {
   lastSeq?: number;
   lastSeenSeq?: number;
   subagents?: SubagentItem[];
+  nodeOffline?: boolean;
+}
+
+export interface NodesResponse {
+  localNodeId: string;
+  defaultNodeId?: string;
+  nodes: NodeInfo[];
 }
 
 export const sessionAttention = (item: Pick<SessionSummary, "attention">): Exclude<SessionAttention, "none"> | undefined =>

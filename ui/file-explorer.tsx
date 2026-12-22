@@ -21,6 +21,7 @@ export type ExplorerMode = "files" | "changes";
 
 export interface FileExplorerProps {
   rootPath?: string;
+  nodeId?: string;
   activeFilePath?: string;
   mode?: ExplorerMode;
   onModeChange?(mode: ExplorerMode): void;
@@ -63,8 +64,12 @@ function getRootCache(root: string): RootCache {
   return cache;
 }
 
-export function dropExplorerCache(root: string): void {
-  rootCaches.delete(root);
+export function explorerCacheKey(root: string, nodeId?: string): string {
+  return nodeId ? `${nodeId}\0${root}` : root;
+}
+
+export function dropExplorerCache(root: string, nodeId?: string): void {
+  rootCaches.delete(explorerCacheKey(root, nodeId));
 }
 
 function fileExtCategory(name: string): string {
@@ -146,6 +151,7 @@ function gitStatusTitle(file: GitChangedFile): string {
 
 export function FileExplorer({
   rootPath,
+  nodeId,
   activeFilePath,
   mode = "files",
   onModeChange,
@@ -182,6 +188,8 @@ export function FileExplorer({
   const dirControllers = useRef(new Map<string, AbortController>());
   const rootRef = useRef(rootPath);
   rootRef.current = rootPath;
+  const nodeRef = useRef(nodeId);
+  nodeRef.current = nodeId;
   const hiddenRef = useRef(showHidden);
   hiddenRef.current = showHidden;
 
@@ -190,11 +198,12 @@ export function FileExplorer({
   const fetchDir = useCallback(async (dirPath: string, force = false): Promise<FileTreeResponse | undefined> => {
     const currentRoot = rootRef.current;
     if (!currentRoot) return undefined;
-    const cache = getRootCache(currentRoot);
+    const cache = getRootCache(explorerCacheKey(currentRoot, nodeRef.current));
     if (!force && cache.dirs.has(dirPath)) return cache.dirs.get(dirPath);
 
     const hidden = hiddenRef.current;
-    const flightKey = `${currentRoot}\0${hidden ? "1" : "0"}\0${dirPath}`;
+    const curNode = nodeRef.current;
+    const flightKey = `${curNode ?? ""}\0${currentRoot}\0${hidden ? "1" : "0"}\0${dirPath}`;
     const existing = inFlightDirs.current.get(flightKey);
     if (existing && !force) return existing;
 
@@ -221,10 +230,11 @@ export function FileExplorer({
     });
 
     const params = new URLSearchParams({ dir: dirPath, hidden: hidden ? "1" : "0" });
+    if (curNode) params.set("node", curNode);
     const promise = webApi<FileTreeResponse>(`/api/files/tree?${params.toString()}`, undefined, controller.signal)
       .then((res) => {
         if (!isCurrent()) return undefined;
-        if (rootRef.current === currentRoot && hiddenRef.current === hidden) {
+        if (rootRef.current === currentRoot && nodeRef.current === curNode && hiddenRef.current === hidden) {
           cache.dirs.set(dirPath, res);
           bumpTree();
         }
@@ -268,7 +278,7 @@ export function FileExplorer({
     setSearchError(undefined);
     setDirErrors(new Map());
     if (!rootPath) return;
-    const cache = getRootCache(rootPath);
+    const cache = getRootCache(explorerCacheKey(rootPath, nodeId));
     if (!cache.dirs.has(rootPath)) void fetchDir(rootPath);
     else bumpTree();
   }, [rootPath, fetchDir, bumpTree]);
@@ -279,7 +289,7 @@ export function FileExplorer({
     if (prevHidden.current === showHidden) return;
     prevHidden.current = showHidden;
     if (!rootPath) return;
-    const cache = getRootCache(rootPath);
+    const cache = getRootCache(explorerCacheKey(rootPath, nodeId));
     cache.dirs.clear();
     bumpTree();
     void fetchDir(rootPath, true);
@@ -343,6 +353,7 @@ export function FileExplorer({
     setSearchError(undefined);
     const timer = window.setTimeout(() => {
       const params = new URLSearchParams({ root: rootPath, q: trimmed, hidden: showHidden ? "1" : "0" });
+      if (nodeId) params.set("node", nodeId);
       void webApi<FileSearchResponse>(`/api/files/search?${params.toString()}`, undefined, controller.signal)
         .then((res) => {
           if (controller.signal.aborted) return;
@@ -362,11 +373,11 @@ export function FileExplorer({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, rootPath, showHidden]);
+  }, [query, rootPath, nodeId, showHidden]);
 
   const toggleDir = useCallback((dirPath: string) => {
     if (!rootPath) return;
-    const cache = getRootCache(rootPath);
+    const cache = getRootCache(explorerCacheKey(rootPath, nodeId));
     if (cache.expanded.has(dirPath)) {
       cache.expanded.delete(dirPath);
       bumpTree();
@@ -382,7 +393,7 @@ export function FileExplorer({
   useEffect(() => {
     void treeVersion;
     if (!onWatchedDirsChange) return;
-    const dirs = rootPath ? [rootPath, ...getRootCache(rootPath).expanded] : [];
+    const dirs = rootPath ? [rootPath, ...getRootCache(explorerCacheKey(rootPath, nodeId)).expanded] : [];
     const key = dirs.join("\0");
     if (key === lastWatchedKeyRef.current) return;
     lastWatchedKeyRef.current = key;
@@ -394,7 +405,7 @@ export function FileExplorer({
   useEffect(() => {
     if (!dirtyDirs || !rootPath || dirtyDirs.seq === lastDirtySeq.current) return;
     lastDirtySeq.current = dirtyDirs.seq;
-    const cache = getRootCache(rootPath);
+    const cache = getRootCache(explorerCacheKey(rootPath, nodeId));
     for (const dir of dirtyDirs.dirs) {
       if (dir === rootPath || cache.expanded.has(dir)) {
         void fetchDir(dir, true);
@@ -404,7 +415,7 @@ export function FileExplorer({
 
   const handleCollapseAll = useCallback(() => {
     if (!rootPath) return;
-    const cache = getRootCache(rootPath);
+    const cache = getRootCache(explorerCacheKey(rootPath, nodeId));
     if (cache.expanded.size === 0) return;
     cache.expanded.clear();
     bumpTree();
@@ -413,7 +424,7 @@ export function FileExplorer({
   const flatRows = useMemo((): FlatTreeRow[] => {
     void treeVersion;
     if (!rootPath) return [];
-    const cache = getRootCache(rootPath);
+    const cache = getRootCache(explorerCacheKey(rootPath, nodeId));
     const rows: FlatTreeRow[] = [];
 
     const walk = (dirPath: string, depth: number) => {
@@ -522,7 +533,7 @@ export function FileExplorer({
     }
   };
 
-  const rootCache = rootPath ? getRootCache(rootPath) : undefined;
+  const rootCache = rootPath ? getRootCache(explorerCacheKey(rootPath, nodeId)) : undefined;
   const rootListing = rootPath ? rootCache?.dirs.get(rootPath) : undefined;
   const rootLoading = Boolean(rootPath && loadingDirs.has(rootPath) && !rootListing);
   const rootError = rootPath ? dirErrors.get(rootPath) : undefined;

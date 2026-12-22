@@ -257,10 +257,11 @@ export function isMarkdownFileName(fileName: string): boolean {
   return lower.endsWith(".md") || lower.endsWith(".markdown") || lower.endsWith(".mkd");
 }
 
-export function fileRawUrl(filePath: string, options?: { download?: boolean; mtimeMs?: number }): string {
+export function fileRawUrl(filePath: string, options?: { download?: boolean; mtimeMs?: number; nodeId?: string }): string {
   const params = new URLSearchParams({ path: filePath });
   if (options?.download) params.set("download", "1");
   if (options?.mtimeMs !== undefined) params.set("v", String(Math.floor(options.mtimeMs)));
+  if (options?.nodeId) params.set("node", options.nodeId);
   return `/api/files/raw?${params.toString()}`;
 }
 

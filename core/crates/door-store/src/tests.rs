@@ -953,3 +953,111 @@ fn kv_take_is_atomic_and_single_use() {
     assert_eq!(store.take_kv("restart_checkpoint").unwrap(), None);
     assert_eq!(store.get_kv("restart_checkpoint").unwrap(), None);
 }
+
+#[test]
+fn federation_peer_cache_and_outbox_round_trip() {
+    use door_proto::{
+        ModelRef, MsgId, SessionCommand, SessionLifecycle, SessionStatus, SessionSummary,
+    };
+
+    let dir = TempDir::new("fed-store");
+    let store = DoorStore::open_in_memory(dir.path().join("blobs")).expect("open");
+
+    let peer_a = NodeId("node-a".to_string());
+    let summary = SessionSummary {
+        id: SessionId("sess-remote-1".to_string()),
+        node_id: peer_a.clone(),
+        parent_session_id: None,
+        parent_node_id: None,
+        cwd: "/srv/app".to_string(),
+        title: "Remote Build".to_string(),
+        status: SessionStatus::Idle,
+        lifecycle: SessionLifecycle::Active,
+        archive_reason: None,
+        attention: SessionAttention::None,
+        attention_at: None,
+        active_work: false,
+        paused_for_restart: false,
+        scope_label: Some("infra".to_string()),
+        scope_root: Some("/srv".to_string()),
+        model: ModelRef {
+            provider: "magpie".to_string(),
+            id: "test-model".to_string(),
+            name: None,
+            reasoning: Some(false),
+            context_window: None,
+            max_tokens: None,
+        },
+        thinking_level: "off".to_string(),
+        last_seq: 3,
+        last_seen_seq: 3,
+        created_at: 100,
+        updated_at: 200,
+        subagents: Vec::new(),
+        node_offline: false,
+    };
+
+    store
+        .replace_peer_sessions(&peer_a, std::slice::from_ref(&summary))
+        .expect("replace peer sessions");
+    let cached = store
+        .list_cached_peer_sessions(&peer_a)
+        .expect("list cached peer sessions");
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].id, summary.id);
+    assert_eq!(cached[0].title, "Remote Build");
+
+    // Replacing with empty clears the peer cache.
+    store.replace_peer_sessions(&peer_a, &[]).expect("clear");
+    assert!(store.list_cached_peer_sessions(&peer_a).unwrap().is_empty());
+
+    // Outbox enqueue is idempotent per msg_id and supports filtering + backoff + delete.
+    let msg_id = MsgId::new();
+    let target_sid = SessionId("parent-1".to_string());
+    let cmd = SessionCommand::DeliverSubagentResult {
+        msg_id: msg_id.clone(),
+        subagent_id: SessionId("child-1".to_string()),
+        subagent_ref: "abc123".to_string(),
+        subagent_name: "worker".to_string(),
+        status: "done".to_string(),
+        output: "finished ok".to_string(),
+        template: None,
+        model: None,
+        turns: Some(1),
+        tokens: Some(42),
+    };
+    store
+        .enqueue_outbox(&msg_id, &peer_a, &target_sid, &cmd)
+        .expect("enqueue");
+    // Duplicate msg_id is ignored.
+    store
+        .enqueue_outbox(&msg_id, &peer_a, &target_sid, &cmd)
+        .expect("enqueue dup");
+
+    let due = store
+        .list_due_outbox(Some(&peer_a), i64::MAX, 10)
+        .expect("list due");
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].msg_id, msg_id);
+    assert_eq!(due[0].attempts, 0);
+
+    // Scheduling future retry hides it until due time.
+    let future_ms = due[0].next_retry_at + 60_000;
+    store
+        .mark_outbox_retry(&msg_id, 1, future_ms)
+        .expect("mark retry");
+    assert!(
+        store
+            .list_due_outbox(Some(&peer_a), future_ms - 1, 10)
+            .unwrap()
+            .is_empty()
+    );
+    let due_later = store
+        .list_due_outbox(Some(&peer_a), future_ms, 10)
+        .unwrap();
+    assert_eq!(due_later.len(), 1);
+    assert_eq!(due_later[0].attempts, 1);
+
+    assert!(store.delete_outbox(&msg_id).expect("delete"));
+    assert!(store.list_due_outbox(None, i64::MAX, 10).unwrap().is_empty());
+}

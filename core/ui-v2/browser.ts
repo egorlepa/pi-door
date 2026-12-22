@@ -127,7 +127,7 @@ function findParentContextForSubagent(sessionId: string, parentSessionId?: strin
   return {};
 }
 
-type SessionMetaSummary = Pick<SessionSummary, "title" | "cwd" | "scopeLabel" | "scopeRoot"> & {
+type SessionMetaSummary = Pick<SessionSummary, "title" | "cwd" | "scopeLabel" | "scopeRoot" | "nodeId" | "nodeOffline"> & {
   parentSessionId?: string;
   subagent?: SubagentViewMeta;
 };
@@ -138,7 +138,7 @@ interface OpenChatOptions {
   onRefreshSessions: () => Promise<void>;
   onClosed: (view: SessionView) => void;
   onOpenFile: (href: string, cwd?: string) => void;
-  onCwdChange: (id: string, cwd?: string) => void;
+  onCwdChange: (id: string, cwd?: string, nodeId?: string) => void;
   onParentResolved?: (sessionId: string, parentSessionId: string) => void;
   onAgentActivity?: () => void;
 }
@@ -148,11 +148,13 @@ interface SessionView {
   id: string;
   container: HTMLDivElement;
   readonly cwd: string | undefined;
+  readonly nodeId: string | undefined;
   readonly parentSessionId: string | undefined;
   readonly disposed: boolean;
   canKeepWarm(summary: SessionSummary | undefined): boolean;
   canPreserveDraft(): boolean;
   activate(summary?: SessionSummary): void;
+  syncCatalogSummary(summary?: SessionSummary): void;
   deactivate(): void;
   reconnect(): void;
   regenerateTitle(): Promise<void>;
@@ -164,6 +166,7 @@ const cacheRoot = byId("chat-cache");
 const conversation = byId("conversation");
 const titleEl = byId("session-title");
 const regenerateTitleBtn = byId<HTMLButtonElement>("regenerate-title");
+const nodeEl = document.getElementById("session-node");
 const scopeEl = document.getElementById("session-scope");
 const connection = byId("connection");
 const mobileQuery = window.matchMedia("(max-width: 900px)");
@@ -220,6 +223,17 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     if (titleEl.textContent !== title) titleEl.textContent = title;
     if (titleEl.title !== cwd) titleEl.title = cwd;
     syncRegenerateTitleBtn();
+    if (nodeEl) {
+      const nodeId = meta?.nodeId;
+      const multi = (projects?.getNodes().length ?? 0) > 1;
+      const showNode = Boolean(multi && nodeId);
+      nodeEl.hidden = !showNode;
+      if (showNode && nodeId) {
+        const label = projects?.getNodeLabel(nodeId) ?? nodeId;
+        if (nodeEl.textContent !== label) nodeEl.textContent = label;
+        nodeEl.title = `Node: ${nodeId}`;
+      }
+    }
     if (scopeEl) {
       if (scopeEl.textContent !== scope) scopeEl.textContent = scope;
       if (scopeEl.title !== cwd) scopeEl.title = cwd;
@@ -234,6 +248,8 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       cwd: meta.cwd,
       scopeLabel: meta.scopeLabel,
       scopeRoot: meta.scopeRoot,
+      nodeId: meta.nodeId ?? cachedMeta?.nodeId,
+      nodeOffline: false,
       parentSessionId: meta.parentSessionId ?? parentSessionId,
       subagent: subagent ?? cachedMeta?.subagent,
     };
@@ -242,14 +258,19 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       options.onParentResolved?.(id, meta.parentSessionId);
     }
     renderHeaderMeta(cachedMeta);
-    options.onCwdChange(id, meta.cwd);
+    options.onCwdChange(id, meta.cwd, cachedMeta.nodeId);
   };
 
-  const connectionStatus = () =>
-    notFound ? (isSubagentView() ? "Subagent not found" : "Session not found")
+  const connectionStatus = () => {
+    if (cachedMeta?.nodeOffline) {
+      const label = cachedMeta.nodeId ? (projects?.getNodeLabel(cachedMeta.nodeId) ?? cachedMeta.nodeId) : "Node";
+      return `${label} offline`;
+    }
+    return notFound ? (isSubagentView() ? "Subagent not found" : "Session not found")
       : !hasLoadedData ? "Connecting…"
         : !isSubagentView() && lastLifecycle === "archived" ? "Archived"
           : navigator.onLine === false ? "Offline" : "";
+  };
 
   const markSeen = () => {
     if (isSubagentView() || disposed || !active || lastLifecycle === "archived") return;
@@ -565,6 +586,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     id,
     container,
     get cwd() { return cachedMeta?.cwd; },
+    get nodeId() { return cachedMeta?.nodeId; },
     get parentSessionId() { return parentSessionId; },
     get disposed() { return disposed; },
     canKeepWarm: (summary) =>
@@ -591,6 +613,25 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       connection.textContent = connectionStatus();
       setVisibleListeners(true);
       connect(summary);
+    },
+    syncCatalogSummary(summary?: SessionSummary) {
+      if (disposed) return;
+      if (summary) {
+        cachedMeta = {
+          title: cachedMeta?.title ?? summary.title,
+          cwd: cachedMeta?.cwd ?? summary.cwd,
+          scopeLabel: cachedMeta?.scopeLabel ?? summary.scopeLabel,
+          scopeRoot: cachedMeta?.scopeRoot ?? summary.scopeRoot,
+          nodeId: cachedMeta?.nodeId ?? summary.nodeId,
+          nodeOffline: summary.nodeOffline,
+          parentSessionId: cachedMeta?.parentSessionId ?? summary.parentSessionId,
+          subagent: cachedMeta?.subagent,
+        };
+      }
+      if (active) {
+        renderHeaderMeta(cachedMeta);
+        connection.textContent = connectionStatus();
+      }
     },
     deactivate() {
       if (disposed || !active) return;
@@ -708,6 +749,9 @@ function releaseActiveChat(): void {
 function syncChatCache(sessions: readonly SessionSummary[], raw?: readonly SessionSummary[]): void {
   if (raw) updateCatalogIndex(raw);
   const map = new Map(sessions.map((item) => [item.id, item]));
+  if (activeChat) {
+    activeChat.syncCatalogSummary(map.get(activeChat.id) ?? catalogIndex.get(activeChat.id));
+  }
   const liveIds = new Set<string>();
   for (const item of sessions) if (isWarmableSession(item)) liveIds.add(item.id);
   for (const [id, chat] of chatCache) {
@@ -761,7 +805,7 @@ function applyRoute(route: V2Route, options?: { isInitial?: boolean }): void {
             fileWorkspace.dropSession(closed.id);
           },
           onOpenFile: (href, cwd) => fileWorkspace.openReference(href, cwd),
-          onCwdChange: (sid, cwd) => fileWorkspace.updateCwd(sid, cwd),
+          onCwdChange: (sid, cwd, nodeId) => fileWorkspace.updateCwd(sid, cwd, nodeId && nodeId !== projects?.getLocalNodeId() ? nodeId : undefined),
           onParentResolved: (sid, parentId) => {
             if (activeChat?.id === sid) {
               projects?.setRoute({ sessionId: parentId, subagentId: sid, newDraft: false });
@@ -774,7 +818,9 @@ function applyRoute(route: V2Route, options?: { isInitial?: boolean }): void {
       }
     }
     const effectiveCwd = activeChat?.cwd ?? parentCtx.subagentSummary?.cwd ?? summary?.cwd;
-    fileWorkspace.setSession(targetId, effectiveCwd);
+    const rawNodeId = activeChat?.nodeId ?? parentCtx.subagentSummary?.nodeId ?? summary?.nodeId;
+    const effectiveNodeId = rawNodeId && rawNodeId !== projects?.getLocalNodeId() ? rawNodeId : undefined;
+    fileWorkspace.setSession(targetId, effectiveCwd, effectiveNodeId);
     if (!parentCtx.parentId && !activeChat?.parentSessionId && !options?.isInitial && !mobileQuery.matches) {
       activeChat?.container.querySelector<HTMLTextAreaElement>("textarea.prompt-input")?.focus({ preventScroll: true });
     }

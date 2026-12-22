@@ -45,6 +45,10 @@ async fn real_main() -> Result<i32> {
             commands::run::run(&paths, args).await?;
             Ok(0)
         }
+        Commands::Nodes(args) => {
+            commands::nodes::run(&paths, args).await?;
+            Ok(0)
+        }
         Commands::Mcp { command } => {
             commands::mcp::run(&paths, command).await?;
             Ok(0)

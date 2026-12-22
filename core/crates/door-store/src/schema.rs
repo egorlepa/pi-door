@@ -2,7 +2,7 @@ use crate::sql_err;
 use door_proto::DoorResult;
 use rusqlite::{Connection, params};
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -109,6 +109,30 @@ CREATE TABLE IF NOT EXISTS kv_state (
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS peer_sessions_cache (
+    node_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_peer_sessions_cache_node
+    ON peer_sessions_cache(node_id);
+
+CREATE TABLE IF NOT EXISTS fed_outbox (
+    msg_id TEXT PRIMARY KEY,
+    target_node_id TEXT NOT NULL,
+    target_session_id TEXT NOT NULL,
+    command_json TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fed_outbox_retry
+    ON fed_outbox(target_node_id, next_retry_at);
 "#;
 
 pub fn configure_connection(conn: &Connection, enable_wal: bool) -> DoorResult<()> {

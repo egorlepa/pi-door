@@ -1,8 +1,8 @@
 use crate::config::WireProtocol;
 use crate::error::DoorResult;
 use crate::events::{
-    ActionAck, CreateSessionRequest, RestartStatus, SessionAction, SessionEvent, SessionSnapshot,
-    SessionSummary,
+    ActionAck, CreateSessionRequest, NodeInfo, RemoteSpawnRequest, RestartStatus, SessionAction,
+    SessionCommand, SessionEvent, SessionSnapshot, SessionSummary,
 };
 use crate::ids::{BlobHash, MsgId, NodeId, SessionId};
 use crate::message::{AgentSendMode, ContentBlock, DeliveryStatus, StopReason, TokenUsage, ToolDisplay};
@@ -233,6 +233,19 @@ pub trait AgentBus: Send + Sync {
     async fn send(&self, req: AgentSendRequest) -> DoorResult<AgentSendResult>;
     async fn list(&self, caller: &SessionId) -> DoorResult<Vec<AgentPeer>>;
     async fn stop(&self, caller: &SessionId, target: Option<&str>) -> DoorResult<Vec<String>>;
+
+    async fn deliver_subagent_result(
+        &self,
+        _parent_session_id: &SessionId,
+        _parent_node_id: Option<&NodeId>,
+        _command: SessionCommand,
+    ) -> DoorResult<()> {
+        Ok(())
+    }
+
+    async fn available_nodes(&self) -> Vec<NodeInfo> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -294,4 +307,39 @@ pub trait NodePort: Send + Sync {
     async fn restart_status(&self) -> DoorResult<RestartStatus>;
     async fn request_restart(&self, kill_bg: bool) -> DoorResult<RestartStatus>;
     async fn cancel_restart(&self) -> DoorResult<RestartStatus>;
+
+    // Federation execution hooks implemented by execution nodes (`NodeRuntime`).
+    async fn remote_spawn_subagent(
+        &self,
+        _req: RemoteSpawnRequest,
+    ) -> DoorResult<AgentSpawnResult> {
+        Err(crate::error::DoorError::Internal(
+            "remote_spawn_subagent not supported by this node".to_string(),
+        ))
+    }
+
+    async fn remote_deliver_command(
+        &self,
+        _session_id: &SessionId,
+        _command: SessionCommand,
+    ) -> DoorResult<bool> {
+        Err(crate::error::DoorError::Internal(
+            "remote_deliver_command not supported by this node".to_string(),
+        ))
+    }
+
+    async fn remote_list_subagents(
+        &self,
+        _caller_session_id: &SessionId,
+    ) -> DoorResult<Vec<AgentPeer>> {
+        Ok(Vec::new())
+    }
+
+    async fn remote_stop_subagents(
+        &self,
+        _caller_session_id: &SessionId,
+        _target: Option<&str>,
+    ) -> DoorResult<Vec<String>> {
+        Ok(Vec::new())
+    }
 }

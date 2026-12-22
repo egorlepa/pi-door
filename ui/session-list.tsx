@@ -10,6 +10,9 @@ import { ArchiveIcon } from "./icons";
 interface SessionListData {
   items: SessionSummary[];
   emptyText?: string;
+  showNodeBadges?: boolean;
+  localNodeId?: string;
+  nodeLabels?: Readonly<Record<string, string>>;
 }
 
 type SessionListProps = SessionListData & {
@@ -45,6 +48,7 @@ function describeRowState(
   archived: boolean,
 ): { dotClass: string; text: string; tone?: string } {
   if (archived) return { dotClass: "session-list-dot-unloaded", text: formatRelativeTime(item.updatedAt) };
+  if (item.nodeOffline) return { dotClass: "session-list-dot-offline", text: "offline", tone: "offline" };
   if (item.attention === "dialog") return { dotClass: "session-list-dot-dialog", text: "action", tone: "dialog" };
   if (item.attention === "error") return { dotClass: "session-list-dot-error", text: "error", tone: "error" };
   if (item.attention === "done") return { dotClass: "session-list-dot-unread", text: "ready", tone: "done" };
@@ -104,6 +108,9 @@ interface TreeState {
 interface RowContext extends TreeState {
   selectedId?: string;
   selectedSubagentId?: string;
+  showNodeBadges?: boolean;
+  localNodeId?: string;
+  nodeLabels?: Readonly<Record<string, string>>;
   open: (id: string) => void;
   openSubagent?: (parentId: string, subagentId: string) => void;
   archive: (item: SessionSummary) => void;
@@ -149,10 +156,13 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
     <span class="session-list-meta">{meta.text}</span>
   );
 
+  const nodeLabel = item.nodeId ? (ctx.nodeLabels?.[item.nodeId] ?? item.nodeId) : undefined;
+  const showNodeBadge = Boolean(ctx.showNodeBadges && item.nodeId);
   const itemClass = [
     "session-list-item",
     `session-list-item-${status}`,
     attention ? `session-list-item-attention-${attention}` : "",
+    item.nodeOffline && !archived ? "session-list-item-offline" : "",
     hasSubagents ? "session-list-item-has-children" : "",
     expanded ? "is-tree-open" : "",
   ].filter(Boolean).join(" ");
@@ -175,6 +185,7 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
               {metaNode}
             </span>
             <span class="session-list-secondary">
+              {showNodeBadge && <span class="session-list-node" title={`Node: ${item.nodeId}`}>{nodeLabel}</span>}
               <span class="session-list-scope">{scopeText}</span>
               {hasSubagents && !expanded && (
                 <span class="session-list-agents" title={countTitle}>
@@ -239,6 +250,11 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
                 >
                   <span class={`session-list-dot session-subagent-dot ${subState.dotClass}`} aria-hidden="true" />
                   <span class="session-subagent-name">{sub.name}</span>
+                  {sub.nodeId && item.nodeId && sub.nodeId !== item.nodeId && (
+                    <span class="session-subagent-node" title={`Running on ${sub.nodeId}`}>
+                      @{ctx.nodeLabels?.[sub.nodeId] ?? sub.nodeId}
+                    </span>
+                  )}
                   <span class={`session-list-meta${subState.tone ? ` session-list-meta-${subState.tone}` : ""}`}>{subState.text}</span>
                 </button>
               </li>
@@ -270,7 +286,7 @@ const withoutKey = <T,>(record: Readonly<Record<string, T>>, ids: readonly strin
   return copy;
 };
 
-function SessionList({ items, emptyText, selectedId, selectedSubagentId, open, openSubagent, archive }: SessionListProps) {
+function SessionList({ items, emptyText, selectedId, selectedSubagentId, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive }: SessionListProps) {
   const ordered = sortInboxSessions(items);
   const activeItems: SessionSummary[] = [];
   const archivedItems: SessionSummary[] = [];
@@ -307,7 +323,7 @@ function SessionList({ items, emptyText, selectedId, selectedSubagentId, open, o
   }, [items]);
 
   const ctx: RowContext = {
-    selectedId, selectedSubagentId, open, openSubagent, archive, sublistBaseId, expanded, showAll,
+    selectedId, selectedSubagentId, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive, sublistBaseId, expanded, showAll,
     toggleExpanded: (id, next, defaultExpanded) => {
       setExpanded((prev) => next === defaultExpanded ? withoutKey(prev, [id]) : { ...prev, [id]: next });
       if (!next) setShowAll((prev) => withoutKey(prev, [id]));

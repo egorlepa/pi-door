@@ -59,7 +59,10 @@ async fn parse_status_response(resp: reqwest::Response) -> Result<RestartStatus>
 
 pub async fn run(paths: &DoorPaths, args: RestartArgs) -> Result<()> {
     let base_url = resolve_target_base_url(paths, &args)?;
-    let url = format!("{base_url}/api/system/restart");
+    let url = match args.node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(node) => format!("{base_url}/api/system/restart?node={node}"),
+        None => format!("{base_url}/api/system/restart"),
+    };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()

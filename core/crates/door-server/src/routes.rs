@@ -1,21 +1,26 @@
 use crate::DoorServerState;
 use crate::assets::CachedAsset;
 use crate::error::{ApiError, ApiJson, ApiQuery};
+use crate::federation::{
+    AuthenticatedPeer, X_DOOR_FROM_NODE, is_spawn_allowed, strip_node_query_param,
+};
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, OriginalUri, Path, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG,
     IF_NONE_MATCH,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use door_proto::{
-    ActionAck, BlobHash, CreateSessionRequest, DoorError, DraftModelsResponse,
-    FileContentResponse, FileSearchResponse, FileTreeResponse, FileWatchEvent, GitDiffResponse,
-    GitStatusResponse, PushSubscription, RestartStatus, ScopesResponse, SessionAction, SessionId,
-    SessionSnapshot, SessionSummary,
+    ActionAck, AgentPeer, AgentSpawnResult, BlobHash, CreateSessionRequest, DoorError,
+    DraftModelsResponse, FileContentResponse, FileSearchResponse, FileTreeResponse,
+    FileWatchEvent, GitDiffResponse, GitStatusResponse, NodeId, NodeInfo, PushSubscription,
+    RemoteAgentSendRequest, RemoteDeliverRequest, RemoteDeliverResponse, RemoteSpawnRequest,
+    RemoteStopRequest, RestartStatus, ScopesResponse, SessionAction, SessionId, SessionSnapshot,
+    SessionSummary,
 };
 use futures::stream::{self, BoxStream, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -40,6 +45,16 @@ static SERVICE_WORKER_ALLOWED: HeaderName = HeaderName::from_static("service-wor
 #[derive(Debug, Serialize)]
 pub struct SessionsResponse {
     pub sessions: Vec<SessionSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeInfo>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodesResponse {
+    pub local_node_id: NodeId,
+    pub default_node_id: NodeId,
+    pub nodes: Vec<NodeInfo>,
 }
 
 #[derive(Debug, Serialize)]
@@ -76,6 +91,14 @@ pub struct SearchQuery {
     pub q: String,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct NodeQuery {
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +106,8 @@ pub struct FileTreeQuery {
     pub dir: String,
     #[serde(default)]
     pub hidden: Option<String>,
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -93,6 +118,8 @@ pub struct FoldersQuery {
     pub query: Option<String>,
     #[serde(default)]
     pub search: Option<String>,
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +127,8 @@ pub struct FileSearchQuery {
     pub root: String,
     #[serde(default)]
     pub q: String,
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,18 +136,35 @@ pub struct FilePathQuery {
     pub path: String,
     #[serde(rename = "baseDir", default)]
     pub base_dir: Option<String>,
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct GitDiffQuery {
     pub dir: String,
     pub path: String,
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentListQuery {
+    pub caller: String,
 }
 
 // --- API handlers ---
 
 pub async fn health(State(state): State<DoorServerState>) -> Json<Value> {
     Json(json!({ "ok": true, "nodeId": state.node.node_id() }))
+}
+
+pub async fn list_nodes(State(state): State<DoorServerState>) -> Json<NodesResponse> {
+    Json(NodesResponse {
+        local_node_id: state.federation.local_node_id().clone(),
+        default_node_id: state.federation.default_node_id(),
+        nodes: state.federation.list_nodes(),
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -130,12 +176,81 @@ pub struct RequestRestartBody {
 
 pub async fn system_restart_status(
     State(state): State<DoorServerState>,
-) -> Result<Json<RestartStatus>, ApiError> {
+    ApiQuery(query): ApiQuery<NodeQuery>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        return state
+            .federation
+            .proxy_http(
+                &peer_id,
+                Method::GET,
+                "/api/internal/restart",
+                &req_headers,
+                Bytes::new(),
+            )
+            .await;
+    }
     let status = state.node.restart_status().await?;
-    Ok(Json(status))
+    Ok(Json(status).into_response())
 }
 
 pub async fn system_restart_request(
+    State(state): State<DoorServerState>,
+    ApiQuery(query): ApiQuery<NodeQuery>,
+    req_headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        return state
+            .federation
+            .proxy_http(
+                &peer_id,
+                Method::POST,
+                "/api/internal/restart",
+                &req_headers,
+                body,
+            )
+            .await;
+    }
+    let req: RequestRestartBody = if body.is_empty() {
+        RequestRestartBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("invalid restart request JSON: {e}")))?
+    };
+    let status = state.node.request_restart(req.kill_bg).await?;
+    Ok(Json(status).into_response())
+}
+
+pub async fn system_restart_cancel(
+    State(state): State<DoorServerState>,
+    ApiQuery(query): ApiQuery<NodeQuery>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        return state
+            .federation
+            .proxy_http(
+                &peer_id,
+                Method::DELETE,
+                "/api/internal/restart",
+                &req_headers,
+                Bytes::new(),
+            )
+            .await;
+    }
+    let status = state.node.cancel_restart().await?;
+    Ok(Json(status).into_response())
+}
+
+pub async fn internal_restart_status(
+    State(state): State<DoorServerState>,
+) -> Result<Json<RestartStatus>, ApiError> {
+    Ok(Json(state.node.restart_status().await?))
+}
+
+pub async fn internal_restart_request(
     State(state): State<DoorServerState>,
     body: Bytes,
 ) -> Result<Json<RestartStatus>, ApiError> {
@@ -145,42 +260,61 @@ pub async fn system_restart_request(
         serde_json::from_slice(&body)
             .map_err(|e| ApiError::bad_request(format!("invalid restart request JSON: {e}")))?
     };
-    let status = state.node.request_restart(req.kill_bg).await?;
-    Ok(Json(status))
+    Ok(Json(state.node.request_restart(req.kill_bg).await?))
 }
 
-pub async fn system_restart_cancel(
+pub async fn internal_restart_cancel(
     State(state): State<DoorServerState>,
 ) -> Result<Json<RestartStatus>, ApiError> {
-    let status = state.node.cancel_restart().await?;
-    Ok(Json(status))
+    Ok(Json(state.node.cancel_restart().await?))
 }
 
 pub async fn list_sessions(
     State(state): State<DoorServerState>,
 ) -> Result<Json<SessionsResponse>, ApiError> {
-    let sessions = state.node.list_sessions().await?;
-    Ok(Json(SessionsResponse { sessions }))
+    let sessions = state.federation.list_merged_sessions().await?;
+    let nodes = if state.federation.is_hub() {
+        state.federation.list_nodes()
+    } else {
+        Vec::new()
+    };
+    Ok(Json(SessionsResponse { sessions, nodes }))
 }
 
 pub async fn create_session(
     State(state): State<DoorServerState>,
     ApiJson(req): ApiJson<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let requested_node = req.node_id.as_ref().map(|n| n.as_str().to_string());
+    if let Some(peer_id) = state
+        .federation
+        .resolve_target_node(requested_node.as_deref())?
+    {
+        return state.federation.proxy_create_session(&peer_id, req).await;
+    }
     let session = state.node.create_session(req).await?;
     Ok((StatusCode::CREATED, Json(json!({ "session": session }))))
 }
 
 pub async fn catalog_events(State(state): State<DoorServerState>) -> Result<Response, ApiError> {
-    let live_stream = state.node.subscribe_catalog().await?;
-    let sessions = state.node.list_sessions().await?;
-    let initial_json =
-        serde_json::to_string(&SessionsResponse { sessions }).map_err(DoorError::from)?;
+    let include_nodes = state.federation.is_hub();
+    let (initial, live_stream) = state.federation.subscribe_merged_catalog().await?;
+    let initial_payload = SessionsResponse {
+        sessions: initial.sessions,
+        nodes: if include_nodes { initial.nodes } else { Vec::new() },
+    };
+    let initial_json = serde_json::to_string(&initial_payload).map_err(DoorError::from)?;
+    let shutdown = state.federation.shutdown_token();
+    let live_stream = live_stream.take_until(shutdown.cancelled_owned());
     Ok(sse_with_initial(
         Event::default().event("catalog").data(initial_json),
         live_stream,
-        |sessions| {
-            serde_json::to_string(&SessionsResponse { sessions })
+        move |snap| {
+            let payload = SessionsResponse {
+                sessions: snap.sessions,
+                nodes: if include_nodes { snap.nodes } else { Vec::new() },
+            };
+            serde_json::to_string(&payload)
                 .ok()
                 .map(|data| Event::default().event("catalog").data(data))
         },
@@ -192,21 +326,41 @@ pub async fn session_snapshot(
     Path(id): Path<String>,
 ) -> Result<Json<SessionSnapshot>, ApiError> {
     let session_id = parse_session_id(&id)?;
-    let snapshot = state.node.get_snapshot(&session_id).await?;
+    if let Some(peer_id) = state.federation.resolve_session_peer(&session_id) {
+        let snapshot = state
+            .federation
+            .proxy_get_snapshot(&peer_id, &session_id)
+            .await?;
+        return Ok(Json(snapshot));
+    }
+    let mut snapshot = state.node.get_snapshot(&session_id).await?;
+    state.federation.attach_remote_subagents_to_snapshot(&mut snapshot);
     Ok(Json(snapshot))
 }
 
 pub async fn session_events(
     State(state): State<DoorServerState>,
     Path(id): Path<String>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     ApiQuery(query): ApiQuery<SessionEventsQuery>,
 ) -> Result<Response, ApiError> {
     let session_id = parse_session_id(&id)?;
-    let (snapshot, live_stream) = state
+    if let Some(peer_id) = state.federation.resolve_session_peer(&session_id) {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
+    let (mut snapshot, live_stream) = state
         .node
         .subscribe_session(&session_id, query.from_seq)
         .await?;
+    state.federation.attach_remote_subagents_to_snapshot(&mut snapshot);
     let snapshot_json = serde_json::to_string(&snapshot).map_err(DoorError::from)?;
+    let shutdown = state.federation.shutdown_token();
+    let live_stream = live_stream.take_until(shutdown.cancelled_owned());
     Ok(sse_with_initial(
         Event::default()
             .event("snapshot")
@@ -224,28 +378,57 @@ pub async fn session_events(
 pub async fn session_action(
     State(state): State<DoorServerState>,
     Path(id): Path<String>,
-    ApiJson(action): ApiJson<SessionAction>,
-) -> Result<Json<ActionAck>, ApiError> {
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let session_id = parse_session_id(&id)?;
-    let ack = state.node.send_action(&session_id, action).await?;
-    Ok(Json(ack))
+    if let Some(peer_id) = state.federation.resolve_session_peer(&session_id) {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::POST, &path_and_query, &req_headers, body)
+            .await;
+    }
+    let action: SessionAction = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::bad_request(format!("invalid session action JSON: {e}")))?;
+    let ack: ActionAck = state.node.send_action(&session_id, action).await?;
+    Ok(Json(ack).into_response())
 }
 
 pub async fn session_seen(
     State(state): State<DoorServerState>,
     Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let session_id = parse_session_id(&id)?;
+    if let Some(peer_id) = state.federation.resolve_session_peer(&session_id) {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::POST, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     state.node.mark_seen(&session_id).await?;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true })).into_response())
 }
 
 pub async fn session_archive(
     State(state): State<DoorServerState>,
     Path(id): Path<String>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let session_id = parse_session_id(&id)?;
+    if let Some(peer_id) = state.federation.resolve_session_peer(&session_id) {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::POST, &path_and_query, &req_headers, body)
+            .await;
+    }
     let req: ArchiveSessionRequest = if body.is_empty() {
         ArchiveSessionRequest::default()
     } else {
@@ -256,48 +439,95 @@ pub async fn session_archive(
         .node
         .archive_session(&session_id, req.reason, req.force)
         .await?;
-    Ok(Json(json!({ "session": session })))
+    Ok(Json(json!({ "session": session })).into_response())
 }
 
 pub async fn session_reopen(
     State(state): State<DoorServerState>,
     Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let session_id = parse_session_id(&id)?;
+    if let Some(peer_id) = state.federation.resolve_session_peer(&session_id) {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::POST, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     let session = state.node.reopen_session(&session_id).await?;
-    Ok(Json(json!({ "session": session })))
+    Ok(Json(json!({ "session": session })).into_response())
 }
 
 pub async fn search_entries(
     State(state): State<DoorServerState>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     ApiQuery(query): ApiQuery<SearchQuery>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     let limit = query
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
     let entries = state.node.search_entries(&query.q, limit).await?;
-    Ok(Json(json!({ "entries": entries })))
+    Ok(Json(json!({ "entries": entries })).into_response())
 }
 
 pub async fn get_scopes(
     State(state): State<DoorServerState>,
-) -> Result<Json<ScopesResponse>, ApiError> {
-    let scopes = state.node.get_scopes().await?;
-    Ok(Json(scopes))
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
+    ApiQuery(query): ApiQuery<NodeQuery>,
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
+    let scopes: ScopesResponse = state.node.get_scopes().await?;
+    Ok(Json(scopes).into_response())
 }
 
 pub async fn get_models(
     State(state): State<DoorServerState>,
-) -> Result<Json<DraftModelsResponse>, ApiError> {
-    let models = state.node.get_models().await?;
-    Ok(Json(models))
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
+    ApiQuery(query): ApiQuery<NodeQuery>,
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
+    let models: DraftModelsResponse = state.node.get_models().await?;
+    Ok(Json(models).into_response())
 }
 
 pub async fn folders(
     State(state): State<DoorServerState>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     ApiQuery(query): ApiQuery<FoldersQuery>,
 ) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     let search_term = query
         .query
         .as_deref()
@@ -315,38 +545,75 @@ pub async fn folders(
 
 pub async fn files_tree(
     State(state): State<DoorServerState>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     ApiQuery(query): ApiQuery<FileTreeQuery>,
-) -> Result<Json<FileTreeResponse>, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     require_non_empty(&query.dir, "dir")?;
     let include_hidden = parse_bool_flag(query.hidden.as_deref());
-    let tree = state.node.files_tree(&query.dir, include_hidden).await?;
-    Ok(Json(tree))
+    let tree: FileTreeResponse = state.node.files_tree(&query.dir, include_hidden).await?;
+    Ok(Json(tree).into_response())
 }
 
 pub async fn files_search(
     State(state): State<DoorServerState>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     ApiQuery(query): ApiQuery<FileSearchQuery>,
-) -> Result<Json<FileSearchResponse>, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     require_non_empty(&query.root, "root")?;
-    Ok(Json(state.node.files_search(&query.root, &query.q).await?))
+    let res: FileSearchResponse = state.node.files_search(&query.root, &query.q).await?;
+    Ok(Json(res).into_response())
 }
 
 pub async fn files_content(
     State(state): State<DoorServerState>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     ApiQuery(query): ApiQuery<FilePathQuery>,
-) -> Result<Json<FileContentResponse>, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     require_non_empty(&query.path, "path")?;
-    let res = state
+    let res: FileContentResponse = state
         .node
         .files_content(&query.path, query.base_dir.as_deref())
         .await?;
-    Ok(Json(res))
+    Ok(Json(res).into_response())
 }
 
 pub async fn files_raw(
     State(state): State<DoorServerState>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     ApiQuery(query): ApiQuery<FilePathQuery>,
 ) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     require_non_empty(&query.path, "path")?;
     let raw = state
         .node
@@ -370,14 +637,29 @@ pub async fn files_raw(
 
 pub async fn files_watch(
     State(state): State<DoorServerState>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     uri: Uri,
 ) -> Result<Response, ApiError> {
+    let pairs = parse_query_pairs(uri.query());
+    let requested_node = pairs
+        .iter()
+        .find(|(k, _)| k == "node")
+        .map(|(_, v)| v.as_str());
+    if let Some(peer_id) = state.federation.resolve_target_node(requested_node)? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
+
     let mut dirs_to_watch: Vec<String> = Vec::new();
     let mut seen_dirs: HashSet<String> = HashSet::new();
     let mut watched_files_by_parent: HashMap<String, Vec<String>> = HashMap::new();
     let mut seen_files: HashSet<String> = HashSet::new();
 
-    for (key, value) in parse_query_pairs(uri.query()) {
+    for (key, value) in pairs {
         let trimmed = value.trim();
         if trimmed.is_empty() {
             continue;
@@ -417,7 +699,8 @@ pub async fn files_watch(
         streams.push(state.node.files_watch(dir).await?);
     }
 
-    let merged = stream::select_all(streams);
+    let shutdown = state.federation.shutdown_token();
+    let merged = stream::select_all(streams).take_until(shutdown.cancelled_owned());
     let updates = merged.filter_map(move |ev| {
         let payload = build_file_watch_payload(ev, &watched_files_by_parent);
         async move {
@@ -433,32 +716,68 @@ pub async fn files_watch(
 
 pub async fn git_status(
     State(state): State<DoorServerState>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     ApiQuery(query): ApiQuery<HashMap<String, String>>,
-) -> Result<Json<GitStatusResponse>, ApiError> {
+) -> Result<Response, ApiError> {
+    let requested_node = query.get("node").map(String::as_str);
+    if let Some(peer_id) = state.federation.resolve_target_node(requested_node)? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     let dir = query.get("dir").map(String::as_str).unwrap_or("");
     require_non_empty(dir, "dir")?;
-    Ok(Json(state.node.git_status(dir).await?))
+    let res: GitStatusResponse = state.node.git_status(dir).await?;
+    Ok(Json(res).into_response())
 }
 
 pub async fn git_diff(
     State(state): State<DoorServerState>,
+    OriginalUri(orig_uri): OriginalUri,
+    req_headers: HeaderMap,
     ApiQuery(query): ApiQuery<GitDiffQuery>,
-) -> Result<Json<GitDiffResponse>, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(peer_id) = state.federation.resolve_target_node(query.node.as_deref())? {
+        let path_and_query = strip_node_query_param(&orig_uri);
+        return state
+            .federation
+            .proxy_http(&peer_id, Method::GET, &path_and_query, &req_headers, Bytes::new())
+            .await;
+    }
     require_non_empty(&query.dir, "dir")?;
     require_non_empty(&query.path, "path")?;
-    Ok(Json(state.node.git_diff(&query.dir, &query.path).await?))
+    let res: GitDiffResponse = state.node.git_diff(&query.dir, &query.path).await?;
+    Ok(Json(res).into_response())
 }
 
 pub async fn read_blob(
     State(state): State<DoorServerState>,
     Path(sha256): Path<String>,
+    ApiQuery(query): ApiQuery<NodeQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     if !BlobHash::is_valid(&sha256) {
         return Err(ApiError::bad_request(format!("invalid blob hash: {sha256}")));
     }
     let normalized = sha256.to_ascii_lowercase();
-    let (bytes, mime_type) = state.node.read_blob(&BlobHash(normalized.clone())).await?;
+    let hash = BlobHash(normalized.clone());
+
+    let (bytes, mime_type) = match state.node.read_blob(&hash).await {
+        Ok(found) => found,
+        Err(DoorError::NotFound(_)) if state.federation.is_hub() => {
+            let preferred = state.federation.resolve_target_node(query.node.as_deref())?;
+            state
+                .federation
+                .fetch_and_cache_remote_blob(&hash, preferred.as_ref())
+                .await
+                .ok_or_else(|| DoorError::NotFound(format!("blob {normalized}")))?
+        }
+        Err(err) => return Err(err.into()),
+    };
+
     let mut headers = match etag_or_304(
         &req_headers,
         &format!("\"{normalized}\""),
@@ -478,6 +797,140 @@ pub async fn read_blob(
 
     Ok((StatusCode::OK, headers, bytes).into_response())
 }
+
+// --- Federation hub endpoints (`/api/fed/*`, authenticated by per-peer token) ---
+
+pub async fn fed_nodes(
+    State(state): State<DoorServerState>,
+    Extension(AuthenticatedPeer(peer_id)): Extension<AuthenticatedPeer>,
+) -> Json<NodesResponse> {
+    Json(NodesResponse {
+        local_node_id: state.federation.local_node_id().clone(),
+        default_node_id: state.federation.default_node_id(),
+        nodes: state.federation.list_nodes_for_caller(Some(&peer_id)),
+    })
+}
+
+pub async fn fed_wakeup(
+    State(state): State<DoorServerState>,
+    Extension(AuthenticatedPeer(peer_id)): Extension<AuthenticatedPeer>,
+) -> Json<Value> {
+    state.federation.trigger_peer_wakeup(&peer_id);
+    Json(json!({ "ok": true, "peer": peer_id }))
+}
+
+pub async fn fed_agent_spawn(
+    State(state): State<DoorServerState>,
+    Extension(AuthenticatedPeer(peer_id)): Extension<AuthenticatedPeer>,
+    ApiJson(req): ApiJson<RemoteSpawnRequest>,
+) -> Result<Json<AgentSpawnResult>, ApiError> {
+    let res = state.federation.hub_spawn_subagent(&peer_id, req).await?;
+    Ok(Json(res))
+}
+
+pub async fn fed_agent_deliver(
+    State(state): State<DoorServerState>,
+    Extension(AuthenticatedPeer(_peer_id)): Extension<AuthenticatedPeer>,
+    ApiJson(req): ApiJson<RemoteDeliverRequest>,
+) -> Result<Json<RemoteDeliverResponse>, ApiError> {
+    let res = state.federation.hub_deliver_command(req).await?;
+    Ok(Json(res))
+}
+
+pub async fn fed_agent_send(
+    State(state): State<DoorServerState>,
+    Extension(AuthenticatedPeer(peer_id)): Extension<AuthenticatedPeer>,
+    ApiJson(mut req): ApiJson<RemoteAgentSendRequest>,
+) -> Result<Json<door_proto::AgentSendResult>, ApiError> {
+    req.from_node_id = peer_id;
+    let res = state.federation.hub_agent_send(req).await?;
+    Ok(Json(res))
+}
+
+pub async fn fed_agent_list(
+    State(state): State<DoorServerState>,
+    Extension(AuthenticatedPeer(_peer_id)): Extension<AuthenticatedPeer>,
+    ApiQuery(query): ApiQuery<AgentListQuery>,
+) -> Result<Json<Vec<AgentPeer>>, ApiError> {
+    let caller = parse_session_id(&query.caller)?;
+    let peers = state.federation.hub_list_subagents(&caller).await?;
+    Ok(Json(peers))
+}
+
+pub async fn fed_agent_stop(
+    State(state): State<DoorServerState>,
+    Extension(AuthenticatedPeer(peer_id)): Extension<AuthenticatedPeer>,
+    ApiJson(mut req): ApiJson<RemoteStopRequest>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    req.parent_node_id = peer_id.clone();
+    let stopped = state.federation.hub_stop_subagents(&peer_id, req).await?;
+    Ok(Json(stopped))
+}
+
+// --- Internal spoke endpoints (`/api/internal/*`, authenticated by local `auth_token`) ---
+
+pub async fn internal_agent_spawn(
+    State(state): State<DoorServerState>,
+    req_headers: HeaderMap,
+    ApiJson(req): ApiJson<RemoteSpawnRequest>,
+) -> Result<Json<AgentSpawnResult>, ApiError> {
+    let from_node = req_headers
+        .get(X_DOOR_FROM_NODE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| NodeId(s.to_string()))
+        .unwrap_or_else(|| req.parent_node_id.clone());
+
+    if !is_spawn_allowed(state.federation.allow_spawn_from(), &from_node)
+        || !is_spawn_allowed(state.federation.allow_spawn_from(), &req.parent_node_id)
+    {
+        return Err(ApiError::forbidden(format!(
+            "node '{}' is not allowed to spawn subagents on '{}'",
+            req.parent_node_id,
+            state.node.node_id()
+        )));
+    }
+    let res = state.node.remote_spawn_subagent(req).await?;
+    Ok(Json(res))
+}
+
+pub async fn internal_agent_deliver(
+    State(state): State<DoorServerState>,
+    ApiJson(req): ApiJson<RemoteDeliverRequest>,
+) -> Result<Json<RemoteDeliverResponse>, ApiError> {
+    let revived = state
+        .node
+        .remote_deliver_command(&req.target_session_id, req.command)
+        .await?;
+    Ok(Json(RemoteDeliverResponse {
+        ok: true,
+        queued: false,
+        revived,
+    }))
+}
+
+pub async fn internal_agent_list(
+    State(state): State<DoorServerState>,
+    ApiQuery(query): ApiQuery<AgentListQuery>,
+) -> Result<Json<Vec<AgentPeer>>, ApiError> {
+    let caller = parse_session_id(&query.caller)?;
+    let peers = state.node.remote_list_subagents(&caller).await?;
+    Ok(Json(peers))
+}
+
+pub async fn internal_agent_stop(
+    State(state): State<DoorServerState>,
+    ApiJson(req): ApiJson<RemoteStopRequest>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let stopped = state
+        .node
+        .remote_stop_subagents(&req.parent_session_id, req.target.as_deref())
+        .await?;
+    Ok(Json(stopped))
+}
+
+// --- Web Push ---
 
 pub async fn push_vapid_key(State(state): State<DoorServerState>) -> Json<Value> {
     Json(json!({ "publicKey": state.push.public_key() }))
@@ -550,7 +1003,13 @@ pub async fn serve_assets_wildcard(
     Path(path): Path<String>,
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_named_asset(&state, &format!("/assets/{path}"), &req_headers, "public, max-age=3600", false)
+    serve_named_asset(
+        &state,
+        &format!("/assets/{path}"),
+        &req_headers,
+        "public, max-age=3600",
+        false,
+    )
 }
 
 pub async fn serve_icons_wildcard(
@@ -558,7 +1017,13 @@ pub async fn serve_icons_wildcard(
     Path(path): Path<String>,
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_named_asset(&state, &format!("/icons/{path}"), &req_headers, "public, max-age=3600", false)
+    serve_named_asset(
+        &state,
+        &format!("/icons/{path}"),
+        &req_headers,
+        "public, max-age=3600",
+        false,
+    )
 }
 
 pub async fn serve_fallback_asset(

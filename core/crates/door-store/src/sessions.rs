@@ -470,6 +470,28 @@ impl DoorStore {
         tx.commit().map_err(sql_err)?;
         Ok(ImportOutcome::Imported)
     }
+
+    pub fn delete_session(&self, session_id: &SessionId) -> DoorResult<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id.as_str()])
+            .map_err(sql_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Removes abandoned top-level active sessions that never received any entries.
+    pub fn delete_abandoned_empty_sessions(&self) -> DoorResult<usize> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM sessions
+             WHERE parent_session_id IS NULL
+               AND head_entry_id IS NULL
+               AND last_seq = 0
+               AND lifecycle = 'active'",
+            [],
+        )
+        .map_err(sql_err)
+    }
 }
 
 async_store! {
@@ -503,4 +525,6 @@ async_store! {
         |s| s.update_session_system_prompt(&session_id, &system_prompt);
     update_session_loaded_deferred_async(session_id: SessionId, loaded_deferred: Vec<String>) -> () =>
         |s| s.update_session_loaded_deferred(&session_id, &loaded_deferred);
+    delete_session_async(session_id: SessionId) -> bool =>
+        |s| s.delete_session(&session_id);
 }

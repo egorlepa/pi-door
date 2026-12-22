@@ -1,7 +1,7 @@
 use crate::adapters::{StoreBlobSink, persist_image_blocks};
 use crate::agent_bus::{
     AgentListTool, AgentSendTool, AgentSpawnTool, AgentStopTool, discover_agent_templates,
-    render_agents_section,
+    render_agents_section, render_nodes_section,
 };
 use crate::background::{BgStopTool, MonitorTool, ProcessSupervisor, truncate_utf8};
 use crate::prompt::{
@@ -27,7 +27,7 @@ use door_proto::{
     ActionAck, AgentSendMode, AttachedFile, BackgroundTaskSummary, ContentBlock, ContextUsage,
     DialogResponse, DoorConfig, DoorError, DoorResult, Entry, EntryId, EntryPayload,
     ExtensionUiStatus, ExtensionUiWidget, HarnessEvent, LlmMessage, LlmRole, LlmStreamEvent,
-    McpAction, McpServerStatus, ModelRef, MsgId, QueuedPromptItem, RestartBlocker, SessionAction,
+    McpAction, McpServerStatus, ModelRef, MsgId, NodeId, QueuedPromptItem, RestartBlocker, SessionAction,
     SessionAttention, SessionCommand, SessionDialog, UserSkill,
     SessionEvent, SessionEventPayload, SessionId, SessionLifecycle, SessionMeta, SessionSnapshot,
     SessionStats, SessionStatus, SkillSummary, StopReason, StreamDelta, SubagentStatus,
@@ -153,6 +153,7 @@ pub(crate) struct SessionLiveView {
     pub created_at: i64,
     pub updated_at: i64,
     pub last_activity_at: i64,
+    pub parent_node_id: Option<NodeId>,
     pub subagent_ref: Option<String>,
     pub subagent_name: Option<String>,
     pub subagent_type: Option<String>,
@@ -287,6 +288,25 @@ impl SessionHandle {
             return false;
         }
         now_ms.saturating_sub(v.last_activity_at) >= eviction_ms
+    }
+
+    pub fn is_empty_conversation(&self) -> bool {
+        if self.seq.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let Ok(v) = self.live.read() else {
+            return false;
+        };
+        v.meta.parent_session_id.is_none()
+            && v.meta.lifecycle == SessionLifecycle::Active
+            && v.stats.total_messages == 0
+            && !v.is_streaming
+            && !v.is_compacting
+            && !v.paused_for_restart
+            && v.queue.is_empty()
+            && v.active_dialog.is_none()
+            && v.subagents.is_empty()
+            && v.background_tasks.is_empty()
     }
 
     pub fn has_active_work(&self) -> bool {
@@ -531,6 +551,15 @@ impl SessionHandle {
         }
         replay_events.extend(drained_notices);
 
+        struct SubscriberActivityGuard(Arc<RwLock<SessionLiveView>>);
+        impl Drop for SubscriberActivityGuard {
+            fn drop(&mut self) {
+                if let Ok(mut v) = self.0.write() {
+                    v.last_activity_at = Utc::now().timestamp_millis();
+                }
+            }
+        }
+        let activity_guard = Arc::new(SubscriberActivityGuard(Arc::clone(&self.live)));
         let session_id = self.session_id.clone();
         let store = rt.store().clone();
         let bstream = BroadcastStream::new(rx);
@@ -539,6 +568,7 @@ impl SessionHandle {
             move |(mut bs, mut max_seq, ended)| {
                 let sid = session_id.clone();
                 let st = store.clone();
+                let _activity_guard = Arc::clone(&activity_guard);
                 async move {
                     if ended {
                         return None;
@@ -968,6 +998,7 @@ impl SessionActor {
             created_at: stored.created_at,
             updated_at: stored.updated_at,
             last_activity_at: now,
+            parent_node_id: stored.parent_node_id.clone(),
             subagent_ref: stored.subagent_ref.clone(),
             subagent_name: stored.subagent_name.clone(),
             subagent_type: stored.subagent_type.clone(),
@@ -2188,24 +2219,31 @@ impl SessionActor {
                                 final_text,
                                 cfg.subagent.max_result_bytes,
                             );
-                            let _ = rt
-                                .deliver_command(
-                                    &parent_id,
-                                    SessionCommand::DeliverSubagentResult {
-                                        msg_id: MsgId::new(),
-                                        subagent_id: self.session_id.clone(),
-                                        subagent_ref: sub_ref,
-                                        subagent_name: sub_name,
-                                        status: status.to_string(),
-                                        output,
-                                        template: sub_template,
-                                        model: sub_model,
-                                        turns: sub_turns,
-                                        tokens: sub_tokens,
-                                    },
-                                    true,
-                                )
-                                .await;
+                            let parent_node = self.parent_node_id();
+                            let cmd = SessionCommand::DeliverSubagentResult {
+                                msg_id: MsgId::new(),
+                                subagent_id: self.session_id.clone(),
+                                subagent_ref: sub_ref,
+                                subagent_name: sub_name,
+                                status: status.to_string(),
+                                output,
+                                template: sub_template,
+                                model: sub_model,
+                                turns: sub_turns,
+                                tokens: sub_tokens,
+                            };
+                            if let Err(err) = rt
+                                .agent_bus()
+                                .deliver_subagent_result(&parent_id, parent_node.as_ref(), cmd)
+                                .await
+                            {
+                                warn!(
+                                    session_id = %self.session_id,
+                                    parent_id = %parent_id,
+                                    error = %err,
+                                    "failed to deliver subagent result to parent"
+                                );
+                            }
                         }
                     }
 
@@ -2682,6 +2720,13 @@ impl SessionActor {
             .and_then(|v| v.meta.parent_session_id.clone())
     }
 
+    fn parent_node_id(&self) -> Option<NodeId> {
+        self.emitter.live
+            .read()
+            .ok()
+            .and_then(|v| v.parent_node_id.clone())
+    }
+
     fn upgrade_runtime(&self) -> DoorResult<Arc<NodeRuntime>> {
         self.runtime
             .upgrade()
@@ -3145,6 +3190,7 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
             discover_agent_templates(&ctx.runtime.paths().config_dir, &scope_agents_dirs);
 
         let mcp_section = ctx.runtime.mcp().render_mcp_prompt_section(Some(&cwd));
+        let available_nodes = ctx.runtime.agent_bus().available_nodes().await;
         let dynamic = DynamicSections {
             project_context: ctx.project_context.clone(),
             environment: collect_environment_section(&cwd),
@@ -3152,6 +3198,7 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
             mcp_servers: (!mcp_section.is_empty()).then_some(mcp_section),
             deferred_tools: render_deferred_tools_section(&unloaded_deferred_names),
             agents: render_agents_section(&agent_templates),
+            nodes: render_nodes_section(&available_nodes, ctx.runtime.node_id()),
             lua_patches,
         };
 
@@ -4015,7 +4062,8 @@ fn build_round_tools(
     let skill_tool: Arc<dyn Tool> = Arc::new(SkillTool::new(Arc::clone(skills)));
 
     let bus = runtime.agent_bus();
-    let agent_spawn: Arc<dyn Tool> = Arc::new(AgentSpawnTool::new(Arc::clone(&bus)));
+    let agent_spawn: Arc<dyn Tool> =
+        Arc::new(AgentSpawnTool::new(Arc::clone(&bus)).with_node_param(cfg.federation.is_enabled()));
     let agent_send: Arc<dyn Tool> = Arc::new(AgentSendTool::new(Arc::clone(&bus)));
     let agent_list: Arc<dyn Tool> = Arc::new(AgentListTool::new(Arc::clone(&bus)));
     let agent_stop: Arc<dyn Tool> = Arc::new(AgentStopTool::new(bus));

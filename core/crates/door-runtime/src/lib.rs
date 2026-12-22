@@ -13,7 +13,7 @@ pub use actor::{SessionActor, SessionHandle};
 pub use adapters::{StoreBlobSink, StoreMcpPersistence};
 pub use agent_bus::{
     AgentListTool, AgentSendTool, AgentSpawnTool, AgentStopTool, AgentTemplate, LocalAgentBus,
-    discover_agent_templates, load_agent_template, render_agents_section,
+    discover_agent_templates, load_agent_template, render_agents_section, render_nodes_section,
 };
 pub use background::{BgStopTool, MonitorTool, ProcessSupervisor};
 pub use prompt::{

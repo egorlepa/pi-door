@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ancestorDirsBetween, parseFileReference, relativeToRoot } from "../files";
+import { fileRawUrl, ancestorDirsBetween, parseFileReference, relativeToRoot } from "../files";
 
 describe("parseFileReference", () => {
   test("parses file:// URLs with line ranges and percent encoding", () => {
@@ -67,4 +67,9 @@ describe("path & formatting helpers", () => {
     ]);
     expect(ancestorDirsBetween("/other/file.ts", "/work/app")).toEqual([]);
   });
+});
+
+test("fileRawUrl appends node query param when provided", () => {
+  expect(fileRawUrl("/srv/img.png", { mtimeMs: 1234.9 })).toBe("/api/files/raw?path=%2Fsrv%2Fimg.png&v=1234");
+  expect(fileRawUrl("/srv/img.png", { download: true, nodeId: "node-b" })).toBe("/api/files/raw?path=%2Fsrv%2Fimg.png&download=1&node=node-b");
 });

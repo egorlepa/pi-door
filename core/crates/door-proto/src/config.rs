@@ -31,6 +31,7 @@ pub struct DoorConfig {
     pub background: BackgroundConfig,
     pub hooks: HooksConfig,
     pub mcp: McpConfig,
+    pub federation: FederationConfig,
 }
 
 impl Default for DoorConfig {
@@ -53,6 +54,7 @@ impl Default for DoorConfig {
             background: BackgroundConfig::default(),
             hooks: HooksConfig::default(),
             mcp: McpConfig::default(),
+            federation: FederationConfig::default(),
         }
     }
 }
@@ -63,6 +65,7 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub lan_host: Option<String>,
+    pub lan_port: Option<u16>,
     pub allowed_hosts: Vec<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -76,6 +79,7 @@ impl Default for ServerConfig {
             host: "127.0.0.1".to_string(),
             port: 7700,
             lan_host: None,
+            lan_port: None,
             allowed_hosts: Vec::new(),
             tls_cert: None,
             tls_key: None,
@@ -230,6 +234,148 @@ pub struct McpConfig {
     /// Expose deferred MCP resource tools (`list_mcp_resources`,
     /// `list_mcp_resource_templates`, `read_mcp_resource`) to sessions.
     pub expose_resources: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FederationConfig {
+    /// Display label for this node in multi-node UI (defaults to `node_id`).
+    pub label: Option<String>,
+    /// Optional default node ID selected in multi-node UI for new sessions (defaults to local node).
+    pub default_node: Option<String>,
+    /// Optional explicit display ordering of node IDs (applies to local node and peers in UI, CLI, and `<nodes>`).
+    #[serde(default)]
+    pub node_order: Vec<String>,
+    /// Optional short description of this node shown in `<nodes>` prompt section.
+    pub description: Option<String>,
+    /// Shared Bearer token required for incoming federation requests on this node.
+    pub auth_token: Option<String>,
+    /// Environment variable holding `auth_token`.
+    pub auth_token_env: Option<String>,
+    /// Command whose trimmed stdout supplies `auth_token` (e.g. `["secret-tool", "lookup", ...]`).
+    pub auth_token_cmd: Option<Vec<String>>,
+    /// Base URL of the hub node when this node operates as a spoke (e.g. `https://198.51.100.10:3737`).
+    pub hub_url: Option<String>,
+    /// Optional custom CA PEM file (e.g. mkcert rootCA.pem) for verifying peer/hub TLS certificates.
+    pub tls_ca_cert: Option<PathBuf>,
+    /// Accept self-signed/unverified TLS certificates on federation HTTP requests.
+    #[serde(default)]
+    pub tls_insecure: bool,
+    /// Require Bearer auth for all routes on the LAN listener.
+    /// Defaults to `true` when `auth_token*` is configured and `peers` is empty (spoke mode),
+    /// and `false` otherwise (hub / standalone mode).
+    pub require_auth_on_lan: Option<bool>,
+    /// Node IDs allowed to spawn subagents onto this node (`"*"` allows any authenticated peer).
+    #[serde(default)]
+    pub allow_spawn_from: Vec<String>,
+    /// Peer nodes managed by this node when operating as a hub.
+    #[serde(default)]
+    pub peers: HashMap<String, FederationPeerConfig>,
+}
+
+impl FederationConfig {
+    pub fn is_hub(&self) -> bool {
+        !self.peers.is_empty()
+    }
+
+    pub fn is_spoke(&self) -> bool {
+        self.hub_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.is_hub() || self.is_spoke()
+    }
+
+    pub fn has_auth_token(&self) -> bool {
+        self.auth_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .auth_token_env
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.auth_token_cmd.as_ref().is_some_and(|c| !c.is_empty())
+    }
+
+    pub fn effective_require_auth_on_lan(&self) -> bool {
+        self.require_auth_on_lan
+            .unwrap_or_else(|| self.has_auth_token() && !self.is_hub())
+    }
+}
+
+impl std::fmt::Debug for FederationConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FederationConfig")
+            .field("label", &self.label)
+            .field("default_node", &self.default_node)
+            .field("node_order", &self.node_order)
+            .field("description", &self.description)
+            .field("has_auth_token", &self.has_auth_token())
+            .field("hub_url", &self.hub_url)
+            .field("tls_ca_cert", &self.tls_ca_cert)
+            .field("tls_insecure", &self.tls_insecure)
+            .field("require_auth_on_lan", &self.require_auth_on_lan)
+            .field("allow_spawn_from", &self.allow_spawn_from)
+            .field("peers_count", &self.peers.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FederationPeerConfig {
+    /// Human-readable label shown in UI (defaults to peer ID).
+    pub label: Option<String>,
+    /// Candidate base URLs tried in order (e.g. LAN IP + AWG IP).
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Convenience single URL (merged with `urls` if both are set).
+    pub url: Option<String>,
+    /// Shared Bearer token for authenticating with this peer.
+    pub token: Option<String>,
+    pub token_env: Option<String>,
+    pub token_cmd: Option<Vec<String>>,
+    /// Short description shown to agents in `<nodes>`.
+    pub description: Option<String>,
+    /// Node IDs allowed by the hub to spawn subagents onto this peer (`"*"` = any node).
+    #[serde(default)]
+    pub allow_spawn_from: Vec<String>,
+}
+
+impl FederationPeerConfig {
+    pub fn candidate_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for u in self.url.iter().chain(self.urls.iter()) {
+            let trimmed = u.trim().trim_end_matches('/');
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self
+                .token_env
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.token_cmd.as_ref().is_some_and(|c| !c.is_empty())
+    }
+}
+
+impl std::fmt::Debug for FederationPeerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FederationPeerConfig")
+            .field("label", &self.label)
+            .field("urls", &self.candidate_urls())
+            .field("has_token", &self.has_token())
+            .field("description", &self.description)
+            .field("allow_spawn_from", &self.allow_spawn_from)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

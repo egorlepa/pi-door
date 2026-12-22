@@ -39,6 +39,7 @@ export interface FileViewerProps {
   tabs: readonly OpenFileTab[];
   activePath?: string;
   rootPath?: string;
+  nodeId?: string;
   maximized: boolean;
   gitChangedPaths?: ReadonlyMap<string, GitChangedFile>;
   onSelectTab(path: string): void;
@@ -378,11 +379,11 @@ function DiffView({
   );
 }
 
-function ImageView({ path, name, size, mtimeMs, mimeType }: { path: string; name: string; size: number; mtimeMs: number; mimeType: string }) {
+function ImageView({ path, name, size, mtimeMs, mimeType, nodeId }: { path: string; name: string; size: number; mtimeMs: number; mimeType: string; nodeId?: string }) {
   const [actualSize, setActualSize] = useState(false);
   const [dims, setDims] = useState<{ w: number; h: number } | undefined>(undefined);
   const [loadFailed, setLoadFailed] = useState(false);
-  const src = fileRawUrl(path, { mtimeMs });
+  const src = fileRawUrl(path, { mtimeMs, nodeId });
 
   useEffect(() => {
     setActualSize(false);
@@ -397,7 +398,7 @@ function ImageView({ path, name, size, mtimeMs, mimeType }: { path: string; name
           <FileIcon size={28} />
           <p class="fv-card-title">{name}</p>
           <p class="fv-card-meta">Could not render image preview.</p>
-          <a class="fv-download-btn" href={fileRawUrl(path, { download: true })} download={name}>Download file</a>
+          <a class="fv-download-btn" href={fileRawUrl(path, { download: true, nodeId })} download={name}>Download file</a>
         </div>
       ) : (
         <>
@@ -430,6 +431,7 @@ export function FileViewer({
   tabs,
   activePath,
   rootPath,
+  nodeId,
   maximized,
   gitChangedPaths,
   onSelectTab,
@@ -720,7 +722,7 @@ export function FileViewer({
           {!isDeleted && data && data.kind !== "dir" && (
             <a
               class="fv-icon-btn"
-              href={fileRawUrl(resolvedPath, { download: true })}
+              href={fileRawUrl(resolvedPath, { download: true, nodeId })}
               download={data.name}
               title="Download file"
               aria-label="Download file"
@@ -737,7 +739,7 @@ export function FileViewer({
             Showing first {formatFileSize(data.maxBytes)} of {formatFileSize(data.size)}.
             {lineBeyondPreview ? ` Line ${activeTab.lineStart} is beyond the preview limit.` : ""}
           </span>
-          <a href={fileRawUrl(resolvedPath, { download: true })} download={data.name}>Download full file</a>
+          <a href={fileRawUrl(resolvedPath, { download: true, nodeId })} download={data.name}>Download full file</a>
         </div>
       )}
 
@@ -771,9 +773,9 @@ export function FileViewer({
         ) : activeTab.error ? (
           <StatusCard error title={activeTab.name} meta={activeTab.error} action={<button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path, "file")}>Retry</button>} />
         ) : !data ? null : data.kind === "image" || (data.kind === "svg" && effectiveMode === "preview") ? (
-          <ImageView path={data.path} name={data.name} size={data.size} mtimeMs={data.mtimeMs} mimeType={data.mimeType} />
+          <ImageView path={data.path} name={data.name} size={data.size} mtimeMs={data.mtimeMs} mimeType={data.mimeType} nodeId={nodeId} />
         ) : data.kind === "binary" ? (
-          <StatusCard icon title={data.name} meta={`Binary file (${data.mimeType}) · ${formatFileSize(data.size)}`} action={<a class="fv-download-btn" href={fileRawUrl(data.path, { download: true })} download={data.name}>Download file</a>} />
+          <StatusCard icon title={data.name} meta={`Binary file (${data.mimeType}) · ${formatFileSize(data.size)}`} action={<a class="fv-download-btn" href={fileRawUrl(data.path, { download: true, nodeId })} download={data.name}>Download file</a>} />
         ) : data.kind === "text" && isMarkdown && effectiveMode === "preview" ? (
           <div class="fv-markdown-scroll" role="region" aria-label={`Markdown preview of ${data.name}`}>
             <div class="fv-markdown-inner">

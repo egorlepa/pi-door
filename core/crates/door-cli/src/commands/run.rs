@@ -188,15 +188,23 @@ pub(crate) async fn run_against_daemon<W: Write>(
         }
         sid
     } else {
-        let cwd = match &args.cwd {
-            Some(path) => {
+        let target_node = args
+            .node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| door_proto::NodeId(s.to_string()));
+        let cwd = match (&target_node, &args.cwd) {
+            (Some(_), Some(path)) => path.to_string_lossy().into_owned(),
+            (Some(_), None) => String::new(),
+            (None, Some(path)) => {
                 let expanded = door_tools::expand_home(&path.to_string_lossy());
                 std::fs::canonicalize(&expanded)
                     .unwrap_or(expanded)
                     .display()
                     .to_string()
             }
-            None => std::env::current_dir()
+            (None, None) => std::env::current_dir()
                 .context("failed to determine current working directory")?
                 .display()
                 .to_string(),
@@ -211,6 +219,7 @@ pub(crate) async fn run_against_daemon<W: Write>(
             &client,
             base_url,
             &CreateSessionRequest {
+                node_id: target_node,
                 cwd,
                 title: None,
                 provider,
