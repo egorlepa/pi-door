@@ -9,7 +9,6 @@
 - **Никакой привязки к `pi`:** нет эмуляции `pi --mode rpc`, нет чтения `~/.pi/agent/*`, нет JSONL-сессий. Все форматы и протоколы проектируются с нуля.
 - **Чистый промпт-кэш:** неизменяемый стартовый префикс сессии, динамические обновления только в хвост истории (`system_update`), совместимость со stateful-мостами (`agy-cli` через `magpie`) без `drop_live`.
 - **Однонодовый старт с готовыми швами под федерацию:** сетевая мультихостовость не пишется до появления практической необходимости, но архитектурные границы закладываются с первого дня (см. раздел 7).
-- **Граница доверия:** проектные `.mcp.json`, локальные скиллы/хуки в чужих репозиториях не исполняются без явного подтверждения (`project_trust` в БД).
 
 ## 2. XDG-раскладка файлов (вне `~/.pi/agent/`)
 
@@ -37,7 +36,7 @@ core/
     ├── door-store/    # SQLite WAL (rusqlite), DAG entries, FTS5, blobs/
     ├── door-llm/      # 3 адаптера (Anthropic/Responses/Chat) + LlmTransport + ModelCatalog
     ├── door-tools/    # read, bash + встроенные системные тулы
-    ├── door-mcp/      # Менеджер поверх rmcp (stdio, Streamable HTTP, OAuth 2.1, trust, deferred)
+    ├── door-mcp/      # Менеджер поверх rmcp (stdio, Streamable HTTP, OAuth 2.1, deferred)
     ├── door-ext/      # mlua (Lua 5.4 async): хуки, rtk, слэш-команды, скриптовые тулы
     ├── door-runtime/  # NodeRuntime (impl NodePort), SessionActor, ProcessSupervisor, LocalAgentBus
     ├── door-server/   # axum HTTP/SSE поверх Arc<dyn NodePort>, web-push, статика ui/ + SIGHUP
@@ -92,7 +91,7 @@ SQLite в режиме `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; 
   - `created_at INTEGER NOT NULL`
 - **`entries_fts`**: `FTS5`-индекс по извлеченному тексту сообщений для мгновенного поиска по всем сессиям.
 - **`blobs`**: `sha256 TEXT PRIMARY KEY`, `node_id TEXT NOT NULL DEFAULT 'local'`, `mime_type TEXT NOT NULL`, `byte_len INTEGER NOT NULL`, `created_at INTEGER NOT NULL`. Тело файла лежит на диске в `blobs/<ab>/<sha256>`.
-- **Служебные таблицы:** `bg_tasks`, `mcp_oauth_tokens`, `project_trust`, `push_subscriptions`, `kv_state` (VAPID-ключи, версия схемы).
+- **Служебные таблицы:** `bg_tasks`, `mcp_oauth_tokens`, `push_subscriptions`, `kv_state` (VAPID-ключи, версия схемы).
 
 ## 5. Внутреннее устройство подсистем
 
@@ -115,12 +114,12 @@ SQLite в режиме `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; 
 
 ### 5.3. `door-mcp`
 - Построен на официальном `rmcp` (stdio + Streamable HTTP/SSE + OAuth 2.1).
-- **Двухуровневый жизненный цикл:** глобальные MCP из `~/.config/door/mcp*.toml` поднимаются один раз на демон и шарятся между сессиями; проектные `.mcp.json` запускаются per-`cwd` только при наличии записи в `project_trust`.
+- **Двухуровневый жизненный цикл:** глобальные MCP из `~/.config/door/mcp*.toml` поднимаются один раз на демон и шарятся между сессиями; проектные `.mcp.json` запускаются per-`cwd` автоматически.
 - Полные JSON-схемы MCP-тулов хранятся в реестре и не засоряют промпт; в контекст уходит только список имен в `<deferred_tools>`, загрузка схем - по точным именам через `tool_search`.
 
 ### 5.4. `door-ext` (`mlua`)
 - Встраиваемый Lua 5.4 (`mlua` с `async` и `send`).
-- Хуки загружаются из `~/.config/door/hooks/*.lua` (и проектных после `project_trust`), перечитываются по `/reload` без перезапуска демона:
+- Хуки загружаются из `~/.config/door/hooks/*.lua` и проектных `<cwd>/.door/hooks/*.lua`, перечитываются по `/reload` без перезапуска демона:
   - `on_session_start(ctx)`
   - `on_before_turn(ctx)` -> дополнительные хвостовые системные секции
   - `on_tool_call(call)` -> `allow | rewrite(args) | block(reason)` (сюда переносится `rtk` и пользовательские гарды)
@@ -162,7 +161,7 @@ SQLite в режиме `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; 
    - `SessionActor`, `steer`/`followUp`, `abort`, `in-session-compaction`, `output-guard`, `dir-scope`, `environment`, `skill`, `auto-title`, `web-search`, `ProcessSupervisor` (`background`/`monitor`), `subagent` + `LocalAgentBus`.
    - Верификация: интеграционные тесты на мок-LLM (abort, compaction, ветки, сабагенты, фоновые процессы).
 3. **Срез 3 - `door-mcp`:**
-   - `rmcp` (stdio + Streamable HTTP + OAuth 2.1 + `project_trust` + `tool_search` + шаринг глобальных серверов).
+   - `rmcp` (stdio + Streamable HTTP + OAuth 2.1 + `tool_search` + шаринг глобальных серверов).
    - Верификация: живое подключение MCP-серверов, включая OAuth-поток.
 4. **Срез 4 - `door-server` + подключение `ui/`:**
    - `axum` поверх `Arc<dyn NodePort>`, все эндпоинты, `web-push`, статика `ui/` + `SIGHUP`, генерация TS-типов и обновление адаптера в `shared/`.

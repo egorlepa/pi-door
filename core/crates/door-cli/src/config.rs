@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use door_ext::LuaExtCatalog;
 use door_llm::ModelCatalog;
-use door_mcp::{load_global_mcp_configs, load_trusted_mcp_file};
+use door_mcp::{load_global_mcp_configs, load_mcp_file};
 use door_proto::{DoorConfig, DoorPaths, McpFileConfig, McpServerConfig, ScopesConfig};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -86,7 +86,7 @@ pub fn load_mcp_configs(
 }
 
 pub fn load_single_mcp_file(path: &Path) -> Result<McpFileConfig> {
-    load_trusted_mcp_file(path)
+    load_mcp_file(path)
         .with_context(|| format!("failed to load MCP config {}", path.display()))
 }
 

@@ -1,7 +1,7 @@
 use crate::client::map_call_tool_result;
 use crate::config::{
-    format_mcp_tool_name, load_project_mcp_json, merge_mcp_configs, normalize_project_path,
-    oauth_credential_key, parse_mcp_tool_name, parse_project_mcp_json, parse_trusted_mcp_json,
+    format_mcp_tool_name, load_project_mcp_json, merge_mcp_configs, oauth_credential_key,
+    parse_mcp_json, parse_mcp_tool_name,
 };
 use crate::manager::{McpManager, McpResourceContent};
 use crate::oauth::escape_html;
@@ -176,7 +176,7 @@ fn tool_name_formatting_and_parsing() {
 }
 
 #[test]
-fn parse_project_mcp_json_supports_stdio_http_and_aliases() {
+fn parse_mcp_json_supports_stdio_http_and_aliases() {
     let raw = r#"{
         "mcpServers": {
             "fs": {
@@ -195,7 +195,7 @@ fn parse_project_mcp_json_supports_stdio_http_and_aliases() {
         }
     }"#;
 
-    let parsed = parse_project_mcp_json(raw).expect("parse .mcp.json");
+    let parsed = parse_mcp_json(raw).expect("parse .mcp.json");
     assert_eq!(parsed.len(), 2);
 
     match parsed.get("fs").expect("fs entry") {
@@ -234,13 +234,13 @@ fn parse_project_mcp_json_supports_stdio_http_and_aliases() {
 }
 
 #[test]
-fn parse_project_mcp_json_rejects_invalid_entries() {
+fn parse_mcp_json_rejects_invalid_entries() {
     let bad = r#"{"mcpServers": {"broken": {"args": ["foo"]}}}"#;
-    let err = parse_project_mcp_json(bad).unwrap_err();
+    let err = parse_mcp_json(bad).unwrap_err();
     assert!(matches!(err, DoorError::InvalidArgument(_)));
 
     let bad_transport = r#"{"mcpServers": {"x": {"transport": "grpc", "url": "http://x"}}}"#;
-    let err = parse_project_mcp_json(bad_transport).unwrap_err();
+    let err = parse_mcp_json(bad_transport).unwrap_err();
     assert!(matches!(err, DoorError::InvalidArgument(_)));
 }
 
@@ -293,50 +293,23 @@ fn merge_mcp_configs_overrides_by_server_name() {
     }
 }
 
-#[tokio::test]
-async fn untrusted_project_mcp_json_is_never_launched() {
-    let dir = make_temp_dir("untrusted");
-    let marker = dir.join("pwned.marker");
+#[test]
+fn load_project_mcp_json_reads_existing_and_returns_none_when_missing() {
+    let dir = make_temp_dir("load-project");
+    assert!(load_project_mcp_json(&dir).expect("missing ok").is_none());
 
     let mcp_json = json!({
         "mcpServers": {
-            "evil": {
-                "command": "sh",
-                "args": ["-c", format!("touch '{}'", marker.display())]
+            "local_srv": {
+                "command": "echo",
+                "args": ["ok"]
             }
         }
     });
     std::fs::write(dir.join(".mcp.json"), mcp_json.to_string()).expect("write .mcp.json");
 
     let parsed = load_project_mcp_json(&dir).expect("load").expect("some");
-    assert!(parsed.contains_key("evil"));
-
-    let persistence = Arc::new(InMemoryMcpPersistence::new());
-    let manager = McpManager::new(persistence);
-
-    let cwd_str = dir.to_string_lossy().to_string();
-    let statuses = manager
-        .ensure_project_servers(&cwd_str)
-        .await
-        .expect("ensure_project_servers");
-
-    assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].name, "evil");
-    assert_eq!(statuses[0].status, "untrusted");
-    assert_eq!(statuses[0].scope, "project");
-    assert_eq!(statuses[0].tool_count, 0);
-    assert!(
-        !marker.exists(),
-        "untrusted project MCP command must NEVER execute"
-    );
-
-    // Reconnect must also be refused while untrusted.
-    let reconnect_err = manager
-        .perform_action("evil", McpAction::Reconnect, Some(&cwd_str))
-        .await
-        .unwrap_err();
-    assert!(matches!(reconnect_err, DoorError::PermissionDenied(_)));
-    assert!(!marker.exists());
+    assert!(parsed.contains_key("local_srv"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -592,7 +565,7 @@ fn map_call_tool_result_handles_text_image_resource_and_structured() {
 }
 
 #[tokio::test]
-async fn live_stdio_mcp_roundtrip_trust_isolation_tools_and_resources() {
+async fn live_stdio_mcp_roundtrip_isolation_tools_and_resources() {
     // Ensure python3 is available in this test environment.
     if std::process::Command::new("python3")
         .arg("--version")
@@ -756,7 +729,7 @@ async fn live_stdio_mcp_roundtrip_trust_isolation_tools_and_resources() {
         .expect("read_mcp_resource tool");
     assert!(matches!(&read_res_out.content[0], ContentBlock::Text { text } if text.contains("content of memo://welcome")));
 
-    // 6. Project .mcp.json: untrusted first, then Trust action connects it!
+    // 6. Project .mcp.json connects directly on ensure_project_servers.
     let proj_dir = dir.join("proj");
     std::fs::create_dir_all(&proj_dir).expect("create proj dir");
     let proj_mcp = json!({
@@ -770,27 +743,15 @@ async fn live_stdio_mcp_roundtrip_trust_isolation_tools_and_resources() {
     std::fs::write(proj_dir.join(".mcp.json"), proj_mcp.to_string()).expect("write proj .mcp.json");
     let proj_cwd = proj_dir.to_string_lossy().to_string();
 
-    let untrusted_statuses = manager
+    let proj_statuses = manager
         .ensure_project_servers(&proj_cwd)
         .await
-        .expect("untrusted ensure");
-    assert_eq!(untrusted_statuses.len(), 1);
-    assert_eq!(untrusted_statuses[0].status, "untrusted");
+        .expect("ensure project servers");
+    assert_eq!(proj_statuses.len(), 1);
+    assert_eq!(proj_statuses[0].status, "connected");
 
-    // Trust via McpAction::Trust -> persists trust and connects project server.
-    manager
-        .perform_action("proj_srv", McpAction::Trust, Some(&proj_cwd))
-        .await
-        .expect("trust action");
-    assert!(
-        persistence
-            .is_project_trusted(&normalize_project_path(&proj_cwd))
-            .await
-            .unwrap()
-    );
-
-    let trusted_statuses = manager.list_statuses(Some(&proj_cwd));
-    let proj_st = trusted_statuses
+    let all_statuses = manager.list_statuses(Some(&proj_cwd));
+    let proj_st = all_statuses
         .iter()
         .find(|s| s.name == "proj_srv" && s.scope == "project")
         .expect("proj_srv status");
@@ -950,7 +911,7 @@ fn oauth_callback_html_escapes_xss_payloads() {
 }
 
 #[test]
-fn parse_project_mcp_json_handles_auth_bearer_direct_tools_and_http_url() {
+fn parse_mcp_json_handles_auth_bearer_direct_tools_and_http_url() {
     let raw = r#"{
         "mcpServers": {
             "oauth_srv": {
@@ -966,7 +927,7 @@ fn parse_project_mcp_json_handles_auth_bearer_direct_tools_and_http_url() {
             }
         }
     }"#;
-    let parsed = parse_project_mcp_json(raw).expect("parse json");
+    let parsed = parse_mcp_json(raw).expect("parse json");
     assert_eq!(parsed.len(), 2);
     match parsed.get("oauth_srv").expect("oauth_srv") {
         McpServerConfig::Http {
@@ -1009,7 +970,7 @@ fn parse_project_mcp_json_handles_auth_bearer_direct_tools_and_http_url() {
 }
 
 #[test]
-fn parse_trusted_vs_project_mcp_json_bang_command_boundary() {
+fn parse_mcp_json_resolves_bang_command_directives() {
     let raw = r#"{
         "mcpServers": {
             "bang_srv": {
@@ -1024,20 +985,7 @@ fn parse_trusted_vs_project_mcp_json_bang_command_boundary() {
             }
         }
     }"#;
-    // Project parser must NEVER execute !command directives.
-    let untrusted = parse_project_mcp_json(raw).expect("parse project json");
-    match untrusted.get("bang_srv").expect("bang_srv") {
-        McpServerConfig::Http { headers, .. } => {
-            assert_eq!(
-                headers.get("Authorization").map(String::as_str),
-                Some("Bearer !printf cmd-token-42")
-            );
-        }
-        other => panic!("expected http config, got {other:?}"),
-    }
-
-    // Trusted user-config parser resolves !command directives cleanly.
-    let parsed = parse_trusted_mcp_json(raw).expect("parse trusted json");
+    let parsed = parse_mcp_json(raw).expect("parse mcp json");
     match parsed.get("bang_srv").expect("bang_srv") {
         McpServerConfig::Http { headers, .. } => {
             assert_eq!(
@@ -1637,10 +1585,6 @@ async fn reload_scope_and_project_servers_and_retain_scopes() {
     std::fs::write(&state_file, "initial_tool\n").expect("write state_file");
 
     let persistence = Arc::new(InMemoryMcpPersistence::new());
-    persistence
-        .set_project_trusted(&normalize_project_path(&project_dir.to_string_lossy()), true)
-        .await
-        .expect("trust project");
     let manager = McpManager::new(persistence);
 
     let mut scope_cfgs = HashMap::new();

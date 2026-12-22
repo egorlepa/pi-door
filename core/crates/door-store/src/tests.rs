@@ -84,7 +84,6 @@ fn open_creates_schema_wal_and_owner_perms() {
             "blobs",
             "bg_tasks",
             "mcp_oauth_tokens",
-            "project_trust",
             "push_subscriptions",
             "kv_state",
         ];
@@ -507,7 +506,7 @@ fn blobs_content_addressed_dedup_and_atomic_read() {
 }
 
 #[test]
-fn state_tables_bg_tasks_oauth_trust_push_and_kv() {
+fn state_tables_bg_tasks_oauth_push_and_kv() {
     let dir = TempDir::new("state");
     let store = DoorStore::open_in_memory(dir.path().join("blobs")).expect("open");
 
@@ -560,13 +559,6 @@ fn state_tables_bg_tasks_oauth_trust_push_and_kv() {
     );
     assert!(store.delete_oauth_token("github").expect("del oauth"));
     assert!(!store.delete_oauth_token("github").expect("del again"));
-
-    // Project trust.
-    assert!(!store.is_trusted("/tmp/untrusted").expect("default false"));
-    store.set_trusted("/tmp/untrusted", true).expect("trust");
-    assert!(store.is_trusted("/tmp/untrusted").expect("trusted"));
-    store.set_trusted("/tmp/untrusted", false).expect("untrust");
-    assert!(!store.is_trusted("/tmp/untrusted").expect("untrusted"));
 
     // Push subscriptions.
     let sub1 = PushSubscription {

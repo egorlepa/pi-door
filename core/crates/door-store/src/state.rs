@@ -123,35 +123,6 @@ impl DoorStore {
         )
     }
 
-    // --- Project trust ---
-
-    pub fn is_trusted(&self, project_path: &str) -> DoorResult<bool> {
-        let conn = self.lock_conn()?;
-        let trusted: Option<i32> = conn
-            .query_row(
-                "SELECT trusted FROM project_trust WHERE project_path = ?1",
-                params![project_path],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        Ok(trusted.unwrap_or(0) != 0)
-    }
-
-    pub fn set_trusted(&self, project_path: &str, trusted: bool) -> DoorResult<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO project_trust (project_path, trusted, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(project_path) DO UPDATE SET
-                 trusted = excluded.trusted,
-                 updated_at = excluded.updated_at",
-            params![project_path, i32::from(trusted), now_ms()],
-        )
-        .map_err(sql_err)?;
-        Ok(())
-    }
-
     // --- Push subscriptions ---
 
     pub fn list_push_subscriptions(&self) -> DoorResult<Vec<PushSubscription>> {
@@ -425,10 +396,6 @@ async_store! {
         |s| s.set_oauth_token(&server_name, &token_json);
     delete_oauth_token_async(server_name: String) -> bool =>
         |s| s.delete_oauth_token(&server_name);
-    is_trusted_async(project_path: String) -> bool =>
-        |s| s.is_trusted(&project_path);
-    set_trusted_async(project_path: String, trusted: bool) -> () =>
-        |s| s.set_trusted(&project_path, trusted);
     list_push_subscriptions_async() -> Vec<PushSubscription> =>
         |s| s.list_push_subscriptions();
     upsert_push_subscription_async(sub: PushSubscription) -> () =>

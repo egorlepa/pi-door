@@ -95,14 +95,14 @@ impl SkillRegistry {
     }
 
     /// Scans default Door locations in priority order:
-    /// trusted project `.door/skills/` > scope skills dirs > `<config_dir>/skills/`.
+    /// project `.door/skills/` > scope skills dirs > `<config_dir>/skills/`.
     pub fn scan_default(
         config_dir: &Path,
         scope_skills_dirs: &[PathBuf],
-        trusted_project_dir: Option<&Path>,
+        project_dir: Option<&Path>,
     ) -> Self {
         let mut dirs = Vec::new();
-        if let Some(proj) = trusted_project_dir {
+        if let Some(proj) = project_dir {
             dirs.push(proj.join(".door").join("skills"));
         }
         dirs.extend(scope_skills_dirs.iter().cloned());

@@ -38,7 +38,7 @@ Door never reads or writes `~/.pi/agent/`. All state uses XDG directories:
   - `hooks/*.lua` - Lua 5.4 extensions (reloaded on `/reload`)
   - `skills/`, `agents/` - global skills and subagent templates
 - Data: `$XDG_DATA_HOME/door/` (default `~/.local/share/door/`, override with `--data-dir` or `DOOR_DATA_DIR`)
-  - `door.db` - SQLite WAL database (`0600`) for sessions, entries, FTS5 search index, OAuth tokens, project trust, push subscriptions
+  - `door.db` - SQLite WAL database (`0600`) for sessions, entries, FTS5 search index, OAuth tokens, push subscriptions
   - `blobs/` - content-addressed large tool outputs and images
 - Runtime: `$XDG_RUNTIME_DIR/door/`
 - Logging: `--log-level <LEVEL>` or `DOOR_LOG_LEVEL` (default `info`, written to stderr)

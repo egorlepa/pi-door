@@ -939,7 +939,7 @@ impl SessionActor {
             }
         };
 
-        runtime.ensure_trusted_project_hooks(&stored.cwd).await;
+        runtime.ensure_project_hooks(&stored.cwd);
         let lua = match SessionLuaRuntime::new(&runtime.ext_catalog(), cfg.hooks.clone()).await {
             Ok(vm) => Arc::new(vm),
             Err(err) => {
@@ -1692,12 +1692,6 @@ impl SessionActor {
                         .mcp()
                         .perform_action(&server_name, action, Some(&cwd))
                         .await?;
-                    if matches!(action, McpAction::Trust) {
-                        // Re-scan skills and load trusted project hooks once project is trusted.
-                        let _ = self.refresh_skills().await;
-                        rt.ensure_trusted_project_hooks(&cwd).await;
-                        let _ = self.lua.reload(&rt.ext_catalog()).await;
-                    }
                 }
                 self.emitter.refresh_mcp_statuses(&rt, &cwd);
                 Ok(ActionAck::ok(None))
@@ -2595,7 +2589,7 @@ impl SessionActor {
         let rt = self.upgrade_runtime()?;
         let cwd = self.emitter.current_cwd();
         rt.reload_shared_configs().await;
-        rt.ensure_trusted_project_hooks(&cwd).await;
+        rt.ensure_project_hooks(&cwd);
         rt.reload_mcp(&cwd).await;
         let _ = rt.ext_catalog().reload();
         let _ = self.lua.reload(&rt.ext_catalog()).await;

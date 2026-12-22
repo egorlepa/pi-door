@@ -393,7 +393,7 @@ export interface McpServerItem {
   error?: string;
 }
 
-export type McpAction = "reconnect" | "disconnect" | "login" | "logout" | "trust";
+export type McpAction = "reconnect" | "disconnect" | "login" | "logout";
 
 export interface WireQueuedPromptItem {
   id: string;

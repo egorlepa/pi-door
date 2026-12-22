@@ -18,7 +18,7 @@ pub fn parse_mcp_tool_name(full_name: &str) -> Option<(&str, &str)> {
     Some((server, tool))
 }
 
-/// Canonicalizes a project working directory path for consistent trust and map keys.
+/// Canonicalizes a project working directory path for consistent map keys.
 pub fn normalize_project_path(cwd: &str) -> String {
     let trimmed = cwd.trim();
     if trimmed.is_empty() {
@@ -138,22 +138,20 @@ fn run_secret_command(cmd: &str) -> Option<String> {
     (!val.is_empty()).then_some(val)
 }
 
-fn resolve_config_value(input: &str, allow_commands: bool) -> String {
-    if allow_commands {
-        let trimmed = input.trim();
-        if let Some(cmd) = trimmed.strip_prefix('!') {
-            if let Some(val) = run_secret_command(cmd) {
-                return val;
-            }
-            return String::new();
+fn resolve_config_value(input: &str) -> String {
+    let trimmed = input.trim();
+    if let Some(cmd) = trimmed.strip_prefix('!') {
+        if let Some(val) = run_secret_command(cmd) {
+            return val;
         }
-        if let Some(rest) = strip_bearer_prefix(trimmed)
-            && let Some(cmd) = rest.strip_prefix('!')
-        {
-            return run_secret_command(cmd)
-                .map(|val| format!("Bearer {val}"))
-                .unwrap_or_default();
-        }
+        return String::new();
+    }
+    if let Some(rest) = strip_bearer_prefix(trimmed)
+        && let Some(cmd) = rest.strip_prefix('!')
+    {
+        return run_secret_command(cmd)
+            .map(|val| format!("Bearer {val}"))
+            .unwrap_or_default();
     }
     expand_env_placeholders(input)
 }
@@ -202,7 +200,7 @@ pub(crate) fn expand_tilde_str(raw: &str) -> String {
 }
 
 impl RawProjectServerEntry {
-    fn into_config(mut self, server_name: &str, allow_commands: bool) -> DoorResult<McpServerConfig> {
+    fn into_config(mut self, server_name: &str) -> DoorResult<McpServerConfig> {
         if let Some(direct) = self.direct_tools.take() {
             match direct {
                 DirectToolsField::Flag(true) => {
@@ -250,7 +248,7 @@ impl RawProjectServerEntry {
                 let env = self
                     .env
                     .into_iter()
-                    .map(|(k, v)| (k, resolve_config_value(&v, allow_commands)))
+                    .map(|(k, v)| (k, resolve_config_value(&v)))
                     .collect();
                 let args = self
                     .args
@@ -297,13 +295,13 @@ impl RawProjectServerEntry {
                 let oauth_client_secret = self
                     .oauth_client_secret
                     .or(oauth_obj_client_secret)
-                    .map(|v| resolve_config_value(&v, allow_commands))
+                    .map(|v| resolve_config_value(&v))
                     .filter(|v| !v.trim().is_empty());
                 let mut headers: HashMap<String, String> = self
                     .headers
                     .into_iter()
                     .filter_map(|(k, v)| {
-                        let resolved = resolve_config_value(&v, allow_commands);
+                        let resolved = resolve_config_value(&v);
                         (!resolved.is_empty()).then_some((k, resolved))
                     })
                     .collect();
@@ -313,7 +311,7 @@ impl RawProjectServerEntry {
                 if !has_auth_header {
                     let token = self
                         .bearer_token
-                        .map(|t| resolve_config_value(&t, allow_commands))
+                        .map(|t| resolve_config_value(&t))
                         .filter(|t| !t.trim().is_empty())
                         .or_else(|| {
                             self.bearer_token_env
@@ -346,10 +344,9 @@ impl RawProjectServerEntry {
     }
 }
 
-fn parse_mcp_json_inner(
-    raw: &str,
-    allow_commands: bool,
-) -> DoorResult<HashMap<String, McpServerConfig>> {
+/// Parses a JSON MCP config (`.mcp.json`, `~/.config/door/mcp.d/*.json`, or scope `mcp_files`)
+/// into normalized [`McpServerConfig`] entries, resolving `!command` secret lookups and `${ENV_VAR}` placeholders.
+pub fn parse_mcp_json(raw: &str) -> DoorResult<HashMap<String, McpServerConfig>> {
     let parsed: RawProjectMcpFile = serde_json::from_str(raw)?;
     let mut combined = parsed.mcp_servers;
     combined.extend(parsed.servers);
@@ -361,29 +358,17 @@ fn parse_mcp_json_inner(
                 "MCP server name in .mcp.json cannot be empty".to_string(),
             ));
         }
-        let cfg = entry.into_config(&name, allow_commands)?;
+        let cfg = entry.into_config(&name)?;
         out.insert(name, cfg);
     }
     Ok(out)
-}
-
-/// Parses a project `.mcp.json` file body into normalized [`McpServerConfig`] entries.
-/// Never executes `!command` directives since project files may be untrusted.
-pub fn parse_project_mcp_json(raw: &str) -> DoorResult<HashMap<String, McpServerConfig>> {
-    parse_mcp_json_inner(raw, false)
-}
-
-/// Parses a user-owned JSON MCP config (`~/.config/door/mcp.d/*.json` or scope `mcp_files`),
-/// resolving `!command` secret lookups in addition to `${ENV_VAR}` placeholders.
-pub fn parse_trusted_mcp_json(raw: &str) -> DoorResult<HashMap<String, McpServerConfig>> {
-    parse_mcp_json_inner(raw, true)
 }
 
 /// Loads `<cwd>/.mcp.json` if present. Returns `Ok(None)` when the file does not exist.
 pub fn load_project_mcp_json(cwd: &Path) -> DoorResult<Option<HashMap<String, McpServerConfig>>> {
     let path = cwd.join(".mcp.json");
     match std::fs::read_to_string(&path) {
-        Ok(raw) => parse_project_mcp_json(&raw).map(Some),
+        Ok(raw) => parse_mcp_json(&raw).map(Some),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(DoorError::Io(err)),
     }
@@ -430,16 +415,16 @@ pub fn oauth_credential_key(
     }
 }
 
-/// Loads a single user-owned MCP config file (`.toml` or `.json`).
-/// JSON files use [`parse_trusted_mcp_json`] (`!command` and `${ENV_VAR}` resolution).
-pub fn load_trusted_mcp_file(path: &Path) -> DoorResult<McpFileConfig> {
+/// Loads a single MCP config file (`.toml` or `.json`).
+/// JSON files use [`parse_mcp_json`] (`!command` and `${ENV_VAR}` resolution).
+pub fn load_mcp_file(path: &Path) -> DoorResult<McpFileConfig> {
     let raw = std::fs::read_to_string(path)?;
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase);
     if ext.as_deref() == Some("json") {
-        let servers = parse_trusted_mcp_json(&raw)?;
+        let servers = parse_mcp_json(&raw)?;
         Ok(McpFileConfig { servers })
     } else {
         toml::from_str(&raw).map_err(|err| {
@@ -458,7 +443,7 @@ pub fn load_global_mcp_configs(
     mcp_dir: &Path,
 ) -> DoorResult<HashMap<String, McpServerConfig>> {
     let base = if mcp_file.exists() {
-        load_trusted_mcp_file(mcp_file)?
+        load_mcp_file(mcp_file)?
     } else {
         McpFileConfig::default()
     };
@@ -479,7 +464,7 @@ pub fn load_global_mcp_configs(
         files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
         for path in files {
-            extras.push(load_trusted_mcp_file(&path)?);
+            extras.push(load_mcp_file(&path)?);
         }
     }
 

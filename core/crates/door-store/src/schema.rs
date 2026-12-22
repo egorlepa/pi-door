@@ -2,7 +2,7 @@ use crate::sql_err;
 use door_proto::DoorResult;
 use rusqlite::{Connection, params};
 
-pub const SCHEMA_VERSION: &str = "3";
+pub const SCHEMA_VERSION: &str = "4";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -91,12 +91,6 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
     updated_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS project_trust (
-    project_path TEXT PRIMARY KEY,
-    trusted INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint TEXT PRIMARY KEY,
     p256dh TEXT NOT NULL,
@@ -175,6 +169,8 @@ pub fn migrate(conn: &Connection) -> DoorResult<()> {
         )
         .map_err(sql_err)?;
     }
+    conn.execute("DROP TABLE IF EXISTS project_trust", [])
+        .map_err(sql_err)?;
     let now = crate::now_ms();
     conn.execute(
         "INSERT INTO kv_state (key, value, updated_at) VALUES (?1, ?2, ?3)

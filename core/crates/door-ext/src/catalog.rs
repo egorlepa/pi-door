@@ -12,8 +12,7 @@ const DEFAULT_CONFIG_SUBDIR: &str = "door/hooks";
 /// Shared immutable catalog of compiled Lua 5.4 hook bundles.
 ///
 /// Global hooks are read from `~/.config/door/hooks/*.lua` (or the configured directory)
-/// in sorted filename order. Optional project hook directories must only be supplied by
-/// callers after confirming `project_trust`.
+/// in sorted filename order, followed by any registered project hook directories.
 #[derive(Debug, Clone)]
 pub struct LuaExtCatalog {
     inner: Arc<CatalogInner>,
@@ -34,14 +33,14 @@ fn compile_bundle(
     name: String,
     source: String,
     path: Option<PathBuf>,
-    trusted_project: bool,
+    is_project: bool,
 ) -> DoorResult<HookScriptBundle> {
     let bytecode = compile_lua_source(&name, &source).inspect_err(|e| {
         if let Some(ref p) = path {
             warn!(hook = %name, path = %p.display(), error = %e, "failed to compile Lua hook");
         }
     })?;
-    Ok(HookScriptBundle { name, path, source, bytecode, trusted_project })
+    Ok(HookScriptBundle { name, path, source, bytecode, is_project })
 }
 
 impl LuaExtCatalog {
@@ -96,7 +95,7 @@ impl LuaExtCatalog {
         })
     }
 
-    /// Registers a trusted project hooks directory and returns `self` for chaining.
+    /// Registers a project hooks directory and returns `self` for chaining.
     pub fn with_project_dir(self, dir: impl Into<PathBuf>) -> Self {
         if let Ok(mut dirs) = self.inner.project_dirs.write() {
             dirs.push(dir.into());
@@ -104,7 +103,7 @@ impl LuaExtCatalog {
         self
     }
 
-    /// Replaces the trusted project hooks directories and immediately reloads the catalog.
+    /// Replaces the project hooks directories and immediately reloads the catalog.
     pub fn set_project_dirs(&self, dirs: Vec<PathBuf>) -> DoorResult<usize> {
         *self
             .inner
@@ -119,7 +118,7 @@ impl LuaExtCatalog {
         &self.inner.global_dir
     }
 
-    /// Compiles and atomically swaps in all `*.lua` scripts from global and trusted project dirs.
+    /// Compiles and atomically swaps in all `*.lua` scripts from global and project dirs.
     ///
     /// Missing directories are treated as empty. If any script fails to read or compile,
     /// the previously loaded snapshot remains intact and `Err(DoorError::Extension)` is returned.
@@ -132,11 +131,11 @@ impl LuaExtCatalog {
             .clone();
 
         let mut loaded = Vec::new();
-        for (dir, trusted) in std::iter::once((&self.inner.global_dir, false))
+        for (dir, is_project) in std::iter::once((&self.inner.global_dir, false))
             .chain(project_dirs.iter().map(|d| (d, true)))
         {
             if !dir.as_os_str().is_empty() {
-                load_dir(dir, trusted, &mut loaded)?;
+                load_dir(dir, is_project, &mut loaded)?;
             }
         }
 
@@ -184,7 +183,7 @@ impl LuaExtCatalog {
 
 /// Validates Lua 5.4 syntax and compiles text source into precompiled bytecode.
 ///
-/// Always uses `ChunkMode::Text` so untrusted binary bytecode cannot be loaded from source files.
+/// Always uses `ChunkMode::Text` to compile Lua text source rather than binary bytecode.
 pub fn compile_lua_source(name: &str, source: &str) -> DoorResult<Vec<u8>> {
     let lua = Lua::new_with(StdLib::NONE, LuaOptions::new())
         .map_err(|e| ext_err(name, format!("failed to initialize Lua compiler: {e}")))?;
@@ -197,7 +196,7 @@ pub fn compile_lua_source(name: &str, source: &str) -> DoorResult<Vec<u8>> {
     Ok(func.dump(false))
 }
 
-fn load_dir(dir: &Path, trusted_project: bool, out: &mut Vec<HookScriptBundle>) -> DoorResult<()> {
+fn load_dir(dir: &Path, is_project: bool, out: &mut Vec<HookScriptBundle>) -> DoorResult<()> {
     if !dir.exists() {
         return Ok(());
     }
@@ -216,7 +215,7 @@ fn load_dir(dir: &Path, trusted_project: bool, out: &mut Vec<HookScriptBundle>) 
 
     for path in files {
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("unknown.lua");
-        let name = if trusted_project {
+        let name = if is_project {
             format!("project:{file_name}")
         } else {
             file_name.to_string()
@@ -225,7 +224,7 @@ fn load_dir(dir: &Path, trusted_project: bool, out: &mut Vec<HookScriptBundle>) 
             warn!(hook = %name, path = %path.display(), error = %e, "failed to read Lua hook");
             ext_err(&name, format!("failed to read {}: {e}", path.display()))
         })?;
-        out.push(compile_bundle(name, source, Some(path), trusted_project)?);
+        out.push(compile_bundle(name, source, Some(path), is_project)?);
     }
 
     Ok(())

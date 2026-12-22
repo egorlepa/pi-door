@@ -4409,7 +4409,7 @@ for raw in sys.stdin:
     .unwrap();
     std::fs::write(&state_file, "scope_t1\n").unwrap();
 
-    // Write initial mcp.toml, scope mcp file, scopes.toml, and trusted project .mcp.json.
+    // Write initial mcp.toml, scope mcp file, scopes.toml, and project .mcp.json.
     std::fs::write(
         cfg_dir.join("mcp.toml"),
         format!(
@@ -4446,10 +4446,6 @@ for raw in sys.stdin:
         runtime_dir: run_dir,
     };
     let store = DoorStore::open(paths.db_path(), paths.blobs_dir()).unwrap();
-    store
-        .set_trusted_async(door_mcp::normalize_project_path(&repo_dir.to_string_lossy()), true)
-        .await
-        .unwrap();
 
     let catalog = ModelCatalog::new(ProvidersConfig {
         providers: HashMap::from([(
@@ -4637,7 +4633,7 @@ for raw in sys.stdin:
         snap.mcp_servers
             .iter()
             .any(|s| s.name == "proj_srv" && s.scope == "project" && s.status == "connected"),
-        "trusted project .mcp.json server must be loaded on /reload: {:?}",
+        "project .mcp.json server must be loaded on /reload: {:?}",
         snap.mcp_servers
     );
 

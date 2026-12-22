@@ -5,7 +5,7 @@ use rmcp::transport::auth::{AuthError, CredentialRefreshGuard, CredentialStore, 
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// Persistence boundary for MCP OAuth tokens and project trust decisions.
+/// Persistence boundary for MCP OAuth tokens.
 ///
 /// `door-runtime` implements this trait for `DoorStore` so `door-mcp` stays decoupled
 /// from SQLite storage internals.
@@ -14,15 +14,12 @@ pub trait McpPersistence: Send + Sync {
     async fn get_oauth_token(&self, server_name: &str) -> DoorResult<Option<String>>;
     async fn set_oauth_token(&self, server_name: &str, token_json: &str) -> DoorResult<()>;
     async fn delete_oauth_token(&self, server_name: &str) -> DoorResult<()>;
-    async fn is_project_trusted(&self, project_path: &str) -> DoorResult<bool>;
-    async fn set_project_trusted(&self, project_path: &str, trusted: bool) -> DoorResult<()>;
 }
 
 /// Thread-safe in-memory [`McpPersistence`] implementation for tests and ephemeral runs.
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryMcpPersistence {
     oauth_tokens: Arc<DashMap<String, String>>,
-    trusted_projects: Arc<DashMap<String, bool>>,
 }
 
 impl InMemoryMcpPersistence {
@@ -45,20 +42,6 @@ impl McpPersistence for InMemoryMcpPersistence {
 
     async fn delete_oauth_token(&self, server_name: &str) -> DoorResult<()> {
         self.oauth_tokens.remove(server_name);
-        Ok(())
-    }
-
-    async fn is_project_trusted(&self, project_path: &str) -> DoorResult<bool> {
-        Ok(self
-            .trusted_projects
-            .get(project_path)
-            .map(|v| *v.value())
-            .unwrap_or(false))
-    }
-
-    async fn set_project_trusted(&self, project_path: &str, trusted: bool) -> DoorResult<()> {
-        self.trusted_projects
-            .insert(project_path.to_string(), trusted);
         Ok(())
     }
 }

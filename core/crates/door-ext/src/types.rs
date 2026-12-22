@@ -100,5 +100,5 @@ pub struct HookScriptBundle {
     pub path: Option<PathBuf>,
     pub source: String,
     pub bytecode: Vec<u8>,
-    pub trusted_project: bool,
+    pub is_project: bool,
 }

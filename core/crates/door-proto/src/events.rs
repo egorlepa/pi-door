@@ -142,7 +142,6 @@ pub enum McpAction {
     Disconnect,
     Login,
     Logout,
-    Trust,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

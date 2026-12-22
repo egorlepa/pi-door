@@ -10,7 +10,7 @@ use chrono::Utc;
 use dashmap::DashMap;
 use door_ext::LuaExtCatalog;
 use door_llm::{HttpTransport, ModelCatalog, clamp_thinking_level};
-use door_mcp::{McpManager, load_global_mcp_configs, load_trusted_mcp_file, normalize_project_path};
+use door_mcp::{McpManager, load_global_mcp_configs, load_mcp_file, normalize_project_path};
 use door_proto::{
     ActionAck, AgentBus, AgentPeer, AgentSpawnResult, BlobHash, CreateSessionRequest, DoorConfig,
     DoorError, DoorPaths, DoorResult, DraftModelsResponse, Entry, EntryPayload,
@@ -72,7 +72,7 @@ pub struct NodeRuntime {
     agent_bus: RwLock<Arc<dyn AgentBus>>,
     actors: DashMap<SessionId, Arc<SessionHandle>>,
     spawn_lock: Mutex<()>,
-    trusted_hook_dirs: std::sync::Mutex<Vec<PathBuf>>,
+    project_hook_dirs: std::sync::Mutex<Vec<PathBuf>>,
     catalog_tx: broadcast::Sender<Vec<SessionSummary>>,
     shutdown_cancel: CancellationToken,
     draining: AtomicBool,
@@ -142,7 +142,7 @@ impl NodeRuntime {
             agent_bus: RwLock::new(Arc::new(LocalAgentBus::new(weak.clone())) as Arc<dyn AgentBus>),
             actors: DashMap::new(),
             spawn_lock: Mutex::new(()),
-            trusted_hook_dirs: std::sync::Mutex::new(Vec::new()),
+            project_hook_dirs: std::sync::Mutex::new(Vec::new()),
             catalog_tx,
             shutdown_cancel: shutdown_cancel.clone(),
             draining: AtomicBool::new(false),
@@ -532,18 +532,14 @@ impl NodeRuntime {
     }
 
     pub(crate) async fn scan_skills(&self, cwd: &str, scope: Option<&ScopeConfig>) -> SkillRegistry {
-        let trusted = self
-            .store
-            .is_trusted_async(normalize_project_path(cwd))
-            .await
-            .unwrap_or(false);
         let scope_skills_dirs: Vec<PathBuf> = scope
             .map(|s| s.skills_dirs.iter().map(|d| expand_home(d)).collect())
             .unwrap_or_default();
+        let project_dir = (!cwd.trim().is_empty()).then(|| Path::new(cwd));
         SkillRegistry::scan_default(
             &self.paths.config_dir,
             &scope_skills_dirs,
-            trusted.then(|| Path::new(cwd)),
+            project_dir,
         )
     }
 
@@ -561,13 +557,8 @@ impl NodeRuntime {
         Ok(summary)
     }
 
-    pub(crate) async fn ensure_trusted_project_hooks(&self, cwd: &str) {
-        let norm = normalize_project_path(cwd);
-        if norm.is_empty() {
-            return;
-        }
-        let trusted = self.store.is_trusted_async(norm).await.unwrap_or(false);
-        if !trusted {
+    pub(crate) fn ensure_project_hooks(&self, cwd: &str) {
+        if cwd.trim().is_empty() {
             return;
         }
         let hooks_dir = PathBuf::from(cwd).join(".door").join("hooks");
@@ -576,7 +567,7 @@ impl NodeRuntime {
         }
 
         let updated = {
-            let Ok(mut dirs) = self.trusted_hook_dirs.lock() else {
+            let Ok(mut dirs) = self.project_hook_dirs.lock() else {
                 return;
             };
             if dirs.contains(&hooks_dir) {
@@ -590,7 +581,7 @@ impl NodeRuntime {
         if let Some(all_dirs) = updated
             && let Err(err) = self.ext_catalog.set_project_dirs(all_dirs)
         {
-            warn!(cwd = %cwd, error = %err, "failed to load trusted project hooks directory");
+            warn!(cwd = %cwd, error = %err, "failed to load project hooks directory");
         }
     }
 
@@ -610,7 +601,7 @@ impl NodeRuntime {
             if !path.is_file() {
                 continue;
             }
-            match load_trusted_mcp_file(&path) {
+            match load_mcp_file(&path) {
                 Ok(cfg) => merged.extend(cfg.servers),
                 Err(err) => {
                     warn!(path = %path.display(), error = %err, "failed to load scope mcp_file");
@@ -652,7 +643,7 @@ impl NodeRuntime {
     }
 
     /// Reloads global (`mcp.toml` + `mcp.d/*`), scope (`scopes.toml` `mcp_files`),
-    /// and trusted project (`<cwd>/.mcp.json`) MCP servers concurrently.
+    /// and project (`<cwd>/.mcp.json`) MCP servers concurrently.
     pub(crate) async fn reload_mcp(&self, cwd: &str) {
         let global_fut = async {
             match load_global_mcp_configs(&self.paths.mcp_file(), &self.paths.mcp_dir()) {

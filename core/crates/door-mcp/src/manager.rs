@@ -217,7 +217,7 @@ enum ReconcilePolicy {
     ReplaceAll,
     /// Keep connected/connecting slots with identical config; re-probe `auth_required` only if a token now exists.
     KeepLiveAndProbeToken,
-    /// Keep already connected slots untouched (trusted project servers).
+    /// Keep already connected slots untouched (project servers).
     KeepConnected,
 }
 
@@ -248,7 +248,7 @@ struct McpManagerInner {
     changes_tx: watch::Sender<u64>,
 }
 
-/// Manages global, scope-configured, and trust-gated per-project MCP server connections.
+/// Manages global, scope-configured, and per-project MCP server connections.
 ///
 /// Cloning [`McpManager`] is cheap (Arc-backed) and shares the same connection pool.
 #[derive(Clone)]
@@ -383,17 +383,13 @@ impl McpManager {
             .await;
     }
 
-    /// Inspects `<cwd>/.mcp.json` and enforces `project_trust`.
-    ///
-    /// If `<cwd>/.mcp.json` exists and the project is NOT trusted, this method NEVER
-    /// spawns or connects to any server and records each entry with `status: "untrusted"`.
+    /// Loads `<cwd>/.mcp.json` and connects any non-disabled project servers.
     pub async fn ensure_project_servers(&self, cwd: &str) -> DoorResult<Vec<McpServerStatus>> {
         self.reconcile_project_servers(cwd, ReconcilePolicy::KeepConnected)
             .await
     }
 
-    /// Reloads `<cwd>/.mcp.json`, enforcing `project_trust` and reconnecting all
-    /// non-disabled servers when the project is trusted.
+    /// Reloads `<cwd>/.mcp.json` and reconnects all non-disabled project servers.
     pub async fn reload_project_servers(&self, cwd: &str) -> DoorResult<Vec<McpServerStatus>> {
         self.reconcile_project_servers(cwd, ReconcilePolicy::ReplaceAll)
             .await
@@ -402,7 +398,7 @@ impl McpManager {
     async fn reconcile_project_servers(
         &self,
         cwd: &str,
-        trusted_policy: ReconcilePolicy,
+        policy: ReconcilePolicy,
     ) -> DoorResult<Vec<McpServerStatus>> {
         let norm_cwd = normalize_project_path(cwd);
         let configs = match load_project_mcp_json(Path::new(&norm_cwd))? {
@@ -415,7 +411,6 @@ impl McpManager {
             }
         };
 
-        let trusted = self.inner.persistence.is_project_trusted(&norm_cwd).await?;
         let project_map = self
             .inner
             .project_servers
@@ -424,45 +419,8 @@ impl McpManager {
             .value()
             .clone();
 
-        if !trusted {
-            remove_stale_slots(&project_map, &configs, &self.inner.changes_tx).await;
-            for (name, cfg) in configs {
-                let status = if cfg.is_disabled() {
-                    "disabled"
-                } else {
-                    "untrusted"
-                };
-                if let Some(slot) = project_map.get(&name).map(|e| e.value().clone()) {
-                    disconnect_slot(&slot, status, &self.inner.changes_tx).await;
-                    let mut st = slot.write_state();
-                    st.config = cfg;
-                    st.status = status.to_string();
-                    st.error = None;
-                    st.oauth_required = false;
-                } else {
-                    project_map.insert(
-                        name.clone(),
-                        Arc::new(ServerSlot::new(
-                            name,
-                            "project",
-                            Some(norm_cwd.clone()),
-                            cfg,
-                            status,
-                        )),
-                    );
-                }
-            }
-            bump_changes(&self.inner.changes_tx);
-        } else {
-            self.reconcile_slots(
-                &project_map,
-                "project",
-                Some(&norm_cwd),
-                configs,
-                trusted_policy,
-            )
+        self.reconcile_slots(&project_map, "project", Some(&norm_cwd), configs, policy)
             .await;
-        }
 
         let mut statuses: Vec<McpServerStatus> = project_map
             .iter()
@@ -679,15 +637,6 @@ impl McpManager {
             )
         };
 
-        if scope == "project"
-            && let Some(ref pcwd) = project_cwd
-            && !self.inner.persistence.is_project_trusted(pcwd).await?
-        {
-            return Err(DoorError::PermissionDenied(format!(
-                "project '{pcwd}' is not trusted; trust the project before authenticating MCP server '{server_name}'"
-            )));
-        }
-
         let key = login_key(project_cwd.as_deref(), server_name);
         let cancel = CancellationToken::new();
         if let Some(prev) = self.inner.active_logins.insert(key.clone(), cancel.clone()) {
@@ -750,7 +699,7 @@ impl McpManager {
         }
     }
 
-    /// Executes a user-initiated MCP lifecycle action (`Reconnect`, `Disconnect`, `Logout`, `Trust`, `Login`).
+    /// Executes a user-initiated MCP lifecycle action (`Reconnect`, `Disconnect`, `Logout`, `Login`).
     /// For `Login`, spawns the callback listener in the background and returns `Ok(Some(authorization_url))`.
     pub async fn perform_action(
         &self,
@@ -759,53 +708,13 @@ impl McpManager {
         cwd: Option<&str>,
     ) -> DoorResult<Option<String>> {
         match action {
-            McpAction::Trust => {
-                let target_cwd = if let Some(c) = cwd {
-                    normalize_project_path(c)
-                } else if let Some(slot) = self.find_server_slot(server_name, None) {
-                    slot.read_state()
-                        .project_cwd
-                        .clone()
-                        .ok_or_else(|| {
-                            DoorError::InvalidArgument(format!(
-                                "MCP server '{server_name}' is global and does not require project trust"
-                            ))
-                        })?
-                } else {
-                    return Err(DoorError::InvalidArgument(
-                        "cwd is required to trust a project MCP configuration".to_string(),
-                    ));
-                };
-
-                self.inner
-                    .persistence
-                    .set_project_trusted(&target_cwd, true)
-                    .await?;
-                self.ensure_project_servers(&target_cwd).await?;
-                Ok(None)
-            }
             McpAction::Reconnect => {
                 let slot = self.require_server_slot(server_name, cwd)?;
-                let (is_project, project_cwd, is_disabled) = {
-                    let st = slot.read_state();
-                    (
-                        st.scope == "project",
-                        st.project_cwd.clone(),
-                        st.config.is_disabled(),
-                    )
-                };
+                let is_disabled = slot.read_state().config.is_disabled();
 
                 if is_disabled {
                     return Err(DoorError::InvalidArgument(format!(
                         "MCP server '{server_name}' is disabled in config"
-                    )));
-                }
-                if is_project
-                    && let Some(ref pcwd) = project_cwd
-                    && !self.inner.persistence.is_project_trusted(pcwd).await?
-                {
-                    return Err(DoorError::PermissionDenied(format!(
-                        "project '{pcwd}' is not trusted; trust it before reconnecting '{server_name}'"
                     )));
                 }
 
@@ -1221,11 +1130,6 @@ impl McpManager {
     ) -> DoorResult<Arc<McpConnection>> {
         let slot = self.require_server_slot(server_name, cwd)?;
         let st = slot.read_state();
-        if st.status == "untrusted" {
-            return Err(DoorError::PermissionDenied(format!(
-                "MCP server '{server_name}' is untrusted"
-            )));
-        }
         st.connection.clone().ok_or_else(|| DoorError::Mcp {
             server: server_name.to_string(),
             message: format!("MCP server '{server_name}' is not connected (status={})", st.status),

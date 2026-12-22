@@ -33,7 +33,7 @@ impl BlobSink for StoreBlobSink {
     }
 }
 
-/// Adapts `DoorStore` to `door_mcp::McpPersistence` for OAuth tokens and project trust.
+/// Adapts `DoorStore` to `door_mcp::McpPersistence` for OAuth tokens.
 #[derive(Clone, Debug)]
 pub struct StoreMcpPersistence {
     pub store: DoorStore,
@@ -65,16 +65,6 @@ impl McpPersistence for StoreMcpPersistence {
             .delete_oauth_token_async(server_name.to_string())
             .await?;
         Ok(())
-    }
-
-    async fn is_project_trusted(&self, project_path: &str) -> DoorResult<bool> {
-        self.store.is_trusted_async(project_path.to_string()).await
-    }
-
-    async fn set_project_trusted(&self, project_path: &str, trusted: bool) -> DoorResult<()> {
-        self.store
-            .set_trusted_async(project_path.to_string(), trusted)
-            .await
     }
 }
 
