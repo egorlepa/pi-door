@@ -1,6 +1,7 @@
 use crate::{
     DoorServerState, KV_VAPID_PRIVATE_PEM, KV_VAPID_PUBLIC_KEY, PushService, UiAssets,
-    build_router, collect_attention_transitions, serve, spawn_attention_watcher,
+    build_router, collect_attention_transitions, serve, should_run_attention_watcher,
+    spawn_attention_watcher,
 };
 use async_trait::async_trait;
 use axum::Router;
@@ -1351,6 +1352,50 @@ async fn attention_transitions_and_background_watcher() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     cancel.cancel();
     handle.await.unwrap();
+}
+
+#[test]
+fn attention_watcher_skipped_on_spoke_only() {
+    use door_proto::{FederationConfig, FederationPeerConfig};
+
+    let node = MockNode::new();
+    let tmp = temp_dir("spoke-watcher");
+    let _guard = TempDirGuard(tmp.clone());
+    let store = DoorStore::open_in_memory(tmp.join("blobs")).unwrap();
+
+    // Standalone node runs local attention push watcher.
+    let standalone = crate::FederationManager::standalone(node.clone(), store.clone());
+    assert!(should_run_attention_watcher(&standalone));
+
+    // Spoke node delegates push notifications to its hub.
+    let spoke_cfg = FederationConfig {
+        hub_url: Some("https://hub.example.test:3737".to_string()),
+        ..FederationConfig::default()
+    };
+    let spoke = crate::FederationManager::new(node.clone(), store.clone(), spoke_cfg, None).unwrap();
+    assert!(!should_run_attention_watcher(&spoke));
+
+    // Hub node runs the merged attention push watcher for itself and its spokes.
+    let mut peers = HashMap::new();
+    peers.insert(
+        "spoke-a".to_string(),
+        FederationPeerConfig {
+            label: Some("Spoke A".to_string()),
+            description: None,
+            url: Some("https://spoke-a.example.test:3737".to_string()),
+            urls: Vec::new(),
+            token: None,
+            token_env: None,
+            token_cmd: None,
+            allow_spawn_from: Vec::new(),
+        },
+    );
+    let hub_cfg = FederationConfig {
+        peers,
+        ..FederationConfig::default()
+    };
+    let hub = crate::FederationManager::new(node, store, hub_cfg, None).unwrap();
+    assert!(should_run_attention_watcher(&hub));
 }
 
 #[tokio::test]

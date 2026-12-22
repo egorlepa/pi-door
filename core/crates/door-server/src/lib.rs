@@ -318,11 +318,16 @@ pub async fn serve(state: DoorServerState, cancel: CancellationToken) -> DoorRes
 
     state.federation.start_background_tasks(cancel.clone());
 
-    let watcher_handle = spawn_attention_watcher_federated(
-        state.federation.clone(),
-        state.push.clone(),
-        cancel.clone(),
-    );
+    let watcher_handle = if should_run_attention_watcher(&state.federation) {
+        Some(spawn_attention_watcher_federated(
+            state.federation.clone(),
+            state.push.clone(),
+            cancel.clone(),
+        ))
+    } else {
+        info!("spoke node configured with hub_url; skipping local attention push watcher");
+        None
+    };
 
     let serve_result = axum::serve(primary_listener, router)
         .with_graceful_shutdown(cancel.clone().cancelled_owned())
@@ -331,7 +336,9 @@ pub async fn serve(state: DoorServerState, cancel: CancellationToken) -> DoorRes
     // Ensure background tasks stop once primary listener exits.
     cancel.cancel();
 
-    let _ = watcher_handle.await;
+    if let Some(handle) = watcher_handle {
+        let _ = handle.await;
+    }
     #[cfg(unix)]
     let _ = sighup_handle.await;
     if let Some(handle) = lan_handle {
@@ -456,6 +463,10 @@ fn spawn_sighup_reloader(
             }
         }
     })
+}
+
+pub(crate) fn should_run_attention_watcher(federation: &FederationManager) -> bool {
+    !federation.is_spoke() || federation.is_hub()
 }
 
 pub(crate) fn spawn_attention_watcher_federated(
