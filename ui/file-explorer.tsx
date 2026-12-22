@@ -281,7 +281,7 @@ export function FileExplorer({
     const cache = getRootCache(explorerCacheKey(rootPath, nodeId));
     if (!cache.dirs.has(rootPath)) void fetchDir(rootPath);
     else bumpTree();
-  }, [rootPath, fetchDir, bumpTree]);
+  }, [rootPath, nodeId, fetchDir, bumpTree]);
 
   // Refetch open directories when showHidden changes
   const prevHidden = useRef(showHidden);
@@ -294,7 +294,7 @@ export function FileExplorer({
     bumpTree();
     void fetchDir(rootPath, true);
     for (const dir of cache.expanded) void fetchDir(dir, true);
-  }, [showHidden, rootPath, fetchDir, bumpTree]);
+  }, [showHidden, rootPath, nodeId, fetchDir, bumpTree]);
 
   // Focus search when requested
   useEffect(() => {
@@ -307,7 +307,7 @@ export function FileExplorer({
     const ancestors = ancestorDirsBetween(targetPath, targetRoot, isDir);
     if (ancestors.length === 0) return false;
     setQuery("");
-    const cache = getRootCache(targetRoot);
+    const cache = getRootCache(explorerCacheKey(targetRoot, nodeRef.current));
     for (const dir of ancestors) {
       if (isCancelled()) return false;
       if (dir !== targetRoot) cache.expanded.add(dir);
@@ -386,7 +386,7 @@ export function FileExplorer({
       bumpTree();
       if (!cache.dirs.has(dirPath)) void fetchDir(dirPath);
     }
-  }, [rootPath, fetchDir, bumpTree]);
+  }, [rootPath, nodeId, fetchDir, bumpTree]);
 
   // Report currently visible directories (root + expanded) to the FS watcher
   const lastWatchedKeyRef = useRef("");
@@ -394,11 +394,11 @@ export function FileExplorer({
     void treeVersion;
     if (!onWatchedDirsChange) return;
     const dirs = rootPath ? [rootPath, ...getRootCache(explorerCacheKey(rootPath, nodeId)).expanded] : [];
-    const key = dirs.join("\0");
+    const key = `${nodeId ?? ""}\0${dirs.join("\0")}`;
     if (key === lastWatchedKeyRef.current) return;
     lastWatchedKeyRef.current = key;
     onWatchedDirsChange(dirs);
-  }, [rootPath, treeVersion, onWatchedDirsChange]);
+  }, [rootPath, nodeId, treeVersion, onWatchedDirsChange]);
 
   // Silently refresh directories notified by the FS watcher
   const lastDirtySeq = useRef(0);
@@ -411,7 +411,7 @@ export function FileExplorer({
         void fetchDir(dir, true);
       }
     }
-  }, [dirtyDirs, rootPath, fetchDir]);
+  }, [dirtyDirs, rootPath, nodeId, fetchDir]);
 
   const handleCollapseAll = useCallback(() => {
     if (!rootPath) return;
@@ -419,7 +419,7 @@ export function FileExplorer({
     if (cache.expanded.size === 0) return;
     cache.expanded.clear();
     bumpTree();
-  }, [rootPath, bumpTree]);
+  }, [rootPath, nodeId, bumpTree]);
 
   const flatRows = useMemo((): FlatTreeRow[] => {
     void treeVersion;
@@ -448,7 +448,7 @@ export function FileExplorer({
 
     walk(rootPath, 0);
     return rows;
-  }, [rootPath, treeVersion, loadingDirs, dirErrors]);
+  }, [rootPath, nodeId, treeVersion, loadingDirs, dirErrors]);
 
   const focusTreeRow = useCallback((targetPath: string) => {
     setFocusedPath(targetPath);
@@ -508,10 +508,11 @@ export function FileExplorer({
     }
     if (!rootPath) return;
     const targetRoot = rootPath;
-    void expandAncestors(item.path, targetRoot, true, () => rootRef.current !== targetRoot).then((ok) => {
+    const targetNode = nodeId;
+    void expandAncestors(item.path, targetRoot, true, () => rootRef.current !== targetRoot || nodeRef.current !== targetNode).then((ok) => {
       if (ok) focusTreeRow(item.path);
     });
-  }, [onOpenFile, rootPath, expandAncestors, focusTreeRow]);
+  }, [onOpenFile, rootPath, nodeId, expandAncestors, focusTreeRow]);
 
   const handleSearchKeyDown = (ev: KeyboardEvent) => {
     if (ev.key === "Escape") {

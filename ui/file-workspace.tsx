@@ -222,7 +222,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
   const getState = (sessionId: string): SessionFileState => {
     let state = sessionStates.get(sessionId);
     if (!state) {
-      state = { cwd: sessionId === currentSessionId ? currentCwd : undefined, explorerOpen: false, tabs: [] };
+      state = { cwd: sessionId === currentSessionId ? currentCwd : undefined, nodeId: sessionId === currentSessionId ? currentNodeId : undefined, explorerOpen: false, tabs: [] };
       sessionStates.set(sessionId, state);
     }
     return state;
@@ -248,7 +248,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
   };
 
   const getCurrentGitStatus = (): GitStatusResponse | undefined => (
-    currentCwd ? gitCache.get(currentCwd) : undefined
+    currentCwd ? gitCache.get(gitCacheKey(currentCwd, currentNodeId)) : undefined
   );
 
   const getGitWatchFiles = (): string[] => {
@@ -272,7 +272,7 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
     if (!options?.silent && !gitCache.has(cacheKey)) {
       gitLoading = true;
       gitError = undefined;
-      if (currentCwd === cwd) syncLayout();
+      if (currentCwd === cwd && currentNodeId === nodeId) syncLayout();
     }
     try {
       const gitParams = new URLSearchParams({ dir: cwd });
@@ -308,10 +308,11 @@ export function mountFileWorkspace(els: FileWorkspaceElements): FileWorkspaceCon
   function scheduleGitRefresh(): void {
     if (!currentSessionId || !currentCwd) return;
     const cwd = currentCwd;
+    const nodeId = currentNodeId;
     if (gitRefreshTimer !== undefined) window.clearTimeout(gitRefreshTimer);
     gitRefreshTimer = window.setTimeout(() => {
       gitRefreshTimer = undefined;
-      if (currentSessionId && currentCwd === cwd) {
+      if (currentSessionId && currentCwd === cwd && currentNodeId === nodeId) {
         void fetchGitStatus(cwd, { silent: true });
       }
     }, 250);
