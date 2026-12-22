@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast};
@@ -37,6 +37,8 @@ const X_ACCEL_BUFFERING: &str = "x-accel-buffering";
 
 const PEER_RECONNECT_INITIAL: Duration = Duration::from_secs(2);
 const PEER_RECONNECT_MAX: Duration = Duration::from_secs(5);
+const PEER_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const PEER_WAKEUP_GRACE: Duration = Duration::from_secs(5);
 const OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const SPOKE_NODES_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -61,6 +63,7 @@ struct PeerLiveState {
     last_seen_at: Option<i64>,
     last_error: Option<String>,
     sessions: Vec<SessionSummary>,
+    conn_cancel: CancellationToken,
 }
 
 struct PeerRuntime {
@@ -97,6 +100,17 @@ impl PeerRuntime {
         let st = self.state.read().expect("peer state lock poisoned");
         if st.online {
             st.active_url.clone()
+        } else {
+            None
+        }
+    }
+
+    fn active_connection(&self) -> Option<(String, CancellationToken)> {
+        let st = self.state.read().expect("peer state lock poisoned");
+        if st.online {
+            st.active_url
+                .clone()
+                .map(|url| (url, st.conn_cancel.clone()))
         } else {
             None
         }
@@ -381,14 +395,16 @@ impl FederationManager {
             let mgr = Arc::clone(self);
             let spoke_cancel = cancel.clone();
             tokio::spawn(async move {
-                mgr.send_hub_wakeup().await;
+                let woken = mgr.send_hub_wakeup().await;
                 let _ = mgr.refresh_spoke_nodes_cache().await;
-                // Keep retrying wakeup once briefly in case hub was restarting at boot.
-                tokio::select! {
-                    _ = spoke_cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                if !woken {
+                    // Retry wakeup once briefly in case hub was restarting at boot.
+                    tokio::select! {
+                        _ = spoke_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
+                    let _ = mgr.send_hub_wakeup().await;
                 }
-                mgr.send_hub_wakeup().await;
             });
         }
 
@@ -580,7 +596,7 @@ impl FederationManager {
         let peer = self.peers.get(peer_id).ok_or_else(|| {
             ApiError::from(DoorError::NotFound(format!("unknown node '{peer_id}'")))
         })?;
-        let base_url = peer.active_url().ok_or_else(|| {
+        let (base_url, peer_cancel) = peer.active_connection().ok_or_else(|| {
             ApiError::service_unavailable(format!("Node '{}' is offline", peer.label))
         })?;
         let full_url = format!("{base_url}{path_and_query}");
@@ -628,7 +644,22 @@ impl FederationManager {
             }
         }
 
-        let body_stream = Body::from_stream(upstream.bytes_stream());
+        let is_sse = resp_headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+        let body_stream = if is_sse {
+            let shutdown = self.shutdown_token.clone();
+            let stop = async move {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {}
+                    _ = peer_cancel.cancelled() => {}
+                }
+            };
+            Body::from_stream(upstream.bytes_stream().take_until(stop))
+        } else {
+            Body::from_stream(upstream.bytes_stream())
+        };
         let mut resp = Response::new(body_stream);
         *resp.status_mut() = status;
         *resp.headers_mut() = resp_headers;
@@ -975,9 +1006,9 @@ impl FederationManager {
 
     // --- Spoke -> Hub calls ---
 
-    async fn send_hub_wakeup(&self) {
+    async fn send_hub_wakeup(&self) -> bool {
         let Some(ref hub_url) = self.hub_url else {
-            return;
+            return false;
         };
         let url = format!("{hub_url}/api/fed/wakeup");
         let mut req = self
@@ -991,12 +1022,15 @@ impl FederationManager {
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 debug!(hub = %hub_url, "sent federation wakeup to hub");
+                true
             }
             Ok(resp) => {
                 debug!(hub = %hub_url, status = %resp.status(), "hub wakeup returned non-success");
+                false
             }
             Err(err) => {
                 debug!(hub = %hub_url, error = %err, "hub wakeup failed (hub may be offline)");
+                false
             }
         }
     }
@@ -1340,6 +1374,7 @@ impl FederationManager {
 
         while !cancel.is_cancelled() {
             let mut connected = false;
+            let mut reconnect_immediately = false;
             let mut last_err: Option<String> = None;
 
             for url in &peer.urls {
@@ -1378,6 +1413,8 @@ impl FederationManager {
                 let now = Utc::now().timestamp_millis();
                 {
                     let mut st = peer.state.write().expect("peer state lock poisoned");
+                    st.conn_cancel.cancel();
+                    st.conn_cancel = CancellationToken::new();
                     st.online = true;
                     st.active_url = Some(url.clone());
                     st.last_seen_at = Some(now);
@@ -1393,10 +1430,43 @@ impl FederationManager {
                     flush_mgr.flush_outbox(Some(&flush_peer_id)).await;
                 });
 
-                let mut sse = resp.bytes_stream().eventsource();
+                let last_chunk_at = Arc::new(AtomicI64::new(Utc::now().timestamp_millis()));
+                let chunk_ts = Arc::clone(&last_chunk_at);
+                let tracked_bytes = resp.bytes_stream().inspect(move |res| {
+                    if let Ok(bytes) = res
+                        && !bytes.is_empty()
+                    {
+                        chunk_ts.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+                    }
+                });
+                let mut sse = tracked_bytes.eventsource();
+                let connected_at = Instant::now();
                 loop {
                     let ev = tokio::select! {
                         _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(PEER_SSE_IDLE_TIMEOUT) => {
+                            let idle_ms = Utc::now()
+                                .timestamp_millis()
+                                .saturating_sub(last_chunk_at.load(Ordering::Relaxed));
+                            if idle_ms < PEER_SSE_IDLE_TIMEOUT.as_millis() as i64 {
+                                if let Ok(mut st) = peer.state.write() {
+                                    st.last_seen_at = Some(last_chunk_at.load(Ordering::Relaxed));
+                                }
+                                continue;
+                            }
+                            last_err = Some("catalog stream idle timeout".to_string());
+                            warn!(peer = %peer.id, idle_ms, "federation peer catalog stream idle timeout");
+                            break;
+                        }
+                        _ = peer.wakeup.notified() => {
+                            if connected_at.elapsed() >= PEER_WAKEUP_GRACE {
+                                last_err = Some("peer restarted (wakeup received)".to_string());
+                                reconnect_immediately = true;
+                                info!(peer = %peer.id, "federation peer wakeup received while connected; reconnecting");
+                                break;
+                            }
+                            continue;
+                        }
                         next = sse.next() => next,
                     };
                     match ev {
@@ -1452,6 +1522,7 @@ impl FederationManager {
             {
                 let mut st = peer.state.write().expect("peer state lock poisoned");
                 let was_online = st.online;
+                st.conn_cancel.cancel();
                 st.online = false;
                 st.last_error = last_err;
                 if was_online {
@@ -1459,6 +1530,11 @@ impl FederationManager {
                 }
             }
             self.recompute_merged_catalog();
+
+            if reconnect_immediately {
+                backoff = PEER_RECONNECT_INITIAL;
+                continue;
+            }
 
             if !connected {
                 backoff = (backoff + Duration::from_secs(1)).min(PEER_RECONNECT_MAX);
@@ -1906,6 +1982,7 @@ fn build_peer_runtime(
             last_seen_at: None,
             last_error: None,
             sessions: cached_sessions,
+            conn_cancel: CancellationToken::new(),
         }),
         wakeup: Arc::new(Notify::new()),
     }
@@ -1914,7 +1991,8 @@ fn build_peer_runtime(
 fn build_fed_http_client(config: &FederationConfig) -> DoorResult<Client> {
     let mut builder = Client::builder()
         .user_agent(concat!("door-fed/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(5));
+        .connect_timeout(Duration::from_secs(5))
+        .tcp_keepalive(Duration::from_secs(15));
 
     if let Some(ref ca_path) = config.tls_ca_cert {
         let expanded = expand_home(&ca_path.to_string_lossy());

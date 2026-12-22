@@ -1131,7 +1131,7 @@ where
 {
     let keep_alive = KeepAlive::new()
         .interval(SSE_KEEPALIVE_INTERVAL)
-        .event(Event::default().event("ping").data(""));
+        .event(Event::default().event("ping").data("1"));
     let mut resp = Sse::new(events).keep_alive(keep_alive).into_response();
     let headers = resp.headers_mut();
     headers.insert(X_ACCEL_BUFFERING.clone(), HeaderValue::from_static("no"));

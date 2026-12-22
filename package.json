@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p ui/tsconfig.json --noEmit && tsc -p core/ui-v2/tsconfig.json --noEmit",
-    "test": "bun --tsconfig-override=ui/tsconfig.json test shared/tests ui/tests && bun test core/ui-v2/v2-adapter.test.ts",
+    "test": "bun --tsconfig-override=ui/tsconfig.json test shared/tests ui/tests && bun test core/ui-v2",
     "build:ui": "bun core/ui-v2/build.ts"
   },
   "dependencies": {

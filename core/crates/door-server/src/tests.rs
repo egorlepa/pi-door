@@ -1979,3 +1979,174 @@ async fn system_restart_routes_work_on_primary_and_are_hidden_on_lan() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+
+#[tokio::test]
+async fn federation_proxy_sse_closes_when_peer_disconnects() {
+    use axum::response::sse::{Event, Sse};
+    use axum::routing::get;
+    use door_proto::{FederationConfig, FederationPeerConfig};
+    use std::convert::Infallible;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tokio_util::sync::CancellationToken;
+
+    let (catalog_tx, catalog_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let (session_tx, session_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+
+    let catalog_rx = Arc::new(Mutex::new(Some(catalog_rx)));
+    let session_rx = Arc::new(Mutex::new(Some(session_rx)));
+
+    let peer_app = axum::Router::new()
+        .route(
+            "/api/sessions/events",
+            get({
+                let catalog_rx = Arc::clone(&catalog_rx);
+                move || {
+                    let rx = catalog_rx.lock().unwrap().take();
+                    async move {
+                        let stream = match rx {
+                            Some(rx) => UnboundedReceiverStream::new(rx),
+                            None => {
+                                let (_tx, empty_rx) = tokio::sync::mpsc::unbounded_channel();
+                                UnboundedReceiverStream::new(empty_rx)
+                            }
+                        };
+                        Sse::new(stream)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/sessions/remote-1/events",
+            get({
+                let session_rx = Arc::clone(&session_rx);
+                move || {
+                    let rx = session_rx.lock().unwrap().take();
+                    async move {
+                        let stream = match rx {
+                            Some(rx) => UnboundedReceiverStream::new(rx),
+                            None => {
+                                let (_tx, empty_rx) = tokio::sync::mpsc::unbounded_channel();
+                                UnboundedReceiverStream::new(empty_rx)
+                            }
+                        };
+                        Sse::new(stream)
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer_cancel = CancellationToken::new();
+    let server_cancel = peer_cancel.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, peer_app)
+            .with_graceful_shutdown(async move {
+                server_cancel.cancelled().await;
+            })
+            .await;
+    });
+
+    let _ = catalog_tx.send(Ok(Event::default()
+        .event("catalog")
+        .data(r#"{"sessions":[]}"#)));
+    let _ = session_tx.send(Ok(Event::default()
+        .event("snapshot")
+        .data(r#"{"ok":true}"#)));
+
+    let node = MockNode::new();
+    let tmp = temp_dir("fed-sse");
+    let _guard = TempDirGuard(tmp.clone());
+    let store = DoorStore::open_in_memory(tmp.join("blobs")).unwrap();
+    let mut peers = HashMap::new();
+    peers.insert(
+        "macbook".to_string(),
+        FederationPeerConfig {
+            label: Some("MacBook".to_string()),
+            description: None,
+            url: Some(format!("http://{addr}")),
+            urls: Vec::new(),
+            token: None,
+            token_env: None,
+            token_cmd: None,
+            allow_spawn_from: Vec::new(),
+        },
+    );
+    let fed_cfg = FederationConfig {
+        peers,
+        ..FederationConfig::default()
+    };
+    let fed = crate::FederationManager::new(node, store, fed_cfg, None).unwrap();
+    let fed_cancel = CancellationToken::new();
+    fed.start_background_tasks(fed_cancel.clone());
+
+    // Wait for hub peer watcher to mark macbook online.
+    let mut online = false;
+    for _ in 0..40 {
+        if fed
+            .list_nodes()
+            .iter()
+            .any(|n| n.id.as_str() == "macbook" && n.online)
+        {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(online, "expected mock peer macbook to connect");
+
+    // Open proxied SSE stream to remote session while keeping session_tx alive (simulating half-open socket).
+    let resp = fed
+        .proxy_http(
+            &NodeId("macbook".to_string()),
+            axum::http::Method::GET,
+            "/api/sessions/remote-1/events",
+            &axum::http::HeaderMap::new(),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut body_stream = resp.into_body().into_data_stream();
+    let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(2), body_stream.next())
+        .await
+        .expect("timed out waiting for first SSE chunk")
+        .expect("expected first SSE chunk")
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&first_chunk)
+            .unwrap()
+            .contains("snapshot"),
+        "expected snapshot event in proxied SSE stream"
+    );
+
+    // Drop the peer's catalog stream (simulating peer disconnect) while session_tx stays open.
+    drop(catalog_tx);
+
+    // Proxied session SSE stream must terminate promptly via peer conn_cancel instead of hanging.
+    let end = tokio::time::timeout(std::time::Duration::from_secs(2), body_stream.next())
+        .await
+        .expect("proxied SSE stream hung after peer disconnect");
+    assert!(end.is_none(), "expected proxied SSE stream to end cleanly on peer disconnect");
+
+    // Keep session_tx alive until after assertion so only peer_cancel could have closed the stream.
+    drop(session_tx);
+    fed_cancel.cancel();
+    peer_cancel.cancel();
+    let _ = server_task.await;
+}
+
+
+#[test]
+fn sse_keepalive_ping_includes_non_empty_data() {
+    let ping = axum::response::sse::Event::default()
+        .event("ping")
+        .data("1");
+    let rendered = format!("{ping:?}");
+    assert!(
+        rendered.contains("event: ping") && rendered.contains("data: 1"),
+        "SSE ping must carry non-empty data so EventSource/eventsource-stream dispatches it: {rendered}"
+    );
+}

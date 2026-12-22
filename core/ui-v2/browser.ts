@@ -186,6 +186,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   let notFound = false;
   let openingFromCache = false;
   let receivedLiveEvent = false;
+  let sseState: "connecting" | "open" | "reconnecting" | "unavailable" = "connecting";
   let savedScrollTop: number | undefined;
   let events: ResilientEventSource | undefined;
   let snapshotController: AbortController | undefined;
@@ -266,10 +267,12 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       const label = cachedMeta.nodeId ? (projects?.getNodeLabel(cachedMeta.nodeId) ?? cachedMeta.nodeId) : "Node";
       return `${label} offline`;
     }
-    return notFound ? (isSubagentView() ? "Subagent not found" : "Session not found")
-      : !hasLoadedData ? "Connecting…"
-        : !isSubagentView() && lastLifecycle === "archived" ? "Archived"
-          : navigator.onLine === false ? "Offline" : "";
+    if (notFound) return isSubagentView() ? "Subagent not found" : "Session not found";
+    if (navigator.onLine === false) return "Offline";
+    if (!hasLoadedData) return sseState === "unavailable" ? "Session unavailable" : "Connecting…";
+    if (!isSubagentView() && lastLifecycle === "archived") return "Archived";
+    if (sseState === "reconnecting" || sseState === "unavailable") return "Reconnecting…";
+    return "";
   };
 
   const markSeen = () => {
@@ -463,22 +466,32 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   const connect = (summary?: SessionSummary) => {
     if (events || disposed || !active) return;
     receivedLiveEvent = false;
+    sseState = "connecting";
     fetchColdSnapshot(summary);
     events = openResilientEventSource({
       url: eventsUrl,
       eventNames: ["snapshot", "session"],
+      onOpen() {
+        if (disposed || !active) return;
+        sseState = "open";
+        connection.textContent = connectionStatus();
+      },
       onReconnect() {
-        if (!disposed && active) connection.textContent = "Reconnecting…";
+        if (disposed || !active) return;
+        sseState = "reconnecting";
+        connection.textContent = connectionStatus();
       },
       onError(source) {
         if (disposed || !active) return;
         dialogs.reset();
         if (notFound) { connection.textContent = connectionStatus(); return; }
         if (source.readyState === EventSource.CLOSED) {
-          connection.textContent = "Session unavailable";
+          sseState = "unavailable";
+          connection.textContent = connectionStatus();
           if (!hasLoadedData) requestSnapshot();
         } else {
-          connection.textContent = "Reconnecting…";
+          sseState = "reconnecting";
+          connection.textContent = connectionStatus();
         }
       },
       onMessage(event) {
@@ -486,6 +499,10 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
         let parsed: unknown;
         try { parsed = JSON.parse(String(event.data)); } catch { return; }
         if (!parsed || typeof parsed !== "object") return;
+        if (sseState !== "open") {
+          sseState = "open";
+          connection.textContent = connectionStatus();
+        }
         if (!receivedLiveEvent) {
           receivedLiveEvent = true;
           abortSnapshot();
@@ -498,12 +515,30 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     });
   };
 
+  const ensureLiveStream = (summary?: SessionSummary, force = false) => {
+    if (disposed || !active || notFound) return;
+    if (!events) {
+      connect(summary);
+      return;
+    }
+    if (force || events.isDisconnected() || events.idleMs() > 25_000) {
+      events.reconnect();
+    }
+  };
+
   async function sendAction(action: SessionAction): Promise<void> {
     if (disposed) return;
     const wireAction = normalizeSendAction(action);
     try {
       const ack = await webApi<ActionAck>(`${base}/action`, wireAction);
       if (disposed) return;
+      if (ack.ok && active && !notFound) {
+        if (cachedMeta?.nodeOffline) {
+          cachedMeta = { ...cachedMeta, nodeOffline: false };
+          connection.textContent = connectionStatus();
+        }
+        ensureLiveStream();
+      }
       if (action.type === "send") {
         respond({
           type: "send_result",
@@ -616,6 +651,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     },
     syncCatalogSummary(summary?: SessionSummary) {
       if (disposed) return;
+      const prevNodeOffline = Boolean(cachedMeta?.nodeOffline);
       if (summary) {
         cachedMeta = {
           title: cachedMeta?.title ?? summary.title,
@@ -627,6 +663,14 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
           parentSessionId: cachedMeta?.parentSessionId ?? summary.parentSessionId,
           subagent: cachedMeta?.subagent,
         };
+      }
+      const nextNodeOffline = Boolean(cachedMeta?.nodeOffline);
+      if (active && !notFound && summary && !nextNodeOffline) {
+        const cameBackOnline = prevNodeOffline && !nextNodeOffline;
+        const catalogAhead = typeof summary.lastSeq === "number" && summary.lastSeq > lastSeq && sseState !== "open";
+        if (cameBackOnline || catalogAhead || !events || events.isDisconnected()) {
+          ensureLiveStream(summary, cameBackOnline || catalogAhead);
+        }
       }
       if (active) {
         renderHeaderMeta(cachedMeta);
@@ -690,11 +734,20 @@ const fileWorkspace = mountFileWorkspace({
   gitBtn: document.getElementById("session-git") as HTMLButtonElement | null ?? undefined,
   gitBranchEl: document.getElementById("session-git-branch") ?? undefined,
   gitCountEl: document.getElementById("session-git-count") ?? undefined,
-  openWatch: (url, handlers) => openResilientEventSource({
-    url,
-    onMessage: (ev) => handlers.onMessage(String(ev.data)),
-    onReconnect: () => handlers.onReconnect(),
-  }),
+  openWatch: (url, handlers) => {
+    let needsRefreshOnOpen = false;
+    return openResilientEventSource({
+      url,
+      onOpen: () => {
+        if (!needsRefreshOnOpen) return;
+        needsRefreshOnOpen = false;
+        handlers.onReconnect();
+      },
+      onMessage: (ev) => handlers.onMessage(String(ev.data)),
+      onReconnect: () => { needsRefreshOnOpen = true; },
+      onError: () => { needsRefreshOnOpen = true; },
+    });
+  },
 });
 
 function dropCached(id: string): void {
