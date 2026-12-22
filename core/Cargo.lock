@@ -939,6 +939,7 @@ dependencies = [
  "futures",
  "globset",
  "nix 0.31.4",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

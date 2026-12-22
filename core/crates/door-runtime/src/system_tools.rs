@@ -1,10 +1,10 @@
 use crate::background::ProcessSupervisor;
-use crate::prompt::load_web_search_prompt;
-use crate::runtime::{NodeRuntime, resolve_provider_model};
+use crate::runtime::NodeRuntime;
+pub use crate::web_search::WebSearchTool;
 use async_trait::async_trait;
 use door_proto::{
-    ContentBlock, DoorError, DoorResult, LlmMessage, LlmRole, LlmStreamEvent, Tool, ToolContext,
-    ToolDefinition, ToolDisplay, ToolExposure, ToolOutput,
+    DoorResult, LlmStreamEvent, Tool, ToolContext, ToolDefinition, ToolExposure,
+    ToolOutput,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -110,112 +110,6 @@ impl Tool for SessionArchiveTool {
             msg.push_str(&format!(" Reason: {r}"));
         }
         Ok(ToolOutput::text(msg))
-    }
-}
-
-/// Built-in tool for running a stateless web search LLM call when enabled.
-pub struct WebSearchTool {
-    runtime: Weak<NodeRuntime>,
-}
-
-impl WebSearchTool {
-    pub fn new(runtime: Weak<NodeRuntime>) -> Self {
-        Self { runtime }
-    }
-}
-
-#[async_trait]
-impl Tool for WebSearchTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "web_search".to_string(),
-            description: "Search the web using the configured stateless web-search model and return a concise answer with source URLs.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Search query to look up."
-                    }
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-            exposure: ToolExposure::Eager,
-            source: "builtin".to_string(),
-        }
-    }
-
-    async fn execute(&self, args: Value, ctx: ToolContext) -> DoorResult<ToolOutput> {
-        let query = match req_str(&args, "query") {
-            Ok(q) => q.trim().to_string(),
-            Err(err_out) => return Ok(err_out),
-        };
-
-        let rt = self
-            .runtime
-            .upgrade()
-            .ok_or_else(|| DoorError::Internal("node runtime dropped".to_string()))?;
-
-        let cfg = rt.config_snapshot();
-        if !cfg.web_search.enabled {
-            return Ok(ToolOutput::error(
-                "web_search is disabled. Enable [web_search] in ~/.config/door/config.toml (enabled = true, provider = \"...\", model = \"...\").",
-            ));
-        }
-
-        let catalog = rt.catalog_snapshot();
-        let Some((provider, model_id)) = resolve_provider_model(
-            &catalog,
-            &cfg,
-            cfg.web_search.provider.as_deref(),
-            cfg.web_search.model.as_deref(),
-        ) else {
-            return Ok(ToolOutput::error(
-                "web_search is enabled but no model is configured. Set web_search.provider and web_search.model in config.toml.",
-            ));
-        };
-
-        let mut resolved = match catalog.resolve(&provider, &model_id) {
-            Ok(r) => r,
-            Err(err) => {
-                return Ok(ToolOutput::error(format!(
-                    "web_search model resolution failed for {provider}/{model_id}: {err}"
-                )));
-            }
-        };
-
-        if let Some(ref endpoint) = cfg.web_search.endpoint
-            && !endpoint.trim().is_empty()
-        {
-            resolved.base_url = endpoint.trim().to_string();
-        }
-
-        let system_prompt = load_web_search_prompt(&rt.paths().config_dir);
-        let messages = vec![LlmMessage {
-            role: LlmRole::User,
-            content: vec![ContentBlock::Text { text: query }],
-            tool_call_id: None,
-            tool_name: None,
-            is_error: false,
-        }];
-        let request = resolved.into_request(system_prompt, messages, Vec::new(), "off", None);
-
-        let stream = rt.llm().stream(request, ctx.cancel.clone()).await?;
-        let answer = match collect_text_stream(stream).await {
-            Ok(text) => text,
-            Err(DoorError::Aborted) => return Err(DoorError::Aborted),
-            Err(err) => {
-                return Ok(ToolOutput::error(format!("web_search request failed: {err}")));
-            }
-        };
-
-        let trimmed = answer.trim();
-        if trimmed.is_empty() {
-            Ok(ToolOutput::error("web_search returned an empty response."))
-        } else {
-            Ok(ToolOutput::text(trimmed).with_display(ToolDisplay::Markdown))
-        }
     }
 }
 

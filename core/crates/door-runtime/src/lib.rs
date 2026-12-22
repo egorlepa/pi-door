@@ -5,6 +5,7 @@ pub mod background;
 pub mod prompt;
 pub mod runtime;
 pub mod system_tools;
+pub mod web_search;
 
 #[cfg(test)]
 mod tests;

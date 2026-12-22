@@ -1303,20 +1303,81 @@ async fn test_node_port_smoke_and_run_oneshot() {
 
 #[tokio::test]
 async fn test_session_archive_and_web_search_tools() {
-    let mock = MockLlmTransport::from_fn(|req, _cancel| {
-        if req.system_prompt.contains("search query") {
-            return Ok(stream::iter(
-                text_response("Rust 1.89 released with edition 2024 support.")
-                    .into_iter()
-                    .map(Ok),
-            )
-            .boxed());
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_req = Arc::new(Mutex::new(String::new()));
+    let captured_req_srv = Arc::clone(&captured_req);
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let n = socket.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if expected_total.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                let content_len = headers_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(pos + 4 + content_len);
+            }
+            if let Some(total) = expected_total
+                && buf.len() >= total
+            {
+                break;
+            }
         }
+        *captured_req_srv.lock().unwrap() = String::from_utf8_lossy(&buf).into_owned();
+
+        let body = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "internal thought", "thought": true },
+                        { "text": "Rust 1.89 released with edition 2024 support." }
+                    ]
+                },
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        { "web": { "uri": "https://blog.rust-lang.org/2025/rust-1.89", "title": "Rust 1.89" } }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let mock = MockLlmTransport::from_fn(|req, _cancel| {
         let text = messages_to_text(&req);
         if text.contains("Session scheduled to archive") {
             return Ok(stream::iter(text_response("Archiving now.").into_iter().map(Ok)).boxed());
         }
-        if text.contains("Rust 1.89 released") {
+        if text.contains("Rust 1.89 released")
+            && text.contains("Sources:")
+            && text.contains("https://blog.rust-lang.org/2025/rust-1.89")
+            && !text.contains("internal thought")
+        {
             return Ok(stream::iter(
                 tool_call_response(vec![(
                     "ar1",
@@ -1332,7 +1393,10 @@ async fn test_session_archive_and_web_search_tools() {
             tool_call_response(vec![(
                 "ws1",
                 "web_search",
-                json!({ "query": "Rust 1.89 release notes" }),
+                json!({
+                    "query": "Rust 1.89 release notes",
+                    "domain": "https://rust-lang.org/releases"
+                }),
             )])
             .into_iter()
             .map(Ok),
@@ -1343,7 +1407,8 @@ async fn test_session_archive_and_web_search_tools() {
     let mut cfg = TestEnv::default_config();
     cfg.web_search.enabled = true;
     cfg.web_search.provider = Some("mock".to_string());
-    cfg.web_search.model = Some("test-model".to_string());
+    cfg.web_search.model = Some("google/gemini-3.5-flash-lite".to_string());
+    cfg.web_search.endpoint = Some(format!("http://{addr}/v1beta"));
 
     let env = TestEnv::new(mock, cfg, Arc::new(LuaExtCatalog::empty()));
     let summary = env
@@ -1387,6 +1452,23 @@ async fn test_session_archive_and_web_search_tools() {
     let stored = env.store.get_session(&summary.id).unwrap().unwrap();
     assert_eq!(stored.lifecycle, SessionLifecycle::Archived);
     assert_eq!(stored.archive_reason.as_deref(), Some("task complete"));
+
+    server_task.await.unwrap();
+    let raw_http = captured_req.lock().unwrap().clone();
+    assert!(
+        raw_http.starts_with("POST /v1beta/models/google/gemini-3.5-flash-lite:generateContent HTTP/1.1"),
+        "unexpected request line: {raw_http}"
+    );
+    let (_, req_body) = raw_http.split_once("\r\n\r\n").unwrap();
+    let req_json: serde_json::Value = serde_json::from_str(req_body).unwrap();
+    assert_eq!(req_json["tools"], json!([{ "google_search": {} }]));
+    assert_eq!(
+        req_json["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        json!("minimal")
+    );
+    let user_text = req_json["contents"][0]["parts"][0]["text"].as_str().unwrap();
+    assert!(user_text.contains("Rust 1.89 release notes"));
+    assert!(user_text.contains("Prioritize results from domain: rust-lang.org"));
 }
 
 #[tokio::test]

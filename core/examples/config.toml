@@ -52,8 +52,14 @@ timeout_ms = 15000
 
 [web_search]
 enabled = false
+# Gemini generateContent with native google_search grounding (via provider or direct Gemini API):
 # provider = "magpie"
-# model = "agy-cli/gemini-4-neon"
+# model = "google/gemini-3.5-flash-lite"
+# endpoint = "https://generativelanguage.googleapis.com/v1beta"
+# api_key_env = "GEMINI_API_KEY"
+# thinking_level = "minimal"
+# timeout_ms = 30000
+# resolve_redirects = true
 
 [subagent]
 max_result_bytes = 0

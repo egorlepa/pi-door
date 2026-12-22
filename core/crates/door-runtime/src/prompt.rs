@@ -27,7 +27,7 @@ Generate a short, descriptive title (3 to 6 words) summarizing the user's reques
 Match the user's language. Output only the title text without quotes, markdown, or trailing punctuation.";
 
 const DEFAULT_WEB_SEARCH_PROMPT: &str = "\
-Answer the search query with concise, accurate, up-to-date facts and cite source URLs when available.";
+You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar.";
 
 /// Metadata needed to build the immutable session prefix once at session start.
 #[derive(Debug, Clone, Default)]

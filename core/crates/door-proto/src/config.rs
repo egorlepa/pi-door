@@ -161,13 +161,36 @@ impl Default for AutoTitleConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebSearchConfig {
     pub enabled: bool,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub endpoint: Option<String>,
+    pub api_key_env: Option<String>,
+    pub thinking_level: Option<String>,
+    pub timeout_ms: u64,
+    pub resolve_redirects: bool,
+    pub redirect_timeout_ms: u64,
+    pub max_redirect_resolves: usize,
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: None,
+            model: None,
+            endpoint: None,
+            api_key_env: None,
+            thinking_level: Some("minimal".to_string()),
+            timeout_ms: 30_000,
+            resolve_redirects: true,
+            redirect_timeout_ms: 4_000,
+            max_redirect_resolves: 12,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
