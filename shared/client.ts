@@ -37,8 +37,16 @@ export interface NodesResponse {
   nodes: NodeInfo[];
 }
 
-export const sessionAttention = (item: Pick<SessionSummary, "attention">): Exclude<SessionAttention, "none"> | undefined =>
-  item.attention && item.attention !== "none" ? item.attention : undefined;
+export const hasRunningSubagents = (item: Pick<SessionSummary, "subagents">): boolean =>
+  Boolean(item.subagents?.some((s) => s.status === "starting" || s.status === "running"));
+
+export const sessionAttention = (
+  item: Pick<SessionSummary, "attention" | "subagents">,
+): Exclude<SessionAttention, "none"> | undefined => {
+  if (!item.attention || item.attention === "none") return undefined;
+  if (item.attention === "done" && hasRunningSubagents(item)) return undefined;
+  return item.attention;
+};
 
 export interface ScopePreset {
   id: string;
@@ -103,9 +111,10 @@ export function pathBasename(pathValue: string): string {
 
 function sessionAttentionRank(item: SessionSummary): number {
   if (item.lifecycle === "archived") return 10;
-  if (item.attention === "dialog") return 0;
-  if (item.attention === "error") return 1;
-  if (item.attention === "done") return 2;
+  const attention = sessionAttention(item);
+  if (attention === "dialog") return 0;
+  if (attention === "error") return 1;
+  if (attention === "done") return 2;
   return item.status === "running" || item.activeWork || item.pausedForRestart ? 3 : 4;
 }
 

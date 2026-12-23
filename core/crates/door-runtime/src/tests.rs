@@ -5600,3 +5600,208 @@ async fn test_empty_sessions_hidden_until_first_message_and_deleted_when_abandon
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, empty_b.id);
 }
+
+
+#[tokio::test]
+async fn test_done_attention_suppressed_while_subagents_running_only() {
+    use door_proto::SessionAttention;
+    use tokio::sync::Notify;
+
+    let release_sub1 = Arc::new(Notify::new());
+    let release_sub2 = Arc::new(Notify::new());
+    let sub1_started = Arc::new(Notify::new());
+    let sub2_started = Arc::new(Notify::new());
+    let parent_turns = Arc::new(AtomicUsize::new(0));
+
+    let r1 = Arc::clone(&release_sub1);
+    let r2 = Arc::clone(&release_sub2);
+    let s1 = Arc::clone(&sub1_started);
+    let s2 = Arc::clone(&sub2_started);
+    let pt = Arc::clone(&parent_turns);
+
+    let mock = MockLlmTransport::from_fn(move |req, _cancel| {
+        let is_subagent = req.system_prompt.contains("<subagent>");
+        let all_text = messages_to_text(&req);
+
+        if is_subagent {
+            let (started, release, reply) = if all_text.contains("TASK_ONE") {
+                (Arc::clone(&s1), Arc::clone(&r1), "RESULT_ONE")
+            } else {
+                (Arc::clone(&s2), Arc::clone(&r2), "RESULT_TWO")
+            };
+            let gated = stream::once(async move {
+                started.notify_one();
+                release.notified().await;
+                stream::iter(text_response(reply).into_iter().map(Ok))
+            })
+            .flatten()
+            .boxed();
+            return Ok(gated);
+        }
+
+        let n = pt.fetch_add(1, Ordering::SeqCst);
+        let events = match n {
+            // Turn 0 round 0: spawn two subagents in parallel.
+            0 => tool_call_response(vec![
+                (
+                    "sp1",
+                    "agent_spawn",
+                    json!({ "name": "worker-1", "prompt": "TASK_ONE" }),
+                ),
+                (
+                    "sp2",
+                    "agent_spawn",
+                    json!({ "name": "worker-2", "prompt": "TASK_TWO" }),
+                ),
+            ]),
+            // Turn 0 round 1: end turn while both subagents are still running.
+            1 => text_response("Waiting for both subagents."),
+            // Turn 1: woken by worker-1 while worker-2 is still running.
+            2 => text_response("Got worker-1, waiting for worker-2."),
+            // Turn 2: woken by worker-2, all subagents now idle -> real final answer.
+            _ => text_response("All subagents finished."),
+        };
+        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
+    });
+
+    let env = TestEnv::new(
+        mock,
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let parent = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: env.workspace.display().to_string(),
+            title: Some("Multi Subagent".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("Run two workers".to_string()),
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // Wait until both subagents are actively running and parent finished its initial turn.
+    tokio::time::timeout(Duration::from_secs(5), sub1_started.notified())
+        .await
+        .expect("sub1 started");
+    tokio::time::timeout(Duration::from_secs(5), sub2_started.notified())
+        .await
+        .expect("sub2 started");
+    wait_for_idle(&env.runtime, &parent.id, 5000).await;
+
+    let listed = env.runtime.list_sessions().await.unwrap();
+    let p_sum = listed.iter().find(|s| s.id == parent.id).unwrap();
+    assert_eq!(
+        p_sum.attention,
+        SessionAttention::None,
+        "parent must NOT become Done while 2 subagents are running"
+    );
+    assert!(p_sum.active_work);
+
+    // Let subagent 1 finish while subagent 2 is still running.
+    release_sub1.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if parent_turns.load(Ordering::SeqCst) >= 3 {
+            let snap = env.runtime.get_snapshot(&parent.id).await.unwrap();
+            if snap.status == SessionStatus::Idle {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for parent turn after subagent 1"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let listed = env.runtime.list_sessions().await.unwrap();
+    let p_sum = listed.iter().find(|s| s.id == parent.id).unwrap();
+    assert_eq!(
+        p_sum.attention,
+        SessionAttention::None,
+        "parent must NOT become Done when 1 of 2 subagents returns and 1 is still running"
+    );
+
+    // Let subagent 2 finish; now 0 subagents are running (both Idle).
+    release_sub2.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if parent_turns.load(Ordering::SeqCst) >= 4 {
+            let snap = env.runtime.get_snapshot(&parent.id).await.unwrap();
+            if snap.status == SessionStatus::Idle {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for parent final turn after subagent 2"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let listed = env.runtime.list_sessions().await.unwrap();
+    let p_sum = listed.iter().find(|s| s.id == parent.id).unwrap();
+    assert_eq!(
+        p_sum.attention,
+        SessionAttention::Done,
+        "parent must become Done once all running subagents are idle"
+    );
+}
+
+#[tokio::test]
+async fn test_done_attention_not_suppressed_by_background_bash_only() {
+    use door_proto::SessionAttention;
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let t = Arc::clone(&turns);
+
+    let mock = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = t.fetch_add(1, Ordering::SeqCst);
+        let events = match n {
+            0 => tool_call_response(vec![(
+                "bg1",
+                "bash",
+                json!({ "command": "sleep 10", "run_in_background": true }),
+            )]),
+            _ => text_response("Started background server."),
+        };
+        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
+    });
+
+    let env = TestEnv::new(
+        mock,
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let sess = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: env.workspace.display().to_string(),
+            title: Some("BG Bash".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("Start bg process".to_string()),
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    wait_for_idle(&env.runtime, &sess.id, 5000).await;
+    let listed = env.runtime.list_sessions().await.unwrap();
+    let sum = listed.iter().find(|s| s.id == sess.id).unwrap();
+    assert!(sum.active_work, "background bash process should set active_work");
+    assert_eq!(
+        sum.attention,
+        SessionAttention::Done,
+        "background bash task alone must NOT suppress Done attention"
+    );
+
+    let _ = env.runtime.archive_session(&sess.id, None, true).await;
+}

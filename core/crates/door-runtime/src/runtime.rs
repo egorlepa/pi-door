@@ -1651,15 +1651,17 @@ impl NodePort for NodeRuntime {
             .filter(|b| !b.trim().is_empty());
         let handle = self.spawn_actor_with_template(stored, template_body).await?;
 
-        self.notify_catalog_changed();
+        handle
+            .send_action(SessionAction::Send {
+                message: req.prompt,
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: format!("remote-spawn-{}", uuid::Uuid::new_v4()),
+                mode: None,
+            })
+            .await?;
 
-        handle.send_command(SessionCommand::Action(SessionAction::Send {
-            message: req.prompt,
-            images: Vec::new(),
-            files: Vec::new(),
-            client_id: format!("remote-spawn-{}", uuid::Uuid::new_v4()),
-            mode: None,
-        }))?;
+        self.notify_catalog_changed();
 
         Ok(AgentSpawnResult {
             session_id: child_id,

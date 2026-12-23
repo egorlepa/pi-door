@@ -49,9 +49,10 @@ function describeRowState(
 ): { dotClass: string; text: string; tone?: string } {
   if (archived) return { dotClass: "session-list-dot-unloaded", text: formatRelativeTime(item.updatedAt) };
   if (item.nodeOffline) return { dotClass: "session-list-dot-offline", text: "offline", tone: "offline" };
-  if (item.attention === "dialog") return { dotClass: "session-list-dot-dialog", text: "action", tone: "dialog" };
-  if (item.attention === "error") return { dotClass: "session-list-dot-error", text: "error", tone: "error" };
-  if (item.attention === "done") return { dotClass: "session-list-dot-unread", text: "ready", tone: "done" };
+  const attention = sessionAttention(item);
+  if (attention === "dialog") return { dotClass: "session-list-dot-dialog", text: "action", tone: "dialog" };
+  if (attention === "error") return { dotClass: "session-list-dot-error", text: "error", tone: "error" };
+  if (attention === "done") return { dotClass: "session-list-dot-unread", text: "ready", tone: "done" };
   if (item.pausedForRestart) return { dotClass: "session-list-dot-paused", text: "paused", tone: "paused" };
   if (item.status === "running" || item.activeWork) return { dotClass: "session-list-dot-running", text: "running", tone: "running" };
   const dotClass = item.status === "idle" ? "session-list-dot-open" : "session-list-dot-unloaded";

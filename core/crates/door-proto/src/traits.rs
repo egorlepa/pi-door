@@ -246,6 +246,21 @@ pub trait AgentBus: Send + Sync {
     async fn available_nodes(&self) -> Vec<NodeInfo> {
         Vec::new()
     }
+
+    /// Returns `true` if `parent_session_id` currently has any running remote (cross-node)
+    /// subagents. Local-only buses return `false`.
+    async fn has_running_remote_subagents(&self, _parent_session_id: &SessionId) -> bool {
+        false
+    }
+
+    /// Notifies the bus that a subagent result has been delivered to `parent_session_id`,
+    /// allowing federated buses to clear optimistic in-flight remote subagent tracking.
+    fn note_subagent_result_delivered(
+        &self,
+        _parent_session_id: &SessionId,
+        _subagent_id: &SessionId,
+    ) {
+    }
 }
 
 #[derive(Debug, Clone)]

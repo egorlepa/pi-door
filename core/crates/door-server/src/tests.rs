@@ -2195,3 +2195,197 @@ fn sse_keepalive_ping_includes_non_empty_data() {
         "SSE ping must carry non-empty data so EventSource/eventsource-stream dispatches it: {rendered}"
     );
 }
+
+
+#[test]
+fn attention_watcher_suppresses_done_only_while_subagents_running() {
+    let mut prev = HashMap::new();
+    let mut s1 = sample_session_summary("sess-1", "Orchestrator");
+
+    // Seed initial None.
+    assert!(collect_attention_transitions(&mut prev, &[s1.clone()]).is_empty());
+
+    // Done while a subagent is running -> suppressed (no push, stays None).
+    s1.attention = SessionAttention::Done;
+    s1.active_work = true;
+    s1.subagents = vec![door_proto::SubagentSummary {
+        id: SessionId("sub-1".to_string()),
+        node_id: NodeId::local(),
+        r#ref: "a1".to_string(),
+        name: "worker-1".to_string(),
+        r#type: None,
+        cwd: None,
+        model: None,
+        thinking: None,
+        status: door_proto::SubagentStatus::Running,
+        current_tool: None,
+        turns: 1,
+        tokens: 0,
+        started_at: 1,
+        active_ms: 0,
+        run_started_at: Some(1),
+    }];
+    assert!(
+        collect_attention_transitions(&mut prev, &[s1.clone()]).is_empty(),
+        "Done must be suppressed while a subagent is running"
+    );
+
+    // Error while a subagent is still running -> NOT suppressed.
+    s1.attention = SessionAttention::Error;
+    let p_err = collect_attention_transitions(&mut prev, &[s1.clone()]);
+    assert_eq!(p_err.len(), 1);
+    assert_eq!(p_err[0].kind, "error");
+
+    // Back to Done while subagent is now Idle (and even if active_work is true from a bg bash task) -> emits Done.
+    s1.attention = SessionAttention::Done;
+    s1.subagents[0].status = door_proto::SubagentStatus::Idle;
+    let p_done = collect_attention_transitions(&mut prev, &[s1.clone()]);
+    assert_eq!(p_done.len(), 1);
+    assert_eq!(p_done[0].kind, "done");
+}
+
+
+#[tokio::test]
+async fn federation_merge_masks_parent_done_while_remote_subagent_running() {
+    use axum::Router;
+    use axum::routing::get;
+    use door_proto::{FederationConfig, FederationPeerConfig, NodeId};
+    use tokio::sync::broadcast;
+    use tokio_stream::wrappers::BroadcastStream;
+
+    let parent_id = SessionId("parent-1".to_string());
+    let mut remote_sub = sample_session_summary("remote-sub-1", "Remote Worker");
+    remote_sub.node_id = NodeId("peer-a".to_string());
+    remote_sub.parent_session_id = Some(parent_id.clone());
+    remote_sub.status = SessionStatus::Running;
+
+    let (catalog_tx, _) = broadcast::channel::<String>(8);
+    let initial_payload = serde_json::to_string(&serde_json::json!({
+        "sessions": [remote_sub],
+    }))
+    .unwrap();
+    let catalog_tx_route = catalog_tx.clone();
+    let initial_route = initial_payload.clone();
+
+    let app = Router::new().route(
+        "/api/sessions/events",
+        get(move || {
+            let rx = catalog_tx_route.subscribe();
+            let first = futures::stream::once(futures::future::ready(Ok::<_, std::convert::Infallible>(
+                axum::response::sse::Event::default()
+                    .event("catalog")
+                    .data(initial_route.clone()),
+            )));
+            let live = BroadcastStream::new(rx).filter_map(|msg| {
+                futures::future::ready(msg.ok().map(|data| {
+                    Ok::<_, std::convert::Infallible>(
+                        axum::response::sse::Event::default()
+                            .event("catalog")
+                            .data(data),
+                    )
+                }))
+            });
+            async move { axum::response::sse::Sse::new(first.chain(live)) }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer_cancel = CancellationToken::new();
+    let peer_cancel_srv = peer_cancel.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(peer_cancel_srv.cancelled_owned())
+            .await;
+    });
+
+    let node = MockNode::new();
+    let mut parent = sample_session_summary("parent-1", "Parent");
+    parent.attention = SessionAttention::Done;
+    parent.attention_at = Some(12345);
+    node.sessions
+        .lock()
+        .unwrap()
+        .insert(parent_id.clone(), parent);
+
+    let tmp = temp_dir("fed-sub-done");
+    let _guard = TempDirGuard(tmp.clone());
+    let store = DoorStore::open_in_memory(tmp.join("blobs")).unwrap();
+
+    let mut peers = HashMap::new();
+    peers.insert(
+        "peer-a".to_string(),
+        FederationPeerConfig {
+            label: Some("Peer A".to_string()),
+            description: None,
+            url: Some(format!("http://{addr}")),
+            urls: Vec::new(),
+            token: None,
+            token_env: None,
+            token_cmd: None,
+            allow_spawn_from: Vec::new(),
+        },
+    );
+    let fed = crate::FederationManager::new(
+        node,
+        store,
+        FederationConfig {
+            peers,
+            ..FederationConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let fed_cancel = CancellationToken::new();
+    fed.start_background_tasks(fed_cancel.clone());
+
+    // Wait for remote subagent to attach to parent in merged catalog.
+    let mut masked = false;
+    for _ in 0..40 {
+        let merged = fed.list_merged_sessions().await.unwrap();
+        if let Some(p) = merged.iter().find(|s| s.id == parent_id)
+            && p.subagents.iter().any(|s| s.id.as_str() == "remote-sub-1")
+        {
+            assert!(p.active_work);
+            assert_eq!(
+                p.attention,
+                SessionAttention::None,
+                "federated merge must mask parent Done while remote subagent is running"
+            );
+            assert_eq!(p.attention_at, None);
+            masked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(masked, "expected remote subagent to attach and mask parent Done");
+
+    // Once remote subagent becomes Idle, parent Done is no longer masked.
+    let mut remote_sub_idle = sample_session_summary("remote-sub-1", "Remote Worker");
+    remote_sub_idle.node_id = NodeId("peer-a".to_string());
+    remote_sub_idle.parent_session_id = Some(parent_id.clone());
+    remote_sub_idle.status = SessionStatus::Idle;
+    let _ = catalog_tx.send(
+        serde_json::to_string(&serde_json::json!({ "sessions": [remote_sub_idle] })).unwrap(),
+    );
+
+    let mut unmasked = false;
+    for _ in 0..40 {
+        let merged = fed.list_merged_sessions().await.unwrap();
+        if let Some(p) = merged.iter().find(|s| s.id == parent_id)
+            && p.subagents
+                .iter()
+                .any(|s| s.id.as_str() == "remote-sub-1" && s.status == door_proto::SubagentStatus::Idle)
+        {
+            assert_eq!(p.attention, SessionAttention::Done);
+            unmasked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(unmasked, "expected parent Done to reappear once remote subagent is idle");
+
+    fed_cancel.cancel();
+    peer_cancel.cancel();
+    let _ = server_task.await;
+}

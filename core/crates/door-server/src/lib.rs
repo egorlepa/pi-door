@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use door_proto::{
     DoorError, DoorResult, NodePort, PushPayload, ServerConfig, SessionAttention, SessionId,
-    SessionLifecycle, SessionSummary,
+    SessionLifecycle, SessionSummary, SubagentStatus,
 };
 use door_store::DoorStore;
 use futures::StreamExt;
@@ -504,7 +504,8 @@ pub(crate) fn spawn_attention_watcher_federated(
             if !seeded {
                 if let Ok(initial) = federation.list_merged_sessions().await {
                     for s in initial {
-                        prev_attention.insert(s.id, s.attention);
+                        let eff = effective_attention(&s);
+                        prev_attention.insert(s.id, eff);
                     }
                 }
                 seeded = true;
@@ -581,7 +582,8 @@ pub(crate) fn spawn_attention_watcher(
             if !seeded {
                 if let Ok(initial) = node.list_sessions().await {
                     for s in initial {
-                        prev_attention.insert(s.id, s.attention);
+                        let eff = effective_attention(&s);
+                        prev_attention.insert(s.id, eff);
                     }
                 }
                 seeded = true;
@@ -622,6 +624,21 @@ pub(crate) fn spawn_attention_watcher(
     })
 }
 
+fn effective_attention(session: &SessionSummary) -> SessionAttention {
+    if session.attention == SessionAttention::Done
+        && session.subagents.iter().any(|s| {
+            matches!(
+                s.status,
+                SubagentStatus::Starting | SubagentStatus::Running
+            )
+        })
+    {
+        SessionAttention::None
+    } else {
+        session.attention
+    }
+}
+
 pub(crate) fn collect_attention_transitions(
     prev_attention: &mut HashMap<SessionId, SessionAttention>,
     sessions: &[SessionSummary],
@@ -631,8 +648,9 @@ pub(crate) fn collect_attention_transitions(
 
     for session in sessions {
         active_ids.insert(session.id.clone());
-        let previous = prev_attention.insert(session.id.clone(), session.attention);
-        let transitioned = previous != Some(session.attention);
+        let eff = effective_attention(session);
+        let previous = prev_attention.insert(session.id.clone(), eff);
+        let transitioned = previous != Some(eff);
         if transitioned
             && session.lifecycle == SessionLifecycle::Active
             && session.parent_session_id.is_none()
@@ -647,7 +665,7 @@ pub(crate) fn collect_attention_transitions(
 }
 
 pub(crate) fn build_attention_push_payload(session: &SessionSummary) -> Option<PushPayload> {
-    let (kind, body) = match session.attention {
+    let (kind, body) = match effective_attention(session) {
         SessionAttention::None => return None,
         SessionAttention::Done => ("done", "Session finished"),
         SessionAttention::Error => ("error", "Session encountered an error"),

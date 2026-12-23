@@ -1264,6 +1264,13 @@ impl SessionActor {
             .unwrap_or(false)
     }
 
+    fn has_pending_queue(&self) -> bool {
+        self.pending_queue
+            .lock()
+            .map(|q| !q.is_empty())
+            .unwrap_or(false)
+    }
+
     fn take_queued_batch(&self) -> Vec<QueuedEntry> {
         let Ok(mut q) = self.pending_queue.lock() else {
             return Vec::new();
@@ -1418,6 +1425,10 @@ impl SessionActor {
                 turns,
                 tokens,
             } => {
+                if let Some(rt) = self.runtime.upgrade() {
+                    rt.agent_bus()
+                        .note_subagent_result_delivered(&self.session_id, &subagent_id);
+                }
                 self.refresh_subagents_now().await;
                 let event = HarnessEvent::SubagentResult {
                     subagent_id,
@@ -2154,10 +2165,45 @@ impl SessionActor {
                     && !self.is_draining()
                     && self.has_queued_steer();
 
+                let rt_opt = self.runtime.upgrade();
+
+                let will_auto_compact = rt_opt.as_ref().is_some_and(|rt| {
+                    let cfg = rt.config_snapshot();
+                    cfg.compaction.enabled
+                        && !aborted
+                        && !is_error
+                        && !rt.is_draining()
+                        && context_window > 0
+                        && self.last_context_tokens.is_some_and(|tokens| {
+                            pct(tokens, context_window) >= cfg.compaction.auto_trigger_percent
+                        })
+                });
+
+                let will_drain_queued = !aborted
+                    && rt_opt.as_ref().is_some_and(|rt| !rt.is_draining())
+                    && self.has_pending_queue();
+
+                let has_running_subagents = if !resuming_steered
+                    && !is_error
+                    && !will_auto_compact
+                    && !will_drain_queued
+                    && let Some(ref rt) = rt_opt
+                {
+                    rt.count_running_subagents(&self.session_id).await > 0
+                        || rt
+                            .agent_bus()
+                            .has_running_remote_subagents(&self.session_id)
+                            .await
+                } else {
+                    false
+                };
+
                 let attention = if resuming_steered {
                     SessionAttention::None
                 } else if is_error {
                     SessionAttention::Error
+                } else if will_auto_compact || will_drain_queued || has_running_subagents {
+                    SessionAttention::None
                 } else {
                     SessionAttention::Done
                 };
@@ -2178,7 +2224,7 @@ impl SessionActor {
                     v.last_activity_at = Utc::now().timestamp_millis();
                 }
 
-                if let Some(rt) = self.runtime.upgrade() {
+                if let Some(rt) = rt_opt {
                     if resuming_steered {
                         self.drain_next_queued().await;
                         return false;

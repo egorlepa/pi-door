@@ -346,16 +346,18 @@ impl AgentBus for LocalAgentBus {
         let template_body = template.map(|t| t.body).filter(|b| !b.is_empty());
         let handle = rt.spawn_actor_with_template(stored, template_body).await?;
 
+        handle
+            .send_action(SessionAction::Send {
+                message: req.prompt,
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: format!("spawn-{}", Uuid::new_v4()),
+                mode: None,
+            })
+            .await?;
+
         rt.refresh_parent_subagents(&req.parent_session_id).await;
         rt.notify_catalog_changed();
-
-        handle.send_command(SessionCommand::Action(SessionAction::Send {
-            message: req.prompt,
-            images: Vec::new(),
-            files: Vec::new(),
-            client_id: format!("spawn-{}", Uuid::new_v4()),
-            mode: None,
-        }))?;
 
         Ok(AgentSpawnResult {
             session_id: child_id,

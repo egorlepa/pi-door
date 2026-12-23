@@ -13,7 +13,8 @@ use door_proto::{
     AgentSpawnResult, DeliveryStatus, DoorError, DoorResult, FederationConfig,
     FederationPeerConfig, MsgId, NodeId, NodeInfo, NodePort, RemoteAgentSendRequest,
     RemoteDeliverRequest, RemoteDeliverResponse, RemoteSpawnRequest, RemoteStopRequest,
-    SessionCommand, SessionId, SessionSummary, SubagentStatus, SubagentSummary, expand_home,
+    SessionAttention, SessionCommand, SessionId, SessionSummary, SubagentStatus, SubagentSummary,
+    expand_home,
 };
 use door_store::DoorStore;
 use eventsource_stream::Eventsource;
@@ -1622,6 +1623,10 @@ impl FederationManager {
                         )
                     {
                         parent.active_work = true;
+                        if parent.attention == SessionAttention::Done {
+                            parent.attention = SessionAttention::None;
+                            parent.attention_at = None;
+                        }
                     }
                     parent.subagents.push(sub);
                 }
@@ -1725,14 +1730,75 @@ impl FederationManager {
 
 /// Federated `AgentBus` wrapping a node's `LocalAgentBus` for cross-node spawn/send/list/stop
 /// and durable subagent result delivery.
+const REMOTE_SUBAGENT_SPAWN_GRACE: Duration = Duration::from_secs(5);
+
 pub struct FederatedAgentBus {
     local: Arc<dyn AgentBus>,
     fed: Arc<FederationManager>,
+    active_remote_subs: RwLock<HashMap<SessionId, HashMap<SessionId, Instant>>>,
 }
 
 impl FederatedAgentBus {
     pub fn new(local: Arc<dyn AgentBus>, fed: Arc<FederationManager>) -> Arc<Self> {
-        Arc::new(Self { local, fed })
+        Arc::new(Self {
+            local,
+            fed,
+            active_remote_subs: RwLock::new(HashMap::new()),
+        })
+    }
+
+    fn track_remote_subagent(&self, parent_id: &SessionId, subagent_id: &SessionId) {
+        if let Ok(mut map) = self.active_remote_subs.write() {
+            map.entry(parent_id.clone())
+                .or_default()
+                .insert(subagent_id.clone(), Instant::now());
+        }
+    }
+
+    fn untrack_remote_subagent(&self, parent_id: &SessionId, subagent_id: &SessionId) {
+        if let Ok(mut map) = self.active_remote_subs.write()
+            && let Some(subs) = map.get_mut(parent_id)
+        {
+            subs.remove(subagent_id);
+            if subs.is_empty() {
+                map.remove(parent_id);
+            }
+        }
+    }
+
+    fn clear_remote_subagents(&self, parent_id: &SessionId) {
+        if let Ok(mut map) = self.active_remote_subs.write() {
+            map.remove(parent_id);
+        }
+    }
+
+    fn has_tracked_remote_subagents(&self, parent_id: &SessionId) -> bool {
+        self.active_remote_subs
+            .read()
+            .ok()
+            .and_then(|map| map.get(parent_id).map(|s| !s.is_empty()))
+            .unwrap_or(false)
+    }
+
+    fn prune_and_check_tracked(
+        &self,
+        parent_id: &SessionId,
+        known_non_running: &HashSet<SessionId>,
+    ) -> bool {
+        let Ok(mut map) = self.active_remote_subs.write() else {
+            return false;
+        };
+        let Some(subs) = map.get_mut(parent_id) else {
+            return false;
+        };
+        subs.retain(|id, spawned_at| {
+            !known_non_running.contains(id) && spawned_at.elapsed() < REMOTE_SUBAGENT_SPAWN_GRACE
+        });
+        let remaining = !subs.is_empty();
+        if !remaining {
+            map.remove(parent_id);
+        }
+        remaining
     }
 }
 
@@ -1754,6 +1820,7 @@ impl AgentBus for FederatedAgentBus {
             .as_deref()
             .and_then(|name| self.fed.load_local_template_body(name));
 
+        let parent_session_id = req.parent_session_id.clone();
         let remote_req = RemoteSpawnRequest {
             parent_session_id: req.parent_session_id,
             parent_node_id: self.fed.local_node_id.clone(),
@@ -1768,20 +1835,22 @@ impl AgentBus for FederatedAgentBus {
             thinking_level: req.thinking_level,
         };
 
-        if self.fed.is_hub() {
+        let res: AgentSpawnResult = if self.fed.is_hub() {
             self.fed
                 .hub_spawn_subagent(&self.fed.local_node_id, remote_req)
-                .await
+                .await?
         } else if self.fed.is_spoke() {
             self.fed
                 .post_hub_json("/api/fed/agent/spawn", &remote_req)
-                .await
+                .await?
         } else {
-            Err(DoorError::NotFound(format!(
+            return Err(DoorError::NotFound(format!(
                 "federation is not enabled; unknown target node '{}'",
                 remote_req.target_node_id
-            )))
-        }
+            )));
+        };
+        self.track_remote_subagent(&parent_session_id, &res.session_id);
+        Ok(res)
     }
 
     async fn send(&self, req: AgentSendRequest) -> DoorResult<AgentSendResult> {
@@ -1824,13 +1893,19 @@ impl AgentBus for FederatedAgentBus {
                     mode: req.mode,
                 };
 
-                if self.fed.is_hub() {
-                    self.fed.hub_agent_send(remote_req).await
+                let from_session_id = remote_req.from_session_id.clone();
+                let target_is_direct_id = remote_req.to.trim().starts_with("id:");
+                let res: AgentSendResult = if self.fed.is_hub() {
+                    self.fed.hub_agent_send(remote_req).await?
                 } else {
                     self.fed
                         .post_hub_json("/api/fed/agent/send", &remote_req)
-                        .await
+                        .await?
+                };
+                if !target_is_direct_id {
+                    self.track_remote_subagent(&from_session_id, &res.target_session_id);
                 }
+                Ok(res)
             }
             Err(err) => Err(err),
         }
@@ -1900,6 +1975,9 @@ impl AgentBus for FederatedAgentBus {
                 stopped.push(s);
             }
         }
+        if target.is_none() {
+            self.clear_remote_subagents(caller);
+        }
         Ok(stopped)
     }
 
@@ -1945,6 +2023,76 @@ impl AgentBus for FederatedAgentBus {
         } else {
             Vec::new()
         }
+    }
+
+    async fn has_running_remote_subagents(&self, parent_session_id: &SessionId) -> bool {
+        if self.fed.is_hub() {
+            let mut non_running = HashSet::new();
+            if let Ok(map) = self.fed.remote_subs_by_parent.read()
+                && let Some(subs) = map.get(parent_session_id)
+            {
+                for sub in subs {
+                    if matches!(
+                        sub.status,
+                        SubagentStatus::Starting | SubagentStatus::Running
+                    ) {
+                        return true;
+                    }
+                    non_running.insert(sub.id.clone());
+                }
+            }
+            return self.prune_and_check_tracked(parent_session_id, &non_running);
+        }
+
+        if !self.fed.is_spoke() || !self.has_tracked_remote_subagents(parent_session_id) {
+            return false;
+        }
+
+        let Some(ref hub_url) = self.fed.hub_url else {
+            return self.prune_and_check_tracked(parent_session_id, &HashSet::new());
+        };
+        let url = format!(
+            "{hub_url}/api/fed/agent/list?caller={}",
+            parent_session_id.as_str()
+        );
+        let mut req = self
+            .fed
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .header(X_DOOR_FROM_NODE, self.fed.local_node_id.as_str());
+        if let Some(ref token) = self.fed.auth_token {
+            req = req.bearer_auth(token);
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let peers = resp.json::<Vec<AgentPeer>>().await.unwrap_or_default();
+                let mut any_running = false;
+                let mut non_running = HashSet::new();
+                for peer in peers {
+                    if peer.node_id == self.fed.local_node_id {
+                        continue;
+                    }
+                    if peer.status == "running" {
+                        any_running = true;
+                    } else {
+                        non_running.insert(peer.session_id);
+                    }
+                }
+                let still_grace = self.prune_and_check_tracked(parent_session_id, &non_running);
+                any_running || still_grace
+            }
+            _ => self.prune_and_check_tracked(parent_session_id, &HashSet::new()),
+        }
+    }
+
+    fn note_subagent_result_delivered(
+        &self,
+        parent_session_id: &SessionId,
+        subagent_id: &SessionId,
+    ) {
+        self.untrack_remote_subagent(parent_session_id, subagent_id);
     }
 }
 

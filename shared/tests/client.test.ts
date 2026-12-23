@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import {
-  isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionDisplayTitle, sessionScopeDisplay,
+  hasRunningSubagents, isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionAttention, sessionDisplayTitle, sessionScopeDisplay,
   shortenPath, sortInboxSessions,
   sortSubagents, subagentTreeView, webApi, type SessionSummary,
 } from "../client";
@@ -185,4 +185,70 @@ test("sortInboxSessions ranks pausedForRestart sessions alongside active work ab
     makeSession({ id: "done", updatedAt: 1000, status: "idle", attention: "done", attentionAt: 1500 }),
   ];
   expect(sortInboxSessions(items).map((s) => s.id)).toEqual(["done", "paused", "idle-new"]);
+});
+
+
+test("sessionAttention and sortInboxSessions suppress done while a subagent is running, not for idle subagents or bg work", () => {
+  const runningSub = {
+    id: "sub-1",
+    ref: "a1",
+    name: "worker",
+    status: "running" as const,
+    turns: 1,
+    tokens: 0,
+    startedAt: 100,
+    activeMs: 0,
+  };
+  const idleSub = { ...runningSub, status: "idle" as const };
+
+  const doneWithRunningSub = makeSession({
+    id: "done-sub-running",
+    updatedAt: 5000,
+    status: "idle",
+    attention: "done",
+    attentionAt: 5000,
+    activeWork: true,
+    subagents: [runningSub],
+  });
+  const errorWithRunningSub = makeSession({
+    id: "error-sub-running",
+    updatedAt: 1000,
+    status: "idle",
+    attention: "error",
+    attentionAt: 1000,
+    activeWork: true,
+    subagents: [runningSub],
+  });
+  const doneWithIdleSub = makeSession({
+    id: "done-sub-idle",
+    updatedAt: 2000,
+    status: "idle",
+    attention: "done",
+    attentionAt: 2000,
+    subagents: [idleSub],
+  });
+  const doneWithBgBash = makeSession({
+    id: "done-bg-bash",
+    updatedAt: 3000,
+    status: "idle",
+    attention: "done",
+    attentionAt: 3000,
+    activeWork: true,
+    subagents: [],
+  });
+
+  expect(hasRunningSubagents(doneWithRunningSub)).toBe(true);
+  expect(sessionAttention(doneWithRunningSub)).toBeUndefined();
+  expect(sessionAttention(errorWithRunningSub)).toBe("error");
+  expect(sessionAttention(doneWithIdleSub)).toBe("done");
+  expect(sessionAttention(doneWithBgBash)).toBe("done");
+
+  expect(
+    sortInboxSessions([doneWithRunningSub, doneWithIdleSub, doneWithBgBash, errorWithRunningSub]).map((s) => s.id),
+  ).toEqual([
+    "error-sub-running",
+    "done-bg-bash",
+    "done-sub-idle",
+    "done-sub-running",
+  ]);
 });
