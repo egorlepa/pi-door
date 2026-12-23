@@ -402,6 +402,7 @@ export interface WireQueuedPromptItem {
   text: string;
   skill?: UserSkill;
   files?: AttachedFile[];
+  images?: WireContentBlock[];
   imageCount: number;
   createdAt: number;
 }

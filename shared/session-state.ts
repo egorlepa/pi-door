@@ -5,7 +5,7 @@ import type {
   SessionAction, SessionEvent, SessionLifecycle, SessionSnapshot, SessionStats, SkillItem,
   SkillSummary, SnapshotViewOptions, StopReason, SubagentItem, SubagentViewMeta, TextContent,
   ToolDisplay, ToolExecutionState, ToolResultAgentMessage, UiSessionState, WireContentBlock, WireEntry,
-  WireExtensionUiWidget, WireSessionStats,
+  WireExtensionUiWidget, WireQueuedPromptItem, WireSessionStats,
 } from "./protocol";
 import { parseAttachedFiles } from "./attached-files";
 import { randomClientId } from "./client-id";
@@ -41,6 +41,20 @@ function adaptImageBlock(block: Extract<WireContentBlock, { type: "image" }>): I
     data: block.data ?? "",
     mimeType: block.mimeType,
     ...(url !== undefined ? { url } : {}),
+  };
+}
+
+function adaptQueuedPrompt(q: WireQueuedPromptItem): QueuedPromptItem {
+  const images = q.images
+    ?.filter((b): b is Extract<WireContentBlock, { type: "image" }> => b.type === "image")
+    .map(adaptImageBlock)
+    .filter((img) => Boolean(img.data || img.url));
+  return {
+    id: q.id,
+    text: q.text,
+    ...(q.skill ? { skill: q.skill } : {}),
+    ...(q.files?.length ? { files: q.files } : {}),
+    ...(images?.length ? { images } : {}),
   };
 }
 
@@ -860,7 +874,7 @@ export function reduceWireSnapshot(state: SessionState, snapshot: SessionSnapsho
     backgroundTasks: adaptBackgroundTasks(snapshot.backgroundTasks),
     skills: snapshot.skills.map(adaptSkill),
     mcpServers: snapshot.mcpServers.map(adaptMcpServer),
-    queuedPrompts: snapshot.queue.map((q) => ({ id: q.id, text: q.text, ...(q.skill ? { skill: q.skill } : {}), ...(q.files?.length ? { files: q.files } : {}) })),
+    queuedPrompts: snapshot.queue.map(adaptQueuedPrompt),
     stats,
     postCompactTokens: stats.contextUsage?.tokens != null ? null : state.postCompactTokens,
     editorFocusRequest: state.loaded || subagentView ? state.editorFocusRequest : state.editorFocusRequest + 1,
@@ -1024,7 +1038,7 @@ export function reduceWireEvent(state: SessionState, ev: SessionEvent): SessionS
     }
 
     case "queue_updated":
-      return { ...state, queuedPrompts: p.items.map((q) => ({ id: q.id, text: q.text, ...(q.skill ? { skill: q.skill } : {}), ...(q.files?.length ? { files: q.files } : {}) })) };
+      return { ...state, queuedPrompts: p.items.map(adaptQueuedPrompt) };
 
     case "compaction_state": {
       if (p.active) return { ...state, isCompacting: true, errorMsg: null };

@@ -168,7 +168,7 @@ pub struct SessionStats {
     pub context_usage: Option<ContextUsage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedPromptItem {
     pub id: String,
@@ -178,6 +178,8 @@ pub struct QueuedPromptItem {
     pub skill: Option<UserSkill>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<AttachedFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ContentBlock>,
     pub image_count: usize,
     pub created_at: i64,
 }

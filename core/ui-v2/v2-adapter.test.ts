@@ -222,7 +222,15 @@ describe("reduceWireSnapshot & synthesizeSubagentViewMeta", () => {
           payload: { kind: "user", content: [{ type: "image", mimeType: "image/png", blobHash: "h1" }] },
         },
       ],
-      queue: [{ id: "q-1", mode: "steer", text: "wait", imageCount: 0, createdAt: 200 }],
+      queue: [{
+        id: "q-1",
+        mode: "steer",
+        text: "wait",
+        files: [{ name: "notes.txt", content: "hello" }],
+        images: [{ type: "image", mimeType: "image/png", blobHash: "qimg1" }],
+        imageCount: 1,
+        createdAt: 200,
+      }],
     });
     const state = reduceWireSnapshot(initialSessionState, snapshot);
     expect(state.loaded).toBe(true);
@@ -235,7 +243,12 @@ describe("reduceWireSnapshot & synthesizeSubagentViewMeta", () => {
       { name: "reload", command: "reload", description: "Reload runtime" },
     ]);
     expect(state.mcpServers.map((s) => [s.name, s.state])).toEqual([["github", "connected"], ["linear", "needs-auth"]]);
-    expect(state.queuedPrompts).toEqual([{ id: "q-1", text: "wait" }]);
+    expect(state.queuedPrompts).toEqual([{
+      id: "q-1",
+      text: "wait",
+      files: [{ name: "notes.txt", content: "hello" }],
+      images: [{ type: "image", data: "", mimeType: "image/png", url: "/api/blobs/qimg1" }],
+    }]);
     expect(state.messages[0]).toMatchObject({
       role: "user",
       content: [{ type: "image", data: "", mimeType: "image/png", url: "/api/blobs/h1" }],
@@ -341,7 +354,18 @@ describe("reduceWireEvent", () => {
       makeEvent(6, { type: "compaction_state", active: true }),
       makeEvent(7, { type: "compaction_state", active: false, error: "too small" }),
       makeEvent(8, { type: "notice", level: "warning", message: "Heads up" }),
-      makeEvent(9, { type: "queue_updated", items: [{ id: "q-1", mode: "steer", text: "next", imageCount: 0, createdAt: 10 }] }),
+      makeEvent(9, {
+        type: "queue_updated",
+        items: [{
+          id: "q-1",
+          mode: "steer",
+          text: "next",
+          files: [{ name: "spec.md", content: "# spec" }],
+          images: [{ type: "image", mimeType: "image/webp", url: "/api/blobs/qimg2" }],
+          imageCount: 1,
+          createdAt: 10,
+        }],
+      }),
       makeEvent(10, { type: "subagents_updated", agents: [] }),
       makeEvent(11, { type: "background_tasks_updated", tasks: [{ id: "bg-9", kind: "bash", command: "sleep 1", startedAt: 99, running: true }] }),
       makeEvent(12, { type: "mcp_servers_updated", servers: [{ name: "s", status: "connected", transport: "stdio", toolCount: 2, scope: "global" }] }),
@@ -357,7 +381,12 @@ describe("reduceWireEvent", () => {
 
     expect(state.errorMsg).toBe("too small");
     expect(state.warnings).toEqual(["Heads up"]);
-    expect(state.queuedPrompts).toEqual([{ id: "q-1", text: "next" }]);
+    expect(state.queuedPrompts).toEqual([{
+      id: "q-1",
+      text: "next",
+      files: [{ name: "spec.md", content: "# spec" }],
+      images: [{ type: "image", data: "", mimeType: "image/webp", url: "/api/blobs/qimg2" }],
+    }]);
     expect(state.subagents).toEqual([]);
     expect(state.backgroundTasks).toEqual([{ id: "bg-9", startedAt: 99 }]);
     expect(state.mcpServers).toEqual([{ name: "s", state: "connected", toolCount: 2 }]);

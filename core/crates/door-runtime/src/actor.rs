@@ -117,6 +117,7 @@ impl QueuedEntry {
                 text: text.clone(),
                 skill: skill.clone(),
                 files: files.clone(),
+                images: images.clone(),
                 image_count: images.len(),
                 created_at: self.created_at,
             }),
@@ -1837,6 +1838,12 @@ impl SessionActor {
             || self.paused_for_restart
             || draining
         {
+            let stored_images = if images.is_empty() {
+                images
+            } else {
+                let rt = self.upgrade_runtime()?;
+                persist_image_blocks(images, rt.store(), rt.node_id()).await?
+            };
             let effective_mode = mode.unwrap_or_else(|| {
                 if self.active_turn.is_some() && self.active_compaction.is_none() {
                     "steer".to_string()
@@ -1853,7 +1860,7 @@ impl SessionActor {
                 mode: effective_mode,
                 payload: QueuedPayload::User {
                     text: effective_message,
-                    images,
+                    images: stored_images,
                     skill: invoked_skill,
                     files,
                 },

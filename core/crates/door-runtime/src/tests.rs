@@ -5805,3 +5805,146 @@ async fn test_done_attention_not_suppressed_by_background_bash_only() {
 
     let _ = env.runtime.archive_session(&sess.id, None, true).await;
 }
+
+#[tokio::test]
+async fn test_queued_message_exposes_persisted_images_and_files_before_drain() {
+    use door_proto::AttachedFile;
+    use tokio::sync::Notify;
+
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    let turns = Arc::new(AtomicUsize::new(0));
+
+    let started_clone = Arc::clone(&turn_started);
+    let release_clone = Arc::clone(&release_turn);
+    let turns_clone = Arc::clone(&turns);
+
+    let mock = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = turns_clone.fetch_add(1, Ordering::SeqCst);
+        let started_inner = Arc::clone(&started_clone);
+        let release_inner = Arc::clone(&release_clone);
+        if n == 0 {
+            let gated = stream::once(async move {
+                started_inner.notify_one();
+                release_inner.notified().await;
+                stream::iter(text_response("Working...").into_iter().map(Ok))
+            })
+            .flatten()
+            .boxed();
+            Ok(gated)
+        } else {
+            Ok(stream::iter(text_response("Saw queued attachments.").into_iter().map(Ok)).boxed())
+        }
+    });
+
+    let env = TestEnv::new(
+        mock,
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let sess = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: env.workspace.display().to_string(),
+            title: Some("Queued Attachments".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("Start slow turn".to_string()),
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    turn_started.notified().await;
+
+    let (_, mut live_events) = env.runtime.subscribe_session(&sess.id, None).await.unwrap();
+
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=".to_string();
+    let ack = env
+        .runtime
+        .send_action(
+            &sess.id,
+            SessionAction::Send {
+                message: "Check this attachment".to_string(),
+                images: vec![ContentBlock::Image {
+                    data: Some(png_b64),
+                    mime_type: "image/png".to_string(),
+                    blob_hash: None,
+                    url: None,
+                }],
+                files: vec![AttachedFile {
+                    name: "notes.txt".to_string(),
+                    content: "queued note".to_string(),
+                }],
+                client_id: "q-img-1".to_string(),
+                mode: Some("followUp".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ack.ok);
+
+    // QueueUpdated event must already carry the persisted blob-backed image and attached file.
+    let queue_items = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = live_events.next().await {
+            if let SessionEventPayload::QueueUpdated { items } = ev.payload
+                && !items.is_empty()
+            {
+                return items;
+            }
+        }
+        panic!("event stream ended before QueueUpdated");
+    })
+    .await
+    .expect("timed out waiting for QueueUpdated");
+
+    assert_eq!(queue_items.len(), 1);
+    let q = &queue_items[0];
+    assert_eq!(q.id, "q-img-1");
+    assert_eq!(q.image_count, 1);
+    assert_eq!(q.files.len(), 1);
+    assert_eq!(q.files[0].name, "notes.txt");
+    assert_eq!(q.images.len(), 1);
+    let queued_hash = match &q.images[0] {
+        ContentBlock::Image {
+            data,
+            mime_type,
+            blob_hash,
+            url,
+        } => {
+            assert!(data.is_none(), "queued image must strip inline base64 after blob persistence");
+            assert_eq!(mime_type, "image/png");
+            let hash = blob_hash.as_ref().expect("queued image must have blob_hash");
+            assert_eq!(url.as_deref(), Some(format!("/api/blobs/{}", hash.as_str()).as_str()));
+            hash.clone()
+        }
+        other => panic!("expected ContentBlock::Image, got {other:?}"),
+    };
+
+    // Snapshot while still queued must match and the blob must already be readable.
+    let snap = env.runtime.get_snapshot(&sess.id).await.unwrap();
+    assert_eq!(snap.queue.len(), 1);
+    assert_eq!(snap.queue[0].images, q.images);
+    let (bytes, mime) = env.runtime.read_blob(&queued_hash).await.unwrap();
+    assert!(!bytes.is_empty());
+    assert_eq!(mime, "image/png");
+
+    // Release first turn so the queued message drains and commits into entries cleanly.
+    release_turn.notify_one();
+    wait_for_idle(&env.runtime, &sess.id, 5000).await;
+
+    let final_snap = env.runtime.get_snapshot(&sess.id).await.unwrap();
+    assert!(final_snap.queue.is_empty());
+    let committed_user = final_snap.entries.iter().rev().find_map(|e| match &e.payload {
+        EntryPayload::User { content, files, .. } if !files.is_empty() => Some((content, files)),
+        _ => None,
+    });
+    let (content, files) = committed_user.expect("queued user entry must be committed");
+    assert_eq!(files[0].name, "notes.txt");
+    assert!(content.iter().any(|b| matches!(
+        b,
+        ContentBlock::Image { blob_hash: Some(h), data: None, .. } if *h == queued_hash
+    )));
+}
