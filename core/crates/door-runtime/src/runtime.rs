@@ -4,6 +4,7 @@ use crate::actor::{
     generate_auto_title_text, last_turn_context_tokens, resolve_model_display,
 };
 use crate::agent_bus::{LocalAgentBus, load_agent_template};
+use crate::prompt::visible_branch_entries;
 use serde::de::DeserializeOwned;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -1056,15 +1057,16 @@ impl NodeRuntime {
             resolve_model_display(&catalog, &stored.model_provider, &stored.model_id);
         let thinking_level = clamp_thinking_level(&thinking_levels, &stored.thinking_level);
 
-        let entries = self.store.get_active_branch_async(stored.id.clone()).await?;
-        let last_ctx = last_turn_context_tokens(&entries);
+        let full_entries = self.store.get_active_branch_async(stored.id.clone()).await?;
+        let last_ctx = last_turn_context_tokens(&full_entries);
         let stats = compute_session_stats(
-            &entries,
+            &full_entries,
             &stored.usage,
             stored.cost_usd,
             last_ctx,
             context_window,
         );
+        let entries = visible_branch_entries(&full_entries).to_vec();
 
         let subagents = self.list_subagent_summaries(&stored.id).await?;
         let bg_tasks = self.store.list_bg_tasks_async(stored.id.clone()).await?;

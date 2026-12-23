@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import type { AgentMessage, SessionEvent } from "../protocol";
-import { buildToolRunsFromMessages, canSubmit, computeCacheHit, formatModelDisplayName, getActivityLabel, initialSessionState, reduceSessionMessage } from "../session-state";
+import type { AgentMessage, SessionEvent, WireEntry } from "../protocol";
+import { buildToolRunsFromMessages, canSubmit, computeCacheHit, entriesToMessages, formatModelDisplayName, getActivityLabel, initialSessionState, reduceSessionMessage } from "../session-state";
 
 const wireEv = (seq: number, payload: SessionEvent["payload"], ts = 1000 + seq): SessionEvent => ({
   sessionId: "s1", seq, ts, payload,
@@ -513,4 +513,76 @@ test("pausedForRestart keeps activity timer alive and clears when turn resumes",
   expect(state.pausedForRestart).toBe(false);
   expect(state.isStreaming).toBe(true);
   expect(getActivityLabel(state)).toBe("Working...");
+});
+
+test("entriesToMessages places compactionSummary at top, drops pre-kept head, and inserts compactionPoint when kept turns exist", () => {
+  const entries: WireEntry[] = [
+    { id: "e1", sessionId: "s1", seq: 1, createdAt: 10, payload: { kind: "user", content: [{ type: "text", text: "old head" }] } },
+    { id: "e2", sessionId: "s1", seq: 2, createdAt: 20, payload: { kind: "assistant", content: [{ type: "text", text: "old reply" }] } },
+    { id: "e3", sessionId: "s1", seq: 3, createdAt: 30, payload: { kind: "user", content: [{ type: "text", text: "kept prompt" }] } },
+    { id: "e4", sessionId: "s1", seq: 4, createdAt: 40, payload: { kind: "assistant", content: [{ type: "text", text: "kept reply" }] } },
+    { id: "e5", sessionId: "s1", seq: 5, createdAt: 50, payload: { kind: "compaction", summary: "Compacted summary", tokensBefore: 42000, keptFromEntryId: "e3" } },
+    { id: "e6", sessionId: "s1", seq: 6, createdAt: 60, payload: { kind: "user", content: [{ type: "text", text: "post prompt" }] } },
+  ];
+
+  const projected = entriesToMessages(entries);
+  expect(projected.map((m) => m.role)).toEqual([
+    "compactionSummary", "user", "assistant", "compactionPoint", "user",
+  ]);
+  expect(projected[0]).toMatchObject({ role: "compactionSummary", summary: "Compacted summary", tokensBefore: 42000, timestamp: 50 });
+  expect(projected[1]).toMatchObject({ role: "user", content: [{ type: "text", text: "kept prompt" }] });
+  expect(projected[3]).toMatchObject({ role: "compactionPoint", tokensBefore: 42000, timestamp: 50 });
+  expect(projected[4]).toMatchObject({ role: "user", content: [{ type: "text", text: "post prompt" }] });
+
+  // When no prior entries are kept (e.g. emergency overflow compaction), omit redundant compactionPoint.
+  const noKept = entriesToMessages([
+    { id: "e5", sessionId: "s1", seq: 5, createdAt: 50, payload: { kind: "compaction", summary: "Only summary", tokensBefore: 90000 } },
+    { id: "e6", sessionId: "s1", seq: 6, createdAt: 60, payload: { kind: "user", content: [{ type: "text", text: "next" }] } },
+  ]);
+  expect(noKept.map((m) => m.role)).toEqual(["compactionSummary", "user"]);
+});
+
+test("entries_replaced after live compaction replaces head with compactionSummary and compactionPoint and keeps trailing model switch after it", () => {
+  const modelA = { provider: "acme", id: "vendor/model-alpha", name: "Model Alpha" };
+  const modelB = { provider: "acme", id: "vendor/model-beta", name: "Model Beta" };
+  const meta = { id: "s1", nodeId: "local", cwd: "/tmp", title: "Compact", lifecycle: "active" as const };
+  let state = reduceSessionMessage(initialSessionState, {
+    type: "wire_snapshot",
+    snapshot: {
+      meta, status: "idle", model: modelA, thinkingLevel: "low", thinkingLevels: ["low"],
+      isStreaming: false, isCompacting: true, lastSeq: 4,
+      entries: [
+        { id: "e1", sessionId: "s1", seq: 1, createdAt: 10, payload: { kind: "user", content: [{ type: "text", text: "old" }] } },
+        { id: "e2", sessionId: "s1", seq: 2, createdAt: 20, payload: { kind: "assistant", provider: modelA.provider, model: modelA.id, content: [{ type: "text", text: "old reply" }] } },
+        { id: "e3", sessionId: "s1", seq: 3, createdAt: 30, payload: { kind: "user", content: [{ type: "text", text: "kept" }] } },
+        { id: "e4", sessionId: "s1", seq: 4, createdAt: 40, payload: { kind: "assistant", provider: modelA.provider, model: modelA.id, content: [{ type: "text", text: "kept reply" }] } },
+      ],
+      models: [modelA, modelB], queue: [], statuses: [], widgets: [],
+      subagents: [], backgroundTasks: [], skills: [], mcpServers: [],
+      stats: { userMessages: 2, assistantMessages: 2, toolCalls: 0, toolResults: 0, totalMessages: 4, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0 },
+    },
+  });
+
+  state = reduceSessionMessage(state, {
+    type: "wire_event",
+    event: wireEv(5, {
+      type: "entries_replaced",
+      entries: [
+        { id: "e3", sessionId: "s1", seq: 3, createdAt: 30, payload: { kind: "user", content: [{ type: "text", text: "kept" }] } },
+        { id: "e4", sessionId: "s1", seq: 4, createdAt: 40, payload: { kind: "assistant", provider: modelA.provider, model: modelA.id, content: [{ type: "text", text: "kept reply" }] } },
+        { id: "e5", sessionId: "s1", seq: 5, createdAt: 50, payload: { kind: "compaction", summary: "Fresh summary", tokensBefore: 55000, keptFromEntryId: "e3" } },
+      ],
+    }),
+  });
+  expect(state.lastSeq).toBe(5);
+  expect(state.messages.map((m) => m.role)).toEqual(["compactionSummary", "user", "assistant", "compactionPoint"]);
+
+  state = reduceSessionMessage(state, {
+    type: "wire_event",
+    event: wireEv(6, {
+      type: "session_meta_updated",
+      meta, model: modelB, thinkingLevel: "low", thinkingLevels: ["low"], status: "idle",
+    }),
+  });
+  expect(state.messages.map((m) => m.role)).toEqual(["compactionSummary", "user", "assistant", "compactionPoint", "modelChange"]);
 });

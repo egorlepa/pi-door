@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AgentMessage, AssistantAgentMessage, AssistantBlock } from "../../shared/protocol";
 import { startFirefox } from "./firefox";
 import {
+  buildCompactionSummaryLinks,
   buildTranscriptEntries,
   classifyMarkdownLink,
   DOMPURIFY_CONFIG,
@@ -552,4 +553,20 @@ test("buildTranscriptEntries groups typed harnessEvent messages inside worklog, 
   if (entries[1]?.kind === "worklog") {
     expect(entries[1].items.map((i) => i.kind)).toEqual(["harnessEvent", "harnessEvent"]);
   }
+});
+
+test("buildCompactionSummaryLinks maps compactionPoint markers to the preceding compactionSummary id", () => {
+  const msgs: AgentMessage[] = [
+    { role: "compactionSummary", summary: "Summary text", tokensBefore: 50000, timestamp: 10 },
+    { role: "user", content: "Kept prompt", timestamp: 20 },
+    { role: "assistant", content: [{ type: "text", text: "Kept answer" }], stopReason: "stop", timestamp: 30 },
+    { role: "compactionPoint", tokensBefore: 50000, timestamp: 40 },
+    { role: "user", content: "New prompt", timestamp: 50 },
+  ];
+  const { summaryIds, pointTargets } = buildCompactionSummaryLinks(msgs, "sum");
+  expect(summaryIds.get(0)).toBe("sum-0");
+  expect(pointTargets.get(3)).toBe("sum-0");
+  expect(buildTranscriptEntries(msgs).map((e) => e.kind)).toEqual([
+    "message", "message", "assistantText", "message", "message",
+  ]);
 });

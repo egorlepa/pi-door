@@ -251,6 +251,7 @@ export type AgentMessage =
   | AssistantAgentMessage
   | ToolResultAgentMessage
   | { role: "compactionSummary"; summary: string; tokensBefore: number; timestamp: number }
+  | { role: "compactionPoint"; tokensBefore: number; timestamp: number }
   | { role: "branchSummary"; summary: string; timestamp: number }
   | CustomAgentMessage
   | HarnessEventAgentMessage

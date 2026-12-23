@@ -346,6 +346,28 @@ fn extract_xml_block_ci<'a>(input: &'a str, tag: &str) -> Option<&'a str> {
     Some(&input[start..start + rel_end])
 }
 
+/// Returns the slice of active branch entries visible in wire snapshots and UI:
+/// from the latest `EntryPayload::Compaction`'s `kept_from_entry_id` (or the
+/// compaction entry itself when nothing prior is kept) to the tip, preserving
+/// chronological `seq` order. Pre-compaction head entries are omitted so snapshots
+/// and resyncs do not transfer compacted history over the wire.
+pub fn visible_branch_entries(entries: &[Entry]) -> &[Entry] {
+    let Some(comp_idx) = latest_compaction_index(entries) else {
+        return entries;
+    };
+    let start_idx = match &entries[comp_idx].payload {
+        EntryPayload::Compaction {
+            kept_from_entry_id: Some(kept_id),
+            ..
+        } => entries[..comp_idx]
+            .iter()
+            .position(|e| &e.id == kept_id)
+            .unwrap_or(comp_idx),
+        _ => comp_idx,
+    };
+    &entries[start_idx..]
+}
+
 /// Returns the ordered sequence of active branch entries visible to the LLM:
 /// if a `Compaction` entry exists with `kept_from_entry_id`, returns `[compaction]` +
 /// `entries[kept_idx..comp_idx]` + `entries[comp_idx + 1..]`.

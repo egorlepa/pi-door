@@ -1090,10 +1090,33 @@ const MessageFiles = ({ files }: { files: readonly AttachedFileBlock[] }) => fil
   </div>
 );
 
+export function buildCompactionSummaryLinks(messages: readonly AgentMessage[], baseId: string): {
+  summaryIds: Map<number, string>;
+  pointTargets: Map<number, string>;
+} {
+  const summaryIds = new Map<number, string>();
+  const pointTargets = new Map<number, string>();
+  let latestSummaryId: string | undefined;
+  for (let i = 0; i < messages.length; i++) {
+    const role = messages[i]?.role;
+    if (role === "compactionSummary") {
+      const id = `${baseId}-${i}`;
+      summaryIds.set(i, id);
+      latestSummaryId = id;
+    } else if (role === "compactionPoint" && latestSummaryId) {
+      pointTargets.set(i, latestSummaryId);
+    }
+  }
+  return { summaryIds, pointTargets };
+}
+
 function MessageItemView({
   msg, models, onPreviewImage, turnKey,
+  summaryRevealNonce, compactionSummaryId, targetSummaryId, onJumpToSummary,
 }: {
   msg: AgentMessage; models: readonly PiModel[]; onPreviewImage: OpenImagePreview; turnKey?: string;
+  summaryRevealNonce: number; compactionSummaryId?: string;
+  targetSummaryId?: string; onJumpToSummary: (targetId: string) => void;
 }) {
   if (msg.role === "system" || msg.role === "toolResult" || msg.role === "assistant" || msg.role === "custom" || msg.role === "harnessEvent") return null;
   if (msg.role === "modelChange") {
@@ -1123,11 +1146,24 @@ function MessageItemView({
   if (msg.role === "compactionSummary") {
     return (
       <CollapsibleCard
-        className="compaction-divider" headerClassName="compaction-summary"
+        id={compactionSummaryId} className="compaction-divider" headerClassName="compaction-summary"
         header="Compaction summary" meta={msg.tokensBefore > 0 ? `${formatTokens(msg.tokensBefore)} tokens` : undefined}
+        openSignal={summaryRevealNonce}
       >
         <div class="compaction-body"><MarkdownBlock text={msg.summary} /></div>
       </CollapsibleCard>
+    );
+  }
+  if (msg.role === "compactionPoint") {
+    const label = msg.tokensBefore > 0 ? `Context compacted (${formatTokens(msg.tokensBefore)} tokens)` : "Context compacted";
+    return (
+      <div class="compaction-point-divider" role="separator" aria-label={label}>
+        {targetSummaryId ? (
+          <button type="button" class="compaction-point-link" title="Jump to compaction summary" onClick={() => onJumpToSummary(targetSummaryId)}>
+            <span class="compaction-point-label">{label}</span><span class="compaction-point-jump" aria-hidden="true">Summary ↑</span>
+          </button>
+        ) : <span class="compaction-point-label">{label}</span>}
+      </div>
     );
   }
   if (msg.role === "branchSummary") {
@@ -1143,6 +1179,8 @@ function MessageItemView({
 const MessageItem = memo(MessageItemView, (prev, next) => {
   if (prev.msg !== next.msg || prev.onPreviewImage !== next.onPreviewImage || prev.turnKey !== next.turnKey) return false;
   if (prev.msg.role === "modelChange") return prev.models === next.models;
+  if (prev.msg.role === "compactionSummary") return prev.summaryRevealNonce === next.summaryRevealNonce && prev.compactionSummaryId === next.compactionSummaryId;
+  if (prev.msg.role === "compactionPoint") return prev.targetSummaryId === next.targetSummaryId && prev.onJumpToSummary === next.onJumpToSummary;
   return true;
 });
 
@@ -1173,6 +1211,34 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
   const activeBackgroundTasks = useMemo(() => new Map(backgroundTasks.map((t) => [t.id, t])), [backgroundTasks]);
   const subagentsByRef = useMemo(() => new Map(subagents.map((a) => [a.ref, a])), [subagents]);
   const entries = useMemo(() => buildTranscriptEntries(messages, streamingMsg), [messages, streamingMsg]);
+  const compactionBaseId = `pi-compaction-summary-${useId()}`;
+  const { summaryIds, pointTargets } = useMemo(() => buildCompactionSummaryLinks(messages, compactionBaseId), [messages, compactionBaseId]);
+  const [revealRequest, setRevealRequest] = useState<{ id: string; nonce: number } | null>(null);
+  const summaryScrollId = useRef(0);
+
+  const handleJumpToSummary = useCallback((targetId: string) => {
+    onBeforeProgrammaticScroll();
+    setRevealRequest((prev) => ({ id: targetId, nonce: (prev?.nonce ?? 0) + 1 }));
+    const scrollId = ++summaryScrollId.current;
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+    requestAnimationFrame(() => {
+      if (scrollId !== summaryScrollId.current) return;
+      const escapedId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(targetId) : targetId;
+      const target = innerRef.current?.querySelector<HTMLElement>(`#${escapedId}`);
+      if (!target) return;
+      void scrollIntoViewAsync(target, { behavior: reducedMotion ? "auto" : "smooth", block: "start" }, scrollContainerRef.current).then(() => {
+        if (scrollId !== summaryScrollId.current || !target.isConnected) return;
+        target.querySelector<HTMLButtonElement>("button.card-toggle")?.focus({ preventScroll: true });
+        if (!reducedMotion) {
+          target.classList.remove("is-highlighted");
+          void target.offsetWidth;
+          target.classList.add("is-highlighted");
+          target.addEventListener("animationend", () => target.classList.remove("is-highlighted"), { once: true });
+        }
+      });
+    });
+  }, [innerRef, onBeforeProgrammaticScroll, scrollContainerRef]);
+
   const activityLabel = getActivityLabel(state);
   const idleAsync = !activityLabel ? getIdleAsyncActivity(state) : null;
 
@@ -1188,7 +1254,16 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
       )}
       {entries.map((entry) => {
         if (entry.kind === "message") {
-          return <MessageItem key={entry.key} msg={entry.msg} models={models} onPreviewImage={onPreviewImage} turnKey={entry.msg.role === "user" ? entry.key : undefined} />;
+          const compactionSummaryId = summaryIds.get(entry.index);
+          const summaryRevealNonce = compactionSummaryId && revealRequest?.id === compactionSummaryId ? revealRequest.nonce : 0;
+          return (
+            <MessageItem
+              key={entry.key} msg={entry.msg} models={models} onPreviewImage={onPreviewImage}
+              turnKey={entry.msg.role === "user" ? entry.key : undefined}
+              compactionSummaryId={compactionSummaryId} summaryRevealNonce={summaryRevealNonce}
+              targetSummaryId={pointTargets.get(entry.index)} onJumpToSummary={handleJumpToSummary}
+            />
+          );
         }
         if (entry.kind === "assistantText") {
           return <AssistantTextItem key={entry.key} text={entry.text} actionsText={entry.actionsText} />;

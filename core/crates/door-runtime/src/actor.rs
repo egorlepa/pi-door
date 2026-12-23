@@ -10,6 +10,7 @@ use crate::prompt::{
     estimate_entry_tokens, extract_compaction_summary, find_compaction_keep_from,
     latest_compaction_index, load_auto_title_prompt, load_compaction_prompt,
     prefix_inputs_for_session, render_deferred_tools_section, strip_xml_blocks_ci,
+    visible_branch_entries,
 };
 use crate::runtime::{NodeRuntime, resolve_provider_model, scope_agents_dirs};
 use crate::system_tools::{PendingArchiveSlot, SessionArchiveTool, WebSearchTool, collect_text_stream};
@@ -468,11 +469,12 @@ impl SessionHandle {
             .runtime
             .upgrade()
             .ok_or_else(|| DoorError::Internal("node runtime dropped".to_string()))?;
-        let entries = rt
+        let full_entries = rt
             .store()
             .get_active_branch_async(self.session_id.clone())
             .await?;
-        let last_seq = entries.last().map(|e| e.seq).unwrap_or(0);
+        let last_seq = full_entries.last().map(|e| e.seq).unwrap_or(0);
+        let entries = visible_branch_entries(&full_entries).to_vec();
 
         let catalog = rt.catalog_snapshot();
         let cfg = rt.config_snapshot();
@@ -533,11 +535,7 @@ impl SessionHandle {
         if let Some(since) = from_seq
             && since < snapshot.last_seq
         {
-            let missed = rt
-                .store()
-                .get_entries_since_async(self.session_id.clone(), since)
-                .await?;
-            for entry in missed {
+            for entry in snapshot.entries.iter().filter(|e| e.seq > since).cloned() {
                 if entry.seq > max_replayed_seq {
                     max_replayed_seq = entry.seq;
                 }
@@ -576,12 +574,21 @@ impl SessionHandle {
                     loop {
                         match bs.next().await? {
                             Ok(ev) => {
-                                if let SessionEventPayload::EntryAppended { ref entry } = ev.payload
-                                {
-                                    if entry.seq <= max_seq {
-                                        continue;
+                                match ev.payload {
+                                    SessionEventPayload::EntryAppended { ref entry } => {
+                                        if entry.seq <= max_seq {
+                                            continue;
+                                        }
+                                        max_seq = entry.seq;
                                     }
-                                    max_seq = entry.seq;
+                                    SessionEventPayload::EntriesReplaced { ref entries } => {
+                                        let seq = entries.last().map(|e| e.seq).unwrap_or(ev.seq);
+                                        if seq <= max_seq {
+                                            continue;
+                                        }
+                                        max_seq = seq;
+                                    }
+                                    _ => {}
                                 }
                                 return Some((ev, (bs, max_seq, false)));
                             }
@@ -589,8 +596,9 @@ impl SessionHandle {
                                 // Never silently drop events: emit a fresh EntriesReplaced resync
                                 // from SQLite, or terminate cleanly so the SSE client reconnects.
                                 match st.get_active_branch_async(sid.clone()).await {
-                                    Ok(entries) => {
-                                        let seq = entries.last().map(|e| e.seq).unwrap_or(0);
+                                    Ok(full_entries) => {
+                                        let seq = full_entries.last().map(|e| e.seq).unwrap_or(0);
+                                        let entries = visible_branch_entries(&full_entries).to_vec();
                                         if seq > max_seq {
                                             max_seq = seq;
                                         }
@@ -686,6 +694,20 @@ impl SessionEmitter {
             seq,
             ts,
             payload: SessionEventPayload::EntryAppended { entry },
+        });
+    }
+
+    fn emit_entries_replaced(&self, seq: u64, ts: i64, entries: Vec<Entry>) {
+        self.seq.fetch_max(seq, Ordering::SeqCst);
+        if let Ok(mut v) = self.live.write() {
+            v.updated_at = ts;
+            v.last_activity_at = ts;
+        }
+        let _ = self.event_tx.send(SessionEvent {
+            session_id: self.session_id.clone(),
+            seq,
+            ts,
+            payload: SessionEventPayload::EntriesReplaced { entries },
         });
     }
 
@@ -3035,9 +3057,11 @@ async fn run_compaction_task(params: CompactionParams) -> DoorResult<()> {
         (chars / 4) as u64
     });
 
-    emitter
-        .append_and_emit(
-            &rt,
+    let maybe_entry = rt
+        .store()
+        .append_entry_async(
+            session_id.clone(),
+            None,
             None,
             EntryPayload::Compaction {
                 summary,
@@ -3046,6 +3070,11 @@ async fn run_compaction_task(params: CompactionParams) -> DoorResult<()> {
             },
         )
         .await?;
+    if let Some(entry) = maybe_entry {
+        let full_entries = rt.store().get_active_branch_async(session_id).await?;
+        let visible = visible_branch_entries(&full_entries).to_vec();
+        emitter.emit_entries_replaced(entry.seq, entry.created_at, visible);
+    }
     Ok(())
 }
 

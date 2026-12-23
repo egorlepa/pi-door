@@ -139,6 +139,45 @@ export function entryToMessages(entry: WireEntry): AgentMessage[] {
   }
 }
 
+export function entriesToMessages(entries: readonly WireEntry[]): AgentMessage[] {
+  let compIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]!.payload.kind === "compaction") {
+      compIdx = i;
+      break;
+    }
+  }
+  if (compIdx < 0) return entries.flatMap(entryToMessages);
+
+  const compEntry = entries[compIdx]!;
+  const compPayload = compEntry.payload as Extract<WireEntry["payload"], { kind: "compaction" }>;
+  let startIdx = compIdx;
+  if (compPayload.keptFromEntryId) {
+    const keptIdx = entries.slice(0, compIdx).findIndex((e) => e.id === compPayload.keptFromEntryId);
+    if (keptIdx >= 0) startIdx = keptIdx;
+  }
+
+  const keptMessages = entries.slice(startIdx, compIdx).flatMap(entryToMessages);
+  const afterMessages = entries.slice(compIdx + 1).flatMap(entryToMessages);
+  const summaryMsg: AgentMessage = {
+    role: "compactionSummary",
+    summary: compPayload.summary,
+    tokensBefore: compPayload.tokensBefore,
+    timestamp: compEntry.createdAt,
+  };
+
+  if (!keptMessages.some(isVisibleTranscriptMessage)) {
+    return [summaryMsg, ...keptMessages, ...afterMessages];
+  }
+
+  const pointMsg: AgentMessage = {
+    role: "compactionPoint",
+    tokensBefore: compPayload.tokensBefore,
+    timestamp: compEntry.createdAt,
+  };
+  return [summaryMsg, ...keptMessages, pointMsg, ...afterMessages];
+}
+
 export function adaptStats(stats: WireSessionStats): SessionStats {
   const { input, output, cacheRead, cacheWrite } = stats.tokens;
   return {
@@ -267,7 +306,7 @@ export const formatModelDisplayName = (
 ): string => resolveModelName(model, models) || shortModelName(model.modelId);
 
 export const isVisibleTranscriptMessage = (msg: AgentMessage): boolean =>
-  msg.role !== "system" && msg.role !== "toolResult" && msg.role !== "modelChange"
+  msg.role !== "system" && msg.role !== "toolResult" && msg.role !== "modelChange" && msg.role !== "compactionPoint"
   && !(msg.role === "custom" && msg.display === false);
 
 const modelRefOf = (model: { provider?: string; id: string }): ModelIdRef =>
@@ -785,7 +824,7 @@ function applyNotice(state: SessionState, level: string, message: string): Sessi
 }
 
 export function reduceWireSnapshot(state: SessionState, snapshot: SessionSnapshot, options?: SnapshotViewOptions): SessionState {
-  const messages = snapshot.entries.flatMap(entryToMessages);
+  const messages = entriesToMessages(snapshot.entries);
   const subagentView = options?.readOnlySubagent
     ? (synthesizeSubagentViewMeta(snapshot, { parentTitle: options.parentTitle, summary: options.subagentSummary }) ?? null)
     : null;
@@ -930,7 +969,7 @@ export function reduceWireEvent(state: SessionState, ev: SessionEvent): SessionS
       const lastSeq = p.entries.length > 0
         ? p.entries.reduce((max, entry) => (typeof entry.seq === "number" && entry.seq > max ? entry.seq : max), 0)
         : (typeof ev.seq === "number" ? ev.seq : state.lastSeq);
-      return applyMessagesReplaced(state, p.entries.flatMap(entryToMessages), {
+      return applyMessagesReplaced(state, entriesToMessages(p.entries), {
         activeTurnEntryId: null,
         streamingMsg: null,
         finalizedEntryIds: seedFinalized(p.entries),

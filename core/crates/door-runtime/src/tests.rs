@@ -746,21 +746,43 @@ async fn test_in_session_compaction() {
 
     let mut saw_active = false;
     let mut saw_inactive = false;
+    let mut replaced_entries: Option<Vec<door_proto::Entry>> = None;
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = stream.next().await {
-            if let SessionEventPayload::CompactionState { active, error } = ev.payload {
-                assert!(error.is_none());
-                if active {
-                    saw_active = true;
-                } else {
-                    saw_inactive = true;
-                    break;
+            match ev.payload {
+                SessionEventPayload::EntriesReplaced { entries } => {
+                    replaced_entries = Some(entries);
                 }
+                SessionEventPayload::CompactionState { active, error } => {
+                    assert!(error.is_none());
+                    if active {
+                        saw_active = true;
+                    } else {
+                        saw_inactive = true;
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
     })
     .await;
     assert!(saw_active && saw_inactive);
+    let replaced = replaced_entries.expect("live compaction must emit EntriesReplaced");
+    let replaced_text: String = replaced
+        .iter()
+        .map(|e| e.payload.searchable_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !replaced_text.contains("OLD_SECRET_CONTEXT_BEFORE_COMPACT"),
+        "EntriesReplaced after compaction must omit pre-compaction head: {replaced_text}"
+    );
+    assert!(
+        replaced_text.contains("RECENT_KEPT_TURN_MARKER")
+            && replaced_text.contains("COMPACT_SUMMARY_CONTENT"),
+        "EntriesReplaced must retain kept turn and compaction summary: {replaced_text}"
+    );
 
     env.runtime
         .send_action(
@@ -805,6 +827,72 @@ async fn test_in_session_compaction() {
         !compiled.contains("OLD_SECRET_CONTEXT_BEFORE_COMPACT"),
         "pre-split old message must not appear after compaction: {compiled}"
     );
+
+    // Live snapshot omits pre-compaction head while SQLite retains full history.
+    let live_snap = env.runtime.get_snapshot(&summary.id).await.unwrap();
+    let live_snap_text: String = live_snap
+        .entries
+        .iter()
+        .map(|e| e.payload.searchable_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !live_snap_text.contains("OLD_SECRET_CONTEXT_BEFORE_COMPACT"),
+        "live snapshot must omit pre-compaction head: {live_snap_text}"
+    );
+    assert!(
+        live_snap_text.contains("RECENT_KEPT_TURN_MARKER")
+            && live_snap_text.contains("COMPACT_SUMMARY_CONTENT")
+            && live_snap_text.contains("After compaction message"),
+        "live snapshot must contain kept turn, compaction, and post-compaction turn: {live_snap_text}"
+    );
+
+    let full_db = env.store.get_active_branch(&summary.id).unwrap();
+    assert!(
+        full_db
+            .iter()
+            .any(|e| e.payload.searchable_text().contains("OLD_SECRET_CONTEXT_BEFORE_COMPACT")),
+        "SQLite must preserve full history even when snapshots trim pre-compaction head"
+    );
+
+    // Subscribe replay from seq 0 must also omit pre-compaction head.
+    let (_replay_snap, mut replay_stream) = env
+        .runtime
+        .subscribe_session(&summary.id, Some(0))
+        .await
+        .unwrap();
+    let mut replayed_text = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), replay_stream.next()).await {
+        if let SessionEventPayload::EntryAppended { entry } = ev.payload {
+            replayed_text.push(entry.payload.searchable_text());
+        }
+    }
+    let replayed_joined = replayed_text.join("\n");
+    assert!(
+        !replayed_joined.contains("OLD_SECRET_CONTEXT_BEFORE_COMPACT"),
+        "subscribe(Some(0)) replay must omit pre-compaction head: {replayed_joined}"
+    );
+    assert!(replayed_joined.contains("RECENT_KEPT_TURN_MARKER"));
+
+    // Dormant snapshot (after actor stop) must trim identically.
+    assert!(env.runtime.stop_actor(&summary.id, false).await);
+    let dormant_snap = env.runtime.get_snapshot(&summary.id).await.unwrap();
+    let dormant_text: String = dormant_snap
+        .entries
+        .iter()
+        .map(|e| e.payload.searchable_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !dormant_text.contains("OLD_SECRET_CONTEXT_BEFORE_COMPACT"),
+        "dormant snapshot must omit pre-compaction head: {dormant_text}"
+    );
+    assert!(
+        dormant_text.contains("RECENT_KEPT_TURN_MARKER")
+            && dormant_text.contains("COMPACT_SUMMARY_CONTENT")
+            && dormant_text.contains("After compaction message")
+    );
+    assert_eq!(dormant_snap.last_seq, live_snap.last_seq);
 }
 
 #[tokio::test]

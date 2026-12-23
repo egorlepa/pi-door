@@ -22,6 +22,7 @@ pub use prompt::{
     estimate_entry_tokens, extract_compaction_summary, find_compaction_keep_from,
     latest_compaction_index, load_auto_title_prompt, load_compaction_prompt,
     load_web_search_prompt, prefix_inputs_for_session, render_deferred_tools_section,
+    visible_branch_entries,
 };
 pub use runtime::NodeRuntime;
 pub use system_tools::{PendingArchiveSlot, SessionArchiveTool, WebSearchTool};
