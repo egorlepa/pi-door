@@ -301,11 +301,12 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
     background: linear-gradient(90deg, transparent, var(--line-strong) 28%, var(--line-strong) 72%, transparent);
   }
 }
-.door-scene.is-live {
+.door-scene:not(.is-plain) {
   perspective: none; transition: none;
   &::after, & > :not(.door-canvas) { display: none; }
 }
-.door-canvas { position: absolute; left: 50%; translate: -50% 0; pointer-events: none; }
+.door-canvas { position: absolute; left: 50%; translate: -50% 0; pointer-events: none; opacity: 0; }
+.door-scene.is-live > .door-canvas { opacity: 1; }
 #draft-stage:has(.prompt-input:not(:placeholder-shown)) .door-scene { --door-angle: -58deg; }
 #draft-stage[data-creating] .door-scene { --door-angle: -84deg; }
 
@@ -1695,6 +1696,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
 
   /* The one big gesture: the door. */
   .action-btn:active:not(:disabled) { scale: 0.92; }
+  .door-canvas { transition: opacity 0.4s ease-out; }
   .door-scene { transition: --door-angle 1.4s var(--ease-out); @starting-style { --door-angle: -4deg; } }
   #conversation { transition: opacity 0.18s ease; @starting-style { opacity: 0; } }
 

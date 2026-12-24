@@ -4,7 +4,8 @@
  * World units: the doorway is 1 wide and 2 high, the floor line is y = 0, the wall is z = 0 and the viewer is at
  * positive z. One lamp stands in the room behind the wall. Everything visible (the beam on the floor, its penumbra,
  * the glow in the air, the glint on the handle, the lit dust) follows from the lamp, the doorway and the leaf angle.
- * Without hardware WebGL2 the plain CSS door in workspace.html stays.
+ * The canvas lies over the page. Its pixels are valid premultiplied colours: light is written with the alpha it needs,
+ * because macOS drops colour that has none. Without hardware WebGL2 the plain CSS door in workspace.html is shown.
  */
 
 const WORLD = `#version 300 es
@@ -33,7 +34,8 @@ float lampAt(vec3 P) { vec3 d = LAMP - P; return lampShare(P) * 9.0 / dot(d, d);
 /* Forward scattering: air glows most where the light comes towards the viewer. */
 float phase(vec3 P, vec3 view) {
   const float g = 0.62;
-  return (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * dot(normalize(P - LAMP), -view), 1.5);
+  float k = 1.0 + g * g - 2.0 * g * dot(normalize(P - LAMP), -view);
+  return (1.0 - g * g) / (k * sqrt(k));
 }
 `;
 
@@ -42,7 +44,7 @@ void main() { gl_Position = vec4(vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) *
 
 const SCENE_FS = `${WORLD}
 uniform vec4 uView; // canvas size in units (x, y), units below the floor line, units per pixel
-uniform vec3 uShot; // zoom, exposure, samples per pixel
+uniform vec4 uShot; // zoom, exposure, samples per pixel, air steps per sample (three times as many where one sample is enough)
 out vec4 color;
 
 vec3 lin(float r, float g, float b) { return pow(vec3(r, g, b) / 255.0, vec3(2.2)); }
@@ -221,6 +223,8 @@ vec4 trace(vec2 p, int steps, float jitter) {
   } else if (abs(p.x) < 0.5 && p.y < DH) {
     vec3 P = vec3(p, 0.0), Q = P + d * (0.32 / -d.z);
     a = 1.0;
+    /* The shut leaf lies exactly in this plane: step back, or rounding decides which of the two is seen. */
+    t = 1.003;
     if (abs(Q.x) > 0.5) c = light() * mix(0.95, 0.5, (0.5 - abs(p.x)) / max(abs(Q.x - p.x), 0.001));
     else if (Q.y > DH) c = light() * 0.55;
     else if (Q.y < 0.0) c = light() * 0.62;
@@ -262,7 +266,9 @@ vec4 trace(vec2 p, int steps, float jitter) {
     if (z < far) continue;
     vec3 P = uCam + d * (1.0 - z / uCam.z);
     if (P.y < 0.0) continue;
-    sum += lampAt(P) * phase(P, view) * haze(P) * exp(-z * 0.35) * dz;
+    float lamp = lampAt(P);
+    /* Most of the room is out of the beam. */
+    if (lamp > 0.0) sum += lamp * phase(P, view) * haze(P) * exp(-z * 0.35) * dz;
   }
   c = c * uShot.y + light() * sum * 0.0125 * uShot.y;
   return vec4(c, a);
@@ -278,25 +284,33 @@ void main() {
   vec2 door = (p - vec2(0.0, 1.0)) / uShot.x + vec2(0.0, 1.0);
   bool detailed = door.x > -1.5 && door.x < 0.66 && door.y > -0.45 && door.y < 2.35;
   int n = detailed ? int(uShot.z) : 1;
-  vec4 acc = vec4(0.0);
+  vec3 sum = vec3(0.0);
+  float cover = 0.0;
   for (int i = 0; i < n; i++) {
     vec2 o = n == 1 ? vec2(0.0) : n == 2 ? vec2(0.25, 0.25) * (i == 0 ? 1.0 : -1.0)
       : vec2(i == 0 ? -0.125 : i == 1 ? 0.375 : i == 2 ? -0.375 : 0.125, i == 0 ? -0.375 : i == 1 ? -0.125 : i == 2 ? 0.125 : 0.375);
-    vec4 s = trace(p + o * uView.w, n == 1 ? 44 : 16, fract(noise + float(i) * 0.618));
-    if (s.a > 0.5) acc += vec4(srgb(s.rgb), 1.0);
-    else acc += vec4(srgb(page + s.rgb * fade) - pageOut, 0.0);
+    vec4 s = trace(p + o * uView.w, n == 1 ? int(uShot.w * 3.0) : int(uShot.w), fract(noise + float(i) * 0.618));
+    sum += srgb(s.a > 0.5 ? s.rgb : page + s.rgb * fade);
+    cover += step(0.5, s.a);
   }
-  acc /= float(n);
+  vec3 c = sum / float(n);
+  cover /= float(n);
   /* Floor line, interrupted by the doorway and by whatever stands in front of it. */
   float line = smoothstep(1.0, 0.0, abs(p.y / uView.w - 0.5)) * step(0.595, abs(p.x)) * smoothstep(3.4, 1.4, abs(p.x));
-  acc.rgb += vec3(0.24) * line * (1.0 - acc.a) * smoothstep(1.12, 1.0, uShot.x);
-  color = acc + vec4(vec3((noise - 0.5) / 255.0), 0.0);
+  c = min(c + vec3(0.24) * line * (1.0 - cover) * smoothstep(1.12, 1.0, uShot.x), 1.0);
+  /* Dither against banding, but not where the page shows through untouched. */
+  vec3 off = abs(c - pageOut);
+  c += (noise - 0.5) / 255.0 * max(cover, smoothstep(0.0, 1.5 / 255.0, max(off.r, max(off.g, off.b))));
+  /* The least alpha that turns the page into c: light over the page, shade under it. */
+  vec3 need = max((c - pageOut) / (1.0 - pageOut), (pageOut - c) / pageOut);
+  float a = clamp(max(cover, max(need.r, max(need.g, need.b))), 0.0, 1.0);
+  color = vec4(clamp(c - pageOut * (1.0 - a), 0.0, a), a);
 }`;
 
 /* Dust: each mote is lit by the same lamp test, so it flares up only inside the beam. */
 const DUST_VS = `${WORLD}
 uniform vec4 uView;
-uniform vec3 uShot;
+uniform vec4 uShot;
 out float glow;
 float rnd(float n) { return fract(sin(n * 127.1) * 43758.5453); }
 void main() {
@@ -324,11 +338,12 @@ in float glow;
 out vec4 color;
 void main() {
   float r = length(gl_PointCoord - 0.5) * 2.0;
-  color = vec4(vec3(0.72, 0.88, 1.0) * glow * smoothstep(1.0, 0.1, r), 0.0);
+  color = vec4(0.72, 0.88, 1.0, 1.0) * min(glow * smoothstep(1.0, 0.1, r), 1.0);
 }`;
 
 const DUST_COUNT = 150;
 const RAD = Math.PI / 180;
+const NO_GPU = "no hardware WebGL2";
 const ABOVE = 46;
 const BELOW = 300;
 const UNIFORMS = ["uCam", "uLeaf", "uTime", "uView", "uShot"] as const;
@@ -349,20 +364,25 @@ class Spring {
   get resting(): boolean { return Math.abs(this.target - this.value) < 0.002 && Math.abs(this.velocity) < 0.004; }
 }
 
-function link(gl: WebGL2RenderingContext, vs: string, fs: string): Program {
+type Draft = { program: WebGLProgram; shaders: WebGLShader[] };
+
+function compile(gl: WebGL2RenderingContext, vs: string, fs: string): Draft {
   const program = gl.createProgram();
-  for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]] as const) {
+  const shaders = ([[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]] as const).map(([type, source]) => {
     const shader = gl.createShader(type)!;
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
     gl.attachShader(program, shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS) && !gl.isContextLost()) {
-      throw new Error(gl.getShaderInfoLog(shader) ?? "shader compile failed");
-    }
-  }
+    return shader;
+  });
   gl.linkProgram(program);
+  return { program, shaders };
+}
+
+/** Asking for the result waits for the compiler, so do it only when the compiler is done. */
+function finish(gl: WebGL2RenderingContext, { program, shaders }: Draft): Program {
   if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost()) {
-    throw new Error(gl.getProgramInfoLog(program) ?? "shader link failed");
+    throw new Error([...shaders.map((shader) => gl.getShaderInfoLog(shader)), gl.getProgramInfoLog(program)].filter(Boolean).join("\n") || "shader link failed");
   }
   return { program, at: Object.fromEntries(UNIFORMS.map((name) => [name, gl.getUniformLocation(program, name)])) as Program["at"] };
 }
@@ -378,6 +398,7 @@ export function mountDoorScene(stage: HTMLElement): void {
   let scene: Program | undefined;
   let dust: Program | undefined;
   let failed = false;
+  let starting = false;
   let visible = false;
   let frame = 0;
   let last = 0;
@@ -385,39 +406,60 @@ export function mountDoorScene(stage: HTMLElement): void {
   let intro = 0;
   let awakeUntil = 0;
   let pace = 1;
-  let quality = 1;
+  let economy = 0;
   let slowFrames = 0;
   let livelyUntil = 0;
   let pointer: { x: number } | undefined;
   let pull = 0;
   let unit = 100;
   let ratio = 1;
+  let dense = false;
+  let samples = 4;
+  let airSteps = 16;
   const angle = new Spring(0);
   const lever = new Spring(0);
   const zoom = new Spring(1);
   const exposure = new Spring(1);
   const moving = [angle, lever, zoom, exposure];
 
-  function init(): boolean {
-    if (failed) return false;
-    if (gl) return true;
+  function fail(error: unknown): void {
+    failed = true;
+    gl = null;
+    canvas.remove();
+    host!.classList.add("is-plain");
+    if (error instanceof Error && error.message !== NO_GPU) console.warn("door scene:", error.message);
+  }
+
+  /** Compiles in the background and calls `ready`. Until then the place of the door is empty. */
+  function init(ready: () => void): void {
+    if (failed || starting) return;
+    if (gl) { ready(); return; }
     try {
-      gl = canvas.getContext("webgl2", { alpha: true, antialias: false, depth: false, premultipliedAlpha: true, failIfMajorPerformanceCaveat: true });
+      const context = canvas.getContext("webgl2", { alpha: true, antialias: false, depth: false, premultipliedAlpha: true, failIfMajorPerformanceCaveat: true });
       /* Some browsers hand out a CPU renderer in spite of the caveat flag. */
-      const info = gl?.getExtension("WEBGL_debug_renderer_info");
-      const renderer = String(gl?.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) ?? "");
-      if (!gl || /swiftshader|llvmpipe|softpipe|software|basic render/i.test(renderer)) throw new Error("no hardware WebGL2");
-      scene = link(gl, SCENE_VS, SCENE_FS);
-      dust = link(gl, DUST_VS, DUST_FS);
-      host!.append(canvas);
-      host!.classList.add("is-live");
-      return true;
-    } catch (error) {
-      failed = true;
-      gl = null;
-      if (error instanceof Error && error.message !== "no hardware WebGL2") console.warn("door scene:", error.message);
-      return false;
-    }
+      const info = context?.getExtension("WEBGL_debug_renderer_info");
+      const renderer = String(context?.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : context.RENDERER) ?? "");
+      if (!context || /swiftshader|llvmpipe|softpipe|software|basic render/i.test(renderer)) throw new Error(NO_GPU);
+      const parallel = context.getExtension("KHR_parallel_shader_compile");
+      const drafts = [compile(context, SCENE_VS, SCENE_FS), compile(context, DUST_VS, DUST_FS)] as const;
+      starting = true;
+      const poll = () => {
+        if (parallel && !context.isContextLost() && drafts.some(({ program }) => !context.getProgramParameter(program, parallel.COMPLETION_STATUS_KHR))) {
+          requestAnimationFrame(poll);
+          return;
+        }
+        starting = false;
+        if (context.isContextLost()) return;
+        try {
+          scene = finish(context, drafts[0]);
+          dust = finish(context, drafts[1]);
+          gl = context;
+          host!.append(canvas);
+        } catch (error) { fail(error); return; }
+        ready();
+      };
+      requestAnimationFrame(poll);
+    } catch (error) { fail(error); }
   }
 
   function resize(): void {
@@ -425,8 +467,13 @@ export function mountDoorScene(stage: HTMLElement): void {
     if (!height || !gl) return;
     const cssW = Math.min(stage.clientWidth, 1120);
     const cssH = height + ABOVE + BELOW;
-    /* At most ~2M pixels: a dense phone screen needs no full resolution for soft light. */
-    ratio = Math.min(devicePixelRatio || 1, 2, Math.sqrt(2e6 / (cssW * cssH))) * quality;
+    /* A dense screen gets its full resolution on a laptop, and half the work on the air per pixel.
+       A slow GPU first loses samples, then pixels; a dense screen can spare both at once. */
+    ratio = Math.min(devicePixelRatio || 1, 2, Math.sqrt(2.7e6 / (cssW * cssH)));
+    dense = ratio >= 1.5;
+    samples = economy ? 2 : 4;
+    airSteps = dense && !economy ? 5 : 10;
+    if (economy > (dense ? 0 : 1)) ratio *= 0.7;
     unit = height * 0.457;
     canvas.style.width = `${cssW}px`;
     canvas.style.height = `${cssH}px`;
@@ -447,13 +494,13 @@ export function mountDoorScene(stage: HTMLElement): void {
       gl.uniform4f(pass.at.uLeaf, Math.cos(theta), Math.sin(theta), Math.max(-0.1, lever.value), theta);
       gl.uniform1f(pass.at.uTime, clock + 40);
       gl.uniform4f(pass.at.uView, canvas.width * px, canvas.height * px, BELOW / unit, px);
-      gl.uniform3f(pass.at.uShot, zoom.value, exposure.value, ratio < 1.5 ? 4 : 2);
+      gl.uniform4f(pass.at.uShot, zoom.value, exposure.value, samples, airSteps);
       if (pass === scene) {
         gl.disable(gl.BLEND);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
       } else {
         gl.enable(gl.BLEND);
-        gl.blendFunc(gl.ONE, gl.ONE);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.drawArrays(gl.POINTS, 0, DUST_COUNT);
       }
     }
@@ -492,7 +539,7 @@ export function mountDoorScene(stage: HTMLElement): void {
     /* A slow GPU gets fewer pixels, but only once the door is at rest: a switch in mid-motion is a visible jump. */
     if (busy) slowFrames = elapsed > 0.024 ? slowFrames + 1 : Math.max(0, slowFrames - 1);
     else {
-      if (slowFrames > 20 && quality > 0.5) { quality *= 0.7; resize(); }
+      if (slowFrames > 20 && economy < (dense ? 1 : 2)) { economy++; resize(); }
       slowFrames = 0;
     }
     intro += dt;
@@ -525,12 +572,18 @@ export function mountDoorScene(stage: HTMLElement): void {
   function show(next: boolean): void {
     if (next === visible) return;
     visible = next;
-    if (!next || !init()) return;
+    if (next) init(open);
+  }
+
+  function open(): void {
+    if (!visible) return;
     intro = 0;
     for (const spring of [angle, lever]) { spring.value = 0; spring.velocity = 0; }
     zoom.value = exposure.value = 1;
     zoom.velocity = exposure.velocity = 0;
     resize();
+    draw();
+    host!.classList.add("is-live");
     wake();
   }
 
@@ -552,5 +605,5 @@ export function mountDoorScene(stage: HTMLElement): void {
     host.classList.remove("is-live");
     gl = null;
   });
-  canvas.addEventListener("webglcontextrestored", () => { if (init()) { resize(); wake(); } });
+  canvas.addEventListener("webglcontextrestored", () => { if (visible) init(open); });
 }
