@@ -931,3 +931,21 @@ async fn test_search_hidden_and_folder_partial_completion() {
         Err(DoorError::NotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn test_watch_directory_ignores_reads() {
+    let dir = TempDir::new("watch-reads");
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "one").unwrap();
+    let mut rx = watch_directory(&dir.str()).unwrap();
+
+    std::fs::read(&file).unwrap();
+    std::fs::read_dir(dir.path()).unwrap().count();
+    let quiet = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+    assert!(quiet.is_err(), "reads must not emit watch events: {quiet:?}");
+
+    std::fs::write(&file, "two").unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(event.filename.as_deref(), Some("a.txt"));
+    assert_eq!(event.kind, "modify");
+}

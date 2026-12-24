@@ -559,6 +559,8 @@ pub fn watch_directory(dir: &str) -> DoorResult<mpsc::UnboundedReceiver<FileWatc
             EventKind::Create(_) => "create",
             EventKind::Modify(_) => "modify",
             EventKind::Remove(_) => "remove",
+            // Reads are not changes. Reporting them made clients refetch, which read the file again.
+            EventKind::Access(_) => return,
             _ => "other",
         };
         if event.paths.is_empty() {
