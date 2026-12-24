@@ -295,8 +295,10 @@ impl NodeRuntime {
             }
             match self.ensure_actor(&sc.session_id).await {
                 Ok((handle, _)) => {
-                    handle.resume_from_checkpoint(sc.resume_turn, sc.pending_queue);
-                    resumed += 1;
+                    handle.resume_from_checkpoint(sc.resume_turn, sc.stopped, sc.pending_queue);
+                    if !sc.stopped {
+                        resumed += 1;
+                    }
                 }
                 Err(err) => {
                     warn!(
@@ -769,7 +771,7 @@ impl NodeRuntime {
             return false;
         };
         if abort {
-            let _ = handle.send_command(SessionCommand::Action(SessionAction::Abort));
+            let _ = handle.send_command(SessionCommand::Action(SessionAction::Abort { take_queue: false }));
         }
         let _ = handle.send_command(SessionCommand::Shutdown);
         handle.wait_stopped(ACTOR_SHUTDOWN_TIMEOUT).await;

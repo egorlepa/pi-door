@@ -514,7 +514,7 @@ async fn test_abort_mid_stream() {
                 SessionEventPayload::ContentDelta { .. } if !saw_delta => {
                     saw_delta = true;
                     env.runtime
-                        .send_action(&summary.id, SessionAction::Abort)
+                        .send_action(&summary.id, SessionAction::Abort { take_queue: false })
                         .await
                         .unwrap();
                 }
@@ -1766,7 +1766,7 @@ async fn test_abort_tool_and_orphan_tool_call_guard() {
     .unwrap();
 
     env.runtime
-        .send_action(&summary.id, SessionAction::Abort)
+        .send_action(&summary.id, SessionAction::Abort { take_queue: false })
         .await
         .unwrap();
     wait_for_idle(&env.runtime, &summary.id, 5000).await;
@@ -2108,7 +2108,7 @@ async fn test_archive_active_work_error_and_slash_archive_exits() {
 
     // Abort, wait idle, then test `/archive` slash command exits the actor cleanly.
     env.runtime
-        .send_action(&summary.id, SessionAction::Abort)
+        .send_action(&summary.id, SessionAction::Abort { take_queue: false })
         .await
         .unwrap();
     wait_for_idle(&env.runtime, &summary.id, 4000).await;
@@ -3820,7 +3820,7 @@ async fn test_default_steer_and_send_steer_now_interrupts_active_turn() {
         .await
         .unwrap();
     env.runtime
-        .send_action(&summary.id, SessionAction::Abort)
+        .send_action(&summary.id, SessionAction::Abort { take_queue: false })
         .await
         .unwrap();
     wait_until(5000, || async {
@@ -3836,6 +3836,17 @@ async fn test_default_steer_and_send_steer_now_interrupts_active_turn() {
     let snap_aborted = env.runtime.get_snapshot(&summary.id).await.unwrap();
     assert_eq!(snap_aborted.queue.len(), 1);
     assert_eq!(snap_aborted.queue[0].text, "SHOULD_STAY_QUEUED");
+
+    // Part D: a stop that takes the queue hands the messages back and leaves nothing behind.
+    let ack = env
+        .runtime
+        .send_action(&summary.id, SessionAction::Abort { take_queue: true })
+        .await
+        .unwrap();
+    assert_eq!(ack.returned.len(), 1);
+    assert_eq!(ack.returned[0].text, "SHOULD_STAY_QUEUED");
+    assert!(env.runtime.get_snapshot(&summary.id).await.unwrap().queue.is_empty());
+    assert_eq!(mock.recorded().len(), 5);
 
     env.runtime.shutdown().await;
 }
@@ -5947,4 +5958,137 @@ async fn test_queued_message_exposes_persisted_images_and_files_before_drain() {
         b,
         ContentBlock::Image { blob_hash: Some(h), data: None, .. } if *h == queued_hash
     )));
+}
+
+async fn start_stream_and_queue(rt: &Arc<NodeRuntime>, dir: &std::path::Path, queued: &str) -> SessionId {
+    let summary = rt
+        .create_session(CreateSessionRequest {
+            cwd: dir.join("workspace").display().to_string(),
+            title: Some("Stopped".to_string()),
+            ..CreateSessionRequest::default()
+        })
+        .await
+        .unwrap();
+    let (_snap, mut stream) = rt.subscribe_session(&summary.id, None).await.unwrap();
+    rt.send_action(&summary.id, send_text("Long stream", "st0", None)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = stream.next().await {
+            if matches!(ev.payload, SessionEventPayload::ContentDelta { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    rt.send_action(&summary.id, send_text(queued, "st1", Some("followUp"))).await.unwrap();
+    summary.id
+}
+
+fn send_text(text: &str, client_id: &str, mode: Option<&str>) -> SessionAction {
+    SessionAction::Send {
+        message: text.to_string(),
+        images: Vec::new(),
+        files: Vec::new(),
+        client_id: client_id.to_string(),
+        mode: mode.map(str::to_string),
+    }
+}
+
+#[tokio::test]
+async fn test_stopped_session_is_not_revived_by_restart() {
+    let dir = std::env::temp_dir().join(format!("door-stop-restart-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("workspace")).unwrap();
+    let mock1 = MockLlmTransport::from_fn(|_req, cancel| Ok(async_stream_abort(cancel)));
+    let (rt1, store1) = build_runtime_on_dir(&dir, mock1.clone(), TestEnv::default_config());
+    let restart = CancellationToken::new();
+    rt1.set_restart_cancel(restart.clone());
+    let id = start_stream_and_queue(&rt1, &dir, "KEPT_BY_STOP").await;
+
+    rt1.send_action(&id, SessionAction::Abort { take_queue: false }).await.unwrap();
+    wait_until(5000, || async { !rt1.get_snapshot(&id).await.unwrap().is_streaming }).await;
+    rt1.request_restart(false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), restart.cancelled()).await.unwrap();
+    rt1.shutdown().await;
+    drop(rt1);
+    drop(store1);
+
+    let mock2 = MockLlmTransport::from_fn(|_req, _cancel| {
+        Ok(stream::iter(text_response("ok").into_iter().map(Ok)).boxed())
+    });
+    let (rt2, _store2) = build_runtime_on_dir(&dir, mock2.clone(), TestEnv::default_config());
+    assert_eq!(rt2.resume_from_restart_checkpoint().await.unwrap(), 0);
+    wait_until(5000, || async { rt2.get_snapshot(&id).await.unwrap().queue.len() == 1 }).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mock2.recorded().is_empty(), "a stopped session must stay stopped after restart");
+
+    // The user's next message runs, and the kept one follows it.
+    rt2.send_action(&id, send_text("CONTINUE", "st2", None)).await.unwrap();
+    wait_until(5000, || async { mock2.recorded().len() >= 2 }).await;
+    assert!(messages_to_text(&mock2.recorded()[0]).contains("CONTINUE"));
+    assert!(messages_to_text(&mock2.recorded()[1]).contains("KEPT_BY_STOP"));
+
+    rt2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_stop_while_paused_for_restart_cancels_the_resume() {
+    let dir = std::env::temp_dir().join(format!("door-stop-paused-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("workspace")).unwrap();
+    let mock = MockLlmTransport::from_fn(|req, cancel| {
+        if messages_to_text(&req).contains("RUN_TOOL") {
+            let call = tool_call_response(vec![("p1", "bash", json!({ "command": "sleep 0.2" }))]);
+            return Ok(stream::iter(call.into_iter().map(Ok)).boxed());
+        }
+        Ok(async_stream_abort(cancel))
+    });
+    let (rt, store) = build_runtime_on_dir(&dir, mock.clone(), TestEnv::default_config());
+    let restart = CancellationToken::new();
+    rt.set_restart_cancel(restart.clone());
+    // A second busy session holds the restart barrier open.
+    let busy = start_stream_and_queue(&rt, &dir, "unused").await;
+    let paused = rt
+        .create_session(CreateSessionRequest {
+            cwd: dir.join("workspace").display().to_string(),
+            ..CreateSessionRequest::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    rt.send_action(&paused, send_text("RUN_TOOL", "p0", None)).await.unwrap();
+    wait_until(5000, || async { mock.recorded().len() >= 2 }).await;
+    rt.request_restart(false).await.unwrap();
+    wait_until(5000, || async { rt.get_snapshot(&paused).await.unwrap().paused_for_restart }).await;
+
+    rt.send_action(&paused, SessionAction::Abort { take_queue: true }).await.unwrap();
+    assert!(!rt.get_snapshot(&paused).await.unwrap().paused_for_restart);
+    let ack = rt.send_action(&busy, SessionAction::Abort { take_queue: true }).await.unwrap();
+    assert_eq!(ack.returned.len(), 1);
+    tokio::time::timeout(Duration::from_secs(5), restart.cancelled()).await.unwrap();
+    assert_eq!(store.get_kv(crate::runtime::KV_RESTART_CHECKPOINT).unwrap(), None);
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_message_sent_right_after_stop_runs() {
+    let dir = std::env::temp_dir().join(format!("door-stop-send-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("workspace")).unwrap();
+    let mock = MockLlmTransport::from_fn(|req, cancel| {
+        if messages_to_text(&req).contains("AFTER_STOP") {
+            return Ok(stream::iter(text_response("ok").into_iter().map(Ok)).boxed());
+        }
+        Ok(async_stream_abort(cancel))
+    });
+    let (rt, _store) = build_runtime_on_dir(&dir, mock.clone(), TestEnv::default_config());
+    let id = start_stream_and_queue(&rt, &dir, "TAKEN_BACK").await;
+    rt.send_action(&id, SessionAction::Abort { take_queue: true }).await.unwrap();
+    rt.send_action(&id, send_text("AFTER_STOP", "a1", Some("followUp"))).await.unwrap();
+    wait_until(5000, || async { mock.recorded().len() >= 2 }).await;
+    let sent = messages_to_text(&mock.recorded()[1]);
+    assert!(sent.contains("AFTER_STOP") && !sent.contains("TAKEN_BACK"), "{sent}");
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

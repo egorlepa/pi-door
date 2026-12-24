@@ -89,6 +89,9 @@ pub(crate) struct QueuedEntry {
 pub(crate) struct SessionCheckpoint {
     pub(crate) session_id: SessionId,
     pub(crate) resume_turn: bool,
+    /// Stopped by the user: restore the queue, but start nothing.
+    #[serde(default)]
+    pub(crate) stopped: bool,
     #[serde(default)]
     pub(crate) pending_queue: Vec<QueuedEntry>,
 }
@@ -196,6 +199,7 @@ enum InternalEvent {
     ResumeAfterDrainCancel,
     ResumeFromCheckpoint {
         resume_turn: bool,
+        stopped: bool,
         pending_queue: Vec<QueuedEntry>,
     },
     StopAllBg(oneshot::Sender<usize>),
@@ -401,10 +405,12 @@ impl SessionHandle {
     pub(crate) fn resume_from_checkpoint(
         &self,
         resume_turn: bool,
+        stopped: bool,
         pending_queue: Vec<QueuedEntry>,
     ) {
         let _ = self.internal_tx.send(InternalEvent::ResumeFromCheckpoint {
             resume_turn,
+            stopped,
             pending_queue,
         });
     }
@@ -884,6 +890,8 @@ pub struct SessionActor {
     auto_title_triggered: bool,
     suppress_parent_notify_on_abort: bool,
     drain_after_abort: bool,
+    /// The user stopped the session: nothing queued may start a turn until the user sends again.
+    stopped: bool,
     paused_for_restart: bool,
     should_exit: bool,
     shutdown_tx: watch::Sender<bool>,
@@ -1097,6 +1105,7 @@ impl SessionActor {
             auto_title_triggered,
             suppress_parent_notify_on_abort: false,
             drain_after_abort: false,
+            stopped: false,
             paused_for_restart: false,
             should_exit: false,
             shutdown_tx,
@@ -1258,18 +1267,28 @@ impl SessionActor {
             .is_some_and(|rt| rt.is_draining())
     }
 
-    fn has_queued_steer(&self) -> bool {
-        self.pending_queue
-            .lock()
-            .map(|q| q.iter().any(|e| e.mode == "steer"))
-            .unwrap_or(false)
-    }
-
     fn has_pending_queue(&self) -> bool {
         self.pending_queue
             .lock()
             .map(|q| !q.is_empty())
             .unwrap_or(false)
+    }
+
+    /// Removes the user's own messages from the queue; harness events stay for the next turn.
+    fn take_queued_user_items(&self) -> Vec<QueuedPromptItem> {
+        let items: Vec<QueuedPromptItem> = self
+            .pending_queue
+            .lock()
+            .map(|mut q| {
+                let items = q.iter().filter_map(QueuedEntry::to_item).collect();
+                q.retain(|item| !item.is_user());
+                items
+            })
+            .unwrap_or_default();
+        if !items.is_empty() {
+            self.emitter.sync_queue(&self.pending_queue);
+        }
+        items
     }
 
     fn take_queued_batch(&self) -> Vec<QueuedEntry> {
@@ -1529,15 +1548,33 @@ impl SessionActor {
                     .await?;
                 Ok(ActionAck::ok(cid))
             }
-            SessionAction::Abort => {
+            SessionAction::Abort { take_queue } => {
                 self.drain_after_abort = false;
+                // Empty the queue before cancelling, so the ending turn cannot pick anything from it.
+                let returned = if take_queue { self.take_queued_user_items() } else { Vec::new() };
                 if let Some(turn) = &self.active_turn {
                     turn.cancel.cancel();
                 }
                 if let Some(comp) = &self.active_compaction {
                     comp.cancel.cancel();
                 }
-                Ok(ActionAck::ok(None))
+                self.stopped = self.active_turn.is_some()
+                    || self.active_compaction.is_some()
+                    || self.paused_for_restart
+                    || self.has_pending_queue();
+                if std::mem::take(&mut self.paused_for_restart) {
+                    if let Ok(mut v) = self.emitter.live.write() {
+                        v.paused_for_restart = false;
+                    }
+                    self.emitter.emit_meta_updated();
+                    if let Some(rt) = self.runtime.upgrade() {
+                        rt.notify_catalog_changed();
+                    }
+                }
+                Ok(ActionAck {
+                    returned,
+                    ..ActionAck::ok(None)
+                })
             }
             SessionAction::SetModel { provider, model_id } => {
                 let rt = self.upgrade_runtime()?;
@@ -1639,6 +1676,9 @@ impl SessionActor {
                     }
                 }
                 self.emitter.sync_queue(&self.pending_queue);
+                if has_user_queued {
+                    self.stopped = false;
+                }
                 if has_user_queued && !self.is_draining() {
                     if let Some(ref turn) = self.active_turn {
                         self.drain_after_abort = true;
@@ -1867,6 +1907,10 @@ impl SessionActor {
                 msg_id: None,
                 created_at: Utc::now().timestamp_millis(),
             });
+            // Sent after a stop while the old turn is still winding down: run it right after.
+            if std::mem::take(&mut self.stopped) && self.active_turn.is_some() {
+                self.drain_after_abort = true;
+            }
             if draining && self.active_turn.is_none() && self.active_compaction.is_none() {
                 self.emitter.emit_notice(
                     "info",
@@ -2073,6 +2117,7 @@ impl SessionActor {
         let started_at_ms = Utc::now().timestamp_millis();
         self.suppress_parent_notify_on_abort = false;
         self.paused_for_restart = false;
+        self.stopped = false;
 
         if let Ok(mut v) = self.emitter.live.write() {
             v.is_streaming = true;
@@ -2143,8 +2188,10 @@ impl SessionActor {
                 }
 
                 let drain_after_abort = std::mem::take(&mut self.drain_after_abort);
+                // A stop that lands on the restart barrier is still a stop.
+                let aborted = aborted || (paused_for_restart && self.stopped);
 
-                if paused_for_restart {
+                if paused_for_restart && !self.stopped {
                     self.paused_for_restart = true;
                     if let Ok(mut v) = self.emitter.live.write() {
                         v.is_streaming = false;
@@ -2170,7 +2217,7 @@ impl SessionActor {
                 let resuming_steered = aborted
                     && drain_after_abort
                     && !self.is_draining()
-                    && self.has_queued_steer();
+                    && self.has_pending_queue();
 
                 let rt_opt = self.runtime.upgrade();
 
@@ -2178,6 +2225,7 @@ impl SessionActor {
                     let cfg = rt.config_snapshot();
                     cfg.compaction.enabled
                         && !aborted
+                        && !self.stopped
                         && !is_error
                         && !rt.is_draining()
                         && context_window > 0
@@ -2187,6 +2235,7 @@ impl SessionActor {
                 });
 
                 let will_drain_queued = !aborted
+                    && !self.stopped
                     && rt_opt.as_ref().is_some_and(|rt| !rt.is_draining())
                     && self.has_pending_queue();
 
@@ -2334,6 +2383,7 @@ impl SessionActor {
                     let cfg = rt.config_snapshot();
                     if cfg.compaction.enabled
                         && !aborted
+                        && !self.stopped
                         && !is_error
                         && context_window > 0
                         && let Some(tokens) = self.last_context_tokens
@@ -2346,7 +2396,7 @@ impl SessionActor {
                     }
 
                     // Drain next queued follow-up / steer item if not aborted.
-                    if !aborted {
+                    if !aborted && !self.stopped {
                         self.drain_next_queued().await;
                     }
                 }
@@ -2381,7 +2431,7 @@ impl SessionActor {
                 }
 
                 // If idle and prompts are queued, prioritize steer over followUp (unless draining).
-                if self.active_turn.is_none() && !self.is_draining() {
+                if self.active_turn.is_none() && !self.stopped && !self.is_draining() {
                     self.drain_next_queued().await;
                 }
                 if let Some(rt) = self.runtime.upgrade() {
@@ -2470,6 +2520,7 @@ impl SessionActor {
                         CaptureCheckpointOutcome::Checkpoint(SessionCheckpoint {
                             session_id: self.session_id.clone(),
                             resume_turn: self.paused_for_restart,
+                            stopped: self.stopped,
                             pending_queue,
                         })
                     } else {
@@ -2499,7 +2550,8 @@ impl SessionActor {
                     } else if let Some(rt) = self.runtime.upgrade() {
                         rt.notify_catalog_changed();
                     }
-                } else if self.active_turn.is_none()
+                } else if !self.stopped
+                    && self.active_turn.is_none()
                     && self.active_compaction.is_none()
                     && self
                         .pending_queue
@@ -2517,6 +2569,7 @@ impl SessionActor {
             }
             InternalEvent::ResumeFromCheckpoint {
                 resume_turn,
+                stopped,
                 pending_queue,
             } => {
                 if !pending_queue.is_empty() {
@@ -2526,6 +2579,10 @@ impl SessionActor {
                         }
                     }
                     self.emitter.sync_queue(&self.pending_queue);
+                }
+                if stopped {
+                    self.stopped = true;
+                    return false;
                 }
                 self.emitter.emit_notice("info", "Resumed after restart.");
                 if resume_turn {

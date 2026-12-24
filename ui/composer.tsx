@@ -625,11 +625,16 @@ export const Composer = memo(function Composer({
       ev.preventDefault();
       if (formRef.current) formRef.current.requestSubmit();
       else onSubmit();
-    } else if (ev.key === "Escape" && !ev.repeat && (isStreaming || isCompacting)) {
+    } else if (ev.key === "Escape" && !ev.repeat && (isStreaming || isCompacting || pausedForRestart || queuedPrompts.length > 0)) {
       ev.preventDefault();
-      client.sendAction({ type: "abort" });
+      stop();
     }
   };
+
+  /** Stopping also takes the queue back into the composer: nothing the user wrote runs or gets lost. */
+  function stop(): void {
+    client.sendAction({ type: "abort", takeQueue: true });
+  }
 
   const thinkingIndex = Math.max(0, thinkingLevels.indexOf(thinkingLevel));
   const selectThinking = (level: string | undefined) => {
@@ -927,8 +932,8 @@ export const Composer = memo(function Composer({
                     <ArchiveIcon size={14} />
                   </button>
                 )}
-                {busySend && !submitEnabled ? (
-                  <button type="button" class="action-btn action-stop" title="Stop (Esc)" aria-label="Stop" onClick={() => client.sendAction({ type: "abort" })}>
+                {(busySend || pausedForRestart) && !submitEnabled ? (
+                  <button type="button" class="action-btn action-stop" title="Stop (Esc)" aria-label="Stop" onClick={stop}>
                     <StopIcon />
                   </button>
                 ) : (

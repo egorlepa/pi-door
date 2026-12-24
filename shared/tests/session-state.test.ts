@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage, SessionEvent, WireEntry } from "../protocol";
-import { buildToolRunsFromMessages, canSubmit, computeCacheHit, describeToolName, entriesToMessages, formatModelDisplayName, getActivityLabel, initialSessionState, reduceSessionMessage } from "../session-state";
+import { draftFromQueue, buildToolRunsFromMessages, canSubmit, computeCacheHit, describeToolName, entriesToMessages, formatModelDisplayName, getActivityLabel, initialSessionState, reduceSessionMessage } from "../session-state";
 
 const wireEv = (seq: number, payload: SessionEvent["payload"], ts = 1000 + seq): SessionEvent => ({
   sessionId: "s1", seq, ts, payload,
@@ -128,6 +128,19 @@ test("restore_draft recovers text, files, and images prepended ahead of existing
   expect(restored.draft.text).toBe("original prompt\n\nnew typing");
   expect(restored.draft.files.map((f) => f.name)).toEqual(["notes.md", "keep.ts"]);
   expect(restored.draft.images.map((i) => i.data)).toEqual(["bbb", "aaa"]);
+});
+
+test("messages taken back from the queue become one draft with their files, images and skill command", () => {
+  const image = { type: "image" as const, data: "bbb", mimeType: "image/png" };
+  const taken = draftFromQueue([
+    { id: "q1", text: "first", files: [{ name: "a.md", content: "A" }] },
+    { id: "q2", text: "the plan", skill: { name: "grilling", location: "/s", content: "body" }, images: [image] },
+  ]);
+  expect(taken).toEqual({ text: "first\n\n/grilling the plan", files: [{ name: "a.md", content: "A" }], images: [image] });
+  const restored = reduceSessionMessage({ ...initialSessionState, draft: { ...initialSessionState.draft, text: "typing" } }, { type: "restore_draft", ...taken });
+  expect(restored.draft.text).toBe("first\n\n/grilling the plan\n\ntyping");
+  expect(restored.draft.files.map((f) => f.name)).toEqual(["a.md"]);
+  expect(restored.draft.images.map((i) => i.data)).toEqual(["bbb"]);
 });
 
 test("messages_replaced swaps history to compacted projection while keeping streamingMsg and running toolRuns", () => {

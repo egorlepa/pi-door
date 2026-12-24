@@ -468,7 +468,12 @@ pub enum SessionAction {
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
     },
-    Abort,
+    /// Stops the current turn or compaction. With `take_queue` the queued user messages leave the
+    /// queue and come back in `ActionAck::returned`; without it they stay queued, but do not run.
+    Abort {
+        #[serde(default, rename = "takeQueue", skip_serializing_if = "std::ops::Not::not")]
+        take_queue: bool,
+    },
     SetModel {
         provider: String,
         #[serde(rename = "modelId")]
@@ -551,6 +556,9 @@ pub struct ActionAck {
     pub client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Queued user messages handed back to the client that stopped the session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<QueuedPromptItem>,
 }
 
 impl ActionAck {
@@ -559,6 +567,7 @@ impl ActionAck {
             ok: true,
             client_id,
             error: None,
+            returned: Vec::new(),
         }
     }
 }

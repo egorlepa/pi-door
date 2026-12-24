@@ -1,4 +1,5 @@
 import type {
+  AttachedFile,
   AgentListPeer, AgentListResult, AgentMessage, AgentSendResult, AssistantAgentMessage, AssistantBlock,
   BackgroundTaskItem, BackgroundTaskSummary, ExtensionUiStatus, ExtensionUiWidget, ImageContent,
   McpServerItem, McpServerStatus, ModelChangeAgentMessage, PiModel, QueuedPromptItem,
@@ -44,7 +45,7 @@ function adaptImageBlock(block: Extract<WireContentBlock, { type: "image" }>): I
   };
 }
 
-function adaptQueuedPrompt(q: WireQueuedPromptItem): QueuedPromptItem {
+export function adaptQueuedPrompt(q: WireQueuedPromptItem): QueuedPromptItem {
   const images = q.images
     ?.filter((b): b is Extract<WireContentBlock, { type: "image" }> => b.type === "image")
     .map(adaptImageBlock)
@@ -258,6 +259,15 @@ export function synthesizeSubagentViewMeta(
     startedAt: sub?.startedAt ?? snapshot.entries[0]?.createdAt ?? Date.now(),
     activeMs: sub?.activeMs ?? 0,
     ...(sub?.runStartedAt !== undefined ? { runStartedAt: sub.runStartedAt } : {}),
+  };
+}
+
+/** Queued messages as one draft, in the order they were sent. A skill goes back to the command that invoked it. */
+export function draftFromQueue(items: readonly QueuedPromptItem[]): { text: string; files: AttachedFile[]; images: ImageContent[] } {
+  return {
+    text: items.map((item) => [item.skill ? `/${item.skill.name}` : "", item.text].filter(Boolean).join(" ")).filter(Boolean).join("\n\n"),
+    files: items.flatMap((item) => item.files ?? []),
+    images: items.flatMap((item) => item.images ?? []),
   };
 }
 
@@ -1158,7 +1168,7 @@ export function reduceSessionMessage(state: SessionState, msg: import("./protoco
         const restoredImages: PendingImage[] = (msg.images ?? []).map((img) => ({
           id: randomClientId(), type: "image", data: img.data, mimeType: img.mimeType, name: "Restored image",
         }));
-        const restoredFiles: PendingFile[] = parsed.files.map((file) => ({
+        const restoredFiles: PendingFile[] = [...parsed.files, ...(msg.files ?? [])].map((file) => ({
           id: randomClientId(), name: file.name, content: file.content, size: new TextEncoder().encode(file.content).byteLength,
         }));
         return {

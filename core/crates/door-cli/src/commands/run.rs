@@ -311,7 +311,7 @@ pub(crate) async fn run_against_daemon<W: Write>(
                     break;
                 }
                 abort_sent = true;
-                let _ = send_action(&client, base_url, &session_id, &SessionAction::Abort).await;
+                let _ = send_action(&client, base_url, &session_id, &SessionAction::Abort { take_queue: false }).await;
                 if !args.json {
                     eprintln!("\n[door] aborting turn...");
                 }

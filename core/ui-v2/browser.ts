@@ -20,7 +20,7 @@ import {
   type SessionSummary,
   type WebBootstrapData,
 } from "../../shared/client";
-import { normalizeSendAction, synthesizeSubagentViewMeta } from "../../shared/session-state";
+import { adaptQueuedPrompt, draftFromQueue, normalizeSendAction, synthesizeSubagentViewMeta } from "../../shared/session-state";
 import { byId, errMsg } from "./dom";
 import {
   mountProjects,
@@ -527,6 +527,31 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     }
   };
 
+  /** Puts the messages a stop took out of the queue back into the composer. */
+  async function restoreQueued(items: NonNullable<ActionAck["returned"]>): Promise<void> {
+    const { text, files, images } = draftFromQueue(items.map(adaptQueuedPrompt));
+    respond({ type: "restore_draft", text, files });
+    if (!images.length) return;
+    // The queue refers to stored blobs, a draft carries the bytes it is going to send.
+    const loaded = await Promise.allSettled(images.map(async (image) => {
+      if (image.data || !image.url) return image;
+      const response = await fetch(image.url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      return { type: "image" as const, mimeType: image.mimeType, data: dataUrl.slice(dataUrl.indexOf(",") + 1) };
+    }));
+    if (disposed) return;
+    const ready = loaded.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+    if (ready.length) respond({ type: "restore_draft", text: "", images: ready });
+    if (ready.length < images.length) respond({ type: "error", message: "Some queued images could not be restored." });
+  }
+
   async function sendAction(action: SessionAction): Promise<void> {
     if (disposed) return;
     const wireAction = normalizeSendAction(action);
@@ -552,6 +577,8 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
         if (!ack.ok) respond({ type: "error", message: ack.error || "MCP action failed." });
       } else if (!ack.ok) {
         respond({ type: "error", message: ack.error || "Action failed." });
+      } else if (ack.returned?.length) {
+        await restoreQueued(ack.returned);
       }
     } catch (error) {
       if (disposed) return;

@@ -564,14 +564,14 @@ export type SessionUiMessage =
   | { type: "mcp_servers"; servers: McpServerItem[] }
   | { type: "mcp_action_result"; serverName: string }
   | { type: "stats_update"; stats: SessionStats }
-  | { type: "restore_draft"; text: string; images?: ImageContent[] }
+  | { type: "restore_draft"; text: string; images?: ImageContent[]; files?: AttachedFile[] }
   | { type: "error"; message: string }
   | { type: "ui_notice"; level: "info" | "warning" | "error"; message: string }
   | { type: "session_lifecycle"; lifecycle: SessionLifecycle; reason?: string };
 
 export type SessionAction =
   | { type: "send"; message: string; images?: ImageContent[]; files?: AttachedFile[]; clientId: string; mode?: string }
-  | { type: "abort" }
+  | { type: "abort"; takeQueue?: boolean }
   | { type: "set_model"; provider: string; modelId: string }
   | { type: "set_thinking_level"; level: string }
   | { type: "cancel_queued"; id: string }
@@ -587,6 +587,8 @@ export interface ActionAck {
   ok: boolean;
   clientId?: string;
   error?: string;
+  /** Queued messages handed back by an abort with `takeQueue`. */
+  returned?: WireQueuedPromptItem[];
 }
 
 export interface NodeInfo {

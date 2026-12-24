@@ -250,7 +250,7 @@ impl NodePort for MockNode {
         Ok(ActionAck {
             ok: true,
             client_id,
-            error: None,
+            ..ActionAck::ok(None)
         })
     }
 
