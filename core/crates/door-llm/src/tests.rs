@@ -48,6 +48,7 @@ fn base_request(protocol: WireProtocol) -> LlmRequest {
         messages: Vec::new(),
         tools: vec![sample_tool()],
         thinking_level: "high".to_string(),
+        reasoning: true,
         max_tokens: 8192,
         supports_mid_convo_system_messages: true,
         cache_key: Some("sess-cache-123".to_string()),
@@ -1680,4 +1681,68 @@ async fn test_http_transport_retries_529_and_skips_retry_on_500_context_overflow
         "expected error code preserved: {err}"
     );
     server.await.unwrap();
+}
+
+#[test]
+fn test_openai_completions_reasoning_effort_off_and_xhigh() {
+    let mut req = base_request(WireProtocol::OpenaiCompletions);
+    req.thinking_level = "xhigh".to_string();
+    let body = openai_completions::build_request_body(&req);
+    assert_eq!(body["reasoning_effort"], "xhigh");
+
+    req.thinking_level = "off".to_string();
+    req.reasoning = true;
+    let body = openai_completions::build_request_body(&req);
+    assert_eq!(body["reasoning_effort"], "none");
+
+    req.reasoning = false;
+    let body = openai_completions::build_request_body(&req);
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn test_parse_discovered_models_supported_reasoning_efforts_and_max_model_len() {
+    let payload = json!({
+        "object": "list",
+        "data": [{
+            "id": "local/qwen4-35b-a3b",
+            "max_model_len": 131072,
+            "supported_reasoning_efforts": ["none", "low", "medium", "high", "xhigh"]
+        }]
+    });
+    let models = crate::catalog::parse_discovered_models(&payload);
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].context_window, Some(131072));
+    assert_eq!(
+        models[0].thinking_levels,
+        Some(vec![
+            "off".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "xhigh".to_string(),
+        ])
+    );
+
+    let mut providers = HashMap::new();
+    providers.insert(
+        "magpie".to_string(),
+        ProviderConfig {
+            base_url: "http://127.0.0.1:3425".to_string(),
+            default_protocol: WireProtocol::OpenaiCompletions,
+            ..ProviderConfig::default()
+        },
+    );
+    let mut catalog = ModelCatalog::new(ProvidersConfig { providers });
+    catalog.set_discovered("magpie", models);
+
+    let resolved = catalog
+        .resolve("magpie", "local/qwen4-35b-a3b")
+        .expect("resolved");
+    assert!(resolved.reasoning);
+    assert_eq!(resolved.context_window, 131072);
+    assert_eq!(
+        resolved.thinking_levels,
+        vec!["off", "low", "medium", "high", "xhigh"]
+    );
 }

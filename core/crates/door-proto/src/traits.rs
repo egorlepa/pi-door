@@ -64,6 +64,7 @@ pub struct LlmRequest {
     pub messages: Vec<LlmMessage>,
     pub tools: Vec<ToolDefinition>,
     pub thinking_level: String,
+    pub reasoning: bool,
     pub max_tokens: u32,
     pub supports_mid_convo_system_messages: bool,
     pub cache_key: Option<String>,
@@ -81,6 +82,7 @@ impl std::fmt::Debug for LlmRequest {
             .field("messages_count", &self.messages.len())
             .field("tools_count", &self.tools.len())
             .field("thinking_level", &self.thinking_level)
+            .field("reasoning", &self.reasoning)
             .field("max_tokens", &self.max_tokens)
             .field(
                 "supports_mid_convo_system_messages",

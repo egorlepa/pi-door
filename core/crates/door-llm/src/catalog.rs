@@ -121,6 +121,7 @@ impl ResolvedModel {
             messages,
             tools,
             thinking_level: clamp_thinking_level(&self.thinking_levels, thinking_level),
+            reasoning: self.reasoning,
             max_tokens: self.max_tokens,
             supports_mid_convo_system_messages: self.supports_mid_convo_system_messages,
             cache_key,
@@ -616,16 +617,46 @@ pub fn parse_discovered_models(payload: &Value) -> Vec<DiscoveredModel> {
         .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
-            let thinking_levels = first_key(item, &["thinking_levels", "thinkingLevels"])
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect::<Vec<_>>())
-                .filter(|v| !v.is_empty());
+            let thinking_levels = first_key(
+                item,
+                &[
+                    "thinking_levels",
+                    "thinkingLevels",
+                    "supported_reasoning_efforts",
+                    "supportedReasoningEfforts",
+                ],
+            )
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let mut out = Vec::new();
+                for raw in arr.iter().filter_map(Value::as_str) {
+                    let normalized = match raw.trim().to_ascii_lowercase().as_str() {
+                        "" => continue,
+                        "none" | "disabled" => "off".to_string(),
+                        other => other.to_string(),
+                    };
+                    if !out.contains(&normalized) {
+                        out.push(normalized);
+                    }
+                }
+                out
+            })
+            .filter(|v| !v.is_empty());
             Some(DiscoveredModel {
                 id: id.to_string(),
                 name: first_key(item, &["name", "display_name"]).and_then(Value::as_str).map(ToString::to_string),
                 reasoning: item.get("reasoning").and_then(Value::as_bool),
                 thinking_levels,
-                context_window: first_key(item, &["context_window", "contextWindow", "context_length"])
+                context_window: first_key(
+                    item,
+                    &[
+                        "context_window",
+                        "contextWindow",
+                        "context_length",
+                        "max_model_len",
+                        "max_context_length",
+                    ],
+                )
                     .and_then(Value::as_u64)
                     .map(|v| v as usize),
                 max_tokens: first_key(item, &["max_tokens", "maxTokens", "max_output_tokens"])

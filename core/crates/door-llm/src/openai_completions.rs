@@ -19,11 +19,12 @@ pub fn endpoint(base_url: &str) -> String {
 /// Maps a thinking level string to an OpenAI Chat Completions `reasoning_effort` value.
 pub fn reasoning_effort(level: &str) -> Option<&'static str> {
     match level.trim().to_ascii_lowercase().as_str() {
-        "" | "off" => None,
+        "" | "off" | "none" => None,
         "minimal" => Some("minimal"),
         "low" => Some("low"),
         "medium" => Some("medium"),
-        "high" | "xhigh" | "max" => Some("high"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
         _ => Some("medium"),
     }
 }
@@ -45,6 +46,13 @@ pub fn build_request_body(request: &LlmRequest) -> Value {
     }
     if let Some(effort) = reasoning_effort(&request.thinking_level) {
         body.insert("reasoning_effort".to_string(), json!(effort));
+    } else if request.reasoning
+        && matches!(
+            request.thinking_level.trim().to_ascii_lowercase().as_str(),
+            "off" | "none"
+        )
+    {
+        body.insert("reasoning_effort".to_string(), json!("none"));
     }
 
     let messages = build_messages(
