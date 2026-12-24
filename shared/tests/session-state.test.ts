@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage, SessionEvent, WireEntry } from "../protocol";
-import { buildToolRunsFromMessages, canSubmit, computeCacheHit, entriesToMessages, formatModelDisplayName, getActivityLabel, initialSessionState, reduceSessionMessage } from "../session-state";
+import { buildToolRunsFromMessages, canSubmit, computeCacheHit, describeToolName, entriesToMessages, formatModelDisplayName, getActivityLabel, initialSessionState, reduceSessionMessage } from "../session-state";
 
 const wireEv = (seq: number, payload: SessionEvent["payload"], ts = 1000 + seq): SessionEvent => ({
   sessionId: "s1", seq, ts, payload,
@@ -585,4 +585,10 @@ test("entries_replaced after live compaction replaces head with compactionSummar
     }),
   });
   expect(state.messages.map((m) => m.role)).toEqual(["compactionSummary", "user", "assistant", "compactionPoint", "modelChange"]);
+});
+
+test("describeToolName hides the harness prefix and names real MCP servers", () => {
+  expect(describeToolName("bash")).toEqual({ short: "bash", label: "bash" });
+  expect(describeToolName("mcp__tools__bash")).toEqual({ short: "bash", label: "bash" });
+  expect(describeToolName("mcp__docs__get_page")).toEqual({ short: "get_page", label: "docs / get_page", server: "docs" });
 });

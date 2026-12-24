@@ -14,14 +14,16 @@ import { attachLightDismissFallback } from "./dialog";
 import { ArchiveIcon, ChevronRightIcon, CloseIcon, FileIcon, Svg } from "./icons";
 import { useSessionClient, useViewActive } from "./session-client";
 
-const SendIcon = () => (
-  <Svg size={15}><path d="M8 13V3M8 3L3.75 7.25M8 3L12.25 7.25" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></Svg>
+/* Main action glyphs: a 20px box in an even-sized button, 2px strokes on whole pixels, artwork centred at 10,10. */
+const ActionGlyph = ({ d }: { d: string }) => (
+  <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+    <path d={d} stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+  </svg>
 );
-const SteerIcon = () => (
-  <Svg size={15}><path d="M4 13V9C4 6.8 5.8 5 8 5H12.5M12.5 5L9.5 2M12.5 5L9.5 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></Svg>
-);
+const SendIcon = () => <ActionGlyph d="M10 16V4M4.5 9.5L10 4L15.5 9.5" />;
+const SteerIcon = () => <ActionGlyph d="M4 17V11A4 4 0 0 1 8 7H16M12 3L16 7L12 11" />;
 const StopIcon = () => (
-  <Svg size={13}><rect x="3.5" y="3.5" width="9" height="9" rx="1.8" fill="currentColor" /></Svg>
+  <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2.5" fill="currentColor" /></svg>
 );
 const PlusIcon = () => (
   <Svg size={14}><path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /></Svg>
@@ -83,7 +85,7 @@ function PopoverHeader({ title, sub, className = "", actions, onClose }: {
   title: string; sub?: ComponentChildren; className?: string; actions?: ComponentChildren; onClose: () => void;
 }) {
   const closeBtn = (
-    <button type="button" class="agents-close" title="Close" aria-label="Close" onClick={onClose}>
+    <button type="button" class="icon-btn icon-btn-sm" title="Close" aria-label="Close" onClick={onClose}>
       <CloseIcon size={12} />
     </button>
   );
@@ -171,7 +173,7 @@ function ContextPopover({ binding, usage, stats, isBusy, onCompact, onClose }: {
         )}
       </div>
       <div class="context-footer">
-        <button type="button" class="context-compact-btn" disabled={isBusy || realTokens === null || realTokens <= 0} onClick={onCompact}>
+        <button type="button" class="btn btn-block" disabled={isBusy || realTokens === null || realTokens <= 0} onClick={onCompact}>
           Compact context
         </button>
       </div>
@@ -218,7 +220,7 @@ function SubagentReadOnlyBanner({ subagent, onOpenParent }: { subagent: Subagent
             </div>
           </div>
           {onOpenParent && (
-            <button type="button" class="subagent-parent-btn" onClick={onOpenParent} title={subagent.parentTitle ? `Back to ${subagent.parentTitle}` : "Back to parent session"}>
+            <button type="button" class="btn" onClick={onOpenParent} title={subagent.parentTitle ? `Back to ${subagent.parentTitle}` : "Back to parent session"}>
               <ChevronRightIcon size={12} class="subagent-parent-chevron" />
               Parent session
             </button>
@@ -302,7 +304,7 @@ function McpPopover({ binding, servers, summary, busy, onRefresh, onAction, onCl
       <PopoverHeader
         title="MCP" sub={<span class="agents-header-sub">{summary}</span>} onClose={onClose}
         actions={
-          <button type="button" class="agents-close" title="Refresh" aria-label="Refresh MCP servers" onClick={onRefresh}>
+          <button type="button" class="icon-btn icon-btn-sm" title="Refresh" aria-label="Refresh MCP servers" onClick={onRefresh}>
             <Svg size={12}><path d="M13.5 2.5v4h-4M13.3 6.5a5.5 5.5 0 1 0 0 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></Svg>
           </button>
         }
@@ -370,7 +372,7 @@ function ImageLightbox({ preview, onClose, fallbackFocus }: {
     <dialog ref={dialogRef} class="lightbox" aria-label="Image preview" {...({ closedby: "any" } as Record<string, unknown>)} onClose={onClose}>
       <div class="lightbox-frame">
         <img src={preview.src} class="lightbox-img" alt="Preview" />
-        <button type="button" class="lightbox-close" title="Close (Esc)" aria-label="Close preview" autoFocus onClick={() => dialogRef.current?.close()}>
+        <button type="button" class="lightbox-close icon-btn" title="Close (Esc)" aria-label="Close preview" autoFocus onClick={() => dialogRef.current?.close()}>
           <CloseIcon size={14} />
         </button>
       </div>
@@ -677,7 +679,7 @@ export const Composer = memo(function Composer({
       ? (shortPlaceholder ? "Queue a message…" : "Compacting... Type to queue (Enter) or Esc to stop...")
       : pausedForRestart
         ? (shortPlaceholder ? "Queue a message…" : "Paused for restart... Type to queue (Enter)")
-        : (shortPlaceholder ? "Message pi…" : "Message pi... (Enter to send, Shift+Enter for newline)");
+        : (shortPlaceholder ? "Message the agent…" : "Message the agent... (Enter to send, Shift+Enter for newline)");
   const hasActiveWork = isStreaming || isCompacting || pausedForRestart || backgroundTasks.length > 0 || agentsInfo.hasRunning;
 
   const handleFormSubmit = (ev: Event) => {
@@ -717,7 +719,7 @@ export const Composer = memo(function Composer({
                   {archiveReason && <span class="archived-banner-reason">{archiveReason}</span>}
                 </div>
               </div>
-              <button type="button" class="archived-reopen-btn" disabled={reopening} onClick={() => { if (!reopening) { setReopening(true); client.reopen?.(); } }}>
+              <button type="button" class="btn btn-primary" disabled={reopening} onClick={() => { if (!reopening) { setReopening(true); client.reopen?.(); } }}>
                 {reopening ? "Reopening…" : "Reopen"}
               </button>
             </div>
@@ -750,6 +752,7 @@ export const Composer = memo(function Composer({
           <div class="error-banner composer-error" role="alert">{errorMsg}</div>
         )}
         <div class={`composer-card ${isDragOver ? "composer-dragover" : ""}`} onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
+          {busySend && <div class="composer-beam" aria-hidden="true" />}
           {autocomplete.open && (
             <AutocompletePopup
               listId={suggestionsId} options={autocomplete.options} activeIndex={autocomplete.activeIndex}
@@ -785,7 +788,7 @@ export const Composer = memo(function Composer({
 
           <form ref={formRef} class="composer-form" onSubmit={handleFormSubmit}>
             <div class="composer-input-area">
-              <label htmlFor={inputId} class="sr-only">Message pi</label>
+              <label htmlFor={inputId} class="sr-only">Message the agent</label>
               <div class="prompt-input-grow" data-replicated-value={!supportsFieldSizing ? input : undefined}>
                 <textarea
                   id={inputId} ref={inputRef} class="prompt-input" rows={1} placeholder={placeholder}
@@ -825,7 +828,7 @@ export const Composer = memo(function Composer({
                   <div class="picker-anchor">
                     <button
                       {...popoverTriggerProps("context")}
-                      class={`icon-btn ${openMenu === "context" ? "icon-btn-active" : ""}`}
+                      class={`icon-btn ${openMenu === "context" ? "is-active" : ""}`}
                       title={contextTitle}
                       aria-label={contextAriaLabel}
                     >
@@ -873,7 +876,8 @@ export const Composer = memo(function Composer({
                         <div class="thinking-header"><label htmlFor={thinkingId}>Thinking</label><span>{thinkingLevel || "off"}</span></div>
                         <input
                           id={thinkingId} class="thinking-slider" type="range" min={0} max={thinkingLevels.length - 1} step={1}
-                          value={thinkingIndex} aria-valuetext={thinkingLevels[thinkingIndex]} disabled={thinkingLevels.length === 1}
+                          value={thinkingIndex} aria-valuetext={thinkingLevels[thinkingIndex]}
+                          style={{ "--fill": `${(thinkingIndex / Math.max(1, thinkingLevels.length - 1)) * 100}%` }} disabled={thinkingLevels.length === 1}
                           onInput={(ev) => selectThinking(thinkingLevels[ev.currentTarget.valueAsNumber])}
                         />
                         <div class="thinking-steps">
@@ -919,7 +923,7 @@ export const Composer = memo(function Composer({
               <div class="toolbar-right">
                 {statuses.map((s) => <span class="status-pill" key={s.key}>{s.text}</span>)}
                 {!draftMode && (
-                  <button type="button" class="archive-btn" title="Archive session" aria-label="Archive session" disabled={archiving || Boolean(exited) || !loaded} onClick={handleArchiveClick}>
+                  <button type="button" class="icon-btn" title="Archive session" aria-label="Archive session" disabled={archiving || Boolean(exited) || !loaded} onClick={handleArchiveClick}>
                     <ArchiveIcon size={14} />
                   </button>
                 )}
@@ -961,8 +965,8 @@ export const Composer = memo(function Composer({
               This session still has active work running. Archiving will stop the running session and any active subagents or background tasks.
             </p>
             <div class="confirm-dialog-actions">
-              <button ref={cancelArchiveRef} type="submit" value="cancel" class="confirm-dialog-btn" autoFocus>Cancel</button>
-              <button type="submit" value="confirm" class="confirm-dialog-btn confirm-dialog-btn-danger">Archive &amp; stop</button>
+              <button ref={cancelArchiveRef} type="submit" value="cancel" class="btn" autoFocus>Cancel</button>
+              <button type="submit" value="confirm" class="btn btn-danger">Archive &amp; stop</button>
             </div>
           </form>
         </dialog>

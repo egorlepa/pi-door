@@ -91,7 +91,7 @@ export function saveMarkdown(text: string): void {
   const href = URL.createObjectURL(new Blob([text], { type: "text/markdown;charset=utf-8" }));
   const anchor = document.createElement("a");
   anchor.href = href;
-  anchor.download = "pi-answer.md";
+  anchor.download = "door-answer.md";
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(href), 10_000);
 }

@@ -27,7 +27,7 @@ function orderByVisibility(clients) {
 }
 
 self.addEventListener("push", (event) => {
-  let data = { title: "Pi Door", body: "Session update", url: "/", tag: "pi-door" };
+  let data = { title: "Door", body: "Session update", url: "/", tag: "pi-door" };
   if (event.data) {
     try {
       const parsed = event.data.json();

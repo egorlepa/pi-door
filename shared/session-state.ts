@@ -434,6 +434,14 @@ export function summarizeCustomEvent(
   return { title: tagName || customType, summary: clipText(summaryParts.join(" · ")), meta, tone };
 }
 
+/** Providers expose harness tools as `mcp__tools__<name>`; real MCP tools keep their server in the label. */
+export function describeToolName(name: string): { short: string; label: string; server?: string } {
+  const match = /^mcp__(.+?)__(.+)$/.exec(name);
+  if (!match) return { short: name, label: name };
+  const [, server, short] = match as unknown as [string, string, string];
+  return server === "tools" ? { short, label: short } : { short, label: `${server} / ${short}`, server };
+}
+
 export function summarizeToolArgs(name: string, args: Record<string, unknown> | undefined): { text: string; mono: boolean } {
   if (!args || typeof args !== "object") return { text: "", mono: false };
   const pick = (key: string) => {

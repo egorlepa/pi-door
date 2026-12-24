@@ -1,7 +1,7 @@
 import { render } from "preact";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import {
-  sessionAttention, sessionDisplayTitle, sessionScopeDisplay, sortInboxSessions, sortSubagents, subagentTreeView, type SessionSummary, type SubagentFold,
+  dateGroup, sessionAttention, sessionDisplayTitle, sessionScopeDisplay, sortInboxSessions, sortSubagents, subagentTreeView, type SessionSummary, type SubagentFold,
 } from "../shared/client";
 import type { SubagentItem } from "../shared/protocol";
 import { formatTokens, shortModelName } from "../shared/session-state";
@@ -179,7 +179,7 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
           aria-current={isParentSelected ? "page" : undefined}
           onClick={() => open(item.id)}
         >
-          {!archived && <span class={`session-list-dot ${meta.dotClass}`} aria-hidden="true" />}
+          <span class={`session-list-dot ${meta.dotClass}`} aria-hidden="true" />
           <span class="session-list-body">
             <span class="session-list-primary">
               <span class={isUntitled ? "session-list-title session-list-title-untitled" : "session-list-title"}>{displayTitle}</span>
@@ -295,6 +295,16 @@ function SessionList({ items, emptyText, selectedId, selectedSubagentId, showNod
     if (item.lifecycle === "archived") archivedItems.push(item);
     else activeItems.push(item);
   }
+  // The inbox order puts attention first; the archive is a plain timeline.
+  archivedItems.sort((a, b) => b.updatedAt - a.updatedAt);
+  const archiveGroups: { label: string; items: SessionSummary[] }[] = [];
+  const now = Date.now();
+  for (const item of archivedItems) {
+    const label = dateGroup(item.updatedAt, now);
+    const group = archiveGroups.find((entry) => entry.label === label);
+    if (group) group.items.push(item);
+    else archiveGroups.push({ label, items: [item] });
+  }
   const selectedInArchive = Boolean(selectedId && archivedItems.some((item) => item.id === selectedId));
   const [archiveOpen, setArchiveOpen] = useState(selectedInArchive);
   const [expanded, setExpanded] = useState<Readonly<Record<string, boolean>>>({});
@@ -331,13 +341,12 @@ function SessionList({ items, emptyText, selectedId, selectedSubagentId, showNod
     },
     toggleShowAll: (id) => setShowAll((prev) => prev[id] ? withoutKey(prev, [id]) : { ...prev, [id]: true }),
   };
-  const treeClass = (list: SessionSummary[]) => list.some((item) => item.subagents?.length) ? " has-tree" : "";
 
   return (
     <>
       {emptyText && <p class="session-list-message" role="status">{emptyText}</p>}
       {activeItems.length > 0 && (
-        <ul class={`session-list${treeClass(activeItems)}`} aria-label="Active sessions">
+        <ul class="session-list" aria-label="Active sessions">
           {activeItems.map((item) => renderRow(item, false, ctx))}
         </ul>
       )}
@@ -352,9 +361,14 @@ function SessionList({ items, emptyText, selectedId, selectedSubagentId, showNod
             <span>Archive</span>
             <span class="session-archive-count">{archivedItems.length}</span>
           </summary>
-          <ul class={`session-list session-list-archived${treeClass(archivedItems)}`} aria-label="Archived sessions">
-            {archivedItems.map((item) => renderRow(item, true, ctx))}
-          </ul>
+          {archiveGroups.map((group) => (
+            <section key={group.label} class="session-archive-group">
+              <h3 class="session-archive-date">{group.label}</h3>
+              <ul class="session-list session-list-archived" aria-label={`Archived sessions, ${group.label}`}>
+                {group.items.map((item) => renderRow(item, true, ctx))}
+              </ul>
+            </section>
+          ))}
         </details>
       )}
     </>

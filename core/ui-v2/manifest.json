@@ -1,6 +1,6 @@
 {
-  "name": "Pi Door",
-  "short_name": "Pi Door",
+  "name": "Door",
+  "short_name": "Door",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

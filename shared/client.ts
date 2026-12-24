@@ -193,6 +193,20 @@ export function shortenPath(fullPath: string, homeDir?: string): string {
   return fullPath;
 }
 
+const monthFormatter = new Intl.DateTimeFormat("en", { month: "long", year: "numeric" });
+
+/** Archive section heading for a timestamp, in local calendar days. */
+export function dateGroup(timestamp: number, now: number): string {
+  if (!Number.isFinite(timestamp)) return "Earlier";
+  const today = new Date(now);
+  const startOfDay = (offset: number) => new Date(today.getFullYear(), today.getMonth(), today.getDate() + offset).getTime();
+  if (timestamp >= startOfDay(0)) return "Today";
+  if (timestamp >= startOfDay(-1)) return "Yesterday";
+  if (timestamp >= startOfDay(-6)) return "This week";
+  if (timestamp >= new Date(today.getFullYear(), today.getMonth(), 1).getTime()) return "This month";
+  return monthFormatter.format(timestamp);
+}
+
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 
 export function parseAllowedExternalUrl(raw: string): URL | undefined {
@@ -309,7 +323,7 @@ export async function webApi<T>(url: URL | string, body?: unknown, signal?: Abor
     });
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") throw error;
-    throw new Error("Could not reach the Pi Door service. Check your connection and try again.");
+    throw new Error("Could not reach the Door service. Check your connection and try again.");
   }
   const text = await response.text();
   let data: Record<string, unknown> | undefined;
@@ -329,6 +343,6 @@ export async function webApi<T>(url: URL | string, body?: unknown, signal?: Abor
       data,
     );
   }
-  if (data === undefined) throw new Error("Unexpected response from the Pi Door service.");
+  if (data === undefined) throw new Error("Unexpected response from the Door service.");
   return data as T;
 }

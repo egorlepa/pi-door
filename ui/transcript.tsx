@@ -10,12 +10,12 @@ import type {
 } from "../shared/protocol";
 import {
   extractImages, extractTextOnly, formatDuration, formatElapsed, formatModelDisplayName, formatTokens,
-  getActivityLabel, imageSrc, summarizeCustomEvent, summarizeToolArgs, type SessionState, type ToolRuns,
+  describeToolName,   getActivityLabel, imageSrc, summarizeCustomEvent, summarizeToolArgs, type SessionState, type ToolRuns,
 } from "../shared/session-state";
 import { copyText, openExternalUrl, saveMarkdown } from "./browser-actions";
 import { PreviewableImage, type OpenImagePreview } from "./composer";
 import { attachLightDismissFallback } from "./dialog";
-import { CHECK_ICON_HTML, CheckIcon, CloseIcon, COPY_ICON_HTML, CopyIcon, ERROR_ICON_HTML, FileIcon, Svg } from "./icons";
+import { CHECK_ICON_HTML, CheckIcon, CloseIcon, COPY_ICON_HTML, CopyIcon, ERROR_ICON_HTML, FileIcon, StepIcon, Svg, toolStepKind, type StepKind } from "./icons";
 import { ensureLanguage, escapeHtml, highlightCached, isLanguageLoaded, resolveLanguage, subscribeLanguage } from "./highlight";
 import { SessionClientContext, useSessionClient, useViewActive } from "./session-client";
 
@@ -200,6 +200,8 @@ export function renderMarkdown(md: string): {
       : `role="link" tabindex="0" class="external-link" data-pi-ext-id="${id}"`;
     return `<a ${attrs} title="${escapeHtml(tip)}">${renderer.parser.parseInline(tokens)}</a>`;
   };
+  const renderTable = renderer.table;
+  renderer.table = (token) => `<div class="table-scroll">${renderTable.call(renderer, token)}</div>`;
   renderer.code = ({ text, lang, codeBlockStyle }) => {
     const cleanLang = (lang ?? "").trim().split(/\s+/)[0].toLowerCase();
     const canonical = cleanLang ? resolveLanguage(cleanLang) : undefined;
@@ -419,7 +421,7 @@ const ThinkingCard = memo(function ThinkingCard({ thinking, redacted, startedAt,
   return (
     <CollapsibleCard
       className="thinking-block" headerClassName="thinking-summary"
-      header={<><span class={`tool-dot ${isLive ? "dot-running" : "dot-neutral"}`} aria-hidden={isLive || undefined} /><span class="thinking-title">{isLive ? "Thinking..." : "Thinking"}</span></>}
+      header={<><StepIcon kind="thinking" tone={isLive ? "running" : "neutral"} /><span class="thinking-title">{isLive ? "Thinking..." : "Thinking"}</span></>}
       meta={durationLabel || undefined}
     >
       <div class="thinking-body"><pre class="thinking-pre">{text || "..."}</pre></div>
@@ -550,7 +552,8 @@ const ToolCallCard = memo(function ToolCallCard({ block, run, activeBackgroundTa
   subagent?: SubagentItem; onOpenSubagent?: OpenSubagent; onPreviewImage: OpenImagePreview; aborted?: boolean;
 }) {
   const args = run?.args && Object.keys(run.args).length > 0 ? run.args : block.arguments;
-  const summary = summarizeToolArgs(block.name, args);
+  const tool = describeToolName(block.name);
+  const summary = summarizeToolArgs(tool.server ? block.name : tool.short, args);
   const status = run?.status ?? (aborted ? "stopped" : block.partialJson !== undefined ? "running" : "done");
   const isBg = Boolean(activeBackgroundTask);
   const isLiveSubagent = subagent?.status === "starting" || subagent?.status === "running";
@@ -564,8 +567,8 @@ const ToolCallCard = memo(function ToolCallCard({ block, run, activeBackgroundTa
     <CollapsibleCard
       className={`tool-card tool-${status}${isBg || isLiveSubagent ? " tool-bg-running" : ""}`} headerClassName="tool-summary"
       header={<>
-        <span class={`tool-dot ${isBg || isLiveSubagent ? "dot-running" : `dot-${status}`}`} />
-        <span class="tool-name">{block.name}</span>
+        <StepIcon kind={toolStepKind(tool)} tone={isBg || isLiveSubagent ? "running" : status} />
+        <span class="tool-name" title={block.name}>{tool.label}</span>
         {summary.text && <span class={`tool-arg ${summary.mono ? "tool-arg-mono" : ""}`}>{summary.text}</span>}
       </>}
       meta={metaText}
@@ -575,7 +578,7 @@ const ToolCallCard = memo(function ToolCallCard({ block, run, activeBackgroundTa
         {run && <ToolOutput run={run} onPreviewImage={onPreviewImage} />}
         {subagentId && onOpenSubagent && (
           <div class="tool-panel-actions">
-            <button type="button" class="tool-subagent-open" onClick={() => onOpenSubagent(subagentId)}>
+            <button type="button" class="btn btn-ghost btn-sm" onClick={() => onOpenSubagent(subagentId)}>
               Open subagent transcript ↗
             </button>
           </div>
@@ -603,12 +606,12 @@ function AssistantMessageActions({ text }: { text: string }) {
   return (
     <div class="assistant-message-actions">
       <span class="copy-live-wrap">
-        <button type="button" onClick={copy} title={copyTitle} aria-label="Copy response">
+        <button type="button" class="icon-btn icon-btn-sm" onClick={copy} title={copyTitle} aria-label="Copy response">
           {copyState === "failed" ? <CloseIcon size={13} /> : copyState === "copied" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
         </button>
         <span class="copy-live sr-only" role="status">{copyAnnouncement}</span>
       </span>
-      <button type="button" title="Save to Markdown" aria-label="Save to Markdown" onClick={() => saveMarkdown(text)}>
+      <button type="button" class="icon-btn icon-btn-sm" title="Save to Markdown" aria-label="Save to Markdown" onClick={() => saveMarkdown(text)}>
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path d="M8 2.5v7m-3-3 3 3 3-3M2.5 10v3a.5.5 0 0 0 .5.5h10a.5.5 0 0 0 .5-.5v-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
@@ -656,13 +659,17 @@ export function groupAssistantBlocks(content: readonly (AssistantBlock | undefin
 
 const formatAgentRef = (ref: string, name: string) => name && name !== ref ? `${name} (${ref})` : ref;
 
+const CUSTOM_CARD_KINDS: Record<string, StepKind> = {
+  "background bash": "bash", monitor: "monitor", subagent: "agents", "agent message": "agents",
+};
+
 const CustomCard = ({ tone, title, arg, meta, children }: {
   tone: string; title: string; arg?: string; meta?: string; children: ComponentChildren;
 }) => (
   <CollapsibleCard
     className="tool-card custom-card" headerClassName="tool-summary"
     header={<>
-      <span class={`tool-dot dot-${tone}`} />
+      <StepIcon kind={CUSTOM_CARD_KINDS[title] ?? "event"} tone={tone} />
       <span class="tool-name">{title}</span>
       {arg && <span class="tool-arg" title={arg}>{arg}</span>}
     </>}
@@ -723,7 +730,7 @@ function SubagentResultCard({ details, text, subagentId, onOpenSubagent }: {
   if (typeof details.model === "string" && details.model) entries.push(["Model", details.model]);
   if (typeof details.turns === "number" && Number.isSafeInteger(details.turns) && details.turns >= 0) entries.push(["Turns", details.turns]);
   const openAction = subagentId && onOpenSubagent ? (
-    <button type="button" class="tool-subagent-open" onClick={() => onOpenSubagent(subagentId)}>
+    <button type="button" class="btn btn-ghost btn-sm" onClick={() => onOpenSubagent(subagentId)}>
       Open subagent transcript ↗
     </button>
   ) : undefined;
@@ -790,7 +797,7 @@ function HarnessEventCard({ event, subagentsByRef, onOpenSubagent }: {
       if (typeof event.turns === "number" && Number.isSafeInteger(event.turns) && event.turns >= 0) entries.push(["Turns", event.turns]);
       const subagentId = (event.ref ? subagentsByRef.get(event.ref)?.id : undefined) ?? event.subagentId;
       const openAction = subagentId && onOpenSubagent ? (
-        <button type="button" class="tool-subagent-open" onClick={() => onOpenSubagent(subagentId)}>
+        <button type="button" class="btn btn-ghost btn-sm" onClick={() => onOpenSubagent(subagentId)}>
           Open subagent transcript ↗
         </button>
       ) : undefined;
@@ -1187,7 +1194,7 @@ const MessageItem = memo(MessageItemView, (prev, next) => {
 const AssistantTextItem = memo(function AssistantTextItem({ text, actionsText }: { text: string; actionsText?: string }) {
   return (
     <div class="msg msg-assistant">
-      <div class="assistant-text-row"><span class="tool-dot dot-neutral text-dot" /><MarkdownBlock text={text} /></div>
+      <MarkdownBlock text={text} />
       {actionsText && <AssistantMessageActions text={actionsText} />}
     </div>
   );
@@ -1297,7 +1304,7 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
                     <MessageFiles files={parsed.files} />
                     <UserMessageBody skill={parsed.skill} text={parsed.text} textClass="queued-text" />
                   </div>
-                  <button type="button" class="queued-cancel" title="Cancel queued message" aria-label="Cancel queued message"
+                  <button type="button" class="icon-btn icon-btn-sm" title="Cancel queued message" aria-label="Cancel queued message"
                     onClick={() => client.sendAction({ type: "cancel_queued", id: item.id })}>
                     <CloseIcon size={11} />
                   </button>
@@ -1307,7 +1314,7 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
           })}
           {!isCompacting && !pausedForRestart && (
             <div class="queued-actions">
-              <button type="button" class="queued-send-now" title="Interrupt current run and send queued messages now"
+              <button type="button" class="btn btn-sm" title="Interrupt current run and send queued messages now"
                 aria-label="Send now" onClick={() => client.sendAction({ type: "send_steer_now" })}>
                 Send now
               </button>
@@ -1331,11 +1338,11 @@ export function Transcript({ state, innerRef, scrollContainerRef, onBeforeProgra
           {onDismissWarning && (
             <button
               type="button"
-              class="warning-banner-dismiss"
+              class="icon-btn icon-btn-sm"
               aria-label="Dismiss warning"
               onClick={() => onDismissWarning(idx)}
             >
-              ×
+              <CloseIcon size={12} />
             </button>
           )}
         </div>

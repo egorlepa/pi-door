@@ -13,7 +13,7 @@ import {
   ensureLanguage, escapeHtml, highlightCached, isLanguageLoaded, resolveLanguage, splitHighlightedLines,
   subscribeLanguage,
 } from "./highlight";
-import { CheckIcon, CloseIcon, CopyIcon, FileIcon, RevealIcon, Svg } from "./icons";
+import { CheckIcon, ChevronRightIcon, CloseIcon, CopyIcon, FileIcon, RevealIcon, Svg } from "./icons";
 import { MarkdownBlock, useCopyTimers } from "./transcript";
 
 export type FileViewMode = "preview" | "raw" | "diff";
@@ -398,7 +398,7 @@ function ImageView({ path, name, size, mtimeMs, mimeType, nodeId }: { path: stri
           <FileIcon size={28} />
           <p class="fv-card-title">{name}</p>
           <p class="fv-card-meta">Could not render image preview.</p>
-          <a class="fv-download-btn" href={fileRawUrl(path, { download: true, nodeId })} download={name}>Download file</a>
+          <a class="btn btn-primary" href={fileRawUrl(path, { download: true, nodeId })} download={name}>Download file</a>
         </div>
       ) : (
         <>
@@ -531,8 +531,8 @@ export function FileViewer({
   return (
     <div class="fv-shell">
       <header class="fv-header">
-        <button type="button" class="fv-back-chat" onClick={onCloseAll} aria-label="Back to chat">
-          <span class="back-arrow" aria-hidden="true">←</span> Chat
+        <button type="button" class="fv-back-chat btn btn-ghost btn-sm" onClick={onCloseAll} aria-label="Back to chat">
+          <ChevronRightIcon size={14} class="fv-back-chevron" />Chat
         </button>
 
         <div ref={tablistRef} class="fv-tabs" role="tablist" aria-label="Open files">
@@ -561,7 +561,7 @@ export function FileViewer({
                 </button>
                 <button
                   type="button"
-                  class="fv-tab-close"
+                  class="fv-tab-close icon-btn icon-btn-sm"
                   aria-label={`Close ${tab.name}`}
                   title={`Close ${tab.name}`}
                   onClick={(ev) => { ev.stopPropagation(); onCloseTab(tab.path); }}
@@ -576,7 +576,7 @@ export function FileViewer({
         <div class="fv-window-actions">
           <button
             type="button"
-            class={`fv-icon-btn fv-maximize-btn${maximized ? " is-active" : ""}`}
+            class={`icon-btn fv-maximize-btn${maximized ? " is-active" : ""}`}
             aria-pressed={maximized}
             title={maximized ? "Split with chat" : "Expand file viewer"}
             aria-label={maximized ? "Split with chat" : "Expand file viewer"}
@@ -586,7 +586,7 @@ export function FileViewer({
           </button>
           <button
             type="button"
-            class="fv-icon-btn"
+            class="icon-btn"
             title="Close file viewer"
             aria-label="Close file viewer"
             onClick={onCloseAll}
@@ -680,7 +680,7 @@ export function FileViewer({
           {canWrap && (
             <button
               type="button"
-              class={`fv-icon-btn${wrap ? " is-active" : ""}`}
+              class={`icon-btn${wrap ? " is-active" : ""}`}
               aria-pressed={wrap}
               title={wrap ? "Disable line wrap" : "Wrap long lines"}
               aria-label={wrap ? "Disable line wrap" : "Wrap long lines"}
@@ -693,7 +693,7 @@ export function FileViewer({
           {canCopyContent && (
             <button
               type="button"
-              class="fv-icon-btn"
+              class="icon-btn"
               title={copiedKey === "content" ? "Copied" : (isDiffMode ? "Copy diff" : "Copy file content")}
               aria-label={isDiffMode ? "Copy diff" : "Copy file content"}
               onClick={() => {
@@ -710,7 +710,7 @@ export function FileViewer({
           {isInsideRoot && !isDeleted && (
             <button
               type="button"
-              class="fv-icon-btn"
+              class="icon-btn"
               title="Reveal in file tree"
               aria-label="Reveal in file tree"
               onClick={() => onRevealInTree(resolvedPath)}
@@ -721,7 +721,7 @@ export function FileViewer({
 
           {!isDeleted && data && data.kind !== "dir" && (
             <a
-              class="fv-icon-btn"
+              class="icon-btn"
               href={fileRawUrl(resolvedPath, { download: true, nodeId })}
               download={data.name}
               title="Download file"
@@ -754,11 +754,11 @@ export function FileViewer({
           activeTab.diffLoading && !diffData ? (
             <div class="fv-status">Loading diff for {activeTab.name}…</div>
           ) : activeTab.diffError ? (
-            <StatusCard error title={activeTab.name} meta={activeTab.diffError} action={<button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path, "diff")}>Retry</button>} />
+            <StatusCard error title={activeTab.name} meta={activeTab.diffError} action={<button type="button" class="btn" onClick={() => onRefresh(activeTab.path, "diff")}>Retry</button>} />
           ) : !diffData ? null : diffData.binary ? (
-            <StatusCard icon title={activeTab.name} meta="Binary file changed - text diff unavailable." action={!isDeleted && <button type="button" class="fv-retry-btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>View file</button>} />
+            <StatusCard icon title={activeTab.name} meta="Binary file changed - text diff unavailable." action={!isDeleted && <button type="button" class="btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>View file</button>} />
           ) : diffData.empty ? (
-            <StatusCard title={activeTab.name} meta="No textual changes against HEAD." action={!isDeleted && <button type="button" class="fv-retry-btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>View file</button>} />
+            <StatusCard title={activeTab.name} meta="No textual changes against HEAD." action={!isDeleted && <button type="button" class="btn" onClick={() => onSetViewMode(activeTab.path, "raw")}>View file</button>} />
           ) : (
             <DiffView
               name={activeTab.name}
@@ -771,11 +771,11 @@ export function FileViewer({
         ) : activeTab.loading && !data ? (
           <div class="fv-status">Loading {activeTab.name}…</div>
         ) : activeTab.error ? (
-          <StatusCard error title={activeTab.name} meta={activeTab.error} action={<button type="button" class="fv-retry-btn" onClick={() => onRefresh(activeTab.path, "file")}>Retry</button>} />
+          <StatusCard error title={activeTab.name} meta={activeTab.error} action={<button type="button" class="btn" onClick={() => onRefresh(activeTab.path, "file")}>Retry</button>} />
         ) : !data ? null : data.kind === "image" || (data.kind === "svg" && effectiveMode === "preview") ? (
           <ImageView path={data.path} name={data.name} size={data.size} mtimeMs={data.mtimeMs} mimeType={data.mimeType} nodeId={nodeId} />
         ) : data.kind === "binary" ? (
-          <StatusCard icon title={data.name} meta={`Binary file (${data.mimeType}) · ${formatFileSize(data.size)}`} action={<a class="fv-download-btn" href={fileRawUrl(data.path, { download: true, nodeId })} download={data.name}>Download file</a>} />
+          <StatusCard icon title={data.name} meta={`Binary file (${data.mimeType}) · ${formatFileSize(data.size)}`} action={<a class="btn btn-primary" href={fileRawUrl(data.path, { download: true, nodeId })} download={data.name}>Download file</a>} />
         ) : data.kind === "text" && isMarkdown && effectiveMode === "preview" ? (
           <div class="fv-markdown-scroll" role="region" aria-label={`Markdown preview of ${data.name}`}>
             <div class="fv-markdown-inner">

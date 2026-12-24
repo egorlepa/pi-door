@@ -9,6 +9,12 @@ const webDir = uiV2Dir;
 const distDir = join(repoRoot, "core", "dist-ui");
 const assetsDir = join(distDir, "assets");
 const iconsDestDir = join(distDir, "icons");
+const fontsDestDir = join(assetsDir, "fonts");
+const fontFiles = (["onest", "jetbrains-mono"] as const).flatMap((family) =>
+  ["latin", "latin-ext", "cyrillic"].map((subset) => ({
+    name: `${family}-${subset}-wght-normal.woff2`,
+    source: join(repoRoot, "node_modules", "@fontsource-variable", family, "files", `${family}-${subset}-wght-normal.woff2`),
+  })));
 
 const hashBytes = (bytes: Uint8Array): string =>
   createHash("sha256").update(bytes).digest("hex").slice(0, 12);
@@ -27,6 +33,8 @@ async function build(): Promise<void> {
     Bun.build({
       entrypoints: [join(webDir, "app.css")],
       minify: true,
+      // Fonts are copied verbatim below; keep their absolute URLs untouched.
+      external: ["/assets/*"],
     }),
     Bun.file(join(webDir, "workspace.html")).text(),
   ]);
@@ -42,6 +50,7 @@ async function build(): Promise<void> {
   await rm(distDir, { recursive: true, force: true });
   await mkdir(assetsDir, { recursive: true });
   await mkdir(iconsDestDir, { recursive: true });
+  await mkdir(fontsDestDir, { recursive: true });
 
   const cssBytes = new Uint8Array(await cssBundle.outputs[0].arrayBuffer());
   const cssHash = hashBytes(cssBytes);
@@ -83,6 +92,7 @@ async function build(): Promise<void> {
     cp(join(webDir, "manifest.json"), join(distDir, "manifest.json")),
     cp(join(webDir, "sw.js"), join(distDir, "sw.js")),
     cp(join(webDir, "icons"), iconsDestDir, { recursive: true }),
+    ...fontFiles.map((font) => cp(font.source, join(fontsDestDir, font.name))),
   ]);
 
   // Verify every asset path required by door-server/src/assets.rs and routes.rs exists.
@@ -98,6 +108,7 @@ async function build(): Promise<void> {
     "icons/icon-512.png",
     "icons/icon-maskable-512.png",
     "icons/badge-96.png",
+    ...fontFiles.map((font) => `assets/fonts/${font.name}`),
   ];
   for (const rel of requiredFiles) {
     const exists = await Bun.file(join(distDir, rel)).exists();

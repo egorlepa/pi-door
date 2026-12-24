@@ -30,6 +30,7 @@ import {
   type ProjectsController,
 } from "./projects";
 import { browserDialogs } from "./dialogs";
+import { mountDoorScene } from "./door-scene";
 import { initPushNotifications } from "./push-client";
 import { openResilientEventSource, type ResilientEventSource } from "./sse";
 
@@ -220,7 +221,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       ? (meta?.subagent?.parentTitle?.trim() || meta?.scopeLabel || (meta?.subagent ? `Subagent · ${meta.subagent.ref}` : ""))
       : (meta ? sessionScopeDisplay(meta) : "");
     const hidden = !scope;
-    const docTitle = meta ? `${title} - Pi Door` : "Pi Door";
+    const docTitle = meta ? `${title} - Door` : "Door";
     if (titleEl.textContent !== title) titleEl.textContent = title;
     if (titleEl.title !== cwd) titleEl.title = cwd;
     syncRegenerateTitleBtn();
@@ -927,3 +928,4 @@ try {
   delete document.documentElement.dataset.booting;
 }
 projects?.focusInitial();
+mountDoorScene(byId("draft-stage"));

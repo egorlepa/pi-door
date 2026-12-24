@@ -586,7 +586,7 @@ export function FileExplorer({
           {effectiveMode === "changes" ? (
             <button
               type="button"
-              class="fe-icon-btn"
+              class="icon-btn"
               title="Refresh git status"
               aria-label="Refresh git status"
               onClick={() => onRefreshGit?.()}
@@ -597,7 +597,7 @@ export function FileExplorer({
             <>
               <button
                 type="button"
-                class={`fe-icon-btn${showHidden ? " is-active" : ""}`}
+                class={`icon-btn${showHidden ? " is-active" : ""}`}
                 aria-pressed={showHidden}
                 title={showHidden ? "Hide dotfiles" : "Show dotfiles"}
                 aria-label={showHidden ? "Hide dotfiles" : "Show dotfiles"}
@@ -605,12 +605,12 @@ export function FileExplorer({
               >
                 <HiddenSvg />
               </button>
-              <button type="button" class="fe-icon-btn" title="Collapse all folders" aria-label="Collapse all folders" onClick={handleCollapseAll}>
+              <button type="button" class="icon-btn" title="Collapse all folders" aria-label="Collapse all folders" onClick={handleCollapseAll}>
                 <CollapseSvg />
               </button>
             </>
           )}
-          <button type="button" class="fe-icon-btn" title="Close explorer" aria-label="Close explorer" onClick={onClose}>
+          <button type="button" class="icon-btn" title="Close explorer" aria-label="Close explorer" onClick={onClose}>
             <CloseIcon size={13} />
           </button>
         </div>
@@ -667,7 +667,7 @@ export function FileExplorer({
               {changesFilter && (
                 <button
                   type="button"
-                  class="fe-search-clear"
+                  class="fe-search-clear icon-btn icon-btn-sm"
                   aria-label="Clear filter"
                   onClick={() => setChangesFilter("")}
                 >
@@ -680,7 +680,7 @@ export function FileExplorer({
             {gitError ? (
               <div class="fe-empty fe-error">
                 <p>{gitError}</p>
-                <button type="button" class="fe-retry-btn" onClick={() => onRefreshGit?.()}>Retry</button>
+                <button type="button" class="btn btn-sm" onClick={() => onRefreshGit?.()}>Retry</button>
               </div>
             ) : gitLoading && !gitStatus ? (
               <div class="fe-empty">Loading…</div>
@@ -743,7 +743,7 @@ export function FileExplorer({
         {query && (
           <button
             type="button"
-            class="fe-search-clear"
+            class="fe-search-clear icon-btn icon-btn-sm"
             aria-label="Clear search"
             onClick={() => { setQuery(""); searchInputRef.current?.focus(); }}
           >
@@ -797,7 +797,7 @@ export function FileExplorer({
           {rootError ? (
             <div class="fe-empty fe-error">
               <p>{rootError}</p>
-              <button type="button" class="fe-retry-btn" onClick={() => void fetchDir(rootPath, true)}>Retry</button>
+              <button type="button" class="btn btn-sm" onClick={() => void fetchDir(rootPath, true)}>Retry</button>
             </div>
           ) : rootLoading ? (
             <div class="fe-empty">Loading…</div>

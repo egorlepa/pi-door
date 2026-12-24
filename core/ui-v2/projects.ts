@@ -15,6 +15,8 @@ import { openResilientEventSource } from "./sse";
 const RECENT_KEY = "pi-door.recent-projects";
 const LAST_SCOPE_KEY = "pi-door.last-scope";
 const LAST_NODE_KEY = "pi-door.last-node";
+const MAX_RECENT_TILES = 6;
+
 function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
   return new Promise((resolve) => {
     const dialog = createEl("dialog", "confirm-dialog");
@@ -23,10 +25,10 @@ function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
     dialog.setAttribute("closedby", "closerequest");
     const form = Object.assign(createEl("form", "confirm-dialog-form"), { method: "dialog" });
     const heading = Object.assign(createEl("h1", "confirm-dialog-title", "Archive active session?"), { id: headingId });
-    const body = createEl("p", "confirm-dialog-body", `"${sessionTitle}" still has active work running. Archiving will stop the Pi process and any active subagents or background tasks.`);
+    const body = createEl("p", "confirm-dialog-body", `"${sessionTitle}" still has active work running. Archiving will stop the agent and any active subagents or background tasks.`);
     const actions = createEl("div", "confirm-dialog-actions");
-    const cancel = Object.assign(createEl("button", "confirm-dialog-btn", "Cancel"), { type: "submit", value: "cancel", autofocus: true });
-    const confirmBtn = Object.assign(createEl("button", "confirm-dialog-btn confirm-dialog-btn-danger", "Archive & stop"), { type: "submit", value: "confirm" });
+    const cancel = Object.assign(createEl("button", "btn", "Cancel"), { type: "submit", value: "cancel", autofocus: true });
+    const confirmBtn = Object.assign(createEl("button", "btn btn-danger", "Archive & stop"), { type: "submit", value: "confirm" });
     actions.append(cancel, confirmBtn);
     form.append(heading, body, actions);
     dialog.append(form);
@@ -87,6 +89,7 @@ export function mountProjects(
   const draftError = byId("draft-error");
   const draftScopeLabel = byId("draft-scope-label");
   const draftScopePath = byId("draft-scope-path");
+  const draftRecents = byId("draft-recents");
   const chooseScopeBtn = byId<HTMLButtonElement>("choose-scope");
   const scopeMenu = byId("scope-menu");
   const scopeSearchInput = byId<HTMLInputElement>("scope-search");
@@ -137,6 +140,7 @@ export function mountProjects(
   let scopeSearchAbort: AbortController | undefined;
   let scopeStatusTimer: ReturnType<typeof setTimeout> | undefined;
   let scopeOpenedByTouch = false;
+  let recentTilesKey = "";
 
   const draftListeners = new Set<(message: SessionUiMessage) => void>();
   const emitDraft = (message: SessionUiMessage) => { for (const listener of draftListeners) listener(message); };
@@ -655,9 +659,35 @@ export function mountProjects(
     void loadModels();
   }
 
+  /** Tiles keep their order while the set of folders is the same, so picking one does not make them jump. */
+  function renderRecentTiles(current: string): void {
+    const paths = allRecentFolders(MAX_RECENT_TILES);
+    draftRecents.hidden = paths.length < 2;
+    const home = scopesCatalog.home || undefined;
+    const key = JSON.stringify([home, paths.map((path) => [path, labelForPath(path)]).sort()]);
+    if (key !== recentTilesKey) {
+      recentTilesKey = key;
+      draftRecents.replaceChildren(...paths.map((path) => {
+        const tile = Object.assign(createEl("button", "recent-tile"), { type: "button" as const, title: path });
+        tile.dataset.path = path;
+        const text = createEl("span", "recent-tile-text");
+        text.append(createEl("span", "recent-tile-label", labelForPath(path)), createEl("span", "recent-tile-path", shortenPath(path, home)));
+        tile.append(text);
+        return tile;
+      }));
+    }
+    const selected = normalizeComparePath(current);
+    for (const tile of draftRecents.querySelectorAll<HTMLButtonElement>(".recent-tile")) {
+      tile.setAttribute("aria-pressed", String(tile.dataset.path === selected));
+      tile.disabled = creating;
+    }
+  }
+
   function renderDraftControls(): void {
     renderNodeBars();
     const current = effectiveScopePath();
+    draftStage?.toggleAttribute("data-creating", creating);
+    renderRecentTiles(current);
     draftScopeLabel.textContent = labelForPath(current);
     chooseScopeBtn.title = current;
     draftScopePath.textContent = shortenPath(current, scopesCatalog.home);
@@ -690,7 +720,7 @@ export function mountProjects(
       sessionScopeEl.textContent = sessionDisplayTitle(activeSession.title);
       sessionScopeEl.title = activeSession.cwd;
       sessionScopeEl.hidden = false;
-      document.title = `${subTitle} - Pi Door`;
+      document.title = `${subTitle} - Door`;
     } else if (activeSession && !subagentId) {
       const displayTitle = sessionDisplayTitle(activeSession.title);
       title.textContent = displayTitle;
@@ -707,7 +737,7 @@ export function mountProjects(
       sessionScopeEl.textContent = sessionScopeDisplay(activeSession);
       sessionScopeEl.title = activeSession.cwd;
       sessionScopeEl.hidden = false;
-      document.title = `${displayTitle} - Pi Door`;
+      document.title = `${displayTitle} - Door`;
     }
 
     const attentionCount = sessions.filter((item) => item.lifecycle !== "archived" && Boolean(sessionAttention(item))).length;
@@ -718,7 +748,7 @@ export function mountProjects(
     } else {
       attentionBadge.removeAttribute("aria-label");
     }
-    if (!sessionId) document.title = attentionCount > 0 ? `(${attentionCount}) Pi Door` : "Pi Door";
+    if (!sessionId) document.title = attentionCount > 0 ? `(${attentionCount}) Door` : "Door";
 
     newButton.disabled = creating;
     const visibleSessions = inboxNodeFilter
@@ -779,7 +809,7 @@ export function mountProjects(
     creating = true;
     draftError.textContent = "";
     if (!options.clientId) emitDraft({ type: "error", message: "" });
-    actionStatus.textContent = "Starting Pi…";
+    actionStatus.textContent = "Starting session…";
     renderDraftControls();
     newButton.disabled = true;
     const finish = () => {
@@ -982,6 +1012,10 @@ export function mountProjects(
     }
   });
 
+  draftRecents.addEventListener("click", (event) => {
+    const tile = event.target instanceof Element ? event.target.closest<HTMLButtonElement>(".recent-tile") : null;
+    if (tile?.dataset.path) selectScope(tile.dataset.path, !window.matchMedia("(pointer: coarse)").matches);
+  });
   draftOpenEmpty.addEventListener("click", () => { if (!creating) void startSession(); });
   newButton.addEventListener("click", () => {
     if (creating) return;
@@ -1080,7 +1114,7 @@ export function mountProjects(
       applyDraftModelsCatalog(catalog);
       modelsLoaded = true;
       emitDraft(draftInitPayload());
-    } catch { /* Composer stays usable with Pi defaults even if /api/models fails. */ }
+    } catch { /* Composer stays usable with default settings even if /api/models fails. */ }
     finally { modelsLoading = false; }
   }
 

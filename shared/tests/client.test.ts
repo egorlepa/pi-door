@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import {
-  hasRunningSubagents, isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionAttention, sessionDisplayTitle, sessionScopeDisplay,
+  dateGroup, hasRunningSubagents, isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionAttention, sessionDisplayTitle, sessionScopeDisplay,
   shortenPath, sortInboxSessions,
   sortSubagents, subagentTreeView, webApi, type SessionSummary,
 } from "../client";
@@ -19,7 +19,7 @@ test("webApi parses JSON responses, formats error statuses, and preserves AbortE
     { respond: async () => Response.json({ error: "Invalid image attachments." }, { status: 400 }), expected: "Invalid image attachments." },
     { respond: async () => new Response("Request Entity Too Large", { status: 413 }), expected: "Message is too large to send." },
     { respond: async () => new Response("Bad Gateway", { status: 502 }), expected: "Request failed (502)." },
-    { respond: async () => { throw new TypeError("Failed to fetch"); }, expected: "Could not reach the Pi Door service." },
+    { respond: async () => { throw new TypeError("Failed to fetch"); }, expected: "Could not reach the Door service." },
   ];
   for (const { respond, expected } of cases) {
     globalThis.fetch = respond as unknown as typeof fetch;
@@ -251,4 +251,15 @@ test("sessionAttention and sortInboxSessions suppress done while a subagent is r
     "done-sub-idle",
     "done-sub-running",
   ]);
+});
+
+test("dateGroup buckets timestamps by local calendar day", () => {
+  const now = new Date(2026, 4, 20, 12).getTime();
+  const at = (year: number, month: number, day: number, hour = 12) => new Date(year, month, day, hour).getTime();
+  expect(dateGroup(at(2026, 4, 20, 0), now)).toBe("Today");
+  expect(dateGroup(at(2026, 4, 19, 23), now)).toBe("Yesterday");
+  expect(dateGroup(at(2026, 4, 14, 0), now)).toBe("This week");
+  expect(dateGroup(at(2026, 4, 13), now)).toBe("This month");
+  expect(dateGroup(at(2026, 3, 30), now)).toBe("April 2026");
+  expect(dateGroup(Number.NaN, now)).toBe("Earlier");
 });

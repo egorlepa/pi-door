@@ -50,8 +50,8 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
 
     const dismiss = () => respond({ kind: "cancelled" });
     const buttons = createEl("footer");
-    function button(label: string, action: () => void): HTMLButtonElement {
-      const control = Object.assign(createEl("button", undefined, label), { type: "button" as const });
+    function button(label: string, action: () => void, primary = false): HTMLButtonElement {
+      const control = Object.assign(createEl("button", primary ? "btn btn-primary" : "btn", label), { type: "button" as const });
       control.addEventListener("click", action);
       controls.push(control);
       buttons.append(control);
@@ -80,7 +80,7 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
         if (parsed.protocol === "https:" || parsed.protocol === "http:") safeHref = parsed.href;
       } catch { /* ignore invalid URL */ }
       if (safeHref) {
-        const link = Object.assign(createEl("a", "session-dialog-link", "Open authorization page"), {
+        const link = Object.assign(createEl("a", "btn btn-primary", "Open authorization page"), {
           href: safeHref,
           target: "_blank",
           rel: "noopener noreferrer",
@@ -92,21 +92,21 @@ export function browserDialogs(send: (id: string, response: DialogResponse) => v
       }
     } else if (dialog.kind === "confirm") {
       button("No", () => respond({ kind: "confirm", confirmed: false }));
-      button("Yes", () => respond({ kind: "confirm", confirmed: true }));
+      button("Yes", () => respond({ kind: "confirm", confirmed: true }), true);
     } else {
       let field: HTMLInputElement | HTMLSelectElement;
       if (dialog.kind === "select") {
-        field = createEl("select");
+        field = createEl("select", "field");
         for (const value of dialog.options) field.append(new Option(value, value));
       } else {
-        field = createEl("input");
+        field = createEl("input", "field");
         field.placeholder = dialog.placeholder ?? "";
       }
       field.autofocus = true;
       field.setAttribute("aria-label", dialog.title);
       form.append(field);
       accept = () => respond({ kind: dialog.kind, value: field.value });
-      button("OK", accept);
+      button("OK", accept, true);
     }
     form.append(buttons);
     element.append(form);
