@@ -757,7 +757,6 @@ export const Composer = memo(function Composer({
           <div class="error-banner composer-error" role="alert">{errorMsg}</div>
         )}
         <div class={`composer-card ${isDragOver ? "composer-dragover" : ""}`} onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
-          {busySend && <div class="composer-beam" aria-hidden="true" />}
           {autocomplete.open && (
             <AutocompletePopup
               listId={suggestionsId} options={autocomplete.options} activeIndex={autocomplete.activeIndex}
