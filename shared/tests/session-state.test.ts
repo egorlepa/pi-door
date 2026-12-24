@@ -633,3 +633,29 @@ test("readStreamedArgs shows finished fields and the start of a long unfinished 
   expect(readStreamedArgs(`{"command":"make ${long}\\u04`)).toEqual({ command: `make ${long}` });
   expect(readStreamedArgs(`{"command":"make ${long}\\`)).toEqual({ command: `make ${long}` });
 });
+
+test("a history reloaded in the middle of a parallel batch keeps unfinished calls running", () => {
+  const messages: AgentMessage[] = [
+    { role: "user", content: "Go", timestamp: 1 },
+    {
+      role: "assistant", stopReason: "toolUse", timestamp: 2,
+      content: [
+        { type: "toolCall", id: "p1", name: "bash", arguments: { command: "sleep 9" } },
+        { type: "toolCall", id: "p2", name: "bash", arguments: { command: "sleep 1" } },
+      ],
+    },
+  ];
+  const working = { ...initialSessionState, isStreaming: true };
+  let state = reduceSessionMessage(working, { type: "messages_replaced", messages });
+  expect([...state.toolRuns.values()].map((run) => run.status)).toEqual(["running", "running"]);
+  expect(getActivityLabel(state)).toBe("Running 2 tools...");
+
+  state = reduceWireEvent(state, wireEv(5, { type: "tool_finished", toolCallId: "p2", toolName: "bash", isError: false, durationMs: 1000 }));
+  state = reduceSessionMessage(state, { type: "messages_replaced", messages });
+  expect(state.toolRuns.get("p1")?.status).toBe("running");
+  expect(state.toolRuns.get("p2")?.status).toBe("done");
+  expect(getActivityLabel(state)).toBe("Running bash...");
+
+  const idle = reduceSessionMessage(initialSessionState, { type: "messages_replaced", messages });
+  expect(idle.toolRuns.get("p1")?.status).toBe("done");
+});

@@ -699,6 +699,17 @@ export function buildToolRunsFromMessages(messages: AgentMessage[], markTrailing
   return runs;
 }
 
+/** Tool runs for a reloaded history. While the session works, a call without a result is still running, unless this page
+    has already seen how it ended: results are stored only when the whole parallel batch is done. */
+function reloadToolRuns(known: ToolRuns, messages: AgentMessage[], active: boolean): Map<string, ToolExecutionState> {
+  const rebuilt = buildToolRunsFromMessages(messages, active) as Map<string, ToolExecutionState>;
+  if (!active) return rebuilt;
+  for (const [id, run] of known) {
+    if (rebuilt.get(id)?.status === "running") rebuilt.set(id, run);
+  }
+  return rebuilt;
+}
+
 function finishRun(state: SessionState, aborted = false): SessionState {
   const { streamingMsg, toolRuns } = state;
   const status: ToolExecutionState["status"] = aborted ? "stopped" : "error";
@@ -854,7 +865,7 @@ function appendCommittedMessage(state: SessionState, message: AgentMessage): Ses
 
 function applyMessagesReplaced(state: SessionState, messages: AgentMessage[], extra?: Partial<SessionState>): SessionState {
   const subagentActive = state.subagentView !== null && (state.subagentView.status === "starting" || state.subagentView.status === "running");
-  const rebuilt = buildToolRunsFromMessages(messages, subagentActive) as Map<string, ToolExecutionState>;
+  const rebuilt = reloadToolRuns(state.toolRuns, messages, state.subagentView ? subagentActive : state.isStreaming);
   if (!state.subagentView) {
     for (const [id, run] of state.toolRuns) {
       if (run.status === "running" && !rebuilt.has(id)) rebuilt.set(id, run);
@@ -902,7 +913,7 @@ export function reduceWireSnapshot(state: SessionState, snapshot: SessionSnapsho
     archiveReason: snapshot.meta.archiveReason,
     subagentView,
     runStartedAt: subagentView ? (subagentActive ? (subagentView.runStartedAt ?? subagentView.startedAt) : null) : state.runStartedAt,
-    toolRuns: buildToolRunsFromMessages(messages, subagentActive),
+    toolRuns: reloadToolRuns(state.toolRuns, messages, subagentView ? subagentActive : snapshot.isStreaming),
     models: snapshot.models,
     statuses: snapshot.statuses,
     widgets: snapshot.widgets.map(adaptWidget),
@@ -1153,7 +1164,7 @@ export function reduceSessionMessage(state: SessionState, msg: import("./protoco
           warnings: [], errorMsg: null, exited: null,
           lifecycle: msg.lifecycle ?? "active", archiveReason: msg.archiveReason, subagentView,
           runStartedAt: subagentView ? (subagentActive ? (subagentView.runStartedAt ?? subagentView.startedAt) : null) : state.runStartedAt,
-          toolRuns: buildToolRunsFromMessages(msg.messages, subagentActive), models: msg.models,
+          toolRuns: reloadToolRuns(state.toolRuns, msg.messages, Boolean(nextSnapshot.isStreaming)), models: msg.models,
           statuses: msg.statuses, widgets: msg.widgets, subagents: msg.subagents ?? [],
           backgroundTasks: msg.backgroundTasks ?? [], skills: msg.skills, stats: msg.stats ?? null,
           postCompactTokens: msg.stats?.contextUsage?.tokens != null ? null : state.postCompactTokens,
@@ -1226,11 +1237,9 @@ export function getActivityLabel(state: SessionState): string | null {
     if (state.subagentView.currentTool) return `Running ${state.subagentView.currentTool}...`;
     if (state.subagentView.status === "starting") return "Starting...";
   }
-  let runningTool: ToolExecutionState | undefined;
-  for (const run of state.toolRuns.values()) {
-    if (run.status === "running") runningTool = run;
-  }
-  if (runningTool) return `Running ${runningTool.toolName}...`;
+  const running = [...state.toolRuns.values()].filter((run) => run.status === "running");
+  if (running.length > 1) return `Running ${running.length} tools...`;
+  if (running[0]) return `Running ${running[0].toolName}...`;
   const lastBlock = state.streamingMsg?.content.at(-1);
   if (lastBlock?.type === "toolCall") return `Calling ${lastBlock.name}...`;
   if (lastBlock?.type === "text" && lastBlock.text) return "Responding...";
