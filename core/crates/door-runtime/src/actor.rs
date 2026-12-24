@@ -40,6 +40,7 @@ use door_tools::{
     collect_environment_section, resolve_scope,
 };
 use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use serde::{Deserialize, Serialize};
@@ -3821,8 +3822,9 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
             break;
         }
 
-        // Execute all tool calls concurrently while preserving result persistence order.
-        let tool_futs = parsed_tool_calls.into_iter().map(|(call_id, tool_name, args)| {
+        // Execute all tool calls concurrently and persist each result as soon as it is there: a reloaded page and a
+        // crashed daemon then know what has finished. `compile_messages` restores the call order for the model.
+        let mut running: FuturesUnordered<_> = parsed_tool_calls.into_iter().map(|(call_id, tool_name, args)| {
             let tool_impl = tool_map.get(&tool_name).cloned();
             let runtime = Arc::clone(&ctx.runtime);
             let lua = Arc::clone(&ctx.lua);
@@ -3977,16 +3979,11 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
 
                 (call_id, tool_name, Ok((guarded, duration_ms, full_blob)))
             }
-        });
+        }).collect();
 
-        let results = futures::future::join_all(tool_futs).await;
-        if let Ok(mut v) = ctx.emitter.live.write() {
-            v.current_tool = None;
-        }
-
-        let mut any_aborted = ctx.cancel.is_cancelled();
+        let mut any_aborted = false;
         let mut round_tool_result_tokens = 0u64;
-        for (tool_call_id, tool_name, res) in results {
+        while let Some((tool_call_id, tool_name, res)) = running.next().await {
             match res {
                 Ok((guarded, duration_ms, full_output_blob)) => {
                     if let Ok(Some(entry)) = ctx
@@ -4019,6 +4016,11 @@ async fn run_agent_turn_loop(mut ctx: TurnRunContext) {
                     persist_aborted_tool_result(&ctx, tool_call_id, tool_name).await;
                 }
             }
+        }
+        drop(running);
+        any_aborted |= ctx.cancel.is_cancelled();
+        if let Ok(mut v) = ctx.emitter.live.write() {
+            v.current_tool = None;
         }
 
         // Persist newly loaded deferred tools so session respawn preserves `tools` verbatim.

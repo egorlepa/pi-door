@@ -6,7 +6,7 @@ use door_proto::{
 };
 use door_store::DoorStore;
 use door_tools::discover_agents_md;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -407,9 +407,9 @@ fn active_compiled_entries(entries: &[Entry]) -> Vec<&Entry> {
 /// Invariants:
 /// 1. Prompt-cache invariant: `SystemUpdate` entries remain strictly in place as
 ///    `LlmRole::System` in the message tail rather than mutating the session prefix.
-/// 2. Tool-pair invariant: any `Assistant` message containing `ContentBlock::ToolCall` IDs
-///    without matching immediately-following `LlmRole::ToolResult` entries receives synthetic
-///    error `LlmRole::ToolResult` blocks so no session can ever be poisoned with HTTP 400.
+/// 2. Tool-pair invariant: every `Assistant` message with `ContentBlock::ToolCall` IDs is immediately
+///    followed by their results in call order, whatever order they were stored in; a missing one is replaced
+///    by a synthetic error `LlmRole::ToolResult`, so no session can ever be poisoned with HTTP 400.
 pub fn compile_messages(entries: &[Entry], store: Option<&DoorStore>) -> Vec<LlmMessage> {
     let ordered = active_compiled_entries(entries);
     let mut raw_messages = Vec::with_capacity(ordered.len());
@@ -540,27 +540,39 @@ pub fn compile_messages(entries: &[Entry], store: Option<&DoorStore>) -> Vec<Llm
             i += 1;
 
             if !expected_calls.is_empty() {
-                let mut answered: HashSet<String> = HashSet::new();
-                while i < raw_messages.len() && raw_messages[i].role == LlmRole::ToolResult {
-                    if let Some(ref cid) = raw_messages[i].tool_call_id {
-                        answered.insert(cid.clone());
-                    }
-                    messages.push(raw_messages[i].clone());
+                // Results are stored as they finish: put them back into call order, ahead of anything stored between.
+                let mut answers: Vec<Option<LlmMessage>> = vec![None; expected_calls.len()];
+                let mut extra_results = Vec::new();
+                let mut between = Vec::new();
+                while i < raw_messages.len() && raw_messages[i].role != LlmRole::Assistant {
+                    let next = raw_messages[i].clone();
                     i += 1;
-                }
-                for (id, name) in expected_calls {
-                    if !answered.contains(&id) {
-                        messages.push(LlmMessage {
-                            role: LlmRole::ToolResult,
-                            content: vec![ContentBlock::Text {
-                                text: "Previous tool call did not complete.".to_string(),
-                            }],
-                            tool_call_id: Some(id),
-                            tool_name: Some(name),
-                            is_error: true,
-                        });
+                    if next.role != LlmRole::ToolResult {
+                        between.push(next);
+                        continue;
+                    }
+                    let slot = expected_calls
+                        .iter()
+                        .position(|(id, _)| next.tool_call_id.as_ref() == Some(id))
+                        .filter(|idx| answers[*idx].is_none());
+                    match slot {
+                        Some(idx) => answers[idx] = Some(next),
+                        None => extra_results.push(next),
                     }
                 }
+                for ((id, name), answer) in expected_calls.into_iter().zip(answers) {
+                    messages.push(answer.unwrap_or_else(|| LlmMessage {
+                        role: LlmRole::ToolResult,
+                        content: vec![ContentBlock::Text {
+                            text: "Previous tool call did not complete.".to_string(),
+                        }],
+                        tool_call_id: Some(id),
+                        tool_name: Some(name),
+                        is_error: true,
+                    }));
+                }
+                messages.append(&mut extra_results);
+                messages.append(&mut between);
             }
         } else {
             messages.push(msg);

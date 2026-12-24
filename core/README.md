@@ -18,6 +18,17 @@ Install locally if desired:
 install -Dm755 core/target/release/door ~/.local/bin/door
 ```
 
+### macOS binary from Linux
+
+No Mac and no Apple SDK needed, only `zig` and `cargo-zigbuild`:
+
+```bash
+rustup target add x86_64-apple-darwin   # Intel; aarch64-apple-darwin for Apple Silicon
+core/cross/macos/build.sh x86_64        # or aarch64
+```
+
+Sign the result on the Mac (`codesign -f -s <identity> -i <identifier> <file>`) before it replaces an installed binary. macOS ties permissions such as Full Disk Access to the signature, so keep the identity and the identifier the same between updates.
+
 ### Web UI bundle (`core/ui-v2` -> `core/dist-ui`)
 
 ```bash

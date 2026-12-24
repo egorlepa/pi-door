@@ -6092,3 +6092,99 @@ async fn test_message_sent_right_after_stop_runs() {
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_parallel_results_persist_as_they_finish_and_reach_model_in_call_order() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let mock = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let events = match c.fetch_add(1, Ordering::SeqCst) {
+            0 => tool_call_response(vec![
+                ("slow", "bash", json!({ "command": "sleep 1.5 && echo SLOW" })),
+                ("fast", "bash", json!({ "command": "echo FAST" })),
+            ]),
+            _ => text_response("done"),
+        };
+        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
+    });
+    let env = TestEnv::new(
+        mock.clone(),
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: env.workspace.display().to_string(),
+            title: Some("Parallel Test".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("go".to_string()),
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let stored = |entries: &[door_proto::Entry]| -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EntryPayload::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    // A page opened now sees the finished call although its neighbour still runs.
+    let mid_batch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = env.runtime.get_snapshot(&summary.id).await.unwrap();
+            let ids = stored(&snap.entries);
+            if !ids.is_empty() {
+                break (ids, snap.is_streaming);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(mid_batch, (vec!["fast".to_string()], true));
+
+    wait_for_idle(&env.runtime, &summary.id, 5000).await;
+    let snap = env.runtime.get_snapshot(&summary.id).await.unwrap();
+    assert_eq!(stored(&snap.entries), ["fast", "slow"]);
+
+    let sent: Vec<_> = mock.recorded()[1]
+        .messages
+        .iter()
+        .filter_map(|m| m.tool_call_id.clone())
+        .collect();
+    assert_eq!(sent, ["slow", "fast"]);
+
+    // An entry stored between two results must not tear them away from their calls.
+    let mut entries = snap.entries.clone();
+    let slow_at = entries
+        .iter()
+        .position(|e| matches!(&e.payload, EntryPayload::ToolResult { tool_call_id, .. } if tool_call_id == "slow"))
+        .unwrap();
+    let mut note = entries[slow_at].clone();
+    note.id = door_proto::EntryId::new();
+    note.payload = EntryPayload::User {
+        content: vec![ContentBlock::Text { text: "between".to_string() }],
+        source: None,
+        skill: None,
+        files: Vec::new(),
+    };
+    entries.insert(slow_at, note);
+    for entry in &mut entries {
+        entry.parent_entry_id = None;
+    }
+    let compiled = crate::prompt::compile_messages(&entries, None);
+    let at = compiled
+        .iter()
+        .position(|m| m.tool_call_id.as_deref() == Some("slow"))
+        .unwrap();
+    assert_eq!(compiled[at + 1].tool_call_id.as_deref(), Some("fast"));
+    assert_eq!(compiled[at + 2].role, LlmRole::User);
+}
