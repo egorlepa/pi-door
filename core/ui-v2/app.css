@@ -597,7 +597,7 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
   padding: 28px var(--messages-inline-padding) 36px;
   font-size: var(--fs-read);
 }
-.messages-inner { position: relative; display: flex; flex-direction: column; gap: 22px; width: 100%; max-width: 860px; margin-inline: auto; }
+.messages-inner { --messages-gap: 22px; position: relative; display: flex; flex-direction: column; gap: var(--messages-gap); width: 100%; max-width: 860px; margin-inline: auto; }
 .messages-inner > *, .msg > * { flex-shrink: 0; }
 .msg { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 .msg-user { align-items: flex-end; }
@@ -730,14 +730,19 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 .hljs-attr, .hljs-attribute, .hljs-property, .hljs-variable, .hljs-params { color: var(--teal); }
 .hljs-deletion { color: var(--err); }
 
-/* === Work log: glyph chips on one rail === */
+/* === Work log: glyph chips on one rail ===
+   Every step takes the same row and the same chip, so the rail between two chips is always equally long.
+   Odd sizes keep the 1px rail, the 3px slit and the 25px chip on one pixel axis. */
+.messages-inner { --step-h: 33px; --step-gap: 3px; --rail: color-mix(in srgb, var(--line-strong) 75%, var(--stage)); }
 .worklog-group {
-  position: relative; isolation: isolate; display: flex; flex-direction: column; gap: 2px;
+  position: relative; isolation: isolate; display: flex; flex-direction: column; gap: var(--step-gap);
   &::before {
-    content: ""; position: absolute; z-index: -1; inset-block: 16px; inset-inline-start: 12px; width: 1px; background: var(--line);
+    content: ""; position: absolute; z-index: 0; inset-block: calc(var(--step-h) / 2); inset-inline-start: 12px; width: 1px;
+    background: var(--rail); pointer-events: none;
   }
 }
 .step-icon {
+  position: relative; z-index: 1;
   flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: var(--r-s);
   background: var(--raise); color: var(--fg-2);
   & svg { display: block; }
@@ -747,10 +752,10 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 .step-error { background: color-mix(in oklab, var(--err) 20%, var(--stage)); color: var(--err); }
 .step-event { background: color-mix(in oklab, var(--violet) 17%, var(--stage)); color: var(--violet); }
 .step-stopped { color: var(--fg-3); }
-.step-neutral { background: var(--stage); color: var(--fg-3); }
+.step-neutral { color: var(--fg-3); }
 
 .card-toggle {
-  display: flex; align-items: center; gap: 10px; width: calc(100% + 12px); min-height: 32px; margin: 0 -6px; padding: 3px 10px 3px 6px;
+  display: flex; align-items: center; gap: 10px; width: calc(100% + 12px); min-height: var(--step-h, 33px); margin: 0 -6px; padding: 3px 10px 3px 6px;
   border: 0; border-radius: var(--r-s); background: transparent; text-align: start; cursor: pointer;
   font-size: var(--fs-small); line-height: 1.4; color: var(--fg-2); user-select: none; -webkit-user-select: none;
   &:hover { background: var(--hover); color: var(--fg); }
@@ -850,8 +855,36 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 .compaction-point-jump { flex: 0 0 auto; color: var(--link); white-space: nowrap; }
 
 .activity-slot { min-height: 28px; display: flex; align-items: center; }
-/* The next step of the rail above: the slit sits on the icon axis, the text in the column of tool names. */
-.activity-row { display: flex; align-items: center; gap: 12px; padding: 2px 0 2px 11px; color: var(--fg-2); font-size: var(--fs-small); & .tool-dot { height: 18px; margin-inline-end: 9px; } }
+@property --lap { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+/* The next step before it exists: the empty outline of its chip, standing exactly where the chip will be. */
+.activity-row {
+  --tone: var(--ok); --chip-inset: calc((var(--step-h) - 25px) / 2);
+  position: relative; display: flex; align-items: center; min-height: var(--step-h); padding-inline-start: 35px; gap: 12px;
+  color: var(--fg-2); font-size: var(--fs-small);
+  &:has(.dot-paused) { --tone: var(--action); }
+  /* The spinner is the outline itself: a light running around it. */
+  & .tool-dot {
+    display: none; position: absolute; inset-inline-start: 0; inset-block-start: var(--chip-inset); width: 25px; height: 25px; padding: 1.5px;
+    border-radius: var(--r-s); box-shadow: none;
+    background: conic-gradient(from var(--lap), transparent 35%, var(--tone) 92%, color-mix(in oklab, var(--tone) 80%, white));
+    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  }
+  &::before {
+    content: ""; position: absolute; inset-inline-start: 0; inset-block-start: var(--chip-inset); box-sizing: border-box; width: 25px; height: 25px;
+    border: 1px solid var(--rail); border-radius: var(--r-s);
+  }
+}
+.worklog-group:has(+ .activity-slot > .activity-row):has(> .card-open:last-child)::before { inset-block-end: 0; }
+.worklog-group + .activity-slot:has(> .activity-row) {
+  margin-block-start: calc(var(--step-gap) - var(--messages-gap));
+  /* The live part is the link itself: a neon tube from the last chip to the waiting outline. */
+  & > .activity-row::after {
+    content: ""; position: absolute; inset-inline-start: 11px; inset-block-start: calc(-1 * var(--step-gap) - var(--chip-inset));
+    width: 3px; height: calc(var(--step-gap) + 2 * var(--chip-inset)); border-radius: 1.5px;
+    background: color-mix(in oklab, var(--tone) 80%, white);
+    box-shadow: 0 0 4px var(--tone), 0 0 12px 1px color-mix(in oklab, var(--tone) 60%, transparent);
+  }
+}
 .activity-time { font-size: var(--fs-tiny); font-variant-numeric: tabular-nums; color: var(--fg-3); }
 
 .error-banner, .msg-error, .warning-banner {
@@ -1566,7 +1599,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
 
 @media (max-width: 600px) {
   .messages, .composer-wrap { --messages-inline-padding: 14px; }
-  .messages-inner { gap: 18px; }
+  .messages-inner { --messages-gap: 18px; }
   .msg { gap: 14px; }
   .user-bubble { max-width: 90%; padding: 9px 14px; }
   #connection:not(:empty) { flex: 0 1 auto; max-width: 35%; font-size: var(--fs-tiny); line-height: 1.25; overflow-wrap: anywhere; }
@@ -1589,8 +1622,8 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
   .shortcut-btn, .tree-row, .tree-chevron, #folder-ancestors button { min-height: 38px; white-space: nowrap; }
   .folder-picker-footer { justify-content: flex-end; }
 
-  .card-toggle { min-height: 38px; padding-inline-end: 6px; }
-  .worklog-group::before { inset-block: 19px; }
+  .messages-inner { --step-h: 39px; }
+  .card-toggle { padding-inline-end: 6px; }
   .tool-panel, .thinking-body { margin-inline-start: 0; }
   .tool-panel, .thinking-body { position: relative; background: var(--panel); }
   .thinking-body { padding: 10px 14px; border-radius: var(--r-m); }
@@ -1634,6 +1667,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
 }
 
 /* === Motion === */
+@keyframes outline-lap { to { --lap: 360deg; } }
 @keyframes slit-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 @keyframes beam-sweep { from { transform: translateX(-70%); } to { transform: translateX(70%); } }
 @keyframes compaction-summary-highlight {
@@ -1647,6 +1681,15 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
 
 @media (prefers-reduced-motion: no-preference) {
   .dot-running, .session-list-dot-running, .step-running svg, #regenerate-title.is-busy svg { animation: slit-breathe 2s ease-in-out infinite; }
+  /* One rhythm: the link flares up, and the light leaves it for a lap around the outline. */
+  .worklog-group + .activity-slot > .activity-row:has(.dot-running)::after { animation: slit-breathe 1.6s ease-in-out infinite; }
+  .activity-row > .dot-running { display: block; animation: outline-lap 1.6s linear infinite; }
+  /* The new step fills the outline that was waiting for it. */
+  .worklog-group:has(+ .activity-slot > .activity-row) > :last-child .step-icon {
+    transition: background-color 0.35s ease;
+    @starting-style { background-color: var(--stage); }
+    & svg { transition: opacity 0.35s ease, scale 0.35s var(--ease-out); @starting-style { opacity: 0; scale: 0.6; } }
+  }
   .composer-beam::before { animation: beam-sweep 2.6s ease-in-out infinite alternate; }
 
   /* The one big gesture: the door. */

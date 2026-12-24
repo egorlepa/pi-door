@@ -1209,7 +1209,6 @@ export function getActivityLabel(state: SessionState): string | null {
   }
   if (runningTool) return `Running ${runningTool.toolName}...`;
   const lastBlock = state.streamingMsg?.content.at(-1);
-  if (lastBlock?.type === "thinking" && lastBlock.streaming) return null;
   if (lastBlock?.type === "toolCall") return `Calling ${lastBlock.name}...`;
   if (lastBlock?.type === "text" && lastBlock.text) return "Responding...";
   return "Working...";
