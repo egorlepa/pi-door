@@ -365,7 +365,9 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 }
 
 .draft-heading {
-  display: flex; align-items: baseline; justify-content: center; flex-wrap: wrap; gap: 2px 9px; margin-block-start: 12px;
+  /* One line height everywhere, so centres put the words on one baseline. A button's own baseline is that of its first
+     item, which can be a status mark. */
+  display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 2px 9px; margin-block-start: 12px;
   font-size: clamp(1.375rem, 1rem + 1.5vw, 1.875rem); line-height: 1.3; letter-spacing: -0.02em;
   & h1 { margin: 0; font: inherit; font-weight: 600; letter-spacing: inherit; }
 }

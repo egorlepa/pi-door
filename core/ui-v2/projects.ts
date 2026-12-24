@@ -16,6 +16,8 @@ const RECENT_KEY = "pi-door.recent-projects";
 const LAST_SCOPE_KEY = "pi-door.last-scope";
 const LAST_NODE_KEY = "pi-door.last-node";
 const MAX_RECENT_TILES = 6;
+/* Throwaway folders are offered again only when they were picked by hand. */
+const TEMP_FOLDER = /^(?:\/private)?\/(?:tmp|var\/folders)(?:\/|$)/;
 
 function confirmArchiveActive(sessionTitle: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -222,6 +224,7 @@ export function mountProjects(
     for (const p of remembered) add(p);
     const targetNode = activeDraftNodeId();
     for (const session of sessions) {
+      if (TEMP_FOLDER.test(session.cwd ?? "")) continue;
       if (!targetNode || !session.nodeId || session.nodeId === targetNode) add(session.cwd);
     }
     return Number.isFinite(limit) ? result.slice(0, limit) : result;
