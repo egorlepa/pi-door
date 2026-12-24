@@ -319,7 +319,7 @@ impl Tool for BashTool {
                         "description": "Short description of what the command does."
                     }
                 },
-                "required": ["command"],
+                "required": ["command", "description"],
                 "additionalProperties": false
             }),
             exposure: ToolExposure::Eager,
@@ -477,5 +477,22 @@ impl Tool for BashTool {
             false,
             error_note,
         ))
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn bash_schema_requires_command_and_description() {
+        let def = BashTool::new().definition();
+        let required: Vec<&str> = def.parameters["required"]
+            .as_array()
+            .expect("required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, vec!["command", "description"]);
     }
 }
