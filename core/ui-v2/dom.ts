@@ -35,6 +35,14 @@ export function createEl<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+/** "Group / folder" with the group in its own element, so a narrow header can hide it. */
+export function setScopeText(node: HTMLElement, scope: string): void {
+  if (node.textContent === scope) return;
+  const cut = scope.lastIndexOf(" / ");
+  if (cut < 0) node.textContent = scope;
+  else node.replaceChildren(createEl("span", "top-bar-scope-group", scope.slice(0, cut + 3)), scope.slice(cut + 3));
+}
+
 export function createSvg(paths: string[], size: number, strokeWidth = "1.35", className?: string): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
   const attrs: [string, string][] = [["width", String(size)], ["height", String(size)], ["viewBox", "0 0 16 16"], ["fill", "none"], ["aria-hidden", "true"]];

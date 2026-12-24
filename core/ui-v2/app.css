@@ -1639,7 +1639,14 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
 
 @media (max-width: 480px) {
   .composer-toolbar:has(.agents-anchor) :is(.pill-sep, .pill-sub), .agents-pill-label, .mcp-pill-label { display: none; }
-  .composer-toolbar:has(.agents-anchor) .pill-btn { padding-inline: 6px; }
+  /* The model name comes first: archive stays in the inbox row, status slits move to the button edge. */
+  .toolbar-right > .icon-btn { display: none; }
+  .composer-toolbar .icon-btn { width: 34px; }
+  .composer-toolbar { padding-inline: 6px; }
+  .composer-toolbar .pill-btn { gap: 3px; padding-inline: 6px; }
+  .composer-toolbar .pill-btn:has(> .pill-dot) { position: relative; justify-content: center; min-width: 38px; padding-inline: 8px 4px; }
+  .composer-toolbar .pill-dot { position: absolute; inset-inline-start: 3px; inset-block: 0; margin-block: auto; }
+  .top-bar-scope-group { display: none; } /* "Personal / " gives way to the folder and the branch. */
   .composer-toolbar:has(.agents-anchor) .icon-btn { width: 32px; }
 }
 

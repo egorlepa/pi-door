@@ -9,7 +9,7 @@ import {
   type ScopesResponse, type SessionSummary, type WebBootstrapData,
 } from "../../shared/client";
 import { createFolderPicker, folderName } from "./folder-picker";
-import { byId, createCheckIcon, createEl, errMsg, readStoredList, readStoredString, writeStorage } from "./dom";
+import { byId, createCheckIcon, createEl, errMsg, readStoredList, readStoredString, setScopeText, writeStorage } from "./dom";
 import { openResilientEventSource } from "./sse";
 
 const RECENT_KEY = "pi-door.recent-projects";
@@ -720,7 +720,7 @@ export function mountProjects(
           sessionNodeEl.title = `Node: ${sNode}`;
         }
       }
-      sessionScopeEl.textContent = sessionScopeDisplay(activeSession);
+      setScopeText(sessionScopeEl, sessionScopeDisplay(activeSession));
       sessionScopeEl.title = activeSession.cwd;
       sessionScopeEl.hidden = false;
       document.title = `${displayTitle} - Door`;

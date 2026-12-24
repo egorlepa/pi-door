@@ -21,7 +21,7 @@ import {
   type WebBootstrapData,
 } from "../../shared/client";
 import { adaptQueuedPrompt, draftFromQueue, normalizeSendAction, synthesizeSubagentViewMeta } from "../../shared/session-state";
-import { byId, errMsg } from "./dom";
+import { byId, errMsg, setScopeText } from "./dom";
 import {
   mountProjects,
   type AppRoute,
@@ -237,7 +237,8 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       }
     }
     if (scopeEl) {
-      if (scopeEl.textContent !== scope) scopeEl.textContent = scope;
+      if (!isSub) setScopeText(scopeEl, scope);
+      else if (scopeEl.textContent !== scope) scopeEl.textContent = scope;
       if (scopeEl.title !== cwd) scopeEl.title = cwd;
       if (scopeEl.hidden !== hidden) scopeEl.hidden = hidden;
     }
