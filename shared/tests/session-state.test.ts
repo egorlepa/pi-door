@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage, SessionEvent, WireEntry } from "../protocol";
-import { draftFromQueue, buildToolRunsFromMessages, canSubmit, computeCacheHit, describeToolName, entriesToMessages, formatModelDisplayName, getActivityLabel, initialSessionState, reduceSessionMessage } from "../session-state";
+import { draftFromQueue, buildToolRunsFromMessages, canSubmit, computeCacheHit, describeToolName, entriesToMessages, formatModelDisplayName, getActivityLabel, initialSessionState, readStreamedArgs, reduceSessionMessage, reduceWireEvent } from "../session-state";
 
 const wireEv = (seq: number, payload: SessionEvent["payload"], ts = 1000 + seq): SessionEvent => ({
   sessionId: "s1", seq, ts, payload,
@@ -604,4 +604,32 @@ test("describeToolName hides the harness prefix and names real MCP servers", () 
   expect(describeToolName("bash")).toEqual({ short: "bash", label: "bash" });
   expect(describeToolName("mcp__tools__bash")).toEqual({ short: "bash", label: "bash" });
   expect(describeToolName("mcp__docs__get_page")).toEqual({ short: "get_page", label: "docs / get_page", server: "docs" });
+});
+
+test("a streamed tool call gets its arguments when its own JSON closes, not when the turn ends", () => {
+  const delta = (seq: number, blockIndex: number, d: Extract<SessionEvent["payload"], { type: "content_delta" }>["delta"]) =>
+    wireEv(seq, { type: "content_delta", entryId: "e1", blockIndex, delta: d });
+  const call = (state: typeof initialSessionState, index: number) => {
+    const block = state.streamingMsg?.content[index];
+    return block?.type === "toolCall" ? block : undefined;
+  };
+  let state = reduceWireEvent(initialSessionState, delta(1, 0, { deltaType: "tool_call_start", id: "a", name: "bash" }));
+  state = reduceWireEvent(state, delta(2, 0, { deltaType: "tool_call_args", partialJson: '{"command":"echo ${A}' }));
+  expect(call(state, 0)?.arguments).toEqual({});
+  state = reduceWireEvent(state, delta(3, 0, { deltaType: "tool_call_args", partialJson: '","description":"First"}' }));
+  expect(call(state, 0)?.arguments).toEqual({ command: "echo ${A}", description: "First" });
+  expect(call(state, 0)?.partialJson).toBeDefined();
+  state = reduceWireEvent(state, delta(4, 1, { deltaType: "tool_call_start", id: "b", name: "bash" }));
+  expect(call(state, 0)?.arguments).toEqual({ command: "echo ${A}", description: "First" });
+  expect(call(state, 1)?.arguments).toEqual({});
+});
+
+test("readStreamedArgs shows finished fields and the start of a long unfinished one", () => {
+  expect(readStreamedArgs('{"command":"echo \\"a\\": \\"b\\"","descr')).toEqual({ command: 'echo "a": "b"' });
+  expect(readStreamedArgs('{"description":"Build it","command":"cd /x')).toEqual({ description: "Build it" });
+  expect(readStreamedArgs('{"command":"make')).toEqual({});
+  const long = "x".repeat(200);
+  expect(readStreamedArgs(`{"command":"cd /some/dir && make ${long}`)).toEqual({ command: `make ${long}` });
+  expect(readStreamedArgs(`{"command":"make ${long}\\u04`)).toEqual({ command: `make ${long}` });
+  expect(readStreamedArgs(`{"command":"make ${long}\\`)).toEqual({ command: `make ${long}` });
 });

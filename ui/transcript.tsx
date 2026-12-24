@@ -10,13 +10,14 @@ import type {
 } from "../shared/protocol";
 import {
   extractImages, extractTextOnly, formatDuration, formatElapsed, formatModelDisplayName, formatTokens,
-  describeToolName,   getActivityLabel, imageSrc, summarizeCustomEvent, summarizeToolArgs, type SessionState, type ToolRuns,
+  describeToolName, getActivityLabel, imageSrc, readStreamedArgs, summarizeCustomEvent, summarizeToolArgs, type SessionState, type ToolRuns,
 } from "../shared/session-state";
 import { copyText, openExternalUrl, saveMarkdown } from "./browser-actions";
 import { PreviewableImage, type OpenImagePreview } from "./composer";
 import { attachLightDismissFallback } from "./dialog";
 import { CHECK_ICON_HTML, CheckIcon, CloseIcon, COPY_ICON_HTML, CopyIcon, ERROR_ICON_HTML, FileIcon, StepIcon, Svg, toolStepKind, type StepKind } from "./icons";
 import { ensureLanguage, escapeHtml, highlightCached, isLanguageLoaded, resolveLanguage, subscribeLanguage } from "./highlight";
+import { formatFileSize } from "./attachments";
 import { SessionClientContext, useSessionClient, useViewActive } from "./session-client";
 
 const COPY_RESET_MS = 1500;
@@ -553,13 +554,16 @@ const ToolCallCard = memo(function ToolCallCard({ block, run, activeBackgroundTa
 }) {
   const args = run?.args && Object.keys(run.args).length > 0 ? run.args : block.arguments;
   const tool = describeToolName(block.name);
-  const summary = summarizeToolArgs(tool.server ? block.name : tool.short, args);
+  const isWriting = !run && !aborted && block.partialJson !== undefined && Object.keys(args).length === 0;
+  const streamedArgs = useMemo(() => isWriting ? readStreamedArgs(block.partialJson ?? "") : undefined, [isWriting, block.partialJson]);
+  const summary = summarizeToolArgs(tool.server ? block.name : tool.short, streamedArgs ?? args);
   const status = run?.status ?? (aborted ? "stopped" : block.partialJson !== undefined ? "running" : "done");
   const isBg = Boolean(activeBackgroundTask);
   const isLiveSubagent = subagent?.status === "starting" || subagent?.status === "running";
   const bgElapsedMs = useLiveElapsed(isBg, activeBackgroundTask?.startedAt);
   const metaText = isBg ? `bg · ${formatElapsed(bgElapsedMs)}`
     : isLiveSubagent ? "running"
+    : isWriting && summary.text ? formatFileSize(block.partialJson?.length ?? 0)
     : status === "done" ? formatDuration(run?.durationMs) || undefined : status;
   const subagentId = subagent?.id;
 
@@ -569,7 +573,7 @@ const ToolCallCard = memo(function ToolCallCard({ block, run, activeBackgroundTa
       header={<>
         <StepIcon kind={toolStepKind(tool)} tone={isBg || isLiveSubagent ? "running" : status} />
         <span class="tool-name" title={block.name}>{tool.label}</span>
-        {summary.text && <span class={`tool-arg ${summary.mono ? "tool-arg-mono" : ""}`}>{summary.text}</span>}
+        {summary.text && <span key={summary.mono ? "raw" : "text"} class={`tool-arg ${summary.mono ? "tool-arg-mono" : ""}`}>{summary.text}</span>}
       </>}
       meta={metaText}
     >

@@ -521,6 +521,24 @@ function safeParseJsonObject(raw: string): Record<string, unknown> {
   } catch { return {}; }
 }
 
+const STREAMED_FIELD = /"([^"\\]*(?:\\.[^"\\]*)*)"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)("?)/gs;
+const STREAMED_PREVIEW_MIN = 160;
+
+/** What can already be told about a call whose arguments are still being written: its finished text fields, and the
+    beginning of a long unfinished one. A short one is left out, it would only flash before the description. */
+export function readStreamedArgs(raw: string): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  for (const [, key = "", value = "", closed] of raw.matchAll(STREAMED_FIELD)) {
+    if (!closed && value.length < STREAMED_PREVIEW_MIN) continue;
+    try {
+      const text = JSON.parse(`"${closed ? value : value.replace(/\\u[0-9a-f]{0,3}$/i, "")}"`) as string;
+      // A script usually starts by entering the project, which says nothing about it.
+      args[key] = closed ? text : text.replace(/^\s*cd\s+[^\s;&]+\s*(?:&&|;|\n)\s*/, "");
+    } catch { /* The next delta completes it. */ }
+  }
+  return args;
+}
+
 function recordFinalized(prev: readonly string[], entryId: string): readonly string[] {
   if (prev.includes(entryId)) return prev;
   const next = prev.length >= MAX_TRACKED_FINALIZED_ENTRIES ? prev.slice(prev.length - MAX_TRACKED_FINALIZED_ENTRIES + 1) : prev;
@@ -940,7 +958,12 @@ export function reduceWireEvent(state: SessionState, ev: SessionEvent): SessionS
       } else if (d.deltaType === "tool_call_start") {
         blocks[idx] = { type: "toolCall", id: d.id, name: d.name, arguments: {}, partialJson: "" };
       } else if (d.deltaType === "tool_call_args" && existing?.type === "toolCall") {
-        blocks[idx] = { ...existing, partialJson: (existing.partialJson ?? "") + d.partialJson };
+        // Parallel calls stream one after another within a turn: read each as soon as its own JSON is closed.
+        const partialJson = (existing.partialJson ?? "") + d.partialJson;
+        blocks[idx] = {
+          ...existing, partialJson,
+          ...(partialJson.trimEnd().endsWith("}") ? { arguments: safeParseJsonObject(partialJson) } : {}),
+        };
       }
       return {
         ...state,
