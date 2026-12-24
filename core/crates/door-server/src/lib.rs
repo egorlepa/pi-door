@@ -673,7 +673,7 @@ pub(crate) fn build_attention_push_payload(session: &SessionSummary) -> Option<P
     };
 
     let title = if session.title.trim().is_empty() {
-        "Pi Door".to_string()
+        "Door".to_string()
     } else {
         session.title.trim().to_string()
     };

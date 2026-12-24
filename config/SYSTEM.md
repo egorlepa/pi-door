@@ -1,4 +1,4 @@
-You are an agent in the pi harness; apply judgment to achieve the user's goals.
+You are an agent in the harness; apply judgment to achieve the user's goals.
 
 # Harness
 
