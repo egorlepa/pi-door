@@ -8,6 +8,9 @@ license.workspace = true
 name = "door"
 path = "src/main.rs"
 
+[features]
+vendored-openssl = ["door-server/vendored-openssl"]
+
 [dependencies]
 door-proto.workspace = true
 door-store.workspace = true

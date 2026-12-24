@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Builds OpenSSL (pulled in by web-push) from source, for targets where it is not installed.
+vendored-openssl = ["dep:openssl"]
+
 [dependencies]
+openssl = { version = "0.10", features = ["vendored"], optional = true }
 door-proto.workspace = true
 door-store.workspace = true
 async-trait.workspace = true
