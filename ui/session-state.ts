@@ -205,7 +205,7 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
     });
   }, [updateState]);
 
-  const submit = useCallback((): boolean => {
+  const submit = useCallback((options?: { stay?: boolean }): boolean => {
     const state = current.current;
     if (!canSubmit(state)) return false;
     const { draft } = state;
@@ -227,6 +227,7 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
         images: images.length > 0 ? images : undefined,
         files: files.length > 0 ? files : undefined,
         ...(state.isStreaming && !state.isCompacting ? { mode: "steer" } : {}),
+        ...(options?.stay ? { stay: true } : {}),
       });
     } catch (error) {
       updateState((prev) => reduceSessionMessage(prev, {

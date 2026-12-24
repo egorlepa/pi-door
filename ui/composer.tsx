@@ -387,6 +387,8 @@ export interface ComposerProps {
   removeImage: (id: string) => void;
   removeFile: (id: string) => void;
   onSubmit: () => void;
+  /** Draft only: Ctrl+Enter, Ctrl+click or a long press on the send button. */
+  onSubmitAndStay?: () => void;
   onMcpAction: (action: McpAction, serverName: string) => void;
   previewImage: ImagePreview | null;
   onPreviewImage: OpenImagePreview;
@@ -405,7 +407,7 @@ function areComposerPropsEqual(prev: ComposerProps, next: ComposerProps): boolea
   if (
     prev.setDraftText !== next.setDraftText || prev.addFiles !== next.addFiles ||
     prev.removeImage !== next.removeImage || prev.removeFile !== next.removeFile ||
-    prev.onSubmit !== next.onSubmit || prev.onMcpAction !== next.onMcpAction ||
+    prev.onSubmit !== next.onSubmit || prev.onSubmitAndStay !== next.onSubmitAndStay || prev.onMcpAction !== next.onMcpAction ||
     prev.previewImage !== next.previewImage || prev.onPreviewImage !== next.onPreviewImage ||
     prev.onClosePreview !== next.onClosePreview || prev.draftMode !== next.draftMode
   ) return false;
@@ -417,7 +419,7 @@ function areComposerPropsEqual(prev: ComposerProps, next: ComposerProps): boolea
 let nextComposerUid = 0;
 
 export const Composer = memo(function Composer({
-  state, setDraftText, addFiles, removeImage, removeFile, onSubmit, onMcpAction,
+  state, setDraftText, addFiles, removeImage, removeFile, onSubmit, onSubmitAndStay, onMcpAction,
   previewImage, onPreviewImage, onClosePreview, draftMode = false,
 }: ComposerProps) {
   const client = useSessionClient();
@@ -623,7 +625,8 @@ export const Composer = memo(function Composer({
     }
     if (ev.key === "Enter" && !ev.shiftKey && !touch) {
       ev.preventDefault();
-      if (formRef.current) formRef.current.requestSubmit();
+      if (onSubmitAndStay && (ev.ctrlKey || ev.metaKey)) { if (!ev.repeat) submitAndStay(); }
+      else if (formRef.current) formRef.current.requestSubmit();
       else onSubmit();
     } else if (ev.key === "Escape" && !ev.repeat && (isStreaming || isCompacting || pausedForRestart || queuedPrompts.length > 0)) {
       ev.preventDefault();
@@ -684,8 +687,40 @@ export const Composer = memo(function Composer({
       ? (shortPlaceholder ? "Queue a message…" : "Compacting... Type to queue (Enter) or Esc to stop...")
       : pausedForRestart
         ? (shortPlaceholder ? "Queue a message…" : "Paused for restart... Type to queue (Enter)")
-        : (shortPlaceholder ? "Message the agent…" : "Message the agent... (Enter to send, Shift+Enter for newline)");
+        : (shortPlaceholder ? "Message the agent…" : draftMode ? "Message the agent... (Enter to send, Ctrl+Enter to send and stay here)" : "Message the agent... (Enter to send, Shift+Enter for newline)");
   const hasActiveWork = isStreaming || isCompacting || pausedForRestart || backgroundTasks.length > 0 || agentsInfo.hasRunning;
+
+  const submitAndStay = () => {
+    if (!submitEnabled || !onSubmitAndStay) return;
+    onSubmitAndStay();
+    inputRef.current?.focus();
+  };
+  const longPress = useRef<{ timer?: ReturnType<typeof setTimeout>; fired: boolean }>({ fired: false });
+  const endLongPress = () => clearTimeout(longPress.current.timer);
+  useEffect(() => endLongPress, []);
+  const stayGesture = onSubmitAndStay ? {
+    onPointerDown: (ev: PointerEvent) => {
+      endLongPress();
+      longPress.current.fired = false;
+      if (ev.pointerType === "mouse") return;
+      longPress.current.timer = setTimeout(() => {
+        longPress.current.fired = true;
+        navigator.vibrate?.(12);
+        submitAndStayRef.current();
+      }, 450);
+    },
+    onPointerUp: endLongPress, onPointerCancel: endLongPress, onPointerLeave: endLongPress,
+    onContextMenu: (ev: Event) => { if (touch) ev.preventDefault(); },
+    onClick: (ev: MouseEvent) => {
+      if (longPress.current.fired) { longPress.current.fired = false; ev.preventDefault(); }
+      else if (ev.ctrlKey || ev.metaKey) { ev.preventDefault(); submitAndStay(); }
+    },
+  } : {};
+  const submitAndStayRef = useRef(submitAndStay);
+  submitAndStayRef.current = submitAndStay;
+  const sendTitle = onSubmitAndStay
+    ? (touch ? "Send (hold to send and stay here)" : "Send (Enter), send and stay here (Ctrl+Enter)")
+    : (touch ? "Send" : "Send (Enter)");
 
   const handleFormSubmit = (ev: Event) => {
     ev.preventDefault();
@@ -938,8 +973,8 @@ export const Composer = memo(function Composer({
                 ) : (
                   <button
                     type="submit" class={`action-btn ${busySend ? "action-steer" : "action-send"}`}
-                    title={isStreaming ? (touch ? "Steer" : "Steer (Enter)") : (isCompacting || pausedForRestart) ? (touch ? "Queue" : "Queue (Enter)") : (touch ? "Send" : "Send (Enter)")}
-                    aria-label={busySend ? "Send steering message" : "Send"} disabled={!submitEnabled}
+                    title={isStreaming ? (touch ? "Steer" : "Steer (Enter)") : (isCompacting || pausedForRestart) ? (touch ? "Queue" : "Queue (Enter)") : sendTitle}
+                    aria-label={busySend ? "Send steering message" : "Send"} disabled={!submitEnabled} {...stayGesture}
                   >
                     {busySend ? <SteerIcon /> : <SendIcon />}
                   </button>

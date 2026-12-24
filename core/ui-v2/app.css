@@ -393,6 +393,13 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 
 #draft-composer .composer-wrap { padding: 0; &::before { display: none; } }
 #draft-composer .composer-card { max-width: none; }
+.draft-started {
+  display: none; align-items: center; gap: 10px; min-width: 0; min-height: 40px; padding: 0 12px; border: 0; border-radius: var(--r-s);
+  background: transparent; color: var(--fg); font: inherit; font-size: var(--fs-small); text-align: start; cursor: pointer;
+  &:hover { background: var(--hover); }
+}
+.draft-started-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-started-go { flex: none; color: var(--fg-3); }
 .draft-error { margin: 0; color: var(--err); font-size: var(--fs-small); overflow-wrap: anywhere; }
 
 /* === Top bar === */
@@ -1552,6 +1559,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
     & #draft-stage, & .draft-mobile-bar { display: flex; }
     & .draft-center { flex: 1; margin: 0 auto; padding-block: 0 max(12px, env(safe-area-inset-bottom)); }
     & #draft-composer { margin-top: auto; }
+    & .draft-started:not([hidden]) { display: flex; margin-top: auto; & + #draft-composer { margin-top: 0; } }
   }
   .draft-mobile-bar { flex: none; padding: max(8px, env(safe-area-inset-top)) 8px 0 max(8px, env(safe-area-inset-left)); }
   #back-to-sessions { display: inline-flex; }
@@ -1654,6 +1662,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
 @keyframes outline-lap { to { --lap: 360deg; } }
 /* A send is confirmed almost at once; the line about it shows up only when it is not. */
 @keyframes sending-late { from { height: 0; margin-top: 0; opacity: 0; } }
+@keyframes row-in { from { height: 0; min-height: 0; opacity: 0; } }
 @keyframes slit-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 @keyframes compaction-summary-highlight {
   0%, 20% { background: color-mix(in srgb, var(--link) 18%, transparent); color: var(--fg); }
@@ -1680,6 +1689,8 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
     & > :not(.step-icon) { transition: opacity 0.3s ease 0.07s, translate 0.4s var(--ease-out) 0.07s; @starting-style { opacity: 0; translate: -18px 0; } }
   }
   .user-sending-meta { overflow: hidden; interpolate-size: allow-keywords; animation: sending-late 0.2s ease-out 0.6s backwards; }
+
+  .session-list-item.is-fresh, .draft-started { overflow: clip; interpolate-size: allow-keywords; animation: row-in 0.32s var(--ease-out); }
 
   /* The one big gesture: the door. */
   .action-btn:active:not(:disabled) { scale: 0.92; }

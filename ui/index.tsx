@@ -169,7 +169,8 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
 function DraftApp({ initialMessages }: { initialMessages?: readonly SessionUiMessage[] }) {
   const { submit, composerProps } = useComposerBinding(initialMessages);
   const handleSubmit = useCallback(() => { submit(); }, [submit]);
-  return <Composer {...composerProps} onSubmit={handleSubmit} draftMode />;
+  const handleSubmitAndStay = useCallback(() => { submit({ stay: true }); }, [submit]);
+  return <Composer {...composerProps} onSubmit={handleSubmit} onSubmitAndStay={handleSubmitAndStay} draftMode />;
 }
 
 export function mountChat(root: HTMLElement, client: SessionClient, initialMessages?: readonly SessionUiMessage[]): MountedChat {

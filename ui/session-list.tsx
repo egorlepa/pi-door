@@ -18,6 +18,8 @@ interface SessionListData {
 type SessionListProps = SessionListData & {
   selectedId?: string;
   selectedSubagentId?: string;
+  /** The session just started from the draft: its row grows in. */
+  freshId?: string;
   open: (id: string) => void;
   openSubagent?: (parentId: string, subagentId: string) => void;
   archive: (item: SessionSummary) => void;
@@ -43,7 +45,7 @@ function formatRelativeTime(mtimeMs: number): string {
   return days < 30 ? `${days}d` : new Date(mtimeMs).toLocaleDateString();
 }
 
-function describeRowState(
+export function describeRowState(
   item: SessionSummary,
   archived: boolean,
 ): { dotClass: string; text: string; tone?: string } {
@@ -107,6 +109,7 @@ interface TreeState {
 }
 
 interface RowContext extends TreeState {
+  freshId?: string;
   selectedId?: string;
   selectedSubagentId?: string;
   showNodeBadges?: boolean;
@@ -166,6 +169,7 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
     item.nodeOffline && !archived ? "session-list-item-offline" : "",
     hasSubagents ? "session-list-item-has-children" : "",
     expanded ? "is-tree-open" : "",
+    item.id === ctx.freshId ? "is-fresh" : "",
   ].filter(Boolean).join(" ");
 
   return (
@@ -287,7 +291,7 @@ const withoutKey = <T,>(record: Readonly<Record<string, T>>, ids: readonly strin
   return copy;
 };
 
-function SessionList({ items, emptyText, selectedId, selectedSubagentId, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive }: SessionListProps) {
+function SessionList({ items, emptyText, selectedId, selectedSubagentId, freshId, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive }: SessionListProps) {
   const ordered = sortInboxSessions(items);
   const activeItems: SessionSummary[] = [];
   const archivedItems: SessionSummary[] = [];
@@ -334,7 +338,7 @@ function SessionList({ items, emptyText, selectedId, selectedSubagentId, showNod
   }, [items]);
 
   const ctx: RowContext = {
-    selectedId, selectedSubagentId, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive, sublistBaseId, expanded, showAll,
+    selectedId, selectedSubagentId, freshId, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive, sublistBaseId, expanded, showAll,
     toggleExpanded: (id, next, defaultExpanded) => {
       setExpanded((prev) => next === defaultExpanded ? withoutKey(prev, [id]) : { ...prev, [id]: next });
       if (!next) setShowAll((prev) => withoutKey(prev, [id]));

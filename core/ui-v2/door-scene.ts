@@ -523,7 +523,7 @@ export function mountDoorScene(stage: HTMLElement): void {
     angle.target = !opened ? 0 : (creating ? 112 : ajar - pull * 38) * RAD;
     lever.target = intro > 0.2 && intro < 0.95 ? 0.62 : 0;
     zoom.target = creating ? 1.18 : 1;
-    exposure.target = creating ? 1.5 : 1;
+    exposure.target = creating ? 1.5 : stage.hasAttribute("data-sent") ? 1.7 : 1;
     return creating ? 6 : 2.7;
   }
 
@@ -589,7 +589,7 @@ export function mountDoorScene(stage: HTMLElement): void {
 
   new IntersectionObserver((entries) => show(entries[entries.length - 1]!.isIntersecting)).observe(host);
   new ResizeObserver(() => { if (visible && gl) { resize(); draw(); wake(); } }).observe(stage);
-  new MutationObserver(wake).observe(stage, { attributes: true, attributeFilter: ["data-creating"] });
+  new MutationObserver(wake).observe(stage, { attributes: true, attributeFilter: ["data-creating", "data-sent"] });
   stage.addEventListener("input", wake);
   stage.addEventListener("focusin", wake);
   /* Only remember the position here; the next frame reads it once, however often the mouse reports. */

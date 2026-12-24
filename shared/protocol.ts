@@ -570,7 +570,7 @@ export type SessionUiMessage =
   | { type: "session_lifecycle"; lifecycle: SessionLifecycle; reason?: string };
 
 export type SessionAction =
-  | { type: "send"; message: string; images?: ImageContent[]; files?: AttachedFile[]; clientId: string; mode?: string }
+  | { type: "send"; message: string; images?: ImageContent[]; files?: AttachedFile[]; clientId: string; mode?: string; /** Draft only: start the session without opening it. */ stay?: boolean }
   | { type: "abort"; takeQueue?: boolean }
   | { type: "set_model"; provider: string; modelId: string }
   | { type: "set_thinking_level"; level: string }

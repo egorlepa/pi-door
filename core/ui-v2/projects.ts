@@ -1,5 +1,5 @@
 import { mountDraftComposer } from "../../ui/index";
-import { mountSessionList } from "../../ui/session-list";
+import { describeRowState, mountSessionList } from "../../ui/session-list";
 import type { CreateSessionRequest, ImageContent, SessionUiMessage, WireContentBlock } from "../../shared/protocol";
 import {
   clampThinkingLevel, isAbsoluteFolderInput, normalizeComparePath, scoreScopeMatch,
@@ -89,6 +89,10 @@ export function mountProjects(
   const draftComposerRoot = byId("draft-composer");
   const draftOpenEmpty = byId<HTMLButtonElement>("draft-open-empty");
   const draftError = byId("draft-error");
+  const draftStarted = byId<HTMLButtonElement>("draft-started");
+  const draftStartedDot = byId("draft-started-dot");
+  const draftStartedTitle = byId("draft-started-title");
+  const draftStartedState = byId("draft-started-state");
   const draftScopeLabel = byId("draft-scope-label");
   const draftScopePath = byId("draft-scope-path");
   const chooseScopeBtn = byId<HTMLButtonElement>("choose-scope");
@@ -126,6 +130,10 @@ export function mountProjects(
   let modelsLoaded = Boolean(bootstrap?.models);
   let modelsLoading = false;
   let creating = false;
+  /** The last session started without opening it. */
+  let started: { id: string; prompt: string } | undefined;
+  let staying = false;
+  let glowTimer: ReturnType<typeof setTimeout> | undefined;
   let requestId = 0;
   let error: string | undefined;
   let lastCatalogRevision: number | undefined = bootstrap?.sessionsRevision;
@@ -673,13 +681,26 @@ export function mountProjects(
   function renderDraftControls(): void {
     renderNodeBars();
     const current = effectiveScopePath();
-    draftStage?.toggleAttribute("data-creating", creating);
+    draftStage?.toggleAttribute("data-creating", creating && !staying);
     draftScopeLabel.textContent = labelForPath(current);
     chooseScopeBtn.title = current;
     draftScopePath.textContent = shortenPath(current, scopesCatalog.home);
     draftScopePath.title = current;
     draftOpenEmpty.disabled = creating;
     chooseScopeBtn.disabled = creating;
+  }
+
+  /** Phones show the draft without the inbox next to it, so the last started session gets a line of its own. */
+  function renderStarted(): void {
+    if (started && started.id === sessionId) started = undefined;
+    const item = started && sessions.find((entry) => entry.id === started!.id && entry.lifecycle !== "archived");
+    draftStarted.hidden = !item;
+    if (!item) return;
+    const state = describeRowState(item, false);
+    draftStartedDot.className = `session-list-dot ${state.dotClass}`;
+    draftStartedTitle.textContent = sessionDisplayTitle(item.title, started!.prompt || undefined);
+    draftStartedState.className = `session-list-meta${state.tone ? ` session-list-meta-${state.tone}` : ""}`;
+    if (draftStartedState.textContent !== state.text) draftStartedState.textContent = state.text;
   }
 
   function render(): void {
@@ -751,6 +772,7 @@ export function mountProjects(
       items: visibleSessions,
       selectedId: sessionId,
       selectedSubagentId: subagentId,
+      freshId: started?.id,
       showNodeBadges: hasMultipleNodes(),
       localNodeId,
       nodeLabels: labels,
@@ -759,6 +781,7 @@ export function mountProjects(
       archive: (item) => { void archiveFromList(item); },
       emptyText,
     });
+    renderStarted();
     renderDraftControls();
   }
 
@@ -786,13 +809,20 @@ export function mountProjects(
     }
   }
 
-  async function startSession(options: { prompt?: string; images?: ImageContent[]; clientId?: string } = {}): Promise<void> {
+  async function startSession(options: { prompt?: string; images?: ImageContent[]; clientId?: string; stay?: boolean } = {}): Promise<void> {
     if (creating) {
       if (options.clientId) emitDraft({ type: "send_result", clientId: options.clientId, ok: false, error: "Session is already starting." });
       return;
     }
     const cwd = effectiveScopePath();
     creating = true;
+    staying = Boolean(options.stay);
+    if (staying) {
+      /* Nobody walks in, so the door is not flung open: the prompt only makes the light behind it flare up. */
+      clearTimeout(glowTimer);
+      draftStage?.setAttribute("data-sent", "");
+      glowTimer = setTimeout(() => draftStage?.removeAttribute("data-sent"), 350);
+    }
     draftError.textContent = "";
     if (!options.clientId) emitDraft({ type: "error", message: "" });
     actionStatus.textContent = "Starting session…";
@@ -830,7 +860,12 @@ export function mountProjects(
         sessions = [session, ...sessions.filter((item) => item.id !== session.id)];
       }
       finish();
-      navigate(`/sessions/${session.id}`, fromNewDraft ? { replace: true } : undefined);
+      if (options.stay) {
+        started = { id: session.id, prompt: options.prompt?.trim().split("\n", 1)[0] ?? "" };
+        render();
+      } else {
+        navigate(`/sessions/${session.id}`, fromNewDraft ? { replace: true } : undefined);
+      }
       void refresh();
     } catch (cause) {
       const message = errMsg(cause);
@@ -862,7 +897,7 @@ export function mountProjects(
             selectedThinkingLevel = clampThinkingLevel(levels, action.level);
             emitDraft({ type: "state_update", state: draftSessionState(), thinkingLevels: levels });
           } else if (action.type === "send") {
-            void startSession({ prompt: action.message, images: action.images, clientId: action.clientId });
+            void startSession({ prompt: action.message, images: action.images, clientId: action.clientId, stay: action.stay });
           }
         },
         onMessage(listener) {
@@ -998,6 +1033,7 @@ export function mountProjects(
     }
   });
 
+  draftStarted.addEventListener("click", () => { if (started) navigate(`/sessions/${started.id}`); });
   draftOpenEmpty.addEventListener("click", () => { if (!creating) void startSession(); });
   newButton.addEventListener("click", () => {
     if (creating) return;
