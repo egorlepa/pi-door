@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   dateGroup, hasRunningSubagents, isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionAttention, sessionDisplayTitle, sessionScopeDisplay,
-  shortenPath, sortInboxSessions,
+  mergeAnswered, shortenPath, sortInboxSessions,
   sortSubagents, subagentTreeView, webApi, type SessionSummary,
 } from "../client";
 
@@ -176,6 +176,40 @@ test("sessionDisplayTitle falls back cleanly for empty or whitespace-only titles
   expect(sessionDisplayTitle(undefined)).toBe("New session");
   expect(sessionDisplayTitle("", "Subagent")).toBe("Subagent");
   expect(sessionDisplayTitle("  Fix auth  ")).toBe("Fix auth");
+});
+
+test("mergeAnswered lets the newer side decide: old lists cannot undo an archive, a reopen shows at once", () => {
+  const list = (updatedAt: number, lifecycle: "active" | "archived") => [makeSession({ id: "s", updatedAt, lifecycle })];
+  const answered = new Map([["s", makeSession({ id: "s", updatedAt: 20, lifecycle: "archived" })]]);
+  const show = (items: SessionSummary[]) => mergeAnswered(items, answered, new Set()).map((item) => item.lifecycle);
+  expect(show(list(10, "active"))).toEqual(["archived"]);
+  expect(show(list(20, "archived"))).toEqual(["archived"]);
+  expect(show(list(10, "active"))).toEqual(["archived"]);
+  expect(show(list(30, "active"))).toEqual(["active"]); // Reopened, here or on another device.
+  expect(show([])).toEqual([]);
+  answered.set("s", makeSession({ id: "s", updatedAt: 30, lifecycle: "active" }));
+  expect(show(list(20, "archived"))).toEqual(["active"]);
+});
+
+test("mergeAnswered keeps a created session until a list has it", () => {
+  const answered = new Map([["new", makeSession({ id: "new" })]]);
+  const created = new Set(["new"]);
+  const ids = (items: SessionSummary[]) => mergeAnswered(items, answered, created).map((item) => item.id);
+  expect(ids([makeSession({ id: "a" })])).toEqual(["new", "a"]);
+  expect(ids([makeSession({ id: "a" }), makeSession({ id: "new" })])).toEqual(["a", "new"]);
+  expect(ids([makeSession({ id: "a" })])).toEqual(["a"]);
+});
+
+test("sortInboxSessions keeps working and waiting sessions in place while their updatedAt moves", () => {
+  const ids = (updated: number[]) => sortInboxSessions([
+    makeSession({ id: "work-old", createdAt: 10, updatedAt: updated[0], status: "running" }),
+    makeSession({ id: "work-new", createdAt: 20, updatedAt: updated[1], status: "running" }),
+    makeSession({ id: "done-old", createdAt: 30, updatedAt: updated[2], attention: "done", attentionAt: 100 }),
+    makeSession({ id: "done-new", createdAt: 5, updatedAt: updated[3], attention: "done", attentionAt: 200 }),
+  ]).map((item) => item.id);
+  const order = ["done-new", "done-old", "work-new", "work-old"];
+  expect(ids([300, 301, 302, 303])).toEqual(order);
+  expect(ids([999, 301, 998, 303])).toEqual(order);
 });
 
 test("sortInboxSessions ranks pausedForRestart sessions alongside active work above idle", () => {

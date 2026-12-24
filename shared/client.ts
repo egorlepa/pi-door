@@ -109,17 +109,41 @@ export function pathBasename(pathValue: string): string {
   return trimmed.split(separator).filter(Boolean).at(-1) || trimmed;
 }
 
+const WORKING_RANK = 3;
+
 function sessionAttentionRank(item: SessionSummary): number {
   if (item.lifecycle === "archived") return 10;
   const attention = sessionAttention(item);
   if (attention === "dialog") return 0;
   if (attention === "error") return 1;
   if (attention === "done") return 2;
-  return item.status === "running" || item.activeWork || item.pausedForRestart ? 3 : 4;
+  return item.status === "running" || item.activeWork || item.pausedForRestart ? WORKING_RANK : 4;
 }
 
-const sessionSortTime = (item: SessionSummary) =>
-  sessionAttention(item) && item.attentionAt ? Math.max(item.updatedAt, item.attentionAt) : item.updatedAt;
+/** Rows keep their places while sessions work: every entry and title moves `updatedAt`, so sessions at work go by the
+    time they were created and waiting ones by the time they called. */
+function sessionSortTime(item: SessionSummary): number {
+  if (sessionAttention(item)) return item.attentionAt ?? item.updatedAt;
+  return sessionAttentionRank(item) === WORKING_RANK ? item.createdAt : item.updatedAt;
+}
+
+/** Lists can be older than what the server already answered to this page: a hub sends its copy of the other nodes.
+    `answered` holds those answers. The newer side decides whether a session is archived, so an old list cannot undo an
+    archive and a reopened session is back at once. A created session stays until the first list that has it. */
+export function mergeAnswered(items: readonly SessionSummary[], answered: Map<string, SessionSummary>, created: Set<string>): SessionSummary[] {
+  const merged = items.map((item) => {
+    created.delete(item.id);
+    const answer = answered.get(item.id);
+    if (!answer || item.updatedAt >= answer.updatedAt || item.lifecycle === answer.lifecycle) return item;
+    return withLifecycle(item, answer);
+  });
+  const missing = [...created].flatMap((id) => answered.get(id) ?? []);
+  return [...missing, ...merged];
+}
+
+export function withLifecycle(item: SessionSummary, { lifecycle, archiveReason, status, updatedAt }: SessionSummary): SessionSummary {
+  return { ...item, lifecycle, archiveReason, status, updatedAt, attention: undefined, activeWork: false };
+}
 
 export function sortInboxSessions(items: readonly SessionSummary[]): SessionSummary[] {
   return items.toSorted((a, b) =>

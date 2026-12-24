@@ -595,10 +595,11 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   async function archive(opts?: { reason?: string; force?: boolean }): Promise<void> {
     if (disposed) return;
     try {
-      await webApi(`${base}/archive`, {
+      const { session } = await webApi<{ session: SessionSummary }>(`${base}/archive`, {
         ...(opts?.reason ? { reason: opts.reason } : {}),
         ...(opts?.force ? { force: true } : {}),
       });
+      projects?.lifecycleChanged(session);
       closeSession();
     } catch (error) {
       respond({ type: "error", message: errMsg(error) });
@@ -607,7 +608,10 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
 
   async function reopen(): Promise<void> {
     if (disposed) return;
-    try { await webApi(`${base}/reopen`, {}); }
+    try {
+      const { session } = await webApi<{ session: SessionSummary }>(`${base}/reopen`, {});
+      projects?.lifecycleChanged(session);
+    }
     catch (error) { respond({ type: "error", message: errMsg(error) }); }
   }
 

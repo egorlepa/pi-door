@@ -132,3 +132,67 @@ export function prepareMessageRise(inner: HTMLElement): () => void {
     requestAnimationFrame(follow);
   };
 }
+
+const SLIDE_MS = 260;
+const SLIDE_EASING = "cubic-bezier(0.2, 0.8, 0.2, 1)";
+/** More rows than this coming or going at once is a reload, not an event worth showing. */
+const SLIDE_MAX_CHANGES = 3;
+
+interface PlacedRow { el: HTMLElement; top: number; left: number; width: number; height: number }
+
+/** Keeps a list calm: rows slide to their new places, a new one fades into the gap, a gone one fades out of it.
+    Call after every commit; rows are found by `data-motion`. */
+export function createListMotion(): (root: HTMLElement, view?: string) => void {
+  let placed = new Map<string, PlacedRow>();
+  let shownView: string | undefined;
+  const slides = new WeakMap<HTMLElement, Animation>();
+  const timing = { duration: SLIDE_MS, easing: SLIDE_EASING };
+
+  return (root, view) => {
+    const before = placed;
+    placed = new Map();
+    const sameView = view === shownView;
+    shownView = view;
+    if (!root.clientHeight) return; // Hidden: whatever is shown next starts still.
+    for (const el of root.querySelectorAll<HTMLElement>("[data-motion]")) {
+      placed.set(el.dataset.motion!, { el, top: el.offsetTop, left: el.offsetLeft, width: el.offsetWidth, height: el.offsetHeight });
+    }
+    const came = [...placed.keys()].filter((id) => !before.has(id));
+    const gone = [...before.keys()].filter((id) => !placed.has(id));
+    if (!before.size || !sameView || came.length + gone.length > SLIDE_MAX_CHANGES || document.hidden || !motionAllowed()) return;
+
+    const stayed = [...placed.keys()].filter((id) => before.has(id));
+    const swapped = [...before.keys()].filter((id) => placed.has(id)).some((id, i) => id !== stayed[i]);
+    for (const id of stayed) {
+      const { el, top, height } = placed.get(id)!;
+      const old = before.get(id)!;
+      const grew = height - old.height;
+      if (grew > 0) {
+        // Its new part opens together with the gap below; the negative insets spare the glow of the status slit.
+        el.animate([{ clipPath: `inset(-12px -12px ${grew}px -12px)` }, { clipPath: "inset(-12px -12px 0 -12px)" }], timing);
+      }
+      if (top === old.top) continue;
+      // An interrupted slide goes on from where the row is right now.
+      const running = slides.get(el);
+      const shift = running?.playState === "running" ? parseFloat(getComputedStyle(el).translate.split(" ")[1] ?? "0") || 0 : 0;
+      running?.cancel();
+      const from = old.top + shift - top;
+      const above = swapped && from > 0 ? { zIndex: 1, backgroundColor: "var(--panel)" } : {};
+      slides.set(el, el.animate([{ translate: `0 ${from}px`, ...above }, { translate: "0 0", ...above }], timing));
+    }
+    for (const id of came) {
+      placed.get(id)!.el.animate([{ opacity: 0, translate: "0 -6px" }, {}], { ...timing, delay: 100, fill: "backwards" });
+    }
+    for (const id of gone) {
+      const { el, top, left, width } = before.get(id)!;
+      const ghost = el.cloneNode(true) as HTMLElement;
+      delete ghost.dataset.motion;
+      ghost.inert = true;
+      ghost.ariaHidden = "true";
+      ghost.style.cssText = `position: absolute; top: ${top}px; left: ${left}px; width: ${width}px;`;
+      root.append(ghost);
+      const fade = ghost.animate([{}, { opacity: 0 }], { duration: 90, easing: "ease-out", fill: "forwards" });
+      fade.onfinish = fade.oncancel = () => ghost.remove();
+    }
+  };
+}

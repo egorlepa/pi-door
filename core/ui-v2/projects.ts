@@ -2,8 +2,8 @@ import { mountDraftComposer } from "../../ui/index";
 import { describeRowState, mountSessionList } from "../../ui/session-list";
 import type { CreateSessionRequest, ImageContent, SessionUiMessage, WireContentBlock } from "../../shared/protocol";
 import {
-  clampThinkingLevel, isAbsoluteFolderInput, normalizeComparePath, scoreScopeMatch,
-  sessionAttention, sessionDisplayTitle, sessionScopeDisplay, shortenPath, WebApiError, webApi,
+  clampThinkingLevel, isAbsoluteFolderInput, mergeAnswered, normalizeComparePath, scoreScopeMatch,
+  sessionAttention, sessionDisplayTitle, sessionScopeDisplay, shortenPath, webApi, WebApiError, withLifecycle,
   type DraftModelOption, type DraftModelsResponse, type FolderEntry, type FolderListing,
   type FolderSearchResponse, type NodeInfo, type NodesResponse, type ScopePreset,
   type ScopesResponse, type SessionSummary, type WebBootstrapData,
@@ -50,6 +50,7 @@ export type NavigateFn = (to: string, options?: NavigateOptions) => void;
 export interface ProjectsController {
   setRoute(route: AppRoute): void;
   getSession(id: string): SessionSummary | undefined;
+  lifecycleChanged(session: SessionSummary): void;
   getNodes(): readonly NodeInfo[];
   getLocalNodeId(): string | undefined;
   getNodeLabel(nodeId: string): string;
@@ -133,6 +134,8 @@ export function mountProjects(
   /** The last session started without opening it. */
   let started: { id: string; prompt: string } | undefined;
   let staying = false;
+  const answered = new Map<string, SessionSummary>();
+  const created = new Set<string>();
   let glowTimer: ReturnType<typeof setTimeout> | undefined;
   let requestId = 0;
   let error: string | undefined;
@@ -747,7 +750,10 @@ export function mountProjects(
       document.title = `${displayTitle} - Door`;
     }
 
-    const attentionCount = sessions.filter((item) => item.lifecycle !== "archived" && Boolean(sessionAttention(item))).length;
+    /* The session on the screen is being read right now: it does not jump up as "ready" until the server hears of it. */
+    const reading = !subagentId && document.visibilityState === "visible" ? sessionId : undefined;
+    const shown = sessions.map((item) => item.id === reading && item.attention === "done" ? { ...item, attention: undefined } : item);
+    const attentionCount = shown.filter((item) => item.lifecycle !== "archived" && Boolean(sessionAttention(item))).length;
     attentionBadge.hidden = attentionCount === 0;
     if (attentionCount > 0) {
       attentionBadge.textContent = String(attentionCount);
@@ -759,8 +765,8 @@ export function mountProjects(
 
     newButton.disabled = creating;
     const visibleSessions = inboxNodeFilter
-      ? sessions.filter((item) => item.nodeId === inboxNodeFilter)
-      : sessions;
+      ? shown.filter((item) => item.nodeId === inboxNodeFilter)
+      : shown;
     const emptyText = error ?? (!loaded
       ? "Loading sessions…"
       : visibleSessions.length
@@ -772,7 +778,7 @@ export function mountProjects(
       items: visibleSessions,
       selectedId: sessionId,
       selectedSubagentId: subagentId,
-      freshId: started?.id,
+      view: inboxNodeFilter,
       showNodeBadges: hasMultipleNodes(),
       localNodeId,
       nodeLabels: labels,
@@ -785,13 +791,20 @@ export function mountProjects(
     renderDraftControls();
   }
 
+  /** The server's answer to an archive or a reopen: shown right away, without waiting for the next list. */
+  function takeLifecycle(session: SessionSummary): void {
+    answered.set(session.id, session);
+    created.delete(session.id);
+    sessions = sessions.map((item) => item.id === session.id ? withLifecycle(item, session) : item);
+  }
+
   async function archiveFromList(item: SessionSummary): Promise<void> {
     actionStatus.textContent = "";
     const archiveUrl = `/api/sessions/${encodeURIComponent(item.id)}/archive`;
     const runArchive = async (force: boolean) => {
-      await webApi(archiveUrl, force ? { force: true } : {});
+      const { session } = await webApi<{ session: SessionSummary }>(archiveUrl, force ? { force: true } : {});
       onEvictSession?.(item.id);
-      sessions = sessions.filter((entry) => entry.id !== item.id);
+      takeLifecycle(session);
       if (item.id === sessionId) navigate("/", { replace: true });
       else render();
       await refresh();
@@ -825,7 +838,7 @@ export function mountProjects(
     }
     draftError.textContent = "";
     if (!options.clientId) emitDraft({ type: "error", message: "" });
-    actionStatus.textContent = "Starting session…";
+    actionStatus.textContent = "";
     renderDraftControls();
     newButton.disabled = true;
     const finish = () => {
@@ -851,12 +864,14 @@ export function mountProjects(
           ...(img.url ? { url: img.url } : {}),
         }));
       }
-      const created = await webApi<{ session: SessionSummary } | SessionSummary>("/api/sessions", payload);
-      const session = "session" in created && created.session ? created.session : created as SessionSummary;
+      const answer = await webApi<{ session: SessionSummary } | SessionSummary>("/api/sessions", payload);
+      const session = "session" in answer && answer.session ? answer.session : answer as SessionSummary;
       remember(session.cwd);
       if (options.clientId) emitDraft({ type: "send_result", clientId: options.clientId, ok: true });
       const fromNewDraft = !sessionId && new URLSearchParams(location.search).get("new") === "1";
       if (options.prompt !== undefined || (options.images?.length ?? 0) > 0) {
+        answered.set(session.id, session);
+        created.add(session.id);
         sessions = [session, ...sessions.filter((item) => item.id !== session.id)];
       }
       finish();
@@ -1089,6 +1104,10 @@ export function mountProjects(
     } catch { /* Single-node fallback if /api/nodes is unavailable. */ }
   }
 
+  function applySessions(raw: SessionSummary[]): void {
+    sessions = mergeAnswered(raw.filter((item) => !item.parentSessionId), answered, created);
+  }
+
   async function refresh(): Promise<void> {
     const request = ++requestId;
     try {
@@ -1098,7 +1117,7 @@ export function mountProjects(
         applyNodesUpdate(response.nodes);
       }
       const raw = Array.isArray(response.sessions) ? response.sessions : [];
-      sessions = raw.filter((item) => !item.parentSessionId);
+      applySessions(raw);
       error = undefined;
       loaded = true;
       onSessionsUpdated?.(sessions, raw, nodes);
@@ -1164,7 +1183,7 @@ export function mountProjects(
         if (Array.isArray(payload?.sessions)) {
           requestId++;
           const raw = payload.sessions;
-          sessions = raw.filter((item) => !item.parentSessionId);
+          applySessions(raw);
           error = undefined;
           loaded = true;
           onSessionsUpdated?.(sessions, raw, nodes);
@@ -1192,6 +1211,7 @@ export function mountProjects(
       render();
     },
     getSession: (id: string) => sessions.find((item) => item.id === id),
+    lifecycleChanged(session: SessionSummary) { takeLifecycle(session); render(); },
     getNodes: () => nodes,
     getLocalNodeId: () => localNodeId,
     getNodeLabel: (id: string) => nodes.find((n) => n.id === id)?.label || id,

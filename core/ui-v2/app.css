@@ -462,7 +462,8 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
   &:disabled { opacity: 0.5; cursor: default; }
 }
 #project-action-status { flex: none; margin: 0; color: var(--fg-2); font-size: var(--fs-small); &:not(:empty) { padding: 4px 20px 8px; } }
-#project-sessions { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-block-end: 12px; }
+/* Rows slide to their places (ui/motion.ts), so the browser must not shift the scroll for them. */
+#project-sessions { position: relative; overflow-anchor: none; flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-block-end: 12px; }
 
 .inbox-node-bar {
   flex: none; display: flex; align-items: center; gap: 5px; padding: 0 12px 8px;
@@ -481,7 +482,7 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 }
 
 .session-list { display: flex; flex-direction: column; gap: 2px; list-style: none; margin: 0; padding: 0 8px; }
-.session-list-item { display: flex; flex-direction: column; }
+.session-list-item { position: relative; display: flex; flex-direction: column; }
 .session-list-head { position: relative; display: flex; align-items: center; min-width: 0; border-radius: var(--r-m); }
 .session-list-row {
   display: flex; align-items: flex-start; gap: 11px; flex: 1; min-width: 0; width: 100%;
@@ -561,7 +562,7 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 .session-subagent-fold-chevron { flex: none; margin-inline: -3px; }
 
 .session-archive-fold {
-  margin-top: 10px;
+  position: relative; margin-top: 10px;
   &[open] > .session-archive-summary > .session-archive-chevron { rotate: 0deg; }
   &::details-content { interpolate-size: allow-keywords; overflow: clip; }
   &:not([open])::details-content { block-size: 0; }
@@ -1690,7 +1691,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
   }
   .user-sending-meta { overflow: hidden; interpolate-size: allow-keywords; animation: sending-late 0.2s ease-out 0.6s backwards; }
 
-  .session-list-item.is-fresh, .draft-started { overflow: clip; interpolate-size: allow-keywords; animation: row-in 0.32s var(--ease-out); }
+  .draft-started { overflow: clip; interpolate-size: allow-keywords; animation: row-in 0.32s var(--ease-out); }
 
   /* The one big gesture: the door. */
   .action-btn:active:not(:disabled) { scale: 0.92; }

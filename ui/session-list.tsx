@@ -1,11 +1,12 @@
 import { render } from "preact";
-import { useEffect, useId, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   dateGroup, sessionAttention, sessionDisplayTitle, sessionScopeDisplay, sortInboxSessions, sortSubagents, subagentTreeView, type SessionSummary, type SubagentFold,
 } from "../shared/client";
 import type { SubagentItem } from "../shared/protocol";
 import { formatTokens, shortModelName } from "../shared/session-state";
 import { ArchiveIcon } from "./icons";
+import { createListMotion } from "./motion";
 
 interface SessionListData {
   items: SessionSummary[];
@@ -18,8 +19,8 @@ interface SessionListData {
 type SessionListProps = SessionListData & {
   selectedId?: string;
   selectedSubagentId?: string;
-  /** The session just started from the draft: its row grows in. */
-  freshId?: string;
+  /** What the list shows (a node filter): rows of another view replace each other without motion. */
+  view?: string;
   open: (id: string) => void;
   openSubagent?: (parentId: string, subagentId: string) => void;
   archive: (item: SessionSummary) => void;
@@ -109,7 +110,6 @@ interface TreeState {
 }
 
 interface RowContext extends TreeState {
-  freshId?: string;
   selectedId?: string;
   selectedSubagentId?: string;
   showNodeBadges?: boolean;
@@ -169,11 +169,10 @@ function renderRow(item: SessionSummary, archived: boolean, ctx: RowContext) {
     item.nodeOffline && !archived ? "session-list-item-offline" : "",
     hasSubagents ? "session-list-item-has-children" : "",
     expanded ? "is-tree-open" : "",
-    item.id === ctx.freshId ? "is-fresh" : "",
   ].filter(Boolean).join(" ");
 
   return (
-    <li key={item.id} class={itemClass}>
+    <li key={item.id} class={itemClass} data-motion={archived ? undefined : item.id}>
       <div class="session-list-head">
         <button
           type="button"
@@ -291,7 +290,9 @@ const withoutKey = <T,>(record: Readonly<Record<string, T>>, ids: readonly strin
   return copy;
 };
 
-function SessionList({ items, emptyText, selectedId, selectedSubagentId, freshId, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive }: SessionListProps) {
+function SessionList({ items, emptyText, selectedId, selectedSubagentId, view, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive, root }: SessionListProps & { root: HTMLElement }) {
+  const motion = useRef(createListMotion());
+  useLayoutEffect(() => { motion.current(root, view); });
   const ordered = sortInboxSessions(items);
   const activeItems: SessionSummary[] = [];
   const archivedItems: SessionSummary[] = [];
@@ -338,7 +339,7 @@ function SessionList({ items, emptyText, selectedId, selectedSubagentId, freshId
   }, [items]);
 
   const ctx: RowContext = {
-    selectedId, selectedSubagentId, freshId, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive, sublistBaseId, expanded, showAll,
+    selectedId, selectedSubagentId, showNodeBadges, localNodeId, nodeLabels, open, openSubagent, archive, sublistBaseId, expanded, showAll,
     toggleExpanded: (id, next, defaultExpanded) => {
       setExpanded((prev) => next === defaultExpanded ? withoutKey(prev, [id]) : { ...prev, [id]: next });
       if (!next) setShowAll((prev) => withoutKey(prev, [id]));
@@ -357,6 +358,7 @@ function SessionList({ items, emptyText, selectedId, selectedSubagentId, freshId
       {archivedItems.length > 0 && (
         <details
           class="session-archive-fold"
+          data-motion="archive"
           open={archiveOpen}
           onToggle={(ev) => setArchiveOpen((ev.currentTarget as HTMLDetailsElement).open)}
         >
@@ -380,5 +382,5 @@ function SessionList({ items, emptyText, selectedId, selectedSubagentId, freshId
 }
 
 export function mountSessionList(root: HTMLElement, props: SessionListProps): void {
-  render(<SessionList {...props} />, root);
+  render(<SessionList {...props} root={root} />, root);
 }
