@@ -132,7 +132,7 @@ body, button, input, select, textarea { font-variant-ligatures: none; }
 
 /* Shared truncation */
 #draft-node-label, #draft-scope-label, #session-title, .top-bar-scope, .top-bar-git-branch, .draft-scope-path,
-.session-list-scope, .session-list-title, .session-subagent-name, .recent-tile-label, .recent-tile-path,
+.session-list-scope, .session-list-title, .session-subagent-name,
 .compaction-point-label, .model-change-label, .user-skill-path, .user-file-name,
 .attachment-file-name, .archived-banner-reason, .pill-main, .popover-label,
 .autocomplete-description, .agent-name, .agent-meta, .scope-menu-label, .scope-menu-detail,
@@ -390,24 +390,6 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 .draft-heading, .draft-path-row { text-shadow: 0 0 6px var(--stage), 0 1px 2px var(--stage); }
 .draft-path-row { --fg-2: #d0d0d0; display: flex; align-items: center; justify-content: center; gap: 6px; min-width: 0; min-height: 28px; margin-block-start: -8px; }
 .draft-scope-path { font-family: var(--font-mono); font-size: var(--fs-tiny); color: var(--fg-2); }
-
-.draft-recents { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.recent-tile {
-  position: relative; display: flex; align-items: stretch; gap: 11px; min-width: 0; padding: 10px 12px;
-  border: 1px solid var(--line); border-radius: var(--r-m);
-  background: var(--panel); color: var(--fg); text-align: start; cursor: pointer;
-  &::before { content: ""; flex: none; width: 3px; border-radius: 2px; background: var(--fg-3); opacity: 0.5; }
-  &:hover:not(:disabled) { background: var(--raise); &::before { opacity: 1; } }
-  &:disabled { opacity: 0.6; cursor: default; }
-  &[aria-pressed="true"] {
-    --fg: var(--on-accent); --fg-2: color-mix(in oklab, white 78%, transparent);
-    border-color: transparent; background: var(--select);
-    &::before { opacity: 1; background: var(--info); }
-  }
-}
-.recent-tile-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.recent-tile-label { font-weight: 550; line-height: 1.35; }
-.recent-tile-path { font-family: var(--font-mono); font-size: 0.6875rem; line-height: 1.4; color: var(--fg-2); }
 
 #draft-composer .composer-wrap { padding: 0; &::before { display: none; } }
 #draft-composer .composer-card { max-width: none; }
@@ -1488,12 +1470,11 @@ dialog.lightbox {
 .fv-error-card .fv-card-meta { color: var(--err); }
 
 /* === Keyboard focus: a lift of the surface, never a frame === */
-button:not(.btn-primary, .btn-danger, .action-btn, .recent-tile, .turn-nav-tick, .image-preview-btn, .attachment-remove, #new-session, .draft-scope-trigger):focus-visible,
+button:not(.btn-primary, .btn-danger, .action-btn, .turn-nav-tick, .image-preview-btn, .attachment-remove, #new-session, .draft-scope-trigger):focus-visible,
 summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .session-list-row:focus-visible {
   background-color: color-mix(in oklab, var(--fg) 15%, var(--focus-base, transparent)); color: var(--fg);
 }
-#new-session:focus-visible, .recent-tile:not([aria-pressed="true"]):focus-visible { background: var(--field); }
-.recent-tile[aria-pressed="true"]:focus-visible { background: var(--button); }
+#new-session:focus-visible { background: var(--field); }
 .draft-scope-trigger:focus-visible { background: var(--field); }
 .image-preview-btn:focus-visible img { opacity: 0.78; }
 .attachment-remove:focus-visible { background: var(--err); }
@@ -1604,7 +1585,6 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
   #new-session { min-height: 46px; }
   #project-panel .session-list-row { min-height: 52px; }
 
-  .draft-recents { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #folder-path, .fe-search-input, .scope-search-input { font-size: 1rem; }
   .folder-selected-preview { display: none; }
   .folder-picker-body { flex-direction: column; }
@@ -1700,7 +1680,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
   .door-scene { transition: --door-angle 1.4s var(--ease-out); @starting-style { --door-angle: -4deg; } }
   #conversation { transition: opacity 0.18s ease; @starting-style { opacity: 0; } }
 
-  .btn, .icon-btn, .pill-btn, .action-btn, .recent-tile, .card-toggle, .session-list-row, #new-session, .draft-scope-trigger, .user-skill-chip, .code-copy-btn {
+  .btn, .icon-btn, .pill-btn, .action-btn, .card-toggle, .session-list-row, #new-session, .draft-scope-trigger, .user-skill-chip, .code-copy-btn {
     transition: background-color 0.13s ease, color 0.13s ease, border-color 0.13s ease, opacity 0.13s ease;
   }
   .composer-card { transition: border-color 0.16s ease, background-color 0.16s ease; }
@@ -1740,11 +1720,11 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
 
 @media (forced-colors: active) {
   :focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
-  .session-list-dot, .tool-dot, .pill-dot, .node-dot, .recent-tile::before { forced-color-adjust: none; background: CanvasText; }
+  .session-list-dot, .tool-dot, .pill-dot, .node-dot { forced-color-adjust: none; background: CanvasText; }
   .dot-running, .session-list-dot-running, .session-list-dot-dialog, .session-list-dot-unread { background: Highlight; }
   .door-scene { display: none; }
   .user-bubble, .btn, .step-icon { border: 1px solid CanvasText; }
-  .popover-item-selected, .thinking-steps button[aria-pressed="true"], .icon-btn.is-active, .pill-active, .recent-tile[aria-pressed="true"], .fe-tab.is-active, .fv-tab-item.is-selected {
+  .popover-item-selected, .thinking-steps button[aria-pressed="true"], .icon-btn.is-active, .pill-active, .fe-tab.is-active, .fv-tab-item.is-selected {
     outline: 2px solid Highlight; outline-offset: -2px;
   }
   .context-progress { border: 1px solid CanvasText; &::-webkit-progress-value { background: Highlight; } &::-moz-progress-bar { background: Highlight; } }

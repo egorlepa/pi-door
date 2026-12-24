@@ -15,7 +15,7 @@ import { openResilientEventSource } from "./sse";
 const RECENT_KEY = "pi-door.recent-projects";
 const LAST_SCOPE_KEY = "pi-door.last-scope";
 const LAST_NODE_KEY = "pi-door.last-node";
-const MAX_RECENT_TILES = 6;
+const NODE_LABEL_KEY = "pi-door.node-label";
 /* Throwaway folders are offered again only when they were picked by hand. */
 const TEMP_FOLDER = /^(?:\/private)?\/(?:tmp|var\/folders)(?:\/|$)/;
 
@@ -91,7 +91,6 @@ export function mountProjects(
   const draftError = byId("draft-error");
   const draftScopeLabel = byId("draft-scope-label");
   const draftScopePath = byId("draft-scope-path");
-  const draftRecents = byId("draft-recents");
   const chooseScopeBtn = byId<HTMLButtonElement>("choose-scope");
   const scopeMenu = byId("scope-menu");
   const scopeSearchInput = byId<HTMLInputElement>("scope-search");
@@ -142,7 +141,6 @@ export function mountProjects(
   let scopeSearchAbort: AbortController | undefined;
   let scopeStatusTimer: ReturnType<typeof setTimeout> | undefined;
   let scopeOpenedByTouch = false;
-  let recentTilesKey = "";
 
   const draftListeners = new Set<(message: SessionUiMessage) => void>();
   const emitDraft = (message: SessionUiMessage) => { for (const listener of draftListeners) listener(message); };
@@ -590,12 +588,22 @@ export function mountProjects(
 
   function renderNodeBars(): void {
     const multi = hasMultipleNodes();
-    if (chooseNodeBtn) {
+    /* Until the server answers, the button stands in its place with the last known name: the heading must not move. */
+    const lastLabel = nodes.length === 0 ? readStoredString(NODE_LABEL_KEY) : undefined;
+    if (chooseNodeBtn && lastLabel) {
+      chooseNodeBtn.hidden = false;
+      chooseNodeBtn.disabled = true;
+      if (draftNodeLabel) draftNodeLabel.textContent = lastLabel;
+    } else if (chooseNodeBtn) {
       chooseNodeBtn.hidden = !multi;
+      if (nodes.length > 0) writeStorage(NODE_LABEL_KEY, "");
       if (multi) {
         const activeId = activeDraftNodeId();
         const activeNode = nodes.find((n) => n.id === activeId) ?? nodes[0];
-        if (draftNodeLabel && activeNode) draftNodeLabel.textContent = activeNode.label || activeNode.id;
+        if (draftNodeLabel && activeNode) {
+          draftNodeLabel.textContent = activeNode.label || activeNode.id;
+          writeStorage(NODE_LABEL_KEY, draftNodeLabel.textContent);
+        }
         if (draftNodeDot && activeNode) {
           draftNodeDot.className = `node-dot ${activeNode.online ? "is-online" : "is-offline"}`;
         }
@@ -662,35 +670,10 @@ export function mountProjects(
     void loadModels();
   }
 
-  /** Tiles keep their order while the set of folders is the same, so picking one does not make them jump. */
-  function renderRecentTiles(current: string): void {
-    const paths = allRecentFolders(MAX_RECENT_TILES);
-    draftRecents.hidden = paths.length < 2;
-    const home = scopesCatalog.home || undefined;
-    const key = JSON.stringify([home, paths.map((path) => [path, labelForPath(path)]).sort()]);
-    if (key !== recentTilesKey) {
-      recentTilesKey = key;
-      draftRecents.replaceChildren(...paths.map((path) => {
-        const tile = Object.assign(createEl("button", "recent-tile"), { type: "button" as const, title: path });
-        tile.dataset.path = path;
-        const text = createEl("span", "recent-tile-text");
-        text.append(createEl("span", "recent-tile-label", labelForPath(path)), createEl("span", "recent-tile-path", shortenPath(path, home)));
-        tile.append(text);
-        return tile;
-      }));
-    }
-    const selected = normalizeComparePath(current);
-    for (const tile of draftRecents.querySelectorAll<HTMLButtonElement>(".recent-tile")) {
-      tile.setAttribute("aria-pressed", String(tile.dataset.path === selected));
-      tile.disabled = creating;
-    }
-  }
-
   function renderDraftControls(): void {
     renderNodeBars();
     const current = effectiveScopePath();
     draftStage?.toggleAttribute("data-creating", creating);
-    renderRecentTiles(current);
     draftScopeLabel.textContent = labelForPath(current);
     chooseScopeBtn.title = current;
     draftScopePath.textContent = shortenPath(current, scopesCatalog.home);
@@ -1015,10 +998,6 @@ export function mountProjects(
     }
   });
 
-  draftRecents.addEventListener("click", (event) => {
-    const tile = event.target instanceof Element ? event.target.closest<HTMLButtonElement>(".recent-tile") : null;
-    if (tile?.dataset.path) selectScope(tile.dataset.path, !window.matchMedia("(pointer: coarse)").matches);
-  });
   draftOpenEmpty.addEventListener("click", () => { if (!creating) void startSession(); });
   newButton.addEventListener("click", () => {
     if (creating) return;
