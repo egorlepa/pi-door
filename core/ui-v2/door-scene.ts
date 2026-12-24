@@ -388,18 +388,15 @@ export function mountDoorScene(stage: HTMLElement): void {
   let quality = 1;
   let slowFrames = 0;
   let livelyUntil = 0;
-  let pointer: { x: number; y: number } | undefined;
-  let leanX = 0;
-  let leanY = 0;
+  let pointer: { x: number } | undefined;
+  let pull = 0;
   let unit = 100;
   let ratio = 1;
   const angle = new Spring(0);
   const lever = new Spring(0);
-  const camX = new Spring(0);
-  const camY = new Spring(0);
   const zoom = new Spring(1);
   const exposure = new Spring(1);
-  const moving = [angle, lever, camX, camY, zoom, exposure];
+  const moving = [angle, lever, zoom, exposure];
 
   function init(): boolean {
     if (failed) return false;
@@ -446,7 +443,7 @@ export function mountDoorScene(stage: HTMLElement): void {
     gl.viewport(0, 0, canvas.width, canvas.height);
     for (const pass of [scene, dust]) {
       gl.useProgram(pass.program);
-      gl.uniform3f(pass.at.uCam, camX.value, 1.15 + camY.value, 6);
+      gl.uniform3f(pass.at.uCam, 0, 1.15, 6);
       gl.uniform4f(pass.at.uLeaf, Math.cos(theta), Math.sin(theta), Math.max(-0.1, lever.value), theta);
       gl.uniform1f(pass.at.uTime, clock + 40);
       gl.uniform4f(pass.at.uView, canvas.width * px, canvas.height * px, BELOW / unit, px);
@@ -467,19 +464,16 @@ export function mountDoorScene(stage: HTMLElement): void {
     const creating = stage.hasAttribute("data-creating");
     const length = stage.querySelector<HTMLTextAreaElement>(".prompt-input")?.value.length ?? 0;
     const opened = intro > 0.55;
-    angle.target = !opened ? 0 : creating ? 112 * RAD : length ? (56 + 16 * (1 - Math.exp(-length / 90))) * RAD : 40 * RAD;
-    /* The viewer leans after the pointer anywhere in the window. The pointer drags the lean on a slack leash, so
-       darting between neighbouring tiles leaves the door still and only a real move across the screen turns it. */
+    /* The pointer pulls the free edge of the leaf: left opens the door wider, right pushes it to. It drags on a
+       slack leash, so darting between neighbouring tiles leaves the door still. */
     if (pointer) {
       const box = stage.getBoundingClientRect();
-      const drag = (from: number, to: number, slack: number) =>
-        Math.max(to - slack, Math.min(to + slack, from));
-      const at = (value: number, start: number, size: number) => Math.max(-0.5, Math.min(0.5, (value - start) / size - 0.5));
-      leanX = drag(leanX, at(pointer.x, box.left, box.width), Math.min(0.3, 150 / box.width));
-      leanY = drag(leanY, at(pointer.y, box.top, box.height), Math.min(0.3, 110 / box.height));
-      camX.target = leanX * 1.7;
-      camY.target = leanY * -0.4;
+      const at = Math.max(-0.5, Math.min(0.5, (pointer.x - box.left) / box.width - 0.5));
+      const slack = Math.min(0.3, 150 / box.width);
+      pull = Math.max(at - slack, Math.min(at + slack, pull));
     }
+    const ajar = length ? 56 + 16 * (1 - Math.exp(-length / 90)) : 40;
+    angle.target = !opened ? 0 : (creating ? 112 : ajar - pull * 38) * RAD;
     lever.target = intro > 0.2 && intro < 0.95 ? 0.62 : 0;
     zoom.target = creating ? 1.18 : 1;
     exposure.target = creating ? 1.5 : 1;
@@ -505,8 +499,6 @@ export function mountDoorScene(stage: HTMLElement): void {
     const speed = aim();
     angle.step(dt, speed, 0.72);
     lever.step(dt, 17, 0.6);
-    camX.step(dt, 7, 1);
-    camY.step(dt, 7, 1);
     zoom.step(dt, 5, 1);
     exposure.step(dt, 5, 1);
     /* Without input the air slows to a stop and the loop ends. */
@@ -550,7 +542,7 @@ export function mountDoorScene(stage: HTMLElement): void {
   /* Only remember the position here; the next frame reads it once, however often the mouse reports. */
   window.addEventListener("pointermove", (event) => {
     if (!visible || event.pointerType !== "mouse" || reduced.matches) return;
-    pointer = { x: event.clientX, y: event.clientY };
+    pointer = { x: event.clientX };
     livelyUntil = performance.now() + 400;
     wake();
   }, { passive: true });
