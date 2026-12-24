@@ -2,6 +2,7 @@ import { render } from "preact";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { SessionUiMessage } from "../shared/protocol";
 import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
+import { createFeedMotion, prepareMessageRise } from "./motion";
 import { SessionClientContext, ViewActiveContext, useViewActive, type SessionClient } from "./session-client";
 import { useSessionState } from "./session-state";
 import { Transcript } from "./transcript";
@@ -94,8 +95,10 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
       lastScroll.current = { top: list.scrollTop, height: list.scrollHeight, viewportHeight: list.clientHeight };
       setShowJump(list.scrollHeight - list.scrollTop - list.clientHeight > 2);
     }
+    const motion = createFeedMotion(list, inner, stickToBottom);
     const observer = new ResizeObserver(() => {
       if (!activeRef.current || !list.clientHeight) return;
+      if (motion.follow()) return;
       if (stickToBottom.current) pinToBottom();
       else handleScroll();
     });
@@ -104,6 +107,7 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
     list.addEventListener("wheel", handleWheel, { passive: true });
     return () => {
       observer.disconnect();
+      motion.dispose();
       list.removeEventListener("wheel", handleWheel);
     };
   }, [active, handleWheel]);
@@ -132,7 +136,12 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
     list.scrollTo({ top: clampedTop, behavior: reducedMotion ? "auto" : "smooth" });
     list.focus({ preventScroll: true });
   }, []);
-  const handleSubmit = useCallback(() => { if (submit()) jumpToBottom(); }, [submit, jumpToBottom]);
+  const handleSubmit = useCallback(() => {
+    const rise = innerRef.current ? prepareMessageRise(innerRef.current) : undefined;
+    if (!submit()) return;
+    jumpToBottom();
+    rise?.();
+  }, [submit, jumpToBottom]);
 
   return (
     <div class="shell">

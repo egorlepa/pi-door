@@ -371,7 +371,7 @@ test("buildTranscriptEntries groups single and multi worklog items, splits on te
   };
   const duringThinking = buildTranscriptEntries(base, thinkingOnly);
   const duringTool = buildTranscriptEntries(base, thinkingWithTool);
-  const afterCommit = buildTranscriptEntries([...base, thinkingWithTool], null);
+  const afterCommit = buildTranscriptEntries([...base, { ...thinkingWithTool, timestamp: 900 }], null);
   expect(duringThinking[1]?.kind).toBe("worklog");
   expect(duringTool[1]?.kind).toBe("worklog");
   expect(afterCommit[1]?.kind).toBe("worklog");

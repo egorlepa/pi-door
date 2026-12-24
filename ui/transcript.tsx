@@ -898,6 +898,7 @@ export function buildTranscriptEntries(
     worklog.push(item);
   };
 
+  // Keys leave the timestamp out: it changes when a turn is committed, and the cards would be mounted anew.
   const processAssistant = (msg: AssistantAgentMessage, msgIndex: number, isStreaming: boolean) => {
     const isAborted = msg.stopReason === "aborted";
     const grouped = groupAssistantBlocks(msg.content);
@@ -910,16 +911,16 @@ export function buildTranscriptEntries(
     let lastTextEntryIdx = -1;
     for (const { index: blockIdx, block } of grouped) {
       if (block.type === "thinking") {
-        const key = `wl-${msgIndex}-${msg.timestamp}-${blockIdx}`;
+        const key = `wl-${msgIndex}-${blockIdx}`;
         pushWorklogItem({ kind: "thinking", key, block, timestamp: msg.timestamp }, key);
       } else if (block.type === "toolCall") {
-        const key = block.id ? `tc-${block.id}` : `wl-${msgIndex}-${msg.timestamp}-${blockIdx}`;
-        const groupKey = `wl-${msgIndex}-${msg.timestamp}-${blockIdx}`;
+        const key = block.id ? `tc-${block.id}` : `wl-${msgIndex}-${blockIdx}`;
+        const groupKey = `wl-${msgIndex}-${blockIdx}`;
         pushWorklogItem({ kind: "toolCall", key, block, aborted: isAborted, timestamp: msg.timestamp }, groupKey);
       } else if (block.type === "text") {
         flushWorklog();
         lastTextEntryIdx = entries.length;
-        entries.push({ kind: "assistantText", key: `txt-${msgIndex}-${msg.timestamp}-${blockIdx}`, text: block.text });
+        entries.push({ kind: "assistantText", key: `txt-${msgIndex}-${blockIdx}`, text: block.text });
       }
     }
 
@@ -930,7 +931,7 @@ export function buildTranscriptEntries(
 
     if (isAborted || msg.errorMessage) {
       flushWorklog();
-      entries.push({ kind: "assistantStatus", key: `st-${msgIndex}-${msg.timestamp}`, aborted: isAborted, errorMessage: msg.errorMessage });
+      entries.push({ kind: "assistantStatus", key: `st-${msgIndex}`, aborted: isAborted, errorMessage: msg.errorMessage });
     }
   };
 
@@ -942,13 +943,13 @@ export function buildTranscriptEntries(
       continue;
     }
     if (msg.role === "harnessEvent") {
-      const key = `wl-${i}-${msg.timestamp}-h`;
+      const key = `wl-${i}-h`;
       pushWorklogItem({ kind: "harnessEvent", key, event: msg.event, timestamp: msg.timestamp }, key);
       continue;
     }
     if (msg.role === "custom") {
       if (!isVisibleCustomMessage(msg)) continue;
-      const key = `wl-${i}-${msg.timestamp}-c`;
+      const key = `wl-${i}-c`;
       pushWorklogItem({ kind: "custom", key, msg, timestamp: msg.timestamp }, key);
       continue;
     }
