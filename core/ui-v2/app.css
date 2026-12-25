@@ -586,7 +586,7 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 .messages, .composer-wrap { --messages-inline-padding: 56px; }
 .messages {
   height: 100%; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; overscroll-behavior: none;
-  scrollbar-gutter: stable both-edges;
+  scrollbar-gutter: stable both-edges; container: messages / inline-size;
   padding: 28px var(--messages-inline-padding) 36px;
   font-size: var(--fs-read);
 }
@@ -683,10 +683,16 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 .table-scroll {
   margin: 12px 0; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-m);
   & table { width: 100%; border-collapse: collapse; font-size: var(--fs-ui); line-height: 1.5; }
-  & th, & td { padding: 8px 14px; vertical-align: top; overflow-wrap: normal; }
+  & th, & td { padding: 7px 12px; vertical-align: top; overflow-wrap: normal; }
   & th:not([align]), & td:not([align]) { text-align: start; }
-  & th { background: var(--panel); font-weight: 600; white-space: nowrap; }
+  & th { background: var(--panel); font-weight: 600; }
+  & :is(th, td) + :is(th, td) { border-inline-start: 1px solid var(--line); }
   & tr + tr td, & thead + tbody tr:first-child td { border-block-start: 1px solid var(--line); }
+}
+/* A table that cannot shrink to the text column grows past it, up to the pane width, before it scrolls. */
+:is(.msg, .fv-markdown-inner) > .markdown-body > .table-scroll {
+  position: relative; inset-inline-start: 50%; translate: -50% 0;
+  width: fit-content; min-width: 100%; max-width: max(100%, min(1200px, 100cqi));
 }
 
 .code-block {
@@ -1459,7 +1465,7 @@ dialog.lightbox {
 .fv-diff-del { background: color-mix(in oklab, var(--err) 14%, transparent); & .fv-diff-sign, & .fv-diff-ln-old { color: var(--err); } }
 .fv-diff-meta .fv-diff-meta-text { color: var(--fg-3); font-style: italic; }
 
-.fv-markdown-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 24px clamp(18px, 4vw, 40px) 40px; overscroll-behavior: contain; font-size: var(--fs-read); }
+.fv-markdown-scroll { container-type: inline-size; flex: 1; min-height: 0; overflow-y: auto; padding: 24px clamp(18px, 4vw, 40px) 40px; overscroll-behavior: contain; font-size: var(--fs-read); }
 .fv-markdown-inner { max-inline-size: 76ch; margin-inline: auto; }
 .fv-media-scroll {
   flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column;
