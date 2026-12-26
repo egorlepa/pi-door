@@ -288,16 +288,17 @@ impl DoorStore {
         archive_reason: Option<&str>,
     ) -> DoorResult<()> {
         let conn = self.lock_conn()?;
-        let reason = match lifecycle {
-            SessionLifecycle::Active => None,
-            SessionLifecycle::Archived => archive_reason,
-        };
-        let changed = conn
-            .execute(
-                "UPDATE sessions SET lifecycle = ?1, archive_reason = ?2, updated_at = ?3 WHERE id = ?4",
-                params![lifecycle.as_str(), reason, now_ms(), session_id.as_str()],
-            )
-            .map_err(sql_err)?;
+        let changed = match lifecycle {
+            SessionLifecycle::Active => conn.execute(
+                "UPDATE sessions SET lifecycle = ?1, archive_reason = NULL, updated_at = ?2 WHERE id = ?3",
+                params![lifecycle.as_str(), now_ms(), session_id.as_str()],
+            ),
+            SessionLifecycle::Archived => conn.execute(
+                "UPDATE sessions SET lifecycle = ?1, archive_reason = ?2, attention = 'none', attention_at = NULL, updated_at = ?3 WHERE id = ?4",
+                params![lifecycle.as_str(), archive_reason, now_ms(), session_id.as_str()],
+            ),
+        }
+        .map_err(sql_err)?;
         ensure_updated(changed, session_id)
     }
 

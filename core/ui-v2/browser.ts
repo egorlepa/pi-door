@@ -16,6 +16,7 @@ import {
   isSessionId,
   sessionDisplayTitle,
   sessionScopeDisplay,
+  shouldCloseOnArchiveTransition,
   webApi,
   type SessionSummary,
   type WebBootstrapData,
@@ -357,11 +358,13 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
   const handleLifecycleChange = (nextLifecycle: SessionLifecycle, fromInit: boolean): boolean => {
     const wasOpeningFromCache = openingFromCache;
     openingFromCache = false;
+    const hadLoadedData = hasLoadedData;
+    const prevLifecycle = lastLifecycle;
     if (fromInit) {
       hasLoadedData = true;
       notFound = false;
     }
-    if (lastLifecycle === "active" && nextLifecycle === "archived" && (!fromInit || !wasOpeningFromCache)) {
+    if (shouldCloseOnArchiveTransition({ prevLifecycle, nextLifecycle, fromInit, hadLoadedData, wasOpeningFromCache })) {
       lastLifecycle = nextLifecycle;
       closeSession();
       return false;
@@ -369,6 +372,9 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
     lastLifecycle = nextLifecycle;
     connection.textContent = connectionStatus();
     if (nextLifecycle !== "archived") markSeen();
+    if (fromInit && prevLifecycle !== undefined && prevLifecycle !== nextLifecycle) {
+      void options.onRefreshSessions();
+    }
     return true;
   };
 

@@ -6188,3 +6188,114 @@ async fn test_parallel_results_persist_as_they_finish_and_reach_model_in_call_or
     assert_eq!(compiled[at + 1].tool_call_id.as_deref(), Some("fast"));
     assert_eq!(compiled[at + 2].role, LlmRole::User);
 }
+
+#[tokio::test]
+async fn test_self_archive_catalog_stream_never_flashes_active_done() {
+    use door_proto::SessionAttention;
+    let mock = MockLlmTransport::from_fn(|req, _cancel| {
+        let text = messages_to_text(&req);
+        if text.contains("Session scheduled to archive") {
+            return Ok(stream::iter(text_response("Done, archiving.").into_iter().map(Ok)).boxed());
+        }
+        Ok(stream::iter(
+            tool_call_response(vec![(
+                "ar1",
+                "session_archive",
+                json!({ "reason": "wrapped up" }),
+            )])
+            .into_iter()
+            .map(Ok),
+        )
+        .boxed())
+    });
+
+    let env = TestEnv::new(
+        mock,
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let summary = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: env.workspace.display().to_string(),
+            title: Some("Self Archive".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let mut catalog_stream = env.runtime.subscribe_catalog().await.unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(SessionLifecycle, SessionAttention, SessionStatus)>::new()));
+    let seen_bg = Arc::clone(&seen);
+    let sid = summary.id.clone();
+    let collector = tokio::spawn(async move {
+        while let Some(batch) = catalog_stream.next().await {
+            if let Some(item) = batch.into_iter().find(|s| s.id == sid) {
+                seen_bg
+                    .lock()
+                    .unwrap()
+                    .push((item.lifecycle, item.attention, item.status));
+            }
+        }
+    });
+
+    env.runtime
+        .send_action(
+            &summary.id,
+            SessionAction::Send {
+                message: "Please archive".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+                client_id: "sa1".to_string(),
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_until(5000, || async {
+        seen.lock()
+            .unwrap()
+            .last()
+            .is_some_and(|(lc, _, _)| *lc == SessionLifecycle::Archived)
+    })
+    .await;
+
+    // Give any lagging async catalog work a brief window to surface out-of-order frames.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    collector.abort();
+
+    let events = seen.lock().unwrap().clone();
+    assert!(!events.is_empty(), "expected catalog updates");
+    assert!(
+        !events.iter().any(|(lc, att, _)| *lc == SessionLifecycle::Active && *att == SessionAttention::Done),
+        "self-archiving turn must not broadcast active+done: {events:?}"
+    );
+    assert_eq!(
+        events.last(),
+        Some(&(
+            SessionLifecycle::Archived,
+            SessionAttention::None,
+            SessionStatus::Stopped,
+        )),
+        "final catalog snapshot must stay archived with no attention: {events:?}"
+    );
+
+    let stored = env.store.get_session(&summary.id).unwrap().unwrap();
+    assert_eq!(stored.lifecycle, SessionLifecycle::Archived);
+    assert_eq!(stored.attention, SessionAttention::None);
+    assert_eq!(stored.attention_at, None);
+    assert_eq!(stored.archive_reason.as_deref(), Some("wrapped up"));
+
+    let listed = env.runtime.list_sessions().await.unwrap();
+    let item = listed.into_iter().find(|s| s.id == summary.id).unwrap();
+    assert_eq!(item.lifecycle, SessionLifecycle::Archived);
+    assert_eq!(item.attention, SessionAttention::None);
+    assert_eq!(item.attention_at, None);
+    assert_eq!(item.status, SessionStatus::Stopped);
+}

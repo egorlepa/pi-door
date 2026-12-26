@@ -2255,6 +2255,12 @@ impl SessionActor {
                     false
                 };
 
+                let pending_archive = if resuming_steered {
+                    None
+                } else {
+                    self.pending_archive.take()
+                };
+
                 let attention = if resuming_steered {
                     SessionAttention::None
                 } else if is_error {
@@ -2272,12 +2278,17 @@ impl SessionActor {
                     v.turns += 1;
                     v.active_ms = v.active_ms.saturating_add(elapsed_ms);
                     v.run_started_at = None;
-                    v.attention = attention;
-                    v.attention_at = if matches!(attention, SessionAttention::None) {
-                        None
+                    if pending_archive.is_some() {
+                        v.attention = SessionAttention::None;
+                        v.attention_at = None;
                     } else {
-                        Some(Utc::now().timestamp_millis())
-                    };
+                        v.attention = attention;
+                        v.attention_at = if matches!(attention, SessionAttention::None) {
+                            None
+                        } else {
+                            Some(Utc::now().timestamp_millis())
+                        };
+                    }
                     v.last_activity_at = Utc::now().timestamp_millis();
                 }
 
@@ -2286,12 +2297,6 @@ impl SessionActor {
                         self.drain_next_queued().await;
                         return false;
                     }
-
-                    let _ = rt
-                        .store()
-                        .update_session_attention_async(self.session_id.clone(), attention)
-                        .await;
-                    self.emitter.emit_meta_updated();
 
                     // Notify parent if this session is a subagent.
                     if let Some(parent_id) = self.parent_session_id() {
@@ -2366,14 +2371,37 @@ impl SessionActor {
                         }
                     }
 
-                    rt.notify_catalog_changed();
-
                     // Check if `session_archive` tool scheduled archival at turn end.
-                    if let Some((reason, force)) = self.pending_archive.take()
-                        && self.perform_archive(reason, force).await.is_ok()
-                    {
-                        return true;
+                    // Perform archival before persisting attention and broadcasting the
+                    // catalog so self-archiving never flashes `active + done` or triggers
+                    // a spurious push notification.
+                    if let Some((reason, force)) = pending_archive {
+                        match self.perform_archive(reason, force).await {
+                            Ok(()) => return true,
+                            Err(err) => {
+                                warn!(
+                                    session_id = %self.session_id,
+                                    error = %err,
+                                    "scheduled session_archive failed at turn end"
+                                );
+                                if let Ok(mut v) = self.emitter.live.write() {
+                                    v.attention = attention;
+                                    v.attention_at = if matches!(attention, SessionAttention::None) {
+                                        None
+                                    } else {
+                                        Some(Utc::now().timestamp_millis())
+                                    };
+                                }
+                            }
+                        }
                     }
+
+                    let _ = rt
+                        .store()
+                        .update_session_attention_async(self.session_id.clone(), attention)
+                        .await;
+                    self.emitter.emit_meta_updated();
+                    rt.notify_catalog_changed();
 
                     if rt.is_draining() {
                         rt.notify_barrier();
@@ -2833,6 +2861,8 @@ impl SessionActor {
             v.status = SessionStatus::Stopped;
             v.is_streaming = false;
             v.is_compacting = false;
+            v.attention = SessionAttention::None;
+            v.attention_at = None;
         }
         self.should_exit = true;
         self.emitter.emit_meta_updated();

@@ -201,6 +201,21 @@ fn session_crud_and_updates() {
     assert_eq!(reopened.lifecycle, SessionLifecycle::Active);
     assert_eq!(reopened.archive_reason, None);
 
+    // Archiving clears any pending attention flag and timestamp.
+    store
+        .update_session_attention(&parent_id, SessionAttention::Done)
+        .expect("set attention");
+    store
+        .update_session_lifecycle(&parent_id, SessionLifecycle::Archived, Some("wrapped"))
+        .expect("archive clears attention");
+    let rearchived = store.get_session(&parent_id).expect("get").expect("exists");
+    assert_eq!(rearchived.lifecycle, SessionLifecycle::Archived);
+    assert_eq!(rearchived.attention, SessionAttention::None);
+    assert_eq!(rearchived.attention_at, None);
+    store
+        .update_session_lifecycle(&parent_id, SessionLifecycle::Active, None)
+        .expect("reopen again");
+
     // Usage accumulation.
     store
         .add_session_usage(

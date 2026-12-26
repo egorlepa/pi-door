@@ -145,6 +145,20 @@ export function withLifecycle(item: SessionSummary, { lifecycle, archiveReason, 
   return { ...item, lifecycle, archiveReason, status, updatedAt, attention: undefined, activeWork: false };
 }
 
+/** Close an open active view only when it was already loaded and archived live (or while disconnected),
+    not when the user just opened an archived session from a stale catalog row or warm cache. */
+export function shouldCloseOnArchiveTransition(opts: {
+  prevLifecycle: SessionLifecycle | undefined;
+  nextLifecycle: SessionLifecycle;
+  fromInit: boolean;
+  hadLoadedData: boolean;
+  wasOpeningFromCache: boolean;
+}): boolean {
+  return opts.prevLifecycle === "active"
+    && opts.nextLifecycle === "archived"
+    && (!opts.fromInit || (opts.hadLoadedData && !opts.wasOpeningFromCache));
+}
+
 export function sortInboxSessions(items: readonly SessionSummary[]): SessionSummary[] {
   return items.toSorted((a, b) =>
     sessionAttentionRank(a) - sessionAttentionRank(b)

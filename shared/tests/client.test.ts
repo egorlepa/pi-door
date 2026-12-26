@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   dateGroup, hasRunningSubagents, isAllowedExternalUrl, pathBasename, scoreScopeMatch, sessionAttention, sessionDisplayTitle, sessionScopeDisplay,
-  mergeAnswered, shortenPath, sortInboxSessions,
+  mergeAnswered, shortenPath, shouldCloseOnArchiveTransition, sortInboxSessions,
   sortSubagents, subagentTreeView, webApi, type SessionSummary,
 } from "../client";
 
@@ -296,4 +296,58 @@ test("dateGroup buckets timestamps by local calendar day", () => {
   expect(dateGroup(at(2026, 4, 13), now)).toBe("This month");
   expect(dateGroup(at(2026, 3, 30), now)).toBe("April 2026");
   expect(dateGroup(Number.NaN, now)).toBe("Earlier");
+});
+
+test("shouldCloseOnArchiveTransition keeps archived sessions open when opened from stale catalog or cache", () => {
+  // Opening from a stale active catalog row (first snapshot is archived) must NOT kick back to inbox.
+  expect(shouldCloseOnArchiveTransition({
+    prevLifecycle: "active",
+    nextLifecycle: "archived",
+    fromInit: true,
+    hadLoadedData: false,
+    wasOpeningFromCache: false,
+  })).toBe(false);
+
+  // Re-activating a warm cached view whose session was archived while away must NOT kick back to inbox.
+  expect(shouldCloseOnArchiveTransition({
+    prevLifecycle: "active",
+    nextLifecycle: "archived",
+    fromInit: true,
+    hadLoadedData: true,
+    wasOpeningFromCache: true,
+  })).toBe(false);
+
+  // Live archive event while viewing an active session closes back to inbox.
+  expect(shouldCloseOnArchiveTransition({
+    prevLifecycle: "active",
+    nextLifecycle: "archived",
+    fromInit: false,
+    hadLoadedData: true,
+    wasOpeningFromCache: false,
+  })).toBe(true);
+
+  // SSE reconnect snapshot discovering archival of a currently viewed active session closes back to inbox.
+  expect(shouldCloseOnArchiveTransition({
+    prevLifecycle: "active",
+    nextLifecycle: "archived",
+    fromInit: true,
+    hadLoadedData: true,
+    wasOpeningFromCache: false,
+  })).toBe(true);
+
+  // Opening an archived session or reopening one never closes.
+  expect(shouldCloseOnArchiveTransition({
+    prevLifecycle: "archived",
+    nextLifecycle: "archived",
+    fromInit: true,
+    hadLoadedData: false,
+    wasOpeningFromCache: false,
+  })).toBe(false);
+  expect(shouldCloseOnArchiveTransition({
+    prevLifecycle: "archived",
+    nextLifecycle: "active",
+    fromInit: true,
+    hadLoadedData: true,
+    wasOpeningFromCache: false,
+  })).toBe(false);
 });

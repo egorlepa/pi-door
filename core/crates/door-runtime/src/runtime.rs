@@ -75,6 +75,8 @@ pub struct NodeRuntime {
     spawn_lock: Mutex<()>,
     project_hook_dirs: std::sync::Mutex<Vec<PathBuf>>,
     catalog_tx: broadcast::Sender<Vec<SessionSummary>>,
+    catalog_dirty: Arc<AtomicBool>,
+    catalog_notify: Arc<Notify>,
     shutdown_cancel: CancellationToken,
     draining: AtomicBool,
     restart_requested_at: std::sync::Mutex<Option<i64>>,
@@ -127,6 +129,8 @@ impl NodeRuntime {
         };
         let eviction_secs = config.session_eviction_secs;
         let (catalog_tx, _) = broadcast::channel(CATALOG_BROADCAST_CAPACITY);
+        let catalog_dirty = Arc::new(AtomicBool::new(false));
+        let catalog_notify = Arc::new(Notify::new());
         let shutdown_cancel = CancellationToken::new();
 
         let runtime = Arc::new_cyclic(|weak| Self {
@@ -145,6 +149,8 @@ impl NodeRuntime {
             spawn_lock: Mutex::new(()),
             project_hook_dirs: std::sync::Mutex::new(Vec::new()),
             catalog_tx,
+            catalog_dirty: Arc::clone(&catalog_dirty),
+            catalog_notify: Arc::clone(&catalog_notify),
             shutdown_cancel: shutdown_cancel.clone(),
             draining: AtomicBool::new(false),
             restart_requested_at: std::sync::Mutex::new(None),
@@ -155,6 +161,39 @@ impl NodeRuntime {
             restart_cancel_slot: std::sync::Mutex::new(None),
             self_weak: weak.clone(),
         });
+
+        // Start serialized, coalescing catalog broadcast worker so concurrent
+        // state transitions (e.g. turn completion + self-archive) can never
+        // publish an older catalog snapshot after a newer one.
+        {
+            let weak = Arc::downgrade(&runtime);
+            let cancel = shutdown_cancel.clone();
+            let dirty = Arc::clone(&catalog_dirty);
+            let notify = Arc::clone(&catalog_notify);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = notify.notified() => {}
+                    }
+                    while dirty.swap(false, Ordering::AcqRel) {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        let Some(rt) = weak.upgrade() else {
+                            return;
+                        };
+                        if rt.catalog_tx.receiver_count() == 0 {
+                            continue;
+                        }
+                        if let Ok(list) = rt.list_sessions().await {
+                            let _ = rt.catalog_tx.send(list);
+                        }
+                    }
+                }
+            });
+        }
 
         // Start background idle & abandoned-empty session eviction loop.
         {
@@ -861,14 +900,8 @@ impl NodeRuntime {
         if self.catalog_tx.receiver_count() == 0 {
             return;
         }
-        let Some(rt) = self.self_weak.upgrade() else {
-            return;
-        };
-        tokio::spawn(async move {
-            if let Ok(list) = rt.list_sessions().await {
-                let _ = rt.catalog_tx.send(list);
-            }
-        });
+        self.catalog_dirty.store(true, Ordering::Release);
+        self.catalog_notify.notify_one();
     }
 
     async fn evict_idle_sessions(&self) {
