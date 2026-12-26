@@ -855,7 +855,6 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
 
 /* Below the steps: the outline comes out from behind the chip that has just filled. */
 .activity-slot { position: relative; z-index: -1; min-height: 28px; display: flex; align-items: center; }
-@property --lap { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
 /* The next step before it exists: the empty outline of its chip, standing exactly where the chip will be. */
 .activity-row {
   --tone: var(--ok); --chip-inset: calc((var(--step-h) - 25px) / 2);
@@ -865,9 +864,12 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
   /* The spinner is the outline itself: a light running around it. */
   & .tool-dot {
     display: none; position: absolute; inset-inline-start: 0; inset-block-start: var(--chip-inset); width: 25px; height: 25px; padding: 1.5px;
-    border-radius: var(--r-s); box-shadow: none;
-    background: conic-gradient(from var(--lap), transparent 35%, var(--tone) 92%, color-mix(in oklab, var(--tone) 80%, white));
+    border-radius: var(--r-s); box-shadow: none; background: transparent; overflow: clip;
     mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+    &::before {
+      content: ""; position: absolute; inset: -7px;
+      background: conic-gradient(from 0deg, transparent 35%, var(--tone) 92%, color-mix(in oklab, var(--tone) 80%, white));
+    }
   }
   &::before {
     content: ""; position: absolute; inset-inline-start: 0; inset-block-start: var(--chip-inset); box-sizing: border-box; width: 25px; height: 25px;
@@ -1666,7 +1668,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
 }
 
 /* === Motion === */
-@keyframes outline-lap { to { --lap: 360deg; } }
+@keyframes outline-lap { to { rotate: 1turn; } }
 /* A send is confirmed almost at once; the line about it shows up only when it is not. */
 @keyframes sending-late { from { height: 0; margin-top: 0; opacity: 0; } }
 @keyframes row-in { from { height: 0; min-height: 0; opacity: 0; } }
@@ -1684,7 +1686,8 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
   .dot-running, .session-list-dot-running, .step-running svg, #regenerate-title.is-busy svg { animation: slit-breathe 2s ease-in-out infinite; }
   /* One rhythm: the link flares up, and the light leaves it for a lap around the outline. */
   .worklog-group + .activity-slot > .activity-row:has(.dot-running)::after { animation: slit-breathe 1.6s ease-in-out infinite; }
-  .activity-row > .dot-running { display: block; animation: outline-lap 1.6s linear infinite; }
+  .activity-row > .dot-running { display: block; animation: none; }
+  .activity-row > .dot-running::before { animation: outline-lap 1.6s linear infinite; }
   /* A new step is born from the outline that was waiting for it: the light closes the lap, the chip fills, the title
      slides out of it. The feed rises under it in ui/motion.ts. */
   .messages-inner[data-live] .worklog-group > * > .card-toggle {
@@ -1747,6 +1750,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
   :focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
   .session-list-dot, .tool-dot, .pill-dot, .node-dot { forced-color-adjust: none; background: CanvasText; }
   .dot-running, .session-list-dot-running, .session-list-dot-dialog, .session-list-dot-unread { background: Highlight; }
+  .activity-row { --tone: Highlight; }
   .door-scene { display: none; }
   .user-bubble, .btn, .step-icon { border: 1px solid CanvasText; }
   .popover-item-selected, .thinking-steps button[aria-pressed="true"], .icon-btn.is-active, .pill-active, .fe-tab.is-active, .fv-tab-item.is-selected {
