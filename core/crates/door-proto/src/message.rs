@@ -374,6 +374,38 @@ impl EntryPayload {
         }
     }
 
+    /// Text indexed in FTS5 for past-session search: Q&A dialogue only
+    /// (`user` text, `assistant` text without thinking/tool calls, and compaction/branch summaries).
+    pub fn fts_text(&self) -> Option<String> {
+        let raw = match self {
+            EntryPayload::User { content, .. } | EntryPayload::Assistant { content, .. } => {
+                content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } if !text.trim().is_empty() => {
+                            Some(text.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            EntryPayload::Compaction { summary, .. }
+            | EntryPayload::BranchSummary { summary } => summary.clone(),
+            EntryPayload::ToolResult { .. }
+            | EntryPayload::SystemUpdate { .. }
+            | EntryPayload::ModelChange { .. }
+            | EntryPayload::Custom { .. }
+            | EntryPayload::HarnessEvent { .. } => return None,
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
     pub fn searchable_text(&self) -> String {
         match self {
             EntryPayload::User {

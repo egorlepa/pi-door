@@ -61,6 +61,10 @@ enabled = false
 # timeout_ms = 30000
 # resolve_redirects = true
 
+[session_search]
+# Expose deferred session_search / session_read tools for searching local Q&A transcripts via FTS5:
+enabled = false
+
 [subagent]
 max_result_bytes = 0
 max_concurrent = 16

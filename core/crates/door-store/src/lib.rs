@@ -20,7 +20,11 @@ pub mod state;
 #[cfg(test)]
 mod tests;
 
-pub use models::{ImportOutcome, ImportSessionData, NewSessionRecord, StoredSession};
+pub use models::{
+    ImportOutcome, ImportSessionData, NewSessionRecord, SessionDialogueEntry,
+    SessionDialogueWindow, SessionSearchHit, SessionSearchQuery, SessionSearchSnippet,
+    StoredSession,
+};
 pub use state::FedOutboxItem;
 
 use chrono::Utc;

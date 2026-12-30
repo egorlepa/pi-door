@@ -13,7 +13,7 @@ use crate::prompt::{
     visible_branch_entries,
 };
 use crate::runtime::{NodeRuntime, resolve_provider_model, scope_agents_dirs};
-use crate::system_tools::{PendingArchiveSlot, SessionArchiveTool, WebSearchTool, collect_text_stream};
+use crate::system_tools::{PendingArchiveSlot, SessionArchiveTool, SessionReadTool, SessionSearchTool, WebSearchTool, collect_text_stream};
 use chrono::Utc;
 use door_ext::{
     BeforeTurnContext, SessionLuaRuntime, SessionStartContext, ToolCallContext, ToolCallDecision,
@@ -4256,6 +4256,10 @@ fn build_round_tools(
     ];
     if cfg.web_search.enabled {
         all_builtins.push(Arc::new(WebSearchTool::new(Arc::downgrade(runtime))));
+    }
+    if cfg.session_search.enabled {
+        all_builtins.push(Arc::new(SessionSearchTool::new(Arc::downgrade(runtime))));
+        all_builtins.push(Arc::new(SessionReadTool::new(Arc::downgrade(runtime))));
     }
     if cfg.mcp.expose_resources {
         all_builtins.push(Arc::new(ListMcpResourcesTool::new(mcp.clone())));

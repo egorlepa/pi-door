@@ -1197,12 +1197,18 @@ fn import_pi_full_migration_dag_blobs_subagents_idempotency_and_overwrite() {
         EntryPayload::Assistant { stop_reason: Some(StopReason::MaxTokens), .. }
     ));
 
-    // Verify FTS5 search indexes imported entries.
+    // Verify FTS5 search indexes Q&A dialogue entries and skips non-dialogue entries.
     let fts_hits = store
-        .search_entries("searchable", 10)
+        .search_entries("Final active branch answer", 10)
         .expect("fts search imported");
     assert_eq!(fts_hits.len(), 1);
-    assert_eq!(fts_hits[0].id.as_str(), "cm1");
+    assert_eq!(fts_hits[0].id.as_str(), "e4b");
+    assert!(
+        store
+            .search_entries("searchable", 10)
+            .expect("custom entry not indexed")
+            .is_empty()
+    );
 
     // Verify subagent linking and derived 60-char title.
     let child = store
@@ -1245,7 +1251,7 @@ fn import_pi_full_migration_dag_blobs_subagents_idempotency_and_overwrite() {
     let updated_parent = fs::read_to_string(&parent_file)
         .expect("read parent")
         .replace("Migrated Architecture Review", "Updated Review Title")
-        .replace("Custom audit note searchable", "Overwritten sphinx marker");
+        .replace("Final active branch answer", "Overwritten sphinx marker");
     fs::write(&parent_file, updated_parent).expect("rewrite parent");
 
     let overwrite_summary =
@@ -1267,7 +1273,7 @@ fn import_pi_full_migration_dag_blobs_subagents_idempotency_and_overwrite() {
     assert_eq!(refreshed.title, "Updated Review Title");
     assert!(
         store
-            .search_entries("searchable", 10)
+            .search_entries("Final active branch answer", 10)
             .expect("old fts cleared")
             .is_empty()
     );

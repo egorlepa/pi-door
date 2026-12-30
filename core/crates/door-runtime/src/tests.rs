@@ -6299,3 +6299,229 @@ async fn test_self_archive_catalog_stream_never_flashes_active_done() {
     assert_eq!(item.attention_at, None);
     assert_eq!(item.status, SessionStatus::Stopped);
 }
+
+
+#[tokio::test]
+async fn test_session_search_deferred_flag_and_end_to_end() {
+    // 1. When disabled (default), session_search / session_read are not exposed at all.
+    let mock_disabled = MockLlmTransport::from_fn(|_req, _cancel| {
+        Ok(stream::iter(text_response("ok").into_iter().map(Ok)).boxed())
+    });
+    let env_disabled = TestEnv::new(
+        mock_disabled.clone(),
+        TestEnv::default_config(),
+        Arc::new(LuaExtCatalog::empty()),
+    );
+    let s_dis = env_disabled
+        .runtime
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: env_disabled.workspace.display().to_string(),
+            title: Some("Disabled Test".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("hi".to_string()),
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    wait_for_idle(&env_disabled.runtime, &s_dis.id, 5000).await;
+    let dis_reqs = mock_disabled.recorded();
+    assert!(!dis_reqs[0].tools.iter().any(|t| t.name == "session_search" || t.name == "session_read"));
+    let dis_sys_text: String = dis_reqs[0]
+        .messages
+        .iter()
+        .filter(|m| m.role == LlmRole::System)
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!dis_sys_text.contains("session_search"));
+    assert!(!dis_sys_text.contains("session_read"));
+
+    // 2. When enabled, tools start deferred, load via tool_search, and search/read past Q&A.
+    let past_sid = Arc::new(std::sync::Mutex::new(String::new()));
+    let past_sid_cb = Arc::clone(&past_sid);
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_cb = Arc::clone(&step);
+
+    let mock = MockLlmTransport::from_fn(move |_req, _cancel| {
+        let n = step_cb.fetch_add(1, Ordering::SeqCst);
+        let events = match n {
+            0 => tool_call_response(vec![(
+                "ts1",
+                "tool_search",
+                json!({ "names": ["session_search", "session_read"] }),
+            )]),
+            1 => tool_call_response(vec![(
+                "ss1",
+                "session_search",
+                json!({ "query": "zephyr_migration" }),
+            )]),
+            2 => {
+                let target_id = past_sid_cb.lock().unwrap().clone();
+                tool_call_response(vec![(
+                    "sr1",
+                    "session_read",
+                    json!({ "session_id": target_id, "around_seq": 1, "limit": 10 }),
+                )])
+            }
+            _ => text_response("Found past decision."),
+        };
+        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
+    });
+
+    let mut cfg = TestEnv::default_config();
+    cfg.session_search.enabled = true;
+    let env = TestEnv::new(mock.clone(), cfg, Arc::new(LuaExtCatalog::empty()));
+
+    // Seed a past archived session directly in store with Q&A + noisy tool_result.
+    let mut past_rec = door_store::NewSessionRecord::new(
+        env.workspace.display().to_string(),
+        "magpie",
+        "mock/model",
+    );
+    past_rec.title = "Zephyr Migration Plan".to_string();
+    let past_session = env.store.create_session(past_rec).unwrap();
+    *past_sid.lock().unwrap() = past_session.id.0.clone();
+    env.store
+        .update_session_lifecycle(&past_session.id, SessionLifecycle::Archived, Some("done"))
+        .unwrap();
+    env.store
+        .append_entry(
+            &past_session.id,
+            None,
+            None,
+            EntryPayload::User {
+                content: vec![ContentBlock::Text {
+                    text: "Why did we pick zephyr_migration strategy B?".to_string(),
+                }],
+                source: None,
+                skill: None,
+                files: Vec::new(),
+            },
+        )
+        .unwrap();
+    env.store
+        .append_entry(
+            &past_session.id,
+            None,
+            None,
+            EntryPayload::ToolResult {
+                tool_call_id: "t1".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "huge raw log with secret_tool_noise".to_string(),
+                }],
+                is_error: false,
+                duration_ms: Some(5),
+                display: None,
+                details: None,
+                full_output_blob: None,
+            },
+        )
+        .unwrap();
+    env.store
+        .append_entry(
+            &past_session.id,
+            None,
+            None,
+            EntryPayload::Assistant {
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "private_thought".to_string(),
+                        signature: None,
+                        redacted: false,
+                        duration_ms: None,
+                    },
+                    ContentBlock::Text {
+                        text: "Strategy B avoided downtime during zephyr_migration.".to_string(),
+                    },
+                ],
+                provider: None,
+                model: None,
+                stop_reason: None,
+                usage: None,
+                error_message: None,
+            },
+        )
+        .unwrap();
+
+    let current = env
+        .runtime
+        .create_session(CreateSessionRequest {
+            node_id: None,
+            cwd: env.workspace.display().to_string(),
+            title: Some("Current Session".to_string()),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            initial_message: Some("Recall zephyr_migration decision".to_string()),
+            initial_images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    wait_until(5000, || async { mock.recorded().len() >= 4 }).await;
+    wait_for_idle(&env.runtime, &current.id, 5000).await;
+
+    let reqs = mock.recorded();
+    // Call 0: deferred (not in active tools, listed in <deferred_tools>).
+    assert!(!reqs[0].tools.iter().any(|t| t.name == "session_search"));
+    assert!(!reqs[0].tools.iter().any(|t| t.name == "session_read"));
+    let init_sys: String = reqs[0]
+        .messages
+        .iter()
+        .filter(|m| m.role == LlmRole::System)
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(init_sys.contains("session_search"));
+    assert!(init_sys.contains("session_read"));
+
+    // Call 1: after tool_search, both tools are active.
+    assert!(reqs[1].tools.iter().any(|t| t.name == "session_search"));
+    assert!(reqs[1].tools.iter().any(|t| t.name == "session_read"));
+
+    // Verify tool_result contents in current session branch.
+    let branch = env.store.get_active_branch(&current.id).unwrap();
+    let search_out = branch
+        .iter()
+        .find_map(|e| match &e.payload {
+            EntryPayload::ToolResult {
+                tool_name, content, ..
+            } if tool_name == "session_search" => content.iter().find_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("session_search result");
+    assert!(search_out.contains(past_session.id.as_str()));
+    assert!(search_out.contains("Zephyr Migration Plan"));
+    assert!(search_out.contains("[title match]"));
+    assert!(!search_out.contains(current.id.as_str()));
+
+    let read_out = branch
+        .iter()
+        .find_map(|e| match &e.payload {
+            EntryPayload::ToolResult {
+                tool_name, content, ..
+            } if tool_name == "session_read" => content.iter().find_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("session_read result");
+    assert!(read_out.contains("Strategy B avoided downtime"));
+    assert!(!read_out.contains("secret_tool_noise"));
+    assert!(!read_out.contains("private_thought"));
+}

@@ -1,5 +1,6 @@
 use crate::background::ProcessSupervisor;
 use crate::runtime::NodeRuntime;
+pub use crate::session_search::{SessionReadTool, SessionSearchTool};
 pub use crate::web_search::WebSearchTool;
 use async_trait::async_trait;
 use door_proto::{

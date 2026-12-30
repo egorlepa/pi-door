@@ -1,7 +1,13 @@
+use crate::models::{
+    SessionDialogueEntry, SessionDialogueWindow, SessionSearchHit, SessionSearchQuery,
+    SessionSearchSnippet,
+};
 use crate::{DoorStore, now_ms, sql_err, u64_to_i64};
-use door_proto::{DoorError, DoorResult, Entry, EntryId, EntryPayload, MsgId, SessionId};
-use rusqlite::{Connection, OptionalExtension, Row, Statement, TransactionBehavior, params};
-use std::collections::HashSet;
+use door_proto::{
+    DoorError, DoorResult, Entry, EntryId, EntryPayload, MsgId, SessionId, SessionLifecycle,
+};
+use rusqlite::{Connection, OptionalExtension, Params, Row, Statement, TransactionBehavior, params};
+use std::collections::{HashMap, HashSet};
 
 const ENTRY_COLUMNS: &str = "id, session_id, seq, parent_entry_id, kind, msg_id, payload, created_at";
 const ENTRY_COLUMNS_ALIASED: &str =
@@ -21,7 +27,7 @@ pub(crate) fn insert_entry_row(
     let seq_i64 = u64_to_i64(entry.seq, "entry.seq")?;
     let kind = entry.payload.kind();
     let payload_json = serde_json::to_string(&entry.payload)?;
-    let searchable = entry.payload.searchable_text();
+    let fts_text = entry.payload.fts_text();
 
     insert_entry
         .execute(params![
@@ -36,9 +42,9 @@ pub(crate) fn insert_entry_row(
         ])
         .map_err(sql_err)?;
 
-    if !searchable.is_empty() {
+    if let Some(fts) = fts_text {
         insert_fts
-            .execute(params![entry.id.as_str(), entry.session_id.as_str(), searchable])
+            .execute(params![entry.id.as_str(), entry.session_id.as_str(), fts])
             .map_err(sql_err)?;
     }
     Ok(())
@@ -305,20 +311,456 @@ impl DoorStore {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
         let conn = self.lock_conn()?;
-        match execute_fts_query(&conn, trimmed, limit_i64) {
-            Ok(results) => Ok(results),
-            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-                if msg.contains("fts5") || msg.contains("no such column") || msg.contains("syntax") =>
-            {
-                let escaped = quote_fts_terms(trimmed);
-                if escaped.is_empty() {
-                    return Ok(Vec::new());
-                }
-                execute_fts_query(&conn, &escaped, limit_i64).map_err(sql_err)
+        run_fts_with_fallback(trimmed, |expr| execute_fts_query(&conn, expr, limit_i64))
+    }
+
+    /// Searches past sessions across Q&A dialogue (`entries_fts`) and session titles
+    /// (`sessions_fts`), returning compact session-grouped hits with FTS5 snippets.
+    pub fn search_sessions(&self, q: &SessionSearchQuery) -> DoorResult<Vec<SessionSearchHit>> {
+        let trimmed = q.query.trim();
+        if trimmed.is_empty() || q.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let limit = q.limit.clamp(1, 20);
+        let snippets_per_session = q.snippets_per_session.clamp(1, 3);
+        let entry_fetch_limit = (limit * 10).clamp(50, 200) as i64;
+        let title_fetch_limit = (limit * 4).clamp(20, 80) as i64;
+
+        let exclude_id = q.exclude_session_id.as_ref().map(SessionId::as_str);
+        let include_archived: i64 = if q.include_archived { 1 } else { 0 };
+        let include_subagents: i64 = if q.include_subagents { 1 } else { 0 };
+        let cwd_filter = normalize_cwd_prefix(q.cwd_prefix.as_deref());
+        let cwd_exact = cwd_filter.as_ref().map(|(e, _)| e.as_str());
+        let cwd_like = cwd_filter.as_ref().map(|(_, p)| p.as_str());
+
+        let conn = self.lock_conn()?;
+
+        let entry_rows = run_fts_with_fallback(trimmed, |expr| {
+            let mut stmt = conn.prepare(
+                "SELECT
+                     e.session_id,
+                     e.seq,
+                     e.kind,
+                     e.created_at,
+                     snippet(entries_fts, 2, '<<', '>>', '...', 24) AS snip,
+                     bm25(entries_fts) AS rank,
+                     s.title,
+                     s.cwd,
+                     s.lifecycle,
+                     s.updated_at,
+                     s.created_at
+                 FROM entries_fts f
+                 JOIN entries e ON e.id = f.entry_id
+                 JOIN sessions s ON s.id = e.session_id
+                 WHERE entries_fts MATCH ?1
+                   AND (?2 IS NULL OR s.id != ?2)
+                   AND (?3 = 1 OR s.lifecycle = 'active')
+                   AND (?4 = 1 OR s.parent_session_id IS NULL)
+                   AND (?5 IS NULL OR s.cwd = ?5 OR s.cwd LIKE ?6 ESCAPE '\\')
+                   AND (?7 IS NULL OR e.created_at >= ?7)
+                   AND (?8 IS NULL OR e.created_at <= ?8)
+                 ORDER BY rank ASC, e.created_at DESC
+                 LIMIT ?9",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    expr,
+                    exclude_id,
+                    include_archived,
+                    include_subagents,
+                    cwd_exact,
+                    cwd_like,
+                    q.after_ms,
+                    q.before_ms,
+                    entry_fetch_limit,
+                ],
+                |row| {
+                    let lifecycle_str: String = row.get(8)?;
+                    Ok(EntryFtsRow {
+                        session_id: SessionId(row.get(0)?),
+                        seq: row.get::<_, i64>(1)?.max(0) as u64,
+                        kind: row.get(2)?,
+                        entry_created_at: row.get(3)?,
+                        snippet: row.get(4)?,
+                        rank: row.get(5)?,
+                        title: row.get(6)?,
+                        cwd: row.get(7)?,
+                        lifecycle: SessionLifecycle::from_db(&lifecycle_str),
+                        updated_at: row.get(9)?,
+                        session_created_at: row.get(10)?,
+                    })
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+
+        let title_rows = run_fts_with_fallback(trimmed, |expr| {
+            let mut stmt = conn.prepare(
+                "SELECT
+                     s.id,
+                     bm25(sessions_fts) AS rank,
+                     s.title,
+                     s.cwd,
+                     s.lifecycle,
+                     s.updated_at,
+                     s.created_at
+                 FROM sessions_fts sf
+                 JOIN sessions s ON s.id = sf.session_id
+                 WHERE sessions_fts MATCH ?1
+                   AND (?2 IS NULL OR s.id != ?2)
+                   AND (?3 = 1 OR s.lifecycle = 'active')
+                   AND (?4 = 1 OR s.parent_session_id IS NULL)
+                   AND (?5 IS NULL OR s.cwd = ?5 OR s.cwd LIKE ?6 ESCAPE '\\')
+                   AND (?7 IS NULL OR s.updated_at >= ?7)
+                   AND (?8 IS NULL OR s.created_at <= ?8)
+                 ORDER BY rank ASC, s.updated_at DESC
+                 LIMIT ?9",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    expr,
+                    exclude_id,
+                    include_archived,
+                    include_subagents,
+                    cwd_exact,
+                    cwd_like,
+                    q.after_ms,
+                    q.before_ms,
+                    title_fetch_limit,
+                ],
+                |row| {
+                    let lifecycle_str: String = row.get(4)?;
+                    Ok(TitleFtsRow {
+                        session_id: SessionId(row.get(0)?),
+                        rank: row.get(1)?,
+                        title: row.get(2)?,
+                        cwd: row.get(3)?,
+                        lifecycle: SessionLifecycle::from_db(&lifecycle_str),
+                        updated_at: row.get(5)?,
+                        session_created_at: row.get(6)?,
+                    })
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+
+        struct SessionAcc {
+            hit: SessionSearchHit,
+            best_rank: f64,
+        }
+
+        const TITLE_MATCH_BOOST: f64 = 1.5;
+        let mut grouped: HashMap<SessionId, SessionAcc> = HashMap::new();
+
+        for row in entry_rows {
+            let acc = grouped
+                .entry(row.session_id.clone())
+                .or_insert_with(|| SessionAcc {
+                    hit: SessionSearchHit {
+                        session_id: row.session_id.clone(),
+                        title: row.title.clone(),
+                        cwd: row.cwd.clone(),
+                        lifecycle: row.lifecycle,
+                        updated_at: row.updated_at,
+                        created_at: row.session_created_at,
+                        title_matched: false,
+                        snippets: Vec::new(),
+                    },
+                    best_rank: row.rank,
+                });
+            if row.rank < acc.best_rank {
+                acc.best_rank = row.rank;
             }
-            Err(e) => Err(sql_err(e)),
+            if acc.hit.snippets.len() < snippets_per_session
+                && !acc.hit.snippets.iter().any(|s| s.seq == row.seq)
+            {
+                acc.hit.snippets.push(SessionSearchSnippet {
+                    seq: row.seq,
+                    kind: row.kind,
+                    created_at: row.entry_created_at,
+                    snippet: row.snippet,
+                });
+            }
+        }
+
+        for row in title_rows {
+            if let Some(acc) = grouped.get_mut(&row.session_id) {
+                acc.hit.title_matched = true;
+                acc.best_rank = acc.best_rank.min(row.rank) - TITLE_MATCH_BOOST;
+            } else {
+                grouped.insert(
+                    row.session_id.clone(),
+                    SessionAcc {
+                        hit: SessionSearchHit {
+                            session_id: row.session_id,
+                            title: row.title,
+                            cwd: row.cwd,
+                            lifecycle: row.lifecycle,
+                            updated_at: row.updated_at,
+                            created_at: row.session_created_at,
+                            title_matched: true,
+                            snippets: Vec::new(),
+                        },
+                        best_rank: row.rank - TITLE_MATCH_BOOST,
+                    },
+                );
+            }
+        }
+
+        let mut ranked: Vec<SessionAcc> = grouped.into_values().collect();
+        ranked.sort_by(|a, b| {
+            a.best_rank
+                .total_cmp(&b.best_rank)
+                .then_with(|| b.hit.updated_at.cmp(&a.hit.updated_at))
+                .then_with(|| a.hit.session_id.as_str().cmp(b.hit.session_id.as_str()))
+        });
+        ranked.truncate(limit);
+
+        Ok(ranked.into_iter().map(|a| a.hit).collect())
+    }
+
+    /// Reads a bounded window of cleaned Q&A dialogue entries (`user`, `assistant` text,
+    /// `compaction`, `branch_summary`) from a session.
+    /// - `around_seq`: centers the window around the given entry seq.
+    /// - `from_seq`: reads forward starting at or after the given seq.
+    /// - neither set: returns the most recent `limit` dialogue entries.
+    pub fn get_session_dialogue_window(
+        &self,
+        session_id: &SessionId,
+        around_seq: Option<u64>,
+        from_seq: Option<u64>,
+        limit: usize,
+    ) -> DoorResult<SessionDialogueWindow> {
+        let limit = limit.clamp(1, 30);
+        let conn = self.lock_conn()?;
+        let Some(session) = crate::sessions::get_session_with_conn(&conn, session_id)? else {
+            return Err(DoorError::NotFound(format!("session {session_id}")));
+        };
+
+        const DIALOGUE_KINDS: &str = "('user', 'assistant', 'compaction', 'branch_summary')";
+
+        if let Some(pivot) = around_seq {
+            let pivot_i64 = u64_to_i64(pivot, "around_seq")?;
+            let before_target = limit.div_ceil(2);
+            let sql_before = format!(
+                "SELECT seq, kind, payload, created_at
+                 FROM entries
+                 WHERE session_id = ?1 AND kind IN {DIALOGUE_KINDS} AND seq <= ?2
+                 ORDER BY seq DESC"
+            );
+            let sql_after = format!(
+                "SELECT seq, kind, payload, created_at
+                 FROM entries
+                 WHERE session_id = ?1 AND kind IN {DIALOGUE_KINDS} AND seq > ?2
+                 ORDER BY seq ASC"
+            );
+
+            let (mut before, mut has_earlier) = collect_dialogue_rows(
+                &conn,
+                &sql_before,
+                params![session_id.as_str(), pivot_i64],
+                before_target,
+            )?;
+            let after_target = limit.saturating_sub(before.len());
+            let (after, has_later) = collect_dialogue_rows(
+                &conn,
+                &sql_after,
+                params![session_id.as_str(), pivot_i64],
+                after_target,
+            )?;
+
+            // If pivot is near the end and we have room left, pull more earlier entries.
+            if after.len() < after_target && has_earlier {
+                let expanded_before = limit.saturating_sub(after.len());
+                let (refetched, still_earlier) = collect_dialogue_rows(
+                    &conn,
+                    &sql_before,
+                    params![session_id.as_str(), pivot_i64],
+                    expanded_before,
+                )?;
+                before = refetched;
+                has_earlier = still_earlier;
+            }
+
+            before.reverse();
+            before.extend(after);
+            return Ok(SessionDialogueWindow {
+                session,
+                entries: before,
+                has_earlier,
+                has_later,
+            });
+        }
+
+        if let Some(start) = from_seq {
+            let start_i64 = u64_to_i64(start, "from_seq")?;
+            let sql_from = format!(
+                "SELECT seq, kind, payload, created_at
+                 FROM entries
+                 WHERE session_id = ?1 AND kind IN {DIALOGUE_KINDS} AND seq >= ?2
+                 ORDER BY seq ASC"
+            );
+            let (entries, has_later) = collect_dialogue_rows(
+                &conn,
+                &sql_from,
+                params![session_id.as_str(), start_i64],
+                limit,
+            )?;
+            let first_seq = entries.first().map(|e| e.seq).unwrap_or(start);
+            let first_seq_i64 = u64_to_i64(first_seq, "first_seq")?;
+            let sql_earlier = format!(
+                "SELECT seq, kind, payload, created_at
+                 FROM entries
+                 WHERE session_id = ?1 AND kind IN {DIALOGUE_KINDS} AND seq < ?2
+                 ORDER BY seq DESC"
+            );
+            let (_, has_earlier) = collect_dialogue_rows(
+                &conn,
+                &sql_earlier,
+                params![session_id.as_str(), first_seq_i64],
+                0,
+            )?;
+            return Ok(SessionDialogueWindow {
+                session,
+                entries,
+                has_earlier,
+                has_later,
+            });
+        }
+
+        let sql_tail = format!(
+            "SELECT seq, kind, payload, created_at
+             FROM entries
+             WHERE session_id = ?1 AND kind IN {DIALOGUE_KINDS}
+             ORDER BY seq DESC"
+        );
+        let (mut entries, has_earlier) =
+            collect_dialogue_rows(&conn, &sql_tail, params![session_id.as_str()], limit)?;
+        entries.reverse();
+        Ok(SessionDialogueWindow {
+            session,
+            entries,
+            has_earlier,
+            has_later: false,
+        })
+    }
+}
+
+struct EntryFtsRow {
+    session_id: SessionId,
+    seq: u64,
+    kind: String,
+    entry_created_at: i64,
+    snippet: String,
+    rank: f64,
+    title: String,
+    cwd: String,
+    lifecycle: SessionLifecycle,
+    updated_at: i64,
+    session_created_at: i64,
+}
+
+struct TitleFtsRow {
+    session_id: SessionId,
+    rank: f64,
+    title: String,
+    cwd: String,
+    lifecycle: SessionLifecycle,
+    updated_at: i64,
+    session_created_at: i64,
+}
+
+fn is_fts_syntax_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+            if msg.contains("fts5") || msg.contains("no such column") || msg.contains("syntax")
+    )
+}
+
+fn run_fts_with_fallback<T, F>(raw: &str, mut exec: F) -> DoorResult<Vec<T>>
+where
+    F: FnMut(&str) -> rusqlite::Result<Vec<T>>,
+{
+    match exec(raw) {
+        Ok(rows) => Ok(rows),
+        Err(ref err) if is_fts_syntax_error(err) => {
+            let escaped = quote_fts_terms(raw);
+            if escaped.is_empty() {
+                return Ok(Vec::new());
+            }
+            exec(&escaped).map_err(sql_err)
+        }
+        Err(err) => Err(sql_err(err)),
+    }
+}
+
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
         }
     }
+    out
+}
+
+fn normalize_cwd_prefix(raw: Option<&str>) -> Option<(String, String)> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        // Root "/" matches every POSIX path; treat as unfiltered.
+        return None;
+    }
+    let like = format!("{}/%", escape_like(stripped));
+    Some((stripped.to_string(), like))
+}
+
+fn collect_dialogue_rows<P: Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    max_items: usize,
+) -> DoorResult<(Vec<SessionDialogueEntry>, bool)> {
+    let mut stmt = conn.prepare(sql).map_err(sql_err)?;
+    let mut rows = stmt.query(params).map_err(sql_err)?;
+    let mut out = Vec::with_capacity(max_items);
+    let mut has_more = false;
+
+    while let Some(row) = rows.next().map_err(sql_err)? {
+        let seq = row.get::<_, i64>(0).map_err(sql_err)?.max(0) as u64;
+        let kind: String = row.get(1).map_err(sql_err)?;
+        let payload_json: String = row.get(2).map_err(sql_err)?;
+        let created_at: i64 = row.get(3).map_err(sql_err)?;
+
+        let Ok(payload) = serde_json::from_str::<EntryPayload>(&payload_json) else {
+            continue;
+        };
+        let Some(text) = payload.fts_text() else {
+            continue;
+        };
+
+        if out.len() == max_items {
+            has_more = true;
+            break;
+        }
+        out.push(SessionDialogueEntry {
+            seq,
+            kind,
+            created_at,
+            text,
+        });
+    }
+
+    Ok((out, has_more))
 }
 
 async_store! {
@@ -343,4 +785,13 @@ async_store! {
         |s| s.get_entries_since(&session_id, after_seq);
     search_entries_async(query: String, limit: usize) -> Vec<Entry> =>
         |s| s.search_entries(&query, limit);
+    search_sessions_async(query: SessionSearchQuery) -> Vec<SessionSearchHit> =>
+        |s| s.search_sessions(&query);
+    get_session_dialogue_window_async(
+        session_id: SessionId,
+        around_seq: Option<u64>,
+        from_seq: Option<u64>,
+        limit: usize,
+    ) -> SessionDialogueWindow =>
+        |s| s.get_session_dialogue_window(&session_id, around_seq, from_seq, limit);
 }

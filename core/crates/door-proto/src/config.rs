@@ -27,6 +27,7 @@ pub struct DoorConfig {
     pub compaction: CompactionConfig,
     pub auto_title: AutoTitleConfig,
     pub web_search: WebSearchConfig,
+    pub session_search: SessionSearchConfig,
     pub subagent: SubagentConfig,
     pub background: BackgroundConfig,
     pub hooks: HooksConfig,
@@ -51,6 +52,7 @@ impl Default for DoorConfig {
             compaction: CompactionConfig::default(),
             auto_title: AutoTitleConfig::default(),
             web_search: WebSearchConfig::default(),
+            session_search: SessionSearchConfig::default(),
             subagent: SubagentConfig::default(),
             background: BackgroundConfig::default(),
             hooks: HooksConfig::default(),
@@ -244,6 +246,12 @@ impl Default for WebSearchConfig {
             max_redirect_resolves: 12,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionSearchConfig {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

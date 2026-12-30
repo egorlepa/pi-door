@@ -136,6 +136,33 @@ fn ensure_updated(changed: usize, session_id: &SessionId) -> DoorResult<()> {
     }
 }
 
+pub(crate) fn get_session_with_conn(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> DoorResult<Option<StoredSession>> {
+    let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
+    conn.query_row(&sql, params![session_id.as_str()], row_to_session)
+        .optional()
+        .map_err(sql_err)
+}
+
+fn sync_session_title_fts(conn: &Connection, session_id: &str, title: &str) -> DoorResult<()> {
+    conn.execute(
+        "DELETE FROM sessions_fts WHERE session_id = ?1",
+        params![session_id],
+    )
+    .map_err(sql_err)?;
+    let trimmed = title.trim();
+    if !trimmed.is_empty() {
+        conn.execute(
+            "INSERT INTO sessions_fts (session_id, title) VALUES (?1, ?2)",
+            params![session_id, trimmed],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
 impl DoorStore {
     pub fn create_session(&self, rec: NewSessionRecord) -> DoorResult<StoredSession> {
         let now = now_ms();
@@ -167,9 +194,16 @@ impl DoorStore {
             system_prompt: None,
             loaded_deferred: Vec::new(),
         };
-        let conn = self.lock_conn()?;
-        match exec_insert_session(&conn, &session, [0; 6]) {
-            Ok(_) => Ok(session),
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        match exec_insert_session(&tx, &session, [0; 6]) {
+            Ok(_) => {
+                sync_session_title_fts(&tx, session.id.as_str(), &session.title)?;
+                tx.commit().map_err(sql_err)?;
+                Ok(session)
+            }
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if err.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -184,10 +218,7 @@ impl DoorStore {
 
     pub fn get_session(&self, session_id: &SessionId) -> DoorResult<Option<StoredSession>> {
         let conn = self.lock_conn()?;
-        let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
-        conn.query_row(&sql, params![session_id.as_str()], row_to_session)
-            .optional()
-            .map_err(sql_err)
+        get_session_with_conn(&conn, session_id)
     }
 
     pub fn list_sessions(&self) -> DoorResult<Vec<StoredSession>> {
@@ -205,14 +236,20 @@ impl DoorStore {
     }
 
     pub fn update_session_title(&self, session_id: &SessionId, title: &str) -> DoorResult<()> {
-        let conn = self.lock_conn()?;
-        let changed = conn
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let changed = tx
             .execute(
                 "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
                 params![title, now_ms(), session_id.as_str()],
             )
             .map_err(sql_err)?;
-        ensure_updated(changed, session_id)
+        ensure_updated(changed, session_id)?;
+        sync_session_title_fts(&tx, session_id.as_str(), title)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
     }
 
     pub fn update_session_model(
@@ -414,6 +451,11 @@ impl DoorStore {
             )
             .map_err(sql_err)?;
             tx.execute(
+                "DELETE FROM sessions_fts WHERE session_id = ?1",
+                params![data.id.as_str()],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
                 "DELETE FROM sessions WHERE id = ?1",
                 params![data.id.as_str()],
             )
@@ -453,6 +495,7 @@ impl DoorStore {
         };
         let ints = session_i64_fields(&session)?;
         exec_insert_session(&tx, &session, ints).map_err(sql_err)?;
+        sync_session_title_fts(&tx, session.id.as_str(), &session.title)?;
 
         {
             let mut insert_entry = tx.prepare_cached(INSERT_ENTRY_SQL).map_err(sql_err)?;
@@ -473,25 +516,62 @@ impl DoorStore {
     }
 
     pub fn delete_session(&self, session_id: &SessionId) -> DoorResult<bool> {
-        let conn = self.lock_conn()?;
-        let affected = conn
-            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id.as_str()])
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM entries_fts WHERE session_id = ?1",
+            params![session_id.as_str()],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM sessions_fts WHERE session_id = ?1",
+            params![session_id.as_str()],
+        )
+        .map_err(sql_err)?;
+        let affected = tx
+            .execute(
+                "DELETE FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+            )
+            .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
         Ok(affected > 0)
     }
 
     /// Removes abandoned top-level active sessions that never received any entries.
     pub fn delete_abandoned_empty_sessions(&self) -> DoorResult<usize> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM sessions
-             WHERE parent_session_id IS NULL
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let abandoned_clause = "parent_session_id IS NULL
                AND head_entry_id IS NULL
                AND last_seq = 0
-               AND lifecycle = 'active'",
+               AND lifecycle = 'active'";
+        tx.execute(
+            &format!(
+                "DELETE FROM entries_fts WHERE session_id IN (SELECT id FROM sessions WHERE {abandoned_clause})"
+            ),
             [],
         )
-        .map_err(sql_err)
+        .map_err(sql_err)?;
+        tx.execute(
+            &format!(
+                "DELETE FROM sessions_fts WHERE session_id IN (SELECT id FROM sessions WHERE {abandoned_clause})"
+            ),
+            [],
+        )
+        .map_err(sql_err)?;
+        let affected = tx
+            .execute(
+                &format!("DELETE FROM sessions WHERE {abandoned_clause}"),
+                [],
+            )
+            .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(affected)
     }
 }
 

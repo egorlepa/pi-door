@@ -4,6 +4,7 @@ pub mod agent_bus;
 pub mod background;
 pub mod prompt;
 pub mod runtime;
+pub mod session_search;
 pub mod system_tools;
 pub mod web_search;
 
@@ -25,4 +26,4 @@ pub use prompt::{
     visible_branch_entries,
 };
 pub use runtime::NodeRuntime;
-pub use system_tools::{PendingArchiveSlot, SessionArchiveTool, WebSearchTool};
+pub use system_tools::{PendingArchiveSlot, SessionArchiveTool, SessionReadTool, SessionSearchTool, WebSearchTool};

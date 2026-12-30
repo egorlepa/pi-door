@@ -1,8 +1,8 @@
 use crate::sql_err;
-use door_proto::DoorResult;
-use rusqlite::{Connection, params};
+use door_proto::{DoorResult, EntryPayload};
+use rusqlite::{Connection, OptionalExtension, params};
 
-pub const SCHEMA_VERSION: &str = "4";
+pub const SCHEMA_VERSION: &str = "5";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -63,6 +63,9 @@ CREATE INDEX IF NOT EXISTS idx_entries_session_parent
 
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts
     USING fts5(entry_id UNINDEXED, session_id UNINDEXED, content);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts
+    USING fts5(session_id UNINDEXED, title);
 
 CREATE TABLE IF NOT EXISTS blobs (
     sha256 TEXT PRIMARY KEY,
@@ -156,6 +159,65 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> DoorResult<
     Ok(false)
 }
 
+fn current_schema_version(conn: &Connection) -> DoorResult<u32> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv_state WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(raw.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0))
+}
+
+/// Rebuilds `entries_fts` (Q&A dialogue only) and `sessions_fts` (session titles)
+/// inside a single transaction. Used on migration to schema v5.
+fn rebuild_fts_indexes(conn: &Connection) -> DoorResult<()> {
+    let tx = conn.unchecked_transaction().map_err(sql_err)?;
+    tx.execute("DELETE FROM entries_fts", []).map_err(sql_err)?;
+    tx.execute("DELETE FROM sessions_fts", []).map_err(sql_err)?;
+
+    {
+        let mut select_stmt = tx
+            .prepare(
+                "SELECT id, session_id, payload
+                 FROM entries
+                 WHERE kind IN ('user', 'assistant', 'compaction', 'branch_summary')",
+            )
+            .map_err(sql_err)?;
+        let mut insert_fts = tx
+            .prepare(
+                "INSERT INTO entries_fts (entry_id, session_id, content) VALUES (?1, ?2, ?3)",
+            )
+            .map_err(sql_err)?;
+
+        let mut rows = select_stmt.query([]).map_err(sql_err)?;
+        while let Some(row) = rows.next().map_err(sql_err)? {
+            let entry_id: String = row.get(0).map_err(sql_err)?;
+            let session_id: String = row.get(1).map_err(sql_err)?;
+            let payload_json: String = row.get(2).map_err(sql_err)?;
+            if let Ok(payload) = serde_json::from_str::<EntryPayload>(&payload_json)
+                && let Some(text) = payload.fts_text()
+            {
+                insert_fts
+                    .execute(params![entry_id, session_id, text])
+                    .map_err(sql_err)?;
+            }
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO sessions_fts (session_id, title)
+         SELECT id, title FROM sessions WHERE trim(title) != ''",
+        [],
+    )
+    .map_err(sql_err)?;
+
+    tx.commit().map_err(sql_err)?;
+    Ok(())
+}
+
 pub fn migrate(conn: &Connection) -> DoorResult<()> {
     conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
     if !table_has_column(conn, "sessions", "system_prompt")? {
@@ -171,6 +233,12 @@ pub fn migrate(conn: &Connection) -> DoorResult<()> {
     }
     conn.execute("DROP TABLE IF EXISTS project_trust", [])
         .map_err(sql_err)?;
+
+    let prev_version = current_schema_version(conn)?;
+    if prev_version < 5 {
+        rebuild_fts_indexes(conn)?;
+    }
+
     let now = crate::now_ms();
     conn.execute(
         "INSERT INTO kv_state (key, value, updated_at) VALUES (?1, ?2, ?3)

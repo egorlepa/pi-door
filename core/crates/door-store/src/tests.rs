@@ -1,5 +1,6 @@
 use crate::{
-    DoorStore, ImportOutcome, ImportSessionData, NewSessionRecord, parse_rfc3339_ms, schema,
+    DoorStore, ImportOutcome, ImportSessionData, NewSessionRecord, SessionSearchQuery,
+    parse_rfc3339_ms, schema,
 };
 use door_proto::{
     BackgroundTaskSummary, BlobHash, ContentBlock, DoorError, Entry, EntryId, EntryPayload, MsgId,
@@ -1067,4 +1068,367 @@ fn federation_peer_cache_and_outbox_round_trip() {
 
     assert!(store.delete_outbox(&msg_id).expect("delete"));
     assert!(store.list_due_outbox(None, i64::MAX, 10).unwrap().is_empty());
+}
+
+
+#[test]
+fn fts_indexes_only_qa_dialogue_and_rebuilds_on_v5_migration() {
+    let dir = TempDir::new("fts-qa-only");
+    let db_path = dir.path().join("door.db");
+    let blobs_dir = dir.path().join("blobs");
+    let store = DoorStore::open(db_path.clone(), blobs_dir.clone()).expect("open");
+
+    let mut rec = NewSessionRecord::new("/tmp/project-a", "magpie", "model-a");
+    rec.title = "Original Title Alpha".to_string();
+    let s1 = store.create_session(rec).expect("create s1").id;
+
+    // Indexed: user text, assistant text (without thinking), compaction summary.
+    store
+        .append_entry(&s1, None, None, user_payload("How do we rotate nebula_cert?"))
+        .unwrap();
+    store
+        .append_entry(
+            &s1,
+            None,
+            None,
+            EntryPayload::Assistant {
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "secret_thinking_token_xyz".to_string(),
+                        signature: None,
+                        redacted: false,
+                        duration_ms: None,
+                    },
+                    ContentBlock::Text {
+                        text: "Use mkcert for nebula_cert renewal.".to_string(),
+                    },
+                ],
+                provider: None,
+                model: None,
+                stop_reason: None,
+                usage: None,
+                error_message: None,
+            },
+        )
+        .unwrap();
+    store
+        .append_entry(
+            &s1,
+            None,
+            None,
+            EntryPayload::Compaction {
+                summary: "Compacted summary mentioning aurora_policy".to_string(),
+                kept_from_entry_id: None,
+                tokens_before: 1000,
+            },
+        )
+        .unwrap();
+
+    // Not indexed: tool_result, system_update, custom, model_change.
+    store
+        .append_entry(
+            &s1,
+            None,
+            None,
+            EntryPayload::ToolResult {
+                tool_call_id: "tc1".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "noisy_tool_output_token_999".to_string(),
+                }],
+                is_error: false,
+                duration_ms: Some(10),
+                display: None,
+                details: None,
+                full_output_blob: None,
+            },
+        )
+        .unwrap();
+    store
+        .append_entry(
+            &s1,
+            None,
+            None,
+            EntryPayload::SystemUpdate {
+                section: "env".to_string(),
+                content: "noisy_system_update_token_888".to_string(),
+            },
+        )
+        .unwrap();
+    store
+        .append_entry(
+            &s1,
+            None,
+            None,
+            EntryPayload::Custom {
+                custom_type: "note".to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "noisy_custom_token_777".to_string(),
+                }],
+                display: true,
+                details: None,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(store.search_entries("nebula_cert", 10).unwrap().len(), 2);
+    assert_eq!(store.search_entries("aurora_policy", 10).unwrap().len(), 1);
+    assert!(store.search_entries("secret_thinking_token_xyz", 10).unwrap().is_empty());
+    assert!(store.search_entries("noisy_tool_output_token_999", 10).unwrap().is_empty());
+    assert!(store.search_entries("noisy_system_update_token_888", 10).unwrap().is_empty());
+    assert!(store.search_entries("noisy_custom_token_777", 10).unwrap().is_empty());
+
+    // Title updates sync sessions_fts.
+    store
+        .update_session_title(&s1, "Renamed Title Helios")
+        .unwrap();
+    let title_hits = store
+        .search_sessions(&SessionSearchQuery {
+            query: "Helios".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(title_hits.len(), 1);
+    assert!(title_hits[0].title_matched);
+    assert!(
+        store
+            .search_sessions(&SessionSearchQuery {
+                query: "Original Title Alpha".to_string(),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty()
+    );
+
+    // Simulate a legacy v4 DB with polluted entries_fts and empty sessions_fts.
+    {
+        let conn = store.lock_conn().unwrap();
+        conn.execute(
+            "INSERT INTO entries_fts (entry_id, session_id, content) VALUES ('polluted', ?1, 'noisy_tool_output_token_999')",
+            rusqlite::params![s1.as_str()],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM sessions_fts", []).unwrap();
+        conn.execute(
+            "UPDATE kv_state SET value = '4' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+    drop(store);
+
+    // Re-opening migrates v4 -> v5 and rebuilds both FTS indexes cleanly.
+    let migrated = DoorStore::open(db_path, blobs_dir).expect("reopen migrate v5");
+    assert_eq!(
+        migrated.get_kv("schema_version").unwrap(),
+        Some(schema::SCHEMA_VERSION.to_string())
+    );
+    assert!(
+        migrated
+            .search_entries("noisy_tool_output_token_999", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(migrated.search_entries("nebula_cert", 10).unwrap().len(), 2);
+    let rebuilt_title_hits = migrated
+        .search_sessions(&SessionSearchQuery {
+            query: "Helios".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rebuilt_title_hits.len(), 1);
+
+    // Deleting a session cleans both entries_fts and sessions_fts.
+    assert!(migrated.delete_session(&s1).unwrap());
+    assert!(migrated.search_entries("nebula_cert", 10).unwrap().is_empty());
+    assert!(
+        migrated
+            .search_sessions(&SessionSearchQuery {
+                query: "Helios".to_string(),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn search_sessions_filters_and_grouping() {
+    let dir = TempDir::new("search-sessions");
+    let store = DoorStore::open_in_memory(dir.path().join("blobs")).expect("open");
+
+    let mut r1 = NewSessionRecord::new("/home/dev/app", "magpie", "m1");
+    r1.title = "Active App Cache Fix".to_string();
+    let s_active = store.create_session(r1).unwrap().id;
+
+    let mut r2 = NewSessionRecord::new("/home/dev/app/sub", "magpie", "m1");
+    r2.title = "Archived Subdir Quasar".to_string();
+    let s_archived = store.create_session(r2).unwrap().id;
+    store
+        .update_session_lifecycle(&s_archived, SessionLifecycle::Archived, Some("done"))
+        .unwrap();
+
+    let mut r3 = NewSessionRecord::new("/home/dev/app-old", "magpie", "m1");
+    r3.title = "Sibling Prefix Dir".to_string();
+    let s_sibling = store.create_session(r3).unwrap().id;
+
+    let mut r_sub = NewSessionRecord::new("/home/dev/app", "magpie", "m1");
+    r_sub.parent_session_id = Some(s_active.clone());
+    r_sub.title = "Subagent Worker".to_string();
+    let s_sub = store.create_session(r_sub).unwrap().id;
+
+    store
+        .append_entry(&s_active, None, None, user_payload("quasar-router config first"))
+        .unwrap();
+    store
+        .append_entry(&s_active, None, None, assistant_payload("quasar-router config second"))
+        .unwrap();
+    store
+        .append_entry(&s_active, None, None, assistant_payload("quasar-router config third"))
+        .unwrap();
+    store
+        .append_entry(&s_archived, None, None, user_payload("quasar-router archived note"))
+        .unwrap();
+    store
+        .append_entry(&s_sibling, None, None, user_payload("quasar-router in app-old"))
+        .unwrap();
+    store
+        .append_entry(&s_sub, None, None, user_payload("quasar-router in subagent"))
+        .unwrap();
+
+    // Default query (hyphenated triggers safe fallback): includes archived, excludes subagents,
+    // groups snippets per session (max 2).
+    let hits = store
+        .search_sessions(&SessionSearchQuery {
+            query: "quasar-router".to_string(),
+            exclude_session_id: Some(s_active.clone()),
+            cwd_prefix: Some("/home/dev/app".to_string()),
+            include_archived: true,
+            include_subagents: false,
+            limit: 8,
+            snippets_per_session: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    // Should match ONLY s_archived (/home/dev/app/sub); s_active excluded, s_sibling (/app-old) excluded, s_sub excluded.
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, s_archived);
+    assert!(!hits[0].snippets.is_empty());
+
+    // Without exclude_session_id, s_active gets capped at 2 snippets.
+    let all_app = store
+        .search_sessions(&SessionSearchQuery {
+            query: "quasar-router".to_string(),
+            cwd_prefix: Some("/home/dev/app/".to_string()),
+            include_archived: false,
+            include_subagents: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all_app.len(), 1);
+    assert_eq!(all_app[0].session_id, s_active);
+    assert_eq!(all_app[0].snippets.len(), 2);
+
+    // With include_subagents = true, subagent session is included.
+    let with_sub = store
+        .search_sessions(&SessionSearchQuery {
+            query: "quasar-router".to_string(),
+            cwd_prefix: Some("/home/dev/app".to_string()),
+            include_archived: false,
+            include_subagents: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(with_sub.len(), 2);
+}
+
+#[test]
+fn get_session_dialogue_window_skips_non_dialogue_and_respects_bounds() {
+    let dir = TempDir::new("dialogue-window");
+    let store = DoorStore::open_in_memory(dir.path().join("blobs")).expect("open");
+
+    let mut rec = NewSessionRecord::new("/tmp/repo", "magpie", "m1");
+    rec.title = "Dialogue Window Test".to_string();
+    let sid = store.create_session(rec).unwrap().id;
+
+    // seq 1: user
+    store.append_entry(&sid, None, None, user_payload("Q1")).unwrap();
+    // seq 2: thinking-only assistant (skipped)
+    store
+        .append_entry(
+            &sid,
+            None,
+            None,
+            EntryPayload::Assistant {
+                content: vec![ContentBlock::Thinking {
+                    thinking: "internal".to_string(),
+                    signature: None,
+                    redacted: false,
+                    duration_ms: None,
+                }],
+                provider: None,
+                model: None,
+                stop_reason: None,
+                usage: None,
+                error_message: None,
+            },
+        )
+        .unwrap();
+    // seq 3: tool_result (skipped)
+    store
+        .append_entry(
+            &sid,
+            None,
+            None,
+            EntryPayload::ToolResult {
+                tool_call_id: "tc1".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "huge output".to_string(),
+                }],
+                is_error: false,
+                duration_ms: None,
+                display: None,
+                details: None,
+                full_output_blob: None,
+            },
+        )
+        .unwrap();
+    // seq 4: assistant text
+    store.append_entry(&sid, None, None, assistant_payload("A1")).unwrap();
+    // seq 5: user
+    store.append_entry(&sid, None, None, user_payload("Q2")).unwrap();
+    // seq 6: assistant text
+    store.append_entry(&sid, None, None, assistant_payload("A2")).unwrap();
+    // seq 7: user
+    store.append_entry(&sid, None, None, user_payload("Q3")).unwrap();
+    // seq 8: assistant text
+    store.append_entry(&sid, None, None, assistant_payload("A3")).unwrap();
+
+    // Default tail mode (limit=3) -> A2, Q3, A3
+    let tail = store.get_session_dialogue_window(&sid, None, None, 3).unwrap();
+    assert_eq!(
+        tail.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+        vec!["A2", "Q3", "A3"]
+    );
+    assert!(tail.has_earlier);
+    assert!(!tail.has_later);
+
+    // around_seq = 5 (Q2), limit = 3 -> A1 (seq 4), Q2 (seq 5), A2 (seq 6)
+    let around = store.get_session_dialogue_window(&sid, Some(5), None, 3).unwrap();
+    assert_eq!(
+        around.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+        vec!["A1", "Q2", "A2"]
+    );
+    assert!(around.has_earlier);
+    assert!(around.has_later);
+
+    // from_seq = 4 (A1), limit = 2 -> A1, Q2
+    let from = store.get_session_dialogue_window(&sid, None, Some(4), 2).unwrap();
+    assert_eq!(
+        from.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+        vec!["A1", "Q2"]
+    );
+    assert!(from.has_earlier);
+    assert!(from.has_later);
 }
