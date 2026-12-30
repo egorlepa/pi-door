@@ -1251,3 +1251,21 @@ export function canSubmit(state: SessionState): boolean {
   return loaded && !exited && lifecycle !== "archived" && !subagentView && !pendingSend && draft.decodingCount === 0
     && (draft.text.trim().length > 0 || draft.images.length > 0 || draft.files.length > 0);
 }
+
+export function canTriggerComposerAction(state: SessionState): boolean {
+  const { loaded, exited, lifecycle, subagentView, pendingSend, isStreaming, isCompacting, pausedForRestart, draft } = state;
+  return loaded && !exited && lifecycle !== "archived" && !subagentView
+    && !pendingSend && !isStreaming && !isCompacting && !pausedForRestart
+    && draft.decodingCount === 0 && draft.images.length === 0;
+}
+
+export function composeActionMessage(command: string, draftText: string): string {
+  const cmd = command.trim();
+  const trimmed = draftText.trim();
+  if (!trimmed) return cmd;
+  if (trimmed === cmd || trimmed.startsWith(`${cmd} `) || trimmed.startsWith(`${cmd}	`) || trimmed.startsWith(`${cmd}
+`)) {
+    return trimmed;
+  }
+  return `${cmd} ${trimmed}`;
+}

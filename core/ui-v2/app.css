@@ -1019,7 +1019,7 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
   .pill-sep, .pill-sub, .mcp-pill-label, .agents-pill-label { display: none; }
   .composer-toolbar .pill-btn { max-width: 100%; padding-inline: 6px; }
   .composer-toolbar .icon-btn { width: 28px; }
-  .toolbar-right > .icon-btn { display: none; } /* Archive stays available in the inbox row. */
+  .toolbar-right > .archive-btn { display: none; } /* Archive stays available in the inbox row. */
 }
 .picker-anchor { position: relative; display: flex; &.mcp-anchor { position: static; } }
 
@@ -1027,6 +1027,7 @@ body.is-resizing-panes { cursor: col-resize; user-select: none; -webkit-user-sel
   display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 11px; border-radius: var(--r-s);
   border: 0; background: transparent; color: var(--fg-2); font-size: var(--fs-small); line-height: 1.3; cursor: pointer; white-space: nowrap;
   &:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+  &:disabled { opacity: 0.4; cursor: default; }
   &.pill-active { background: var(--raise); color: var(--fg-input); }
 }
 .pill-icon { flex-shrink: 0; }
@@ -1657,7 +1658,7 @@ summary:focus-visible, .markdown-body a:focus-visible, .session-list-head .sessi
 @media (max-width: 480px) {
   .composer-toolbar:has(.agents-anchor) :is(.pill-sep, .pill-sub), .agents-pill-label, .mcp-pill-label { display: none; }
   /* The model name comes first: archive stays in the inbox row, status slits move to the button edge. */
-  .toolbar-right > .icon-btn { display: none; }
+  .toolbar-right > .archive-btn { display: none; }
   .composer-toolbar .icon-btn { width: 34px; }
   .composer-toolbar { padding-inline: 6px; }
   .composer-toolbar .pill-btn { gap: 3px; padding-inline: 6px; }

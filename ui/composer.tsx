@@ -2,16 +2,16 @@ import type { ComponentChildren, Ref, RefObject } from "preact";
 import { memo } from "preact/compat";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { sortSubagents } from "../shared/client";
-import type { ExtensionUiWidget, McpAction, McpServerItem, SessionStats, SubagentItem, SubagentViewMeta } from "../shared/protocol";
+import type { ComposerAction, ExtensionUiWidget, McpAction, McpServerItem, SessionStats, SubagentItem, SubagentViewMeta } from "../shared/protocol";
 import {
-  canSubmit, computeCacheHit, formatCost, formatElapsed, formatTokens, getContextTone, imageSrc, shortModelName,
+  canSubmit, canTriggerComposerAction, computeCacheHit, formatCost, formatElapsed, formatTokens, getContextTone, imageSrc, shortModelName,
   type SessionState,
 } from "../shared/session-state";
 import { formatFileSize } from "./attachments";
 import { findSkillTrigger } from "./autocomplete";
 import { AutocompletePopup, useComposerAutocomplete } from "./composer-autocomplete";
 import { attachLightDismissFallback } from "./dialog";
-import { ArchiveIcon, ChevronRightIcon, CloseIcon, FileIcon, Svg } from "./icons";
+import { ArchiveIcon, ChevronRightIcon, CloseIcon, ComposerActionIcon, FileIcon, hasComposerActionIcon, Svg } from "./icons";
 import { useSessionClient, useViewActive } from "./session-client";
 
 /* Main action glyphs: a 20px box in an even-sized button, 2px strokes on whole pixels, artwork centred at 10,10. */
@@ -390,6 +390,8 @@ export interface ComposerProps {
   /** Draft only: Ctrl+Enter, Ctrl+click or a long press on the send button. */
   onSubmitAndStay?: () => void;
   onMcpAction: (action: McpAction, serverName: string) => void;
+  composerActions?: readonly ComposerAction[];
+  onTriggerAction?: (action: ComposerAction) => void;
   previewImage: ImagePreview | null;
   onPreviewImage: OpenImagePreview;
   onClosePreview: () => void;
@@ -408,6 +410,7 @@ function areComposerPropsEqual(prev: ComposerProps, next: ComposerProps): boolea
     prev.setDraftText !== next.setDraftText || prev.addFiles !== next.addFiles ||
     prev.removeImage !== next.removeImage || prev.removeFile !== next.removeFile ||
     prev.onSubmit !== next.onSubmit || prev.onSubmitAndStay !== next.onSubmitAndStay || prev.onMcpAction !== next.onMcpAction ||
+    prev.composerActions !== next.composerActions || prev.onTriggerAction !== next.onTriggerAction ||
     prev.previewImage !== next.previewImage || prev.onPreviewImage !== next.onPreviewImage ||
     prev.onClosePreview !== next.onClosePreview || prev.draftMode !== next.draftMode
   ) return false;
@@ -420,6 +423,7 @@ let nextComposerUid = 0;
 
 export const Composer = memo(function Composer({
   state, setDraftText, addFiles, removeImage, removeFile, onSubmit, onSubmitAndStay, onMcpAction,
+  composerActions = [], onTriggerAction,
   previewImage, onPreviewImage, onClosePreview, draftMode = false,
 }: ComposerProps) {
   const client = useSessionClient();
@@ -784,6 +788,7 @@ export const Composer = memo(function Composer({
     ? `Context usage: ${contextUsage.approxPrefix}${Math.round(contextUsage.percent)}%${badgeCacheHit ? `, cache hit ${badgeCacheHit.percent}%` : ""}`
     : badgeCacheHit ? `Context usage, cache hit ${badgeCacheHit.percent}%` : "Context usage";
   const busySend = isStreaming || isCompacting;
+  const composerActionEnabled = !draftMode && !archiving && canTriggerComposerAction(state);
 
   return (
     <>
@@ -961,8 +966,25 @@ export const Composer = memo(function Composer({
 
               <div class="toolbar-right">
                 {statuses.map((s) => <span class="status-pill" key={s.key}>{s.text}</span>)}
+                {!draftMode && onTriggerAction && composerActions.map((action, index) => {
+                  const hasIcon = hasComposerActionIcon(action.icon);
+                  const tooltip = action.title || `${action.label} (${action.command})`;
+                  return (
+                    <button
+                      type="button"
+                      key={`${action.command}-${index}`}
+                      class={hasIcon ? "icon-btn composer-action-btn" : "pill-btn composer-action-btn"}
+                      title={tooltip}
+                      aria-label={action.label}
+                      disabled={!composerActionEnabled}
+                      onClick={() => onTriggerAction(action)}
+                    >
+                      {hasIcon ? <ComposerActionIcon name={action.icon!} size={14} /> : action.label}
+                    </button>
+                  );
+                })}
                 {!draftMode && (
-                  <button type="button" class="icon-btn" title="Archive session" aria-label="Archive session" disabled={archiving || Boolean(exited) || !loaded} onClick={handleArchiveClick}>
+                  <button type="button" class="icon-btn archive-btn" title="Archive session" aria-label="Archive session" disabled={archiving || Boolean(exited) || !loaded} onClick={handleArchiveClick}>
                     <ArchiveIcon size={14} />
                   </button>
                 )}

@@ -365,6 +365,17 @@ export interface BackgroundTaskSummary extends BackgroundTaskItem {
   exitCode?: number;
 }
 
+export interface ComposerAction {
+  label: string;
+  command: string;
+  icon?: string;
+  title?: string;
+}
+
+export interface UiConfigResponse {
+  composerActions: ComposerAction[];
+}
+
 export interface SkillSummary {
   name: string;
   description: string;

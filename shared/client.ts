@@ -1,4 +1,4 @@
-import type { NodeInfo, PiModel, SessionAttention, SessionLifecycle, SessionStatus, SubagentItem } from "./protocol";
+import type { ComposerAction, NodeInfo, PiModel, SessionAttention, SessionLifecycle, SessionStatus, SubagentItem } from "./protocol";
 export type { NodeInfo };
 
 export const isSessionId = (value: unknown): value is string =>
@@ -78,6 +78,7 @@ export interface WebBootstrapData {
   sessionsRevision?: number;
   models?: DraftModelsResponse;
   queryFolder?: string;
+  composerActions?: ComposerAction[];
 }
 
 export interface FolderEntry {

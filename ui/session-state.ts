@@ -5,7 +5,7 @@ import {
   MAX_IMAGES_PER_MESSAGE, MAX_TOTAL_IMAGE_ENCODED_BYTES, type McpAction, type SessionUiMessage,
 } from "../shared/protocol";
 import {
-  canSubmit, initialSessionState, reduceSessionMessage,
+  canSubmit, canTriggerComposerAction, composeActionMessage, initialSessionState, reduceSessionMessage,
   type PendingFile, type PendingImage, type SessionState,
 } from "../shared/session-state";
 import {
@@ -238,6 +238,36 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
     return true;
   }, [client, updateState]);
 
+  const submitCommand = useCallback((command: string): boolean => {
+    const state = current.current;
+    const cmd = command.trim();
+    if (!cmd || !canTriggerComposerAction(state)) return false;
+    const { draft } = state;
+    const clientId = randomClientId();
+    const files = draft.files.map(({ name, content }) => ({ name, content }));
+    const message = composeActionMessage(cmd, draft.text);
+    updateState((prev) => ({
+      ...prev,
+      draft: { text: "", images: [], files: [], generation: draft.generation + 1, decodingCount: 0 },
+      pendingSend: { clientId, text: draft.text, images: draft.images, files: draft.files },
+      errorMsg: null,
+    }));
+    try {
+      client.sendAction({
+        type: "send",
+        clientId,
+        message,
+        files: files.length > 0 ? files : undefined,
+      });
+    } catch (error) {
+      updateState((prev) => reduceSessionMessage(prev, {
+        type: "send_result", clientId, ok: false, error: error instanceof Error ? error.message : String(error),
+      }));
+      return false;
+    }
+    return true;
+  }, [client, updateState]);
+
   const dismissWarning = useCallback((index: number) => {
     updateState((prev) => ({
       ...prev,
@@ -245,5 +275,5 @@ export function useSessionState(initialMessages?: readonly SessionUiMessage[]) {
     }));
   }, [updateState]);
 
-  return { state, setDraftText, removeImage, removeFile, addFiles, submit, runMcpAction, dismissWarning };
+  return { state, setDraftText, removeImage, removeFile, addFiles, submit, submitCommand, runMcpAction, dismissWarning };
 }

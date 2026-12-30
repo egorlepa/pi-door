@@ -1,6 +1,6 @@
 import { render } from "preact";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { SessionUiMessage } from "../shared/protocol";
+import type { ComposerAction, SessionUiMessage } from "../shared/protocol";
 import { Composer, type ImagePreview, type OpenImagePreview } from "./composer";
 import { createFeedMotion, prepareMessageRise } from "./motion";
 import { SessionClientContext, ViewActiveContext, useViewActive, type SessionClient } from "./session-client";
@@ -11,6 +11,7 @@ import { extractTurnAnchors, TurnNav } from "./turn-nav";
 export interface MountedChat {
   unmount(): void;
   setActive(active: boolean): void;
+  setComposerActions(actions: readonly ComposerAction[]): void;
 }
 
 function useComposerBinding(initialMessages?: readonly SessionUiMessage[]) {
@@ -34,8 +35,8 @@ function useComposerBinding(initialMessages?: readonly SessionUiMessage[]) {
   };
 }
 
-function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[] }) {
-  const { state, submit, dismissWarning, composerProps } = useComposerBinding(initialMessages);
+function App({ initialMessages, composerActions }: { initialMessages?: readonly SessionUiMessage[]; composerActions?: readonly ComposerAction[] }) {
+  const { state, submit, submitCommand, dismissWarning, composerProps } = useComposerBinding(initialMessages);
   const active = useViewActive();
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -142,6 +143,12 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
     jumpToBottom();
     rise?.();
   }, [submit, jumpToBottom]);
+  const handleTriggerAction = useCallback((action: ComposerAction) => {
+    const rise = innerRef.current ? prepareMessageRise(innerRef.current) : undefined;
+    if (!submitCommand(action.command)) return;
+    jumpToBottom();
+    rise?.();
+  }, [submitCommand, jumpToBottom]);
 
   return (
     <div class="shell">
@@ -161,7 +168,7 @@ function App({ initialMessages }: { initialMessages?: readonly SessionUiMessage[
           </button>
         )}
       </div>
-      <Composer {...composerProps} onSubmit={handleSubmit} />
+      <Composer {...composerProps} composerActions={composerActions} onTriggerAction={handleTriggerAction} onSubmit={handleSubmit} />
     </div>
   );
 }
@@ -173,23 +180,34 @@ function DraftApp({ initialMessages }: { initialMessages?: readonly SessionUiMes
   return <Composer {...composerProps} onSubmit={handleSubmit} onSubmitAndStay={handleSubmitAndStay} draftMode />;
 }
 
-export function mountChat(root: HTMLElement, client: SessionClient, initialMessages?: readonly SessionUiMessage[]): MountedChat {
+export function mountChat(
+  root: HTMLElement,
+  client: SessionClient,
+  initialMessages?: readonly SessionUiMessage[],
+  initialComposerActions: readonly ComposerAction[] = [],
+): MountedChat {
   let currentActive = true;
-  const renderMounted = (active: boolean) => render(
+  let currentActions = initialComposerActions;
+  const renderMounted = () => render(
     <SessionClientContext.Provider value={client}>
-      <ViewActiveContext.Provider value={active}>
-        <App initialMessages={initialMessages} />
+      <ViewActiveContext.Provider value={currentActive}>
+        <App initialMessages={initialMessages} composerActions={currentActions} />
       </ViewActiveContext.Provider>
     </SessionClientContext.Provider>,
     root,
   );
-  renderMounted(currentActive);
+  renderMounted();
   return {
     unmount() { render(null, root); },
     setActive(next: boolean) {
       if (next === currentActive) return;
       currentActive = next;
-      renderMounted(currentActive);
+      renderMounted();
+    },
+    setComposerActions(next: readonly ComposerAction[]) {
+      if (next === currentActions) return;
+      currentActions = next;
+      renderMounted();
     },
   };
 }

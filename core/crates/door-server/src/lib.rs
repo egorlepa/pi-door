@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use door_proto::{
     DoorError, DoorResult, NodePort, PushPayload, ServerConfig, SessionAttention, SessionId,
-    SessionLifecycle, SessionSummary, SubagentStatus,
+    SessionLifecycle, SessionSummary, SubagentStatus, UiConfig,
 };
 use door_store::DoorStore;
 use futures::StreamExt;
@@ -45,6 +45,7 @@ pub struct DoorServerState {
     pub push: Arc<PushService>,
     pub assets: Arc<UiAssets>,
     pub config: ServerConfig,
+    pub ui: UiConfig,
     pub federation: Arc<FederationManager>,
 }
 
@@ -72,8 +73,14 @@ impl DoorServerState {
             push,
             assets,
             config,
+            ui: UiConfig::default(),
             federation,
         })
+    }
+
+    pub fn with_ui_config(mut self, ui: UiConfig) -> Self {
+        self.ui = ui;
+        self
     }
 }
 
@@ -118,6 +125,7 @@ pub(crate) fn build_router_with_options(
 
     let mut api_router = Router::new()
         .route("/health", get(routes::health))
+        .route("/ui/config", get(routes::get_ui_config))
         .route("/nodes", get(routes::list_nodes))
         .route(
             "/sessions",

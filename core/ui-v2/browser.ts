@@ -3,6 +3,7 @@ import { applyExternalUrlSchemeFromLocation } from "../../ui/browser-actions";
 import { mountChat } from "../../ui/index";
 import type {
   ActionAck,
+  ComposerAction,
   SessionAction,
   SessionEvent,
   SessionLifecycle,
@@ -11,6 +12,7 @@ import type {
   SessionUiMessage,
   SubagentItem,
   SubagentViewMeta,
+  UiConfigResponse,
 } from "../../shared/protocol";
 import {
   isSessionId,
@@ -160,6 +162,7 @@ interface SessionView {
   deactivate(): void;
   reconnect(): void;
   regenerateTitle(): Promise<void>;
+  setComposerActions(actions: readonly ComposerAction[]): void;
   dispose(): void;
 }
 
@@ -652,7 +655,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-  });
+  }, undefined, composerActions);
   connect(options.summary);
 
   const view: SessionView = {
@@ -742,6 +745,7 @@ function createSessionView(id: string, options: OpenChatOptions): SessionView {
       else connect();
     },
     regenerateTitle,
+    setComposerActions(actions) { if (!disposed) mountedApp.setComposerActions(actions); },
     dispose,
   };
   return view;
@@ -761,6 +765,20 @@ const MAX_CHAT_CACHE_SIZE = 6;
 const chatCache = new Map<string, SessionView>();
 let activeChat: SessionView | undefined;
 let projects: ProjectsController | undefined;
+let composerActions: ComposerAction[] = [];
+
+function applyComposerActions(next: ComposerAction[]): void {
+  composerActions = next;
+  activeChat?.setComposerActions(composerActions);
+  for (const view of chatCache.values()) view.setComposerActions(composerActions);
+}
+
+async function loadUiConfig(): Promise<void> {
+  try {
+    const res = await webApi<UiConfigResponse>("/api/ui/config");
+    if (Array.isArray(res.composerActions)) applyComposerActions(res.composerActions);
+  } catch { /* Composer actions are optional. */ }
+}
 
 const fileWorkspace = mountFileWorkspace({
   workspace: byId("workspace"),
@@ -957,6 +975,7 @@ function readBootstrap(): WebBootstrapData | undefined {
 
 applyExternalUrlSchemeFromLocation();
 const bootstrap = readBootstrap();
+if (Array.isArray(bootstrap?.composerActions)) composerActions = bootstrap.composerActions;
 const initialRoute = parseRoute(location);
 try {
   projects = mountProjects(toProjectsRoute(initialRoute), bootstrap, navigate, syncChatCache, evictCachedChat);
@@ -967,3 +986,4 @@ try {
 }
 projects?.focusInitial();
 mountDoorScene(byId("draft-stage"));
+void loadUiConfig();

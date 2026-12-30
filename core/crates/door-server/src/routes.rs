@@ -20,7 +20,7 @@ use door_proto::{
     FileWatchEvent, GitDiffResponse, GitStatusResponse, NodeId, NodeInfo, PushSubscription,
     RemoteAgentSendRequest, RemoteDeliverRequest, RemoteDeliverResponse, RemoteSpawnRequest,
     RemoteStopRequest, RestartStatus, ScopesResponse, SessionAction, SessionId, SessionSnapshot,
-    SessionSummary,
+    SessionSummary, UiConfigResponse,
 };
 use futures::stream::{self, BoxStream, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -157,6 +157,10 @@ pub struct AgentListQuery {
 
 pub async fn health(State(state): State<DoorServerState>) -> Json<Value> {
     Json(json!({ "ok": true, "nodeId": state.node.node_id() }))
+}
+
+pub async fn get_ui_config(State(state): State<DoorServerState>) -> Json<UiConfigResponse> {
+    Json(state.ui.to_response())
 }
 
 pub async fn list_nodes(State(state): State<DoorServerState>) -> Json<NodesResponse> {

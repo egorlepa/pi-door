@@ -32,6 +32,7 @@ pub struct DoorConfig {
     pub hooks: HooksConfig,
     pub mcp: McpConfig,
     pub federation: FederationConfig,
+    pub ui: UiConfig,
 }
 
 impl Default for DoorConfig {
@@ -55,7 +56,59 @@ impl Default for DoorConfig {
             hooks: HooksConfig::default(),
             mcp: McpConfig::default(),
             federation: FederationConfig::default(),
+            ui: UiConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub composer_actions: Vec<ComposerActionConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerActionConfig {
+    pub label: String,
+    pub command: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+impl UiConfig {
+    pub fn to_response(&self) -> crate::UiConfigResponse {
+        let composer_actions = self
+            .composer_actions
+            .iter()
+            .filter_map(|action| {
+                let label = action.label.trim();
+                let command = action.command.trim();
+                if label.is_empty() || command.is_empty() {
+                    return None;
+                }
+                let icon = action
+                    .icon
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let title = action
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Some(crate::ComposerAction {
+                    label: label.to_string(),
+                    command: command.to_string(),
+                    icon,
+                    title,
+                })
+            })
+            .collect();
+        crate::UiConfigResponse { composer_actions }
     }
 }
 

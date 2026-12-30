@@ -75,6 +75,18 @@ monitor_max_events_per_min = 30
 enabled = true
 timeout_ms = 5000
 
+# Optional quick-action buttons in the session composer toolbar (sent as normal commands):
+# Built-in icon names: checkpoint, flag, die, skull, power, exit, check, refresh, spark, play, terminal, bookmark
+# [[ui.composer_actions]]
+# label = "Checkpoint"
+# command = "/checkpoint"
+# icon = "checkpoint"
+#
+# [[ui.composer_actions]]
+# label = "Close session"
+# command = "/die"
+# icon = "die"
+
 [mcp]
 # Expose deferred MCP resource tools (list_mcp_resources, list_mcp_resource_templates, read_mcp_resource):
 expose_resources = false

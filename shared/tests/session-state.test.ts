@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage, SessionEvent, WireEntry } from "../protocol";
-import { draftFromQueue, buildToolRunsFromMessages, canSubmit, computeCacheHit, describeToolName, entriesToMessages, formatModelDisplayName, getActivityLabel, initialSessionState, readStreamedArgs, reduceSessionMessage, reduceWireEvent } from "../session-state";
+import { draftFromQueue, buildToolRunsFromMessages, canSubmit, canTriggerComposerAction, composeActionMessage, computeCacheHit, describeToolName, entriesToMessages, formatModelDisplayName, getActivityLabel, initialSessionState, readStreamedArgs, reduceSessionMessage, reduceWireEvent } from "../session-state";
 
 const wireEv = (seq: number, payload: SessionEvent["payload"], ts = 1000 + seq): SessionEvent => ({
   sessionId: "s1", seq, ts, payload,
@@ -658,4 +658,31 @@ test("a history reloaded in the middle of a parallel batch keeps unfinished call
 
   const idle = reduceSessionMessage(initialSessionState, { type: "messages_replaced", messages });
   expect(idle.toolRuns.get("p1")?.status).toBe("done");
+});
+
+test("composer quick actions are disabled while busy or when images are attached", () => {
+  const ready = { ...initialSessionState, loaded: true };
+  expect(canTriggerComposerAction(ready)).toBe(true);
+  expect(canTriggerComposerAction({ ...ready, loaded: false })).toBe(false);
+  expect(canTriggerComposerAction({ ...ready, isStreaming: true })).toBe(false);
+  expect(canTriggerComposerAction({ ...ready, isCompacting: true })).toBe(false);
+  expect(canTriggerComposerAction({ ...ready, pausedForRestart: true })).toBe(false);
+  expect(canTriggerComposerAction({ ...ready, lifecycle: "archived" })).toBe(false);
+  expect(canTriggerComposerAction({ ...ready, exited: "done" })).toBe(false);
+  expect(canTriggerComposerAction({
+    ...ready,
+    draft: { ...ready.draft, images: [{ id: "1", name: "a.png", type: "image", data: "x", mimeType: "image/png" }] },
+  })).toBe(false);
+  expect(canTriggerComposerAction({
+    ...ready,
+    draft: { ...ready.draft, files: [{ id: "1", name: "notes.txt", content: "hi", size: 2 }] },
+  })).toBe(true);
+});
+
+test("composeActionMessage appends trimmed draft text without duplicating the command prefix", () => {
+  expect(composeActionMessage("/die", "")).toBe("/die");
+  expect(composeActionMessage(" /checkpoint ", "   ")).toBe("/checkpoint");
+  expect(composeActionMessage("/checkpoint", "fix css")).toBe("/checkpoint fix css");
+  expect(composeActionMessage("/checkpoint", "  /checkpoint fix css  ")).toBe("/checkpoint fix css");
+  expect(composeActionMessage("/die", "/die")).toBe("/die");
 });

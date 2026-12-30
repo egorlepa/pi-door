@@ -83,6 +83,52 @@ export const ArchiveIcon = ({ size = 14, strokeWidth = 1.35 }: { size?: number; 
   </Svg>
 );
 
+const CHECKPOINT_GLYPH = (
+  <>
+    <path d="M4 2.25v11.5M2.5 13.75h3" />
+    <path d="M4 2.75h8.5l-2 2.75 2 2.75H4" />
+  </>
+);
+
+const SKULL_GLYPH = (
+  <>
+    <path d="M5.25 10.75v2a.75.75 0 0 0 .75.75h4a.75.75 0 0 0 .75-.75v-2A4.75 4.75 0 1 0 5.25 10.75Z" />
+    <circle cx="6.25" cy="7.25" r="0.9" fill="currentColor" stroke="none" />
+    <circle cx="9.75" cy="7.25" r="0.9" fill="currentColor" stroke="none" />
+    <path d="M7.25 13.5v-1.75M8.75 13.5v-1.75" />
+  </>
+);
+
+const COMPOSER_ACTION_GLYPHS: Record<string, ComponentChildren> = {
+  checkpoint: CHECKPOINT_GLYPH,
+  flag: CHECKPOINT_GLYPH,
+  die: SKULL_GLYPH,
+  skull: SKULL_GLYPH,
+  power: <path d="M8 2.25v5.25M4.8 4.45a5 5 0 1 0 6.4 0" />,
+  exit: <path d="M9.5 2.5h2.75a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H9.5M6.5 5l3 3-3 3M2.75 8h6.75" />,
+  check: <><circle cx="8" cy="8" r="5.5" /><path d="M5.5 8.25 7.25 10 10.75 6.25" /></>,
+  refresh: <path d="M13 8a5 5 0 1 1-1.35-3.42M13 2.75v2.75h-2.75" />,
+  spark: <path d="M8 2.25 9.4 6.6 13.75 8 9.4 9.4 8 13.75 6.6 9.4 2.25 8 6.6 6.6 8 2.25Z" />,
+  play: <path d="M5 3.25 12.5 8 5 12.75Z" />,
+  terminal: <path d="M3 4.5 6.5 8 3 11.5M8 12h5" />,
+  bookmark: <path d="M4.25 2.5h7.5v11L8 10.75 4.25 13.5Z" />,
+};
+
+export function hasComposerActionIcon(name?: string): boolean {
+  if (!name) return false;
+  return Object.prototype.hasOwnProperty.call(COMPOSER_ACTION_GLYPHS, name.trim().toLowerCase());
+}
+
+export const ComposerActionIcon = ({ name, size = 14, strokeWidth = 1.35 }: { name: string; size?: number; strokeWidth?: number }) => {
+  const glyph = COMPOSER_ACTION_GLYPHS[name.trim().toLowerCase()];
+  if (!glyph) return null;
+  return (
+    <Svg size={size} stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round">
+      {glyph}
+    </Svg>
+  );
+};
+
 export type StepKind =
   | "bash" | "read" | "edit" | "web" | "agents" | "skill" | "search" | "monitor" | "plug" | "thinking" | "event";
 

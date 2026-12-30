@@ -546,6 +546,7 @@ fn make_test_state(
         push,
         assets,
         config,
+        ui: door_proto::UiConfig::default(),
         federation,
     };
     (state, TempDirGuard(tmp))
@@ -586,6 +587,69 @@ async fn health_and_security_headers() {
     );
     let body = read_json(resp).await;
     assert_eq!(body, json!({ "ok": true, "nodeId": "node-test" }));
+}
+
+#[tokio::test]
+async fn ui_config_returns_sanitized_composer_actions() {
+    let node = MockNode::new();
+    let (state, _guard) = make_test_state(node.clone(), None);
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/ui/config")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await, json!({ "composerActions": [] }));
+
+    let (state, _guard2) = make_test_state(node, None);
+    let state = state.with_ui_config(door_proto::UiConfig {
+        composer_actions: vec![
+            door_proto::ComposerActionConfig {
+                label: " Checkpoint ".to_string(),
+                command: " /checkpoint ".to_string(),
+                icon: Some(" checkpoint ".to_string()),
+                title: Some("  ".to_string()),
+            },
+            door_proto::ComposerActionConfig {
+                label: "   ".to_string(),
+                command: "/skip".to_string(),
+                icon: None,
+                title: None,
+            },
+            door_proto::ComposerActionConfig {
+                label: "Die".to_string(),
+                command: "/die".to_string(),
+                icon: Some("die".to_string()),
+                title: Some("Close out session".to_string()),
+            },
+        ],
+    });
+    let app = build_router(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/ui/config")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(resp).await,
+        json!({
+            "composerActions": [
+                { "label": "Checkpoint", "command": "/checkpoint", "icon": "checkpoint" },
+                { "label": "Die", "command": "/die", "icon": "die", "title": "Close out session" }
+            ]
+        })
+    );
 }
 
 #[tokio::test]

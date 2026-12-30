@@ -39,6 +39,7 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<bool> {
     );
 
     let server_cfg = loaded.config.server.clone();
+    let ui_cfg = loaded.config.ui.clone();
     let fed_cfg = loaded.config.federation.clone();
     let transport = init_transport_and_discover(&mut loaded, args.no_discover).await;
     let bundle = bootstrap_runtime(paths, loaded, transport, args.no_mcp).await?;
@@ -67,7 +68,8 @@ pub async fn run(paths: &DoorPaths, args: ServeArgs) -> Result<bool> {
         server_cfg,
         federation,
     )
-    .context("failed to initialize door-server state")?;
+    .context("failed to initialize door-server state")?
+    .with_ui_config(ui_cfg);
 
     let cancel = CancellationToken::new();
     bundle.runtime.set_restart_cancel(cancel.clone());
